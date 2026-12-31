@@ -527,6 +527,15 @@ fn area_of(t: &SignalState) -> *mut Area {
     })
 }
 
+/// Whether the calling thread can send a handler's frame back through the signal thread: the thread runs (started now if need be) and the
+/// caller has its save area.
+pub(crate) fn can_return() -> bool {
+    need(false).is_ok() && {
+        let _table = crate::sig::table();
+        !area_of(crate::sig::me()).is_null()
+    }
+}
+
 /// The bits of an area's generation that its stop binding's key carries, above the address.
 const KEY_GEN_BITS: u32 = 16;
 const KEY_GEN_SHIFT: u32 = 64 - KEY_GEN_BITS;
@@ -909,7 +918,7 @@ fn deliver(t: &SignalState) {
 }
 
 /// The `siginfo` of a taken instance: at offset 16 the sender's `si_pid` (`si_uid` 0), at 24 `si_value` (`SIGCHLD`'s `si_status`).
-fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
+pub(crate) fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
     sigframe::Info {
         signo: sig,
         errno: 0,
@@ -1293,10 +1302,26 @@ fn push(
         stack_size: size,
         sigmask: old,
     };
+    // (the handler is in no server call: a frame taken in it says nothing of this one. Over a call, this frame is "arriving" until its
+    // handler starts: a signal found meanwhile is one of that call's wait, also one for which a frame is pushed over this one)
+    let call = target.in_call.swap(0, Ordering::SeqCst) as u64;
+    // (one pushed over an arriving frame is arriving too, and its trailer leads to the frame under it)
+    let under = target.arriving.load(Ordering::SeqCst);
+    let now = if call != 0 || under != 0 {
+        base as usize
+    } else {
+        0
+    };
+    target.arriving.store(now, Ordering::SeqCst);
+    let arriving = under as u64;
     let trailer = sigframe::Trailer {
+        arriving,
         depth: target.depth.load(Ordering::Relaxed),
         ran: target.ran.load(Ordering::Relaxed) | mark,
         effect: target.effect.load(Ordering::Relaxed),
+        call,
+        base: target.handler_base.load(Ordering::Relaxed),
+        pc: g[31],
     };
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
     let frame = unsafe { frame_of(area) };
@@ -1313,6 +1338,14 @@ fn push(
     target.depth.store(0, Ordering::Relaxed);
     target.effect.store(0, Ordering::Relaxed);
     target.frames.fetch_add(1, Ordering::Relaxed);
+    // (what lies under the handler, which a jump out of one further in leaves standing: `sig.rs`)
+    target.handler_base.store(
+        crate::sig::under_handler(
+            target,
+            target.cancel.load(Ordering::SeqCst) & crate::cancel::POINT != 0,
+        ),
+        Ordering::Relaxed,
+    );
     // (a wait that a handler runs in ends, run by a frame or by the thread itself: `poll.rs`)
     target.handled.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as above.
@@ -1402,6 +1435,14 @@ fn stopped(area: *mut Area) {
     target.depth.store(trailer.depth, Ordering::Relaxed);
     target.ran.store(trailer.ran, Ordering::Relaxed);
     target.effect.store(trailer.effect, Ordering::Relaxed);
+    let same = g[31] == trailer.pc;
+    let back = if same { trailer.call } else { 0 };
+    target.arriving.store(
+        if same { trailer.arriving as usize } else { 0 },
+        Ordering::SeqCst,
+    );
+    target.in_call.store(back as usize, Ordering::SeqCst);
+    target.handler_base.store(trailer.base, Ordering::Relaxed);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,
@@ -1523,7 +1564,7 @@ core::arch::global_asm!(
     // (what was sent while the frame was on its way: the area is free for it now)
     "  mv s1, a0",
     "  mv s2, a3",
-    "  call {flush}",
+    "  call {arrive}",
     "  mv a0, s1",
     "  mv a3, s2",
     "  mv a1, sp",
@@ -1536,8 +1577,39 @@ core::arch::global_asm!(
     "  call {restore}",
     "  unimp",
     restore = sym restore,
-    flush = sym crate::sig::flush,
+    arrive = sym arrive,
 );
+
+/// A frame's handler is about to run: deliver what was sent while the frame was on its way. Over a call's wait, a signal found now is
+/// one of that wait (`SignalState::arriving`, set as the frame was made): its handler's changed `pc` leaves the call, and the frame with
+/// it (`sig.rs`).
+extern "C" fn arrive() {
+    crate::sig::flush();
+    crate::sig::me().arriving.store(0, Ordering::SeqCst);
+}
+
+/// The frames under a delivery that goes elsewhere whose handlers have not started, from the one at `frame` down, are left with it: each
+/// one's count is taken back, and the call under the first of them is left. Answers what lay under them all, as `handler_base`. The
+/// calling thread's own frames.
+pub(crate) fn leave_arriving(mut frame: usize) -> Option<u32> {
+    let mut base = None;
+    while frame != 0 {
+        // SAFETY: the frame is on this thread's stack until its handler returns, which has not run.
+        let whole = unsafe {
+            core::slice::from_raw_parts(frame as *const u8, sigframe::frame_size(vlenb()))
+        };
+        let Some((under, _)) = sigframe::left_at(whole, vlenb()) else {
+            break;
+        };
+        crate::sig::me().frames.fetch_sub(1, Ordering::Relaxed);
+        if under.call != 0 {
+            crate::sig::leave_server_call(under.call as usize, under.base);
+        }
+        base = Some(under.base);
+        frame = under.arriving as usize;
+    }
+    base
+}
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
 /// and, where the thread held a library lock when it faulted, no lock: it may have faulted anywhere.
@@ -1558,6 +1630,18 @@ extern "C" fn restore(frame: *const u8) -> ! {
             .read_unaligned()
     };
     crate::sig::frame_returns(mask);
+    // SAFETY: as above, the whole frame.
+    let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
+    let mut under = None;
+    if let Some((trailer, pc)) = sigframe::left_at(whole, vlenb()) {
+        if trailer.call != 0 && pc != trailer.pc {
+            crate::sig::leave_server_call(trailer.call as usize, trailer.base);
+        }
+        // (and so are the frames under this one whose handlers had not started)
+        if pc != trailer.pc {
+            under = leave_arriving(trailer.arriving as usize);
+        }
+    }
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
     // as many bytes.
@@ -1567,6 +1651,14 @@ extern "C" fn restore(frame: *const u8) -> ! {
             area.cast::<u8>().add(HEADER),
             sigframe::frame_size(vlenb()),
         );
+        // (the signal thread reads the copy: what lay under the frames left with this one lies under the handler around them all)
+        if let Some(base) = under {
+            let copy = core::slice::from_raw_parts_mut(
+                area.cast::<u8>().add(HEADER),
+                sigframe::frame_size(vlenb()),
+            );
+            sigframe::set_base(copy, vlenb(), base);
+        }
     }
     a.wait.store(WAITING, Ordering::Release);
     // (`object_signal` makes nothing: a handler's return is never refused for memory, WN8)
