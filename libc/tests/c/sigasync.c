@@ -438,6 +438,31 @@ static void expire_one(void) {
     nap(3);
 }
 
+// A due timer's signal must not hide what is ready from a `poll` that does not wait: one the program catches, and a blocked one for this thread.
+static void due_beside_a_ready_pipe(void) {
+    int p[2], answered[2];
+    CHECK(pipe(p) == 0 && write(p[1], "x", 1) == 1);
+    for (int i = 0; i < 2; i++) {
+        catch(SIGUSR2, 0);
+        block(i ? SIG_BLOCK : SIG_UNBLOCK, SIGUSR2);
+        struct sigevent ev = {0};
+        ev.sigev_notify = i ? SIGEV_THREAD_ID : SIGEV_SIGNAL;
+        ev.sigev_signo = SIGUSR2;
+        ev.sigev_notify_thread_id = gettid();
+        CHECK(timer_create(CLOCK_MONOTONIC, &ev, &short_timer) == 0);
+        __os_timer_hold(500);
+        struct pollfd f = {p[0], POLLIN, 0};
+        CHECK(poll(&f, 1, 0) == 1);
+        expire_one();
+        answered[i] = poll(&f, 1, 0) == 1;
+        CHECK(timer_delete(short_timer) == 0);
+        __os_timer_hold(0);
+    }
+    block(SIG_UNBLOCK, SIGUSR2);
+    CHECK(close(p[0]) == 0 && close(p[1]) == 0);
+    printf("beside a ready pipe: with a caught one %d, with a blocked one of this thread %d\n", answered[0], answered[1]);
+}
+
 // The same to a `poll` and an `epoll_wait` of a signalfd, and before the signal is ignored.
 static void due_elsewhere(void) {
     catch(SIGUSR2, 0);
@@ -481,6 +506,7 @@ static void due_elsewhere(void) {
     CHECK(timer_delete(short_timer) == 0);
     __os_timer_hold(0);
     printf("and: to a poll of a signalfd %d, to an epoll_wait %d, an ignored one is discarded %d\n", polled, epolled, discarded);
+    due_beside_a_ready_pipe();
 }
 
 // An expired timer's signal is pending although the signal thread has not heard of it (a hook holds it): to `sigpending`, to an unblocking, and to a

@@ -214,9 +214,6 @@ fn make_on_port(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<T
         sys::handle_close(handle);
         return Err(EAGAIN);
     }
-    if matches!(notify, Notify::Signal(_) | Notify::ThreadId(..)) {
-        SIGNALS.store(true, Ordering::SeqCst);
-    }
     Ok(Timer {
         id,
         handle,
@@ -267,6 +264,9 @@ fn set(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
     t.due = false;
     t.overrun = 0;
     t.armed = value != 0;
+    if t.armed {
+        TO_ASK.store(true, Ordering::SeqCst);
+    }
     t.real = None;
     if value == 0 {
         return sys::timer_cancel(t.handle).status == 0;
@@ -376,8 +376,9 @@ pub extern "C" fn __os_timer_reports() -> u64 {
     REPORTS.load(Ordering::Relaxed)
 }
 
-/// A timer that raises a signal has been made (until then a look has nothing to ask).
-static SIGNALS: AtomicBool = AtomicBool::new(false);
+/// Some timer may have a signal that is due and not pending: set as one is armed or its signal taken, cleared by a look that finds none to ask, both
+/// under the table's lock. Clear, a look costs one load.
+static TO_ASK: AtomicBool = AtomicBool::new(false);
 
 /// What a test hook makes the signal thread wait before it hears a report, in milliseconds.
 static HOLD_MS: AtomicU64 = AtomicU64::new(0);
@@ -406,7 +407,7 @@ pub(crate) fn reported(key: u64) {
 /// pending (an unblocking, `sigpending`, a wait, a change of disposition), which would otherwise miss one that is due. One record call for each armed
 /// timer that raises a signal and is not pending already.
 pub(crate) fn catch_up() {
-    if !SIGNALS.load(Ordering::SeqCst) || crate::spawn::in_vfork_child() {
+    if !TO_ASK.load(Ordering::SeqCst) || crate::spawn::in_vfork_child() {
         return;
     }
     // (one at a time: `fired` takes the lock itself, and may let go of it to interrupt a thread)
@@ -421,6 +422,9 @@ pub(crate) fn catch_up() {
                 .filter(|t| t.id > after && t.armed && !t.waiting && signal_of(t.notify).is_some())
                 .min_by_key(|t| t.id);
             let Some(t) = next else {
+                if after == 0 {
+                    TO_ASK.store(false, Ordering::SeqCst);
+                }
                 return;
             };
             let due = sys::timer_record(t.handle).is_ok_and(|r| r.expirations != 0);
@@ -632,6 +636,7 @@ fn thread_of(notify: Notify) -> Option<u64> {
 /// The signal of `t` is taken: its expirations, and what they tell.
 fn take_expirations(t: &mut Timer) -> Option<Taken> {
     t.waiting = false;
+    TO_ASK.store(true, Ordering::SeqCst);
     let n = (sys::timer_take(t.handle).a1 as u64).saturating_add(core::mem::take(&mut t.carry));
     // (after the taking: the next expiry raises the signal again)
     crate::sigthread::rearm_timer(key(t.id));

@@ -704,10 +704,19 @@ impl Set {
         loop {
             let mut packets = [rt::PortPacket::default(); rt::abi::limits::PORT_PACKETS_MAX];
             let cap = max.saturating_sub(keys.len()).min(packets.len()).max(1);
-            let r =
-                sys::port_wait_many_c(crate::sig::poke(), port, &mut packets[..cap], wait_until);
+            // (a look that does not sleep takes what the port has whatever is pending: the poke word would end it with nothing)
+            let r = if wait_until == 0 {
+                sys::port_wait_many(port, &mut packets[..cap], 0)
+            } else {
+                sys::port_wait_many_c(crate::sig::poke(), port, &mut packets[..cap], wait_until)
+            };
             match r.status() {
                 Some(Status::Ok) => {}
+                // (a signal ended the sleep: what is ready already is still answered, so it is looked for before the handler's `EINTR`)
+                Some(Status::Interrupted) if wait_until != 0 => {
+                    wait_until = 0;
+                    continue;
+                }
                 Some(Status::TimedOut | Status::Interrupted) => break,
                 // (what was taken before the failure is not thrown away: an edge is told once)
                 _ if !keys.is_empty() || signals || !children.is_empty() => break,
