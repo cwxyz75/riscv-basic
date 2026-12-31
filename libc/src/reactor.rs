@@ -239,6 +239,11 @@ pub fn refused() -> bool {
     ASKED.refused()
 }
 
+/// A test's hook: the next [`check`] finds an ask to make again, as after a refusal.
+pub(crate) fn pretend_refused() {
+    ASKED.pretend_refused();
+}
+
 /// Whether the server still has to be told that signals were taken (it refused to be).
 pub fn unacked() -> bool {
     UNACKED.load(Ordering::SeqCst) != 0

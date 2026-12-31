@@ -419,6 +419,7 @@ os-models-loom-waits:
 	# SGN4: a signal against a thread's check before it sleeps, its depth, a mask change and its end, and the negative control of the stub's check
 	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test sigpoke_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a sleep without the stub check was not caught by sigpoke_loom' cargo test -p waitcore --release --test sigpoke_loom --target-dir target/neg-loom -- --ignored --exact neg_a_sleep_without_the_stub_check_loses_a_signal
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a call that keeps no word was not caught by sigpoke_loom' cargo test -p waitcore --release --test sigpoke_loom --target-dir target/neg-loom -- --ignored --exact neg_a_call_that_keeps_no_word_loses_a_signal
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a stop taken without its generation was not caught by sigpoke_loom' cargo test -p waitcore --release --test sigpoke_loom --target-dir target/neg-loom -- --ignored --exact neg_a_release_without_the_generation_takes_another_threads_stop
 	# SGN5: the wall-clock page's sequence count (`clockmodel::page`): a reader never mixes two generations
 	RUSTFLAGS="--cfg loom" cargo test -p clockmodel --release --test page_loom --target-dir target/loom

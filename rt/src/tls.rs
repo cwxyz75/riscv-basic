@@ -88,6 +88,10 @@ pub struct SignalState {
     /// Set by whoever posts a signal or a cancellation to this thread, cleared by the thread as it looks (SGN4, `waitcore::sigpoke`): the
     /// cancellable stubs make no call while it is set, and a wait with nothing else to wait for sleeps on it.
     pub poke: AtomicU32,
+    /// The looks that have cleared a set `poke` (`waitcore::sigpoke::clear`).
+    pub used_up: AtomicU32,
+    /// The handlers this thread has run from a delivery of its own.
+    pub handled: AtomicU32,
     /// `pthread_cancel`'s word (SGN4): the C library's bits (asked, disabled, asynchronous, acting).
     pub cancel: AtomicU32,
     /// The thread is inside a server call of a library entry, where `depth` reads 0 so that handlers may run: it is not to be cancelled
@@ -145,6 +149,8 @@ impl SignalState {
             parked: [const { AtomicU64::new(0) }; PARKED],
             nparked: AtomicU32::new(0),
             poke: AtomicU32::new(0),
+            used_up: AtomicU32::new(0),
+            handled: AtomicU32::new(0),
             cancel: AtomicU32::new(0),
             calling: AtomicU32::new(0),
             library: AtomicU32::new(0),

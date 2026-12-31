@@ -72369,6 +72369,16 @@ fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
          and: to a poll of a signalfd 1, to an epoll_wait 1, an ignored one is discarded 1\n\
          beside a ready pipe: with a caught one 1, with a blocked one of this thread 1\n\
          also: a fork child ran 1, a vfork parent ran 1, setrlimit ran 1, fork from an atfork handler 1\n",
+    )?;
+    // (and while a wait asks the process server again, after a refusal: a program that has a server, so that there is a call to make)
+    children_run(
+        &[b"ctest", b"sigasync", b"askgap", b"registered"],
+        u64::MAX,
+        "sent as a refused ask was made again, poll: -1 EINTR 1, ran 1, at once 1\n\
+         and a blocked one, poll of a signalfd: 1, at once 1\n\
+         and a blocked one, read of a signalfd: 1, at once 1\n\
+         and a cancellation: cancelled 1, at once 1\n",
+        0,
     )
 }
 
@@ -72382,7 +72392,9 @@ fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
          a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n\
          a second sigwait with no signal thread stays asleep: 1\n\
          a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
-         a sigwait heard the last thread's kill as it ended: 1\n",
+         a sigwait heard the last thread's kill as it ended: 1\n\
+         a poll of a signalfd with no signal thread heard a kill of its own process: 1\n\
+         no handler is caught with the signal thread refused: 1\n",
     )
 }
 

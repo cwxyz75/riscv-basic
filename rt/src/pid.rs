@@ -758,6 +758,11 @@ impl Asked {
         self.refused.load(Ordering::SeqCst)
     }
 
+    /// As after an ask that was refused, though none was (a test's hook).
+    pub fn pretend_refused(&self) {
+        self.refused.store(true, Ordering::SeqCst);
+    }
+
     /// For a connection of its own (a `fork` child's).
     pub fn reset(&self) {
         self.have.store(0, Ordering::SeqCst);

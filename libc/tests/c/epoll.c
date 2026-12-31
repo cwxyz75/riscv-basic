@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/select.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -545,6 +546,75 @@ static void timers(void) {
     close(ep);
 }
 
+/* ---- a signal that only the call's mask lets in, with and without something ready ---- */
+
+static volatile sig_atomic_t usr1s;
+static void on_usr1(int s) { (void)s; usr1s++; }
+
+static int usr1_pending(void) {
+    sigset_t p;
+    return sigpending(&p) == 0 && sigismember(&p, SIGUSR1) == 1;
+}
+
+/* Something ready is answered, and no handler runs: the old mask is back first and blocks the signal. */
+static int kept(void) { return usr1s == 0 && usr1_pending(); }
+
+static void ready_and_signalled(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigemptyset(&sa.sa_mask);
+    sigset_t block, old, open_mask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigemptyset(&open_mask);
+    int p[2], q[2];
+    struct timespec five = {5, 0}, now = {0, 0};
+    struct epoll_event ev;
+    CHECK(sigaction(SIGUSR1, &sa, NULL) == 0 && sigprocmask(SIG_BLOCK, &block, &old) == 0 && pipe(p) == 0 && pipe(q) == 0 &&
+              write(p[1], "x", 1) == 1,
+          "a ready pipe, a quiet one, and SIGUSR1 blocked");
+    CHECK(raise(SIGUSR1) == 0, "and pending");
+    struct pollfd in = {p[0], POLLIN, 0};
+    CHECK(ppoll(&in, 1, &five, &open_mask) == 1 && in.revents == POLLIN && kept(), "ppoll answers the ready pipe and runs no handler");
+    in.revents = 0;
+    CHECK(ppoll(&in, 1, &now, &open_mask) == 1 && kept(), "and with no time to wait");
+    struct pollfd bad = {1000, POLLIN, 0};
+    CHECK(ppoll(&bad, 1, &five, &open_mask) == 1 && bad.revents == POLLNVAL && kept(), "and a descriptor that is not open");
+    struct pollfd both[2] = {{q[0], POLLIN, 0}, {1000, POLLIN, 0}};
+    CHECK(ppoll(both, 2, &five, &open_mask) == 1 && kept(), "and the same beside a quiet pipe");
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(p[0], &set);
+    CHECK(pselect(p[0] + 1, &set, NULL, NULL, &five, &open_mask) == 1 && FD_ISSET(p[0], &set) && kept(), "pselect answers it too");
+    int level = epoll_create1(0), edge = epoll_create1(0), quiet = epoll_create1(0);
+    CHECK(ADD(level, p[0], EPOLLIN, 1) == 0 && epoll_pwait(level, &ev, 1, 5000, &open_mask) == 1 && ev.events == EPOLLIN && kept(),
+          "epoll_pwait answers it");
+    CHECK(epoll_pwait(level, &ev, 1, -1, &open_mask) == 1 && kept(), "and again, with no timeout");
+    CHECK(ADD(edge, p[0], EPOLLIN | EPOLLET, 2) == 0 && epoll_pwait(edge, &ev, 1, 5000, &open_mask) == 1 && ev.events == EPOLLIN && kept(),
+          "edge: a new registration's event is answered");
+    CHECK(write(p[1], "y", 1) == 1 && epoll_pwait(edge, &ev, 1, 5000, &open_mask) == 1 && kept(), "edge: and a new write's");
+    CHECK(ADD(quiet, q[0], EPOLLIN, 3) == 0 && epoll_pwait(quiet, &ev, 1, 0, &open_mask) == 0 && kept(),
+          "epoll_pwait that does not wait finds nothing and says so, the signal left pending");
+    FD_ZERO(&set);
+    FD_SET(q[0], &set);
+    struct pollfd none_in = {q[0], POLLIN, 0};
+    CHECK(ppoll(&none_in, 1, &now, &open_mask) < 0 && errno == EINTR && usr1s == 1 && !usr1_pending(),
+          "ppoll that does not wait and finds nothing is EINTR");
+    CHECK(raise(SIGUSR1) == 0 && pselect(q[0] + 1, &set, NULL, NULL, &five, &open_mask) < 0 && errno == EINTR && usr1s == 2,
+          "pselect with nothing ready is EINTR");
+    CHECK(raise(SIGUSR1) == 0 && epoll_pwait(quiet, &ev, 1, 5000, &open_mask) < 0 && errno == EINTR && usr1s == 3,
+          "epoll_pwait with nothing ready is EINTR");
+    CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0 && signal(SIGUSR1, SIG_DFL) != SIG_ERR, "the mask and the action as they were");
+    close(level);
+    close(edge);
+    close(quiet);
+    close(p[0]);
+    close(p[1]);
+    close(q[0]);
+    close(q[1]);
+}
+
 /* ---- the network, over loopback ---- */
 
 #define PORT 7420
@@ -716,6 +786,115 @@ static void edge_network(void) {
     close(ep);
 }
 
+#ifndef STANDALONE
+/* (OS only, silent) A lingering close that falls to a thread waiting in `epoll_wait` or `ppoll`, its socket's last reference dropped there:
+ * a handler run in it ends the wait, a `ppoll` that does not wait included, and a cancellation heard in it discards no event that the call
+ * then tells. The hook makes the drop fall there. */
+extern void __os_linger_in_next_look(int fd, int *entered);
+struct lingerer {
+    int ep, c, how, fd;
+    int entered;
+    volatile int armed, go, n, err;
+};
+static volatile int linger_usr1s;
+static void on_linger_usr1(int s) { (void)s; linger_usr1s++; }
+
+static void *linger_waiter(void *arg) {
+    struct lingerer *w = arg;
+    __os_linger_in_next_look(w->c, &w->entered);
+    w->armed = 1;
+    while (!w->go)
+        sched_yield();
+    struct epoll_event e;
+    struct pollfd p = {w->fd, POLLIN, 0};
+    struct timespec none = {0, 0};
+    sigset_t all_in;
+    sigemptyset(&all_in);
+    w->n = w->how == 2 ? ppoll(&p, 1, &none, &all_in) : epoll_wait(w->ep, &e, 1, 3000);
+    w->err = errno;
+    pthread_testcancel();
+    return 0;
+}
+
+/* A connected socket with bytes its peer will not take, and a linger time: its last close waits. The peer's end is `*peer`. */
+static int will_linger(int l, const struct sockaddr_in *a, int *peer) {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(c, (const struct sockaddr *)a, sizeof *a) != 0)
+        return -1;
+    *peer = accept(l, NULL, NULL);
+    fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK);
+    static char out[4096];
+    /* (until a whole nap makes no room: the peer's window is shut, and stays so) */
+    int sent = 1;
+    for (int i = 0; i < 100 && sent; i++) {
+        sent = 0;
+        while (sent < 4096 && send(c, out, sizeof out, 0) > 0)
+            sent++;
+        usleep(200000);
+    }
+    struct linger lg = {1, 2};
+    setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    return c;
+}
+
+static void lingering_looks(void) {
+    struct sockaddr_in a = loopback(PORT + 2);
+    int one = 1;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(l, (struct sockaddr *)&a, sizeof a) != 0 || listen(l, 4) != 0) {
+        printf("FAIL: a listener for the lingering looks\n");
+        failures++;
+        return;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_linger_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    /* (0: a signal in `epoll_wait`; 1: a cancellation in it; 2: a signal in a `ppoll` that does not wait) */
+    for (int how = 0; how < 3; how++) {
+        int cancel = how == 1;
+        int q[2], peer = -1;
+        if (pipe(q) != 0)
+            return;
+        struct lingerer w = {epoll_create1(0), will_linger(l, &a, &peer), how, q[0], 0, 0, 0, -2, 0};
+        linger_usr1s = 0;
+        struct epoll_event ev = {EPOLLIN | EPOLLONESHOT, {.u64 = 1}};
+        epoll_ctl(w.ep, EPOLL_CTL_ADD, q[0], &ev);
+        /* (for the cancellation the pipe is ready before the call: what the call takes, it has to tell) */
+        if (cancel && write(q[1], "x", 1) != 1)
+            return;
+        pthread_t t;
+        pthread_create(&t, 0, linger_waiter, &w);
+        while (!w.armed)
+            sched_yield();
+        close(w.c);
+        w.go = 1;
+        for (int i = 0; i < 500 && !*(volatile int *)&w.entered; i++)
+            usleep(10000);
+        usleep(100000);
+        int sent = cancel ? pthread_cancel(t) : pthread_kill(t, SIGUSR1);
+        void *back = 0;
+        pthread_join(t, &back);
+        if (!cancel && !(sent == 0 && w.n == -1 && w.err == EINTR && linger_usr1s == 1)) {
+            printf("FAIL: a handler in a lingering close inside a wait (%d) ends it: %d errno %d, ran %d\n", how, w.n, w.err, linger_usr1s);
+            failures++;
+        }
+        if (cancel && !(sent == 0 && w.n == 1 && back == PTHREAD_CANCELED)) {
+            printf("FAIL: a cancellation heard in that close leaves the event told: %d, cancelled %d\n", w.n, back == PTHREAD_CANCELED);
+            failures++;
+        }
+        close(peer);
+        close(w.ep);
+        close(q[0]);
+        close(q[1]);
+    }
+    sa.sa_handler = SIG_DFL;
+    sigaction(SIGUSR1, &sa, NULL);
+    close(l);
+}
+#endif
+
 int epoll_test(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -724,6 +903,7 @@ int epoll_test(int argc, char **argv) {
     socketpairs();
     threads();
     timers();
+    ready_and_signalled();
     tcp();
     edge_pipes();
     edge_socketpairs();
@@ -731,6 +911,9 @@ int epoll_test(int argc, char **argv) {
     edge_timers();
     edge_signals();
     edge_network();
+#ifndef STANDALONE
+    lingering_looks();
+#endif
     printf("epoll: %d failures\n", failures);
     return failures != 0;
 }

@@ -50,6 +50,16 @@ pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
     crate::sig::set_sleep_gap(entered, ms as u64);
 }
 
+/// The calling thread's next wait, as it asks whether it can hear, finds an ask of the process server's to make again, as after a refusal,
+/// and sets `*entered` and waits `ms` more before it makes it: after its look for signals, before its sleep.
+///
+/// # Safety
+/// `entered` stays writable until that wait.
+#[no_mangle]
+pub unsafe extern "C" fn __os_word_gap(entered: *mut c_int, ms: c_int) {
+    crate::sig::set_word_gap(entered, ms as u64);
+}
+
 /// `sig` is delivered to the calling thread as the library is left, and that delivery sleeps `ms` after its last look for signals, with `entered` set.
 ///
 /// # Safety
@@ -219,4 +229,40 @@ pub extern "C" fn __os_test_reply_accept(server: u64, id: u64) -> c_int {
     };
     rt::service::answer(server, id, &reply, &[]);
     0
+}
+
+/// The thread whose next server call between a look and a sleep drops the socket held in `LINGERING`, and that socket.
+static LINGER_OF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LINGER_ENTERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LINGERING: crate::sync::Mutex<Option<crate::socket::SockRef>> =
+    crate::sync::Mutex::new(None);
+
+/// The calling thread's next wait on a set drops, between its look and its sleep, the reference to the socket `fd` taken here: the last one,
+/// once `fd` is closed, so that a socket with `SO_LINGER` lingers there. `*entered` is set as the drop begins.
+///
+/// # Safety
+/// `entered` is writable until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_linger_in_next_look(fd: c_int, entered: *mut c_int) {
+    let _entry = crate::sig::enter();
+    if let Ok(Some(s)) = crate::fd::socket_of(fd) {
+        *LINGERING.lock() = Some(s);
+        LINGER_ENTERED.store(entered as usize, Ordering::SeqCst);
+        LINGER_OF.store(
+            crate::sig::me() as *const rt::tls::SignalState as usize,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+pub(crate) fn linger_now() {
+    if LINGER_OF.load(Ordering::Relaxed) != crate::sig::me() as *const rt::tls::SignalState as usize
+    {
+        return;
+    }
+    LINGER_OF.store(0, Ordering::SeqCst);
+    let held = LINGERING.lock().take();
+    // SAFETY: the hook's caller keeps it writable.
+    unsafe { (LINGER_ENTERED.load(Ordering::SeqCst) as *mut c_int).write_volatile(1) };
+    drop(held);
 }
