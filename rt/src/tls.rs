@@ -126,6 +126,10 @@ pub struct SignalState {
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
+    /// The C library's stream locks the calls now under way hold: the newest record (on the thread's stack), and how many. A `siglongjmp`,
+    /// `pthread_exit` or `exit` lets go of the ones whose calls it leaves.
+    pub holds: AtomicUsize,
+    pub nholds: AtomicU32,
 }
 
 /// The calls a thread may keep parked (the kernel's limit).
@@ -148,6 +152,8 @@ impl SignalState {
             effect: AtomicU32::new(0),
             parked: [const { AtomicU64::new(0) }; PARKED],
             nparked: AtomicU32::new(0),
+            holds: AtomicUsize::new(0),
+            nholds: AtomicU32::new(0),
             poke: AtomicU32::new(0),
             used_up: AtomicU32::new(0),
             handled: AtomicU32::new(0),

@@ -20,6 +20,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
+    posix_tests.py --stdiolock-c      print the host's transcript of `libc/tests/c/stdiolock.c` (`ctest stdiolock`, T52; `stdiolock.expected`)
     posix_tests.py --sigasync-c       print the host's transcript of `libc/tests/c/sigasync.c` (`ctest sigasync run`, SGN4; `sigasync.expected`)
     posix_tests.py --sigrt-c          print the host's transcript of `libc/tests/c/sigrt.c` (`ctest sigrt run`, SGN8; `sigrt.expected`)
     posix_tests.py --cancel-c         print the host's transcript of `libc/tests/c/cancel.c` (`ctest cancel`, SGN4; `cancel.expected`)
@@ -376,6 +377,8 @@ def wait_self_test():
     attempt(unmet, wait_c_expected, "sigasync", "run")
     # `fflush(NULL)` and `exit` blocked on a full pipe, a handler run meanwhile (Linux is the oracle)
     attempt(unmet, wait_c_expected, "sigasync", "fflush", expected="sigfflush.expected")
+    # T52: one stream used by several threads (Linux is the oracle)
+    attempt(unmet, wait_c_expected, "stdiolock")
     # SGN8: queued real-time signals and `sigqueue` (Linux is the oracle)
     attempt(unmet, wait_c_expected, "sigrt", "run")
     attempt(unmet, wait_c_expected, "cancel")
@@ -652,6 +655,8 @@ if __name__ == "__main__":
         print("\n".join(host_sockets_c_transcript()))
     elif "--eintr-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("eintr")))
+    elif "--stdiolock-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("stdiolock")))
     elif "--sigrt-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("sigrt", "run")))
     elif "--sigasync-c" in sys.argv:

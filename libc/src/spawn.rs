@@ -2699,7 +2699,18 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
 #[no_mangle]
 pub unsafe extern "C" fn pclose(f: *mut c_void) -> c_int {
     let _entry = crate::sig::enter();
-    let pid = (*(f as *mut crate::file::File)).popen_pid;
+    let pid = {
+        let file = f as *mut crate::file::File;
+        let mut rec = crate::file::Hold::new();
+        let pid = match rec.take(file) {
+            Ok(_held) => (*file).popen_pid,
+            Err(e) => {
+                errno::set(e);
+                return -1;
+            }
+        };
+        pid
+    };
     if pid == 0 {
         errno::set(22);
         return -1;

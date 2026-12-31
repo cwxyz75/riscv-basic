@@ -727,7 +727,10 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     // (the list of threads is the parent's: only this one is here, DL5)
     rt::tls::after_fork();
     // (the thread control block is the parent's copy, with the parent's thread's kernel id in it)
+    let parent = crate::thread::cached_tid();
     crate::thread::forget_tid();
+    crate::thread::set_threaded(false);
+    crate::file::fork_child(parent, crate::thread::my_tid());
     crate::compat::fork_child_fix(remap);
     // (this process's own connection, no children and no bell of the parent's, before anything reads a connection: `sig::fork_child`
     // may start the signal thread)

@@ -6,7 +6,13 @@
 use crate::errno;
 use crate::fd;
 use crate::sync::Mutex;
+use crate::thread::StreamLock;
 use core::ffi::{c_char, c_int, c_long, c_void};
+use core::sync::atomic::AtomicBool;
+
+mod lock;
+use lock::lock_of;
+pub(crate) use lock::{drop_holds, pop_holds, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -39,6 +45,12 @@ pub struct File {
     /// Which opening of this record this is (heap streams, from 1, never twice); 0 once closed, and for the static ones. A record is never
     /// given back to the heap, only to [`OpenList::free`]: whoever holds a pointer and a number can tell whether the stream is still there.
     seq: u64,
+    /// Over every field but `prev` and `next` (see [`lock`]). An opening that takes a closed record does not write it.
+    lock: StreamLock,
+    /// The holder waits for input: a hint for the walk of `exit`, read with no lock.
+    reading: AtomicBool,
+    /// Closed, and held still (`fclose` from a handler over a call of this stream): the last take given back retires the record.
+    dead: bool,
 }
 
 impl File {
@@ -56,73 +68,83 @@ impl File {
             next: core::ptr::null_mut(),
             popen_pid: 0,
             seq: 0,
+            lock: StreamLock::new(),
+            reading: AtomicBool::new(false),
+            dead: false,
         }
     }
 
-    fn mode(&self) -> u32 {
-        (self.flags & MODE_MASK) >> MODE_SHIFT
+    // (the rest take a pointer: a `&mut File` would claim the lock's word too, which other threads change at any time)
+
+    unsafe fn mode(f: *mut File) -> u32 {
+        ((*f).flags & MODE_MASK) >> MODE_SHIFT
     }
 
-    fn set_mode(&mut self, m: u32) {
-        self.flags = (self.flags & !MODE_MASK) | (m << MODE_SHIFT);
+    unsafe fn set_mode(f: *mut File, m: u32) {
+        (*f).flags = ((*f).flags & !MODE_MASK) | (m << MODE_SHIFT);
     }
 
     /// Make sure there is a buffer (allocated on first use).
-    fn ensure_buf(&mut self) -> bool {
-        if self.buf.is_null() {
+    unsafe fn ensure_buf(f: *mut File) -> bool {
+        if (*f).buf.is_null() {
             let p = crate::stdlib::malloc(BUFSIZ) as *mut u8;
             if p.is_null() {
                 return false;
             }
-            self.buf = p;
-            self.cap = BUFSIZ;
+            (*f).buf = p;
+            (*f).cap = BUFSIZ;
         }
         true
     }
 
-    fn discard_read_ahead(&mut self) {
-        let unread = (self.rlen - self.rpos) as c_long + c_long::from(self.ungot >= 0);
-        self.rpos = 0;
-        self.rlen = 0;
-        self.ungot = -1;
+    unsafe fn discard_read_ahead(f: *mut File) {
+        let unread = ((*f).rlen - (*f).rpos) as c_long + c_long::from((*f).ungot >= 0);
+        (*f).rpos = 0;
+        (*f).rlen = 0;
+        (*f).ungot = -1;
         if unread > 0 {
             // (a server's call, bounded: no handler sees the stream between it and the buffer)
-            held(|| fd::lseek(self.fd, -unread, fd::SEEK_CUR));
+            held(|| fd::lseek((*f).fd, -unread, fd::SEEK_CUR));
         }
     }
 
-    /// The next byte, if all that [`File::getc`] would do is take it from the buffer.
+    /// The next byte, if all that [`getc_in`] would do is take it from the buffer.
     #[inline]
-    fn take_buffered(&mut self) -> Option<c_int> {
-        if self.ungot >= 0 || self.wlen != 0 || self.rpos >= self.rlen {
+    unsafe fn take_buffered(f: *mut File) -> Option<c_int> {
+        if (*f).ungot >= 0 || (*f).wlen != 0 || (*f).rpos >= (*f).rlen {
             return None;
         }
         // SAFETY: `rpos < rlen <= cap`.
-        let c = unsafe { *self.buf.add(self.rpos) };
-        self.rpos += 1;
+        let c = unsafe { *(*f).buf.add((*f).rpos) };
+        (*f).rpos += 1;
         Some(c_int::from(c))
     }
 
-    /// Put `c` in the buffer, if that is all [`File::put`] would do with it: the stream is writing already, the buffer is not filled by it, and
-    /// its buffering asks for no write. False: nothing was done.
+    /// Put `c` in the buffer, if that is all [`put`] would do with it: the stream is writing already, the buffer is not filled by it, and
+    /// its buffering asks for no write. `None`: nothing was done.
     #[inline]
-    fn put_buffered(&mut self, c: u8) -> bool {
-        let mode = self.mode();
+    unsafe fn put_buffered(f: *mut File, c: u8) -> Option<c_int> {
+        let mode = File::mode(f);
         // (`wlen != 0`: there is a buffer and the stream may be written; the rest is what `put` looks at before it copies)
-        if self.wlen == 0
-            || self.wlen + 1 >= self.cap
-            || self.ungot >= 0
-            || self.rlen > self.rpos
+        if (*f).wlen == 0
+            || (*f).wlen + 1 >= (*f).cap
+            || (*f).ungot >= 0
+            || (*f).rlen > (*f).rpos
             || mode == 2
             || (mode == 1 && c == b'\n')
         {
-            return false;
+            return None;
         }
         // SAFETY: `wlen + 1 < cap`.
-        unsafe { *self.buf.add(self.wlen) = c };
-        self.wlen += 1;
-        true
+        unsafe { *(*f).buf.add((*f).wlen) = c };
+        (*f).wlen += 1;
+        Some(c_int::from(c))
     }
+}
+
+/// Whether `f` is a stream `fopen` made that has been closed.
+unsafe fn closed(f: *mut File) -> bool {
+    (*f).flags & F_HEAP != 0 && (*f).seq == 0
 }
 
 /// Run `f` with no handler run inside it: a bounded server call in the middle of a stream call.
@@ -140,6 +162,8 @@ struct Io {
     seq: u64,
     /// The stream writes through its buffer (an unbuffered one has none to ask for).
     buffered: bool,
+    /// The last step was a fill: a wait that follows it is for input.
+    input: bool,
     fd: fd::step::State,
 }
 
@@ -150,7 +174,8 @@ impl Io {
         Io {
             f,
             seq: (*f).seq,
-            buffered: (*f).mode() != 2,
+            buffered: File::mode(f) != 2,
+            input: false,
             fd: Default::default(),
         }
     }
@@ -170,7 +195,7 @@ impl stdiocore::Stream for Io {
         // SAFETY: a record is never freed; `buf` has `cap` bytes; no handler runs while the borrow lives.
         unsafe {
             let f = self.f;
-            if (*f).seq != self.seq || (self.buffered && !(*f).ensure_buf()) {
+            if (*f).seq != self.seq || (self.buffered && !File::ensure_buf(f)) {
                 return None;
             }
             let data: &mut [u8] = if (*f).buf.is_null() {
@@ -193,6 +218,7 @@ impl stdiocore::Stream for Io {
     }
 
     fn step(&mut self, op: stdiocore::Op<'_>) -> stdiocore::Step<fd::step::Wait, c_int> {
+        self.input = matches!(op, stdiocore::Op::Fill);
         // SAFETY: as `buf`; the caller looked at it just now, and nothing has run since.
         unsafe {
             let f = self.f;
@@ -206,7 +232,19 @@ impl stdiocore::Stream for Io {
     }
 
     fn wait(&mut self, on: fd::step::Wait) -> Result<(), c_int> {
-        fd::step::wait(on, &mut self.fd)
+        // SAFETY: the stream of this call; the hint is put back before the call goes on.
+        unsafe {
+            let hint = if self.input {
+                lock::waiting(self.f)
+            } else {
+                None
+            };
+            let r = fd::step::wait(on, &mut self.fd);
+            if let Some(was) = hint {
+                lock::waited(self.f, was);
+            }
+            r
+        }
     }
 
     fn keeps(e: &c_int) -> bool {
@@ -264,10 +302,10 @@ unsafe fn put(f: *mut File, data: &[u8]) -> usize {
     }
     // switching from reading to writing: drop the read-ahead, and move the fd offset back
     if (*f).rlen > (*f).rpos || (*f).ungot >= 0 {
-        (*f).discard_read_ahead();
+        File::discard_read_ahead(f);
     }
-    let mode = (*f).mode();
-    if mode != 2 && !(*f).ensure_buf() {
+    let mode = File::mode(f);
+    if mode != 2 && !File::ensure_buf(f) {
         errno::set(ENOMEM);
         (*f).flags |= F_ERR;
         return 0;
@@ -293,11 +331,30 @@ unsafe fn put_all(f: *mut File, data: &[u8]) -> bool {
     put(f, data) == data.len()
 }
 
+/// Standard output is written out before standard input is read from a terminal, so that a prompt is seen. Only if nobody has it: this waits
+/// for no stream.
+unsafe fn flush_prompt() {
+    let out = std_stream(1);
+    if core::ptr::read_volatile(core::ptr::addr_of!((*out).wlen)) == 0
+        || !fd::is_tty((*std_stream(0)).fd)
+    {
+        return;
+    }
+    let mut rec = Hold::new();
+    if let Ok(_held) = rec.try_take(out) {
+        flush(out);
+    };
+}
+
 /// The next byte, or EOF.
 ///
 /// # Safety
 /// As [`flush`].
 unsafe fn getc_in(f: *mut File) -> c_int {
+    // (first: a handler run in that write may use this stream)
+    if f == std_stream(0) && (*f).ungot < 0 && (*f).rpos >= (*f).rlen {
+        flush_prompt();
+    }
     if (*f).ungot >= 0 {
         let c = (*f).ungot;
         (*f).ungot = -1;
@@ -309,7 +366,7 @@ unsafe fn getc_in(f: *mut File) -> c_int {
         return EOF;
     }
     if (*f).wlen != 0 || (*f).rpos >= (*f).rlen {
-        if !(*f).ensure_buf() {
+        if !File::ensure_buf(f) {
             errno::set(ENOMEM);
             (*f).flags |= F_ERR;
             return EOF;
@@ -341,7 +398,16 @@ unsafe fn getc_in(f: *mut File) -> c_int {
 /// # Safety
 /// As [`flush`].
 pub(crate) unsafe fn scan_stream(f: *mut File, fmt: &[u8]) -> cfmt::scan::Scanned {
+    let _entry = crate::sig::enter();
     let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut rec = Hold::new();
+    let _held = match rec.take(f) {
+        Ok(h) => h,
+        Err(e) => {
+            errno::set(e);
+            return cfmt::scan::scan(&data, fmt);
+        }
+    };
     // (a handler run in a read's wait may close the stream: it is not looked at again)
     let seq = (*f).seq;
     if (*f).ungot >= 0 {
@@ -389,7 +455,7 @@ pub(crate) unsafe fn scan_stream(f: *mut File, fmt: &[u8]) -> cfmt::scan::Scanne
     let tail = &data[r.consumed.min(data.len())..];
     // (ahead of what a handler may have read in meanwhile)
     let left = (*f).rlen - (*f).rpos;
-    if !tail.is_empty() && (*f).ensure_buf() && tail.len() + left <= (*f).cap {
+    if !tail.is_empty() && File::ensure_buf(f) && tail.len() + left <= (*f).cap {
         // SAFETY: `buf` has `cap >= tail.len() + left` bytes.
         core::ptr::copy((*f).buf.add((*f).rpos), (*f).buf.add(tail.len()), left);
         core::ptr::copy_nonoverlapping(tail.as_ptr(), (*f).buf, tail.len());
@@ -407,8 +473,7 @@ static mut STD: [File; 3] = [
 
 #[repr(transparent)]
 pub struct FilePtr(pub(crate) *mut File);
-// SAFETY: the pointers name the static streams; every access follows C's rules for FILE (no
-// concurrent use of one stream without the caller's own locking).
+// SAFETY: the pointers name the static streams, each of which has its lock.
 unsafe impl Sync for FilePtr {}
 
 #[no_mangle]
@@ -427,9 +492,8 @@ fn std_stream(i: usize) -> *mut File {
 pub fn init_std_buffering() {
     // SAFETY: start-up, single thread.
     unsafe {
-        let out = &mut *std_stream(1);
-        out.set_mode(if fd::is_tty(1) { 1 } else { 0 });
-        (*std_stream(2)).set_mode(2);
+        File::set_mode(std_stream(1), if fd::is_tty(1) { 1 } else { 0 });
+        File::set_mode(std_stream(2), 2);
     }
 }
 
@@ -452,13 +516,13 @@ static OPEN: Mutex<OpenList> = Mutex::new(OpenList {
 });
 
 /// Flush every output stream (`fflush(NULL)`, and at exit): the standard ones, then every one that was open at the start and is still, newest
-/// first. False: a write failed. Nothing is held while a stream is written, so handlers run, streams open and close, and a handler may leave
-/// by `siglongjmp` with nothing to undo.
+/// first. False: a write or a stream's lock failed. A stream another thread is using is waited for, but one whose user waits for input. No
+/// other lock is held while one is waited for or written, so handlers run, streams open and close, and a handler may leave by `siglongjmp`.
 pub fn flush_all() -> bool {
     let mut ok = true;
     for i in 0..3 {
         // SAFETY: the static streams.
-        ok &= unsafe { flush(std_stream(i)) };
+        ok &= unsafe { walk_flush(std_stream(i), 0) };
     }
     // where the walk is: the record it last wrote, and that stream's number (every one still to see has a smaller one)
     let mut at: *mut File = core::ptr::null_mut();
@@ -474,7 +538,11 @@ pub fn flush_all() -> bool {
                 } else {
                     list.head
                 };
-                while !f.is_null() && ((*f).seq >= below || (*f).wlen == 0) {
+                // (`wlen` is its holder's: a glance, looked at again under the stream's lock)
+                while !f.is_null()
+                    && ((*f).seq >= below
+                        || core::ptr::read_volatile(core::ptr::addr_of!((*f).wlen)) == 0)
+                {
                     f = (*f).next;
                 }
                 if f.is_null() {
@@ -484,18 +552,63 @@ pub fn flush_all() -> bool {
             }
         };
         // SAFETY: a record is never freed.
-        unsafe {
-            if (*f).seq == seq {
-                ok &= flush(f);
-            }
-        }
+        ok &= unsafe { walk_flush(f, seq) };
         (at, below) = (f, seq);
     }
 }
 
+/// The walk's flush of one stream, if it is still the opening `seq`.
+///
+/// # Safety
+/// As [`flush`].
+unsafe fn walk_flush(f: *mut File, seq: u64) -> bool {
+    if core::ptr::read_volatile(core::ptr::addr_of!((*f).wlen)) == 0 {
+        return true;
+    }
+    let mut rec = Hold::new();
+    let r = match rec.walk_take(f) {
+        Ok(Some(_held)) => (*f).seq != seq || flush(f),
+        Ok(None) => true,
+        Err(e) => {
+            errno::set(e);
+            false
+        }
+    };
+    r
+}
+
+/// In a `fork` child: the streams the forking thread held (its id in the parent `old`) are held by the child's (`new`).
+pub(crate) fn fork_child(old: u64, new: u64) {
+    for i in 0..3 {
+        // SAFETY: the static streams.
+        unsafe { lock_of(std_stream(i)).after_fork(old, new) };
+    }
+    let list = OPEN.lock();
+    for mut f in [list.head, list.free] {
+        while !f.is_null() {
+            // SAFETY: a record, open or closed: none is ever freed.
+            unsafe {
+                lock_of(f).after_fork(old, new);
+                f = (*f).next;
+            }
+        }
+    }
+}
+
+/// Give a closed record to the next opening.
+///
+/// # Safety
+/// `f` is a closed record on neither list; inside an entry.
+unsafe fn retire(f: *mut File) {
+    let mut list = OPEN.lock();
+    // SAFETY: the caller's.
+    unsafe { (*f).next = list.free };
+    list.free = f;
+}
+
 /// `exec` has started its program and waits for it ([`fd::release_for_exec`]): every stream's buffer is given back to the heap, and what was unread or
 /// unwritten in it is dropped (an `exec` discards unflushed output, and the descriptors are closed by now). The `FILE`s themselves stay, empty (a stray use
-/// from a signal handler finds an empty stream and takes a new buffer). Only for a process with no other thread (the caller checks): a stream's buffer has no lock of its own; `OPEN` guards the list.
+/// from a signal handler finds an empty stream and takes a new buffer). Only for a process with no other thread (the caller checks), so no stream's lock is taken; `OPEN` guards the list.
 pub fn release_for_exec() {
     let release = |f: *mut File| {
         // SAFETY: a live stream (static, or linked in `OPEN` under the lock the caller holds); its buffer, if any, is `malloc`'s.
@@ -523,9 +636,23 @@ pub fn release_for_exec() {
     }
 }
 
-pub fn write_stderr(bytes: &[u8]) {
-    // SAFETY: the static stderr stream.
-    unsafe { put(std_stream(2), bytes) };
+/// `__assert_fail`'s message: on the stream if nobody else has it, else straight to descriptor 2, so that an assertion never waits.
+///
+/// Inside an entry.
+pub fn write_stderr_now(bytes: &[u8]) {
+    let err = std_stream(2);
+    let mut rec = Hold::new();
+    // SAFETY: the static stderr stream; the caller's entry was made before the record.
+    unsafe {
+        match rec.try_take(err) {
+            Ok(_held) => {
+                put(err, bytes);
+            }
+            Err(_) => {
+                fd::write(2, bytes.as_ptr() as *const c_void, bytes.len());
+            }
+        };
+    }
 }
 
 /// `fopen`'s mode string as open(2) flags and `FILE` flags.
@@ -603,28 +730,23 @@ fn adopt(n: c_int, fl: u32) -> *mut File {
     }
     let mut list = OPEN.lock();
     list.seq += 1;
-    // SAFETY: `p` is ours, fresh or off the free list, of the right size and alignment (a walk that still holds it reads its `seq` under the
-    // lock); a record off the list has its buffer, or none; the old head is a live registered FILE (changed only under the lock).
+    // SAFETY: `p` is ours, fresh or off the free list, of the right size and alignment (a walk that still holds it locks it and reads its
+    // `seq`: a spare's lock is not written); a record off the list has its buffer, or none; the old head is a live registered FILE (changed only
+    // under the lock).
     unsafe {
-        let (buf, cap) = if spare.is_null() {
-            (core::ptr::null_mut(), 0)
-        } else {
-            ((*p).buf, (*p).cap)
-        };
-        p.write(File {
-            fd: n,
-            flags: fl | F_HEAP,
-            buf,
-            cap,
-            rpos: 0,
-            rlen: 0,
-            wlen: 0,
-            ungot: -1,
-            prev: core::ptr::null_mut(),
-            next: list.head,
-            popen_pid: 0,
-            seq: list.seq,
-        });
+        if spare.is_null() {
+            p.write(File::std(n, 0));
+        }
+        (*p).fd = n;
+        (*p).flags = fl | F_HEAP;
+        (*p).rpos = 0;
+        (*p).rlen = 0;
+        (*p).wlen = 0;
+        (*p).ungot = -1;
+        (*p).prev = core::ptr::null_mut();
+        (*p).next = list.head;
+        (*p).popen_pid = 0;
+        (*p).seq = list.seq;
         if !list.head.is_null() {
             (*list.head).prev = p;
         }
@@ -650,6 +772,14 @@ pub unsafe extern "C" fn freopen(
         errno::set(22);
         return core::ptr::null_mut();
     };
+    let mut rec = Hold::new();
+    let guard = match rec.take(f) {
+        Ok(h) => h,
+        Err(e) => {
+            errno::set(e);
+            return core::ptr::null_mut();
+        }
+    };
     let seq = (*f).seq;
     flush(f);
     // (a handler run in the flush may have closed it)
@@ -670,7 +800,8 @@ pub unsafe extern "C" fn freopen(
     (*f).rlen = 0;
     (*f).wlen = 0;
     (*f).ungot = -1;
-    // (last, with the stream already on the new one: a handler may run in the close, and may leave from it)
+    // (last, with the stream already on the new one and given back: a handler may run in the close, and may leave from it)
+    drop(guard);
     fd::close(old);
     f
 }
@@ -678,22 +809,24 @@ pub unsafe extern "C" fn freopen(
 #[no_mangle]
 pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
-    // (closed already: its record is on the free list, and its descriptor's number may be another's)
-    if (*f).flags & F_HEAP != 0 && (*f).seq == 0 {
-        errno::set(EBADF);
-        return EOF;
-    }
+    let mut rec = Hold::new();
+    // (refused for a stream closed already: its descriptor's number may be another's)
+    let guard = match rec.take(f) {
+        Ok(h) => h,
+        Err(e) => {
+            errno::set(e);
+            return EOF;
+        }
+    };
     let seq = (*f).seq;
     let ok = flush(f);
     // (a handler run in the flush may have closed it, and then its descriptor's number may be another's)
-    if (*f).seq != seq {
+    if (*f).seq != seq || closed(f) {
         errno::set(EBADF);
         return EOF;
     }
     let n = (*f).fd;
     if (*f).flags & F_HEAP != 0 {
-        // (the record keeps its buffer: `fflush(NULL)` or `exit` in another thread may be writing from it. Its counts are still raced
-        // until the stream has a lock of its own, T52 step 2)
         {
             let mut list = OPEN.lock();
             let (prev, next) = ((*f).prev, (*f).next);
@@ -706,12 +839,13 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
                 (*next).prev = prev;
             }
             (*f).seq = 0;
-            (*f).wlen = 0;
-            (*f).next = list.free;
-            list.free = f;
         }
+        (*f).wlen = 0;
+        // (the record keeps its buffer, and is retired by the last take given back)
+        (*f).dead = true;
     }
-    // (last, with the record closed: a handler may run in the close, and may leave from it)
+    // (last, with the record closed and given back: a handler may run in the close, and may leave from it)
+    drop(guard);
     fd::close(n);
     if ok {
         0
@@ -720,12 +854,27 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
     }
 }
 
+/// Take `$f` for the rest of this entry, or fail the call (returning `$ret`, if it returns anything) with `errno` set.
+macro_rules! take {
+    ($f:expr, $held:ident $(, $ret:expr)?) => {
+        let mut rec = Hold::new();
+        let $held = match rec.take($f) {
+            Ok(h) => h,
+            Err(e) => {
+                errno::set(e);
+                return $($ret)?;
+            }
+        };
+    };
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fflush(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
     if f.is_null() {
         return if flush_all() { 0 } else { EOF };
     }
+    take!(f, _held, EOF);
     if flush(f) {
         0
     } else {
@@ -740,6 +889,7 @@ pub unsafe extern "C" fn fwrite(p: *const c_void, size: usize, n: usize, f: *mut
     if total == 0 {
         return 0;
     }
+    take!(f, _held, 0);
     let taken = put(f, core::slice::from_raw_parts(p as *const u8, total));
     if taken == total {
         n
@@ -755,6 +905,7 @@ pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, n: usize, f: *mut Fi
     if total == 0 {
         return 0;
     }
+    take!(f, _held, 0);
     let out = p as *mut u8;
     for i in 0..total {
         let c = getc_in(f);
@@ -766,20 +917,65 @@ pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, n: usize, f: *mut Fi
     n
 }
 
-// The calls that move one byte: a byte the buffer has, or has room for, takes no lock and allocates nothing, so it is no entry (SGN2), only
+// The calls that move one byte: a byte the buffer has, or has room for, takes no count and allocates nothing, so it is no entry (SGN2), only
 // [`crate::sig::unseen`]: a handler (which may use the same stream, flush it at `exit`, or leave by `siglongjmp`) finds it before or after the
-// byte. Anything else is an entry, and looks at the stream again.
+// byte. Anything else is an entry, takes the stream as the other calls do, and looks at it again.
+
+/// `op` on `f` with the stream's lock, if that can be had with one compare-and-swap (or is not needed: one thread). The entry: threads wait
+/// for the lock, which is still held, and is handed over inside it.
+///
+/// # Safety
+/// As [`lock_of`]; under `sig::unseen`.
+#[inline]
+unsafe fn quick<R>(
+    f: *mut File,
+    op: impl FnOnce(*mut File) -> Option<R>,
+) -> (Option<R>, Option<crate::sig::Entry>) {
+    if !crate::thread::threaded() {
+        return (op(f), None);
+    }
+    let tid = crate::thread::my_tid();
+    let lock = lock_of(f);
+    // (held by this thread already: `flockfile`, or a handler's call under one of this stream's)
+    if lock.mine(tid) {
+        return (op(f), None);
+    }
+    if !lock.try_free(tid) {
+        return (None, None);
+    }
+    let r = op(f);
+    if lock.release_free(tid) {
+        (r, None)
+    } else {
+        (r, Some(crate::sig::enter()))
+    }
+}
+
+/// [`quick`], and the hand-over it may owe. `None`: nothing was done.
+///
+/// # Safety
+/// `f` is a live stream.
+#[inline]
+unsafe fn at_once<R>(f: *mut File, op: impl FnOnce(*mut File) -> Option<R>) -> Option<R> {
+    // (a bad `f` faults here, in the program's call and not as a fault inside the library, which no handler is given)
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    let (r, waiters) = crate::sig::unseen(|| quick(f, op));
+    if let Some(entry) = waiters {
+        lock_of(f).hand_over();
+        drop(entry);
+    }
+    r
+}
 
 /// # Safety
 /// `f` is a live stream.
 #[inline]
 unsafe fn get_byte(f: *mut File) -> c_int {
-    // (a bad `f` faults here, in the program's call and not as a fault inside the library, which no handler is given)
-    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
-    if let Some(c) = crate::sig::unseen(|| (*f).take_buffered()) {
+    if let Some(c) = at_once(f, |f| File::take_buffered(f)) {
         return c;
     }
     let _entry = crate::sig::enter();
+    take!(f, _held, EOF);
     getc_in(f)
 }
 
@@ -787,11 +983,11 @@ unsafe fn get_byte(f: *mut File) -> c_int {
 /// `f` is a live stream.
 #[inline]
 unsafe fn put_byte(c: c_int, f: *mut File) -> c_int {
-    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
-    if crate::sig::unseen(|| (*f).put_buffered(c as u8)) {
-        return c & 0xff;
+    if let Some(c) = at_once(f, |f| File::put_buffered(f, c as u8)) {
+        return c;
     }
     let _entry = crate::sig::enter();
+    take!(f, _held, EOF);
     if put_all(f, &[c as u8]) {
         c & 0xff
     } else {
@@ -814,26 +1010,67 @@ pub unsafe extern "C" fn getchar() -> c_int {
     get_byte(std_stream(0))
 }
 
+// (the `*_unlocked` calls take no lock: the caller holds the stream, by `flockfile`, or is its only user)
+
 #[no_mangle]
-pub unsafe extern "C" fn ungetc(c: c_int, f: *mut File) -> c_int {
+pub unsafe extern "C" fn getc_unlocked(f: *mut File) -> c_int {
     core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
-    // (a look and a change: no handler between)
-    crate::sig::unseen(|| {
-        if c == EOF || (*f).ungot >= 0 {
-            return EOF;
-        }
-        (*f).ungot = c & 0xff;
-        (*f).flags &= !F_EOF;
-        c & 0xff
-    })
+    if let Some(c) = crate::sig::unseen(|| File::take_buffered(f)) {
+        return c;
+    }
+    let _entry = crate::sig::enter();
+    getc_in(f)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn fgets(s: *mut c_char, n: c_int, f: *mut File) -> *mut c_char {
-    let _entry = crate::sig::enter();
-    if n <= 0 {
-        return core::ptr::null_mut();
+pub unsafe extern "C" fn getchar_unlocked() -> c_int {
+    getc_unlocked(std_stream(0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putc_unlocked(c: c_int, f: *mut File) -> c_int {
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if let Some(c) = crate::sig::unseen(|| File::put_buffered(f, c as u8)) {
+        return c;
     }
+    let _entry = crate::sig::enter();
+    if put_all(f, &[c as u8]) {
+        c & 0xff
+    } else {
+        EOF
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
+    putc_unlocked(c, std_stream(1))
+}
+
+/// # Safety
+/// As [`lock_of`]; the caller holds the stream or is under `quick`.
+unsafe fn unget(c: c_int, f: *mut File) -> c_int {
+    if c == EOF || (*f).ungot >= 0 {
+        return EOF;
+    }
+    (*f).ungot = c & 0xff;
+    (*f).flags &= !F_EOF;
+    c & 0xff
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ungetc(c: c_int, f: *mut File) -> c_int {
+    // (a look and a change: no handler between)
+    if let Some(r) = at_once(f, |f| Some(unget(c, f))) {
+        return r;
+    }
+    let _entry = crate::sig::enter();
+    take!(f, _held, EOF);
+    unget(c, f)
+}
+
+/// # Safety
+/// As [`flush`].
+unsafe fn gets_in(s: *mut c_char, n: c_int, f: *mut File) -> *mut c_char {
     let mut i = 0usize;
     while i + 1 < n as usize {
         let c = getc_in(f);
@@ -854,8 +1091,27 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, n: c_int, f: *mut File) -> *mut c
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> c_int {
+pub unsafe extern "C" fn fgets(s: *mut c_char, n: c_int, f: *mut File) -> *mut c_char {
     let _entry = crate::sig::enter();
+    if n <= 0 {
+        return core::ptr::null_mut();
+    }
+    take!(f, _held, core::ptr::null_mut());
+    gets_in(s, n, f)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fgets_unlocked(s: *mut c_char, n: c_int, f: *mut File) -> *mut c_char {
+    let _entry = crate::sig::enter();
+    if n <= 0 {
+        return core::ptr::null_mut();
+    }
+    gets_in(s, n, f)
+}
+
+/// # Safety
+/// As [`flush`].
+unsafe fn puts_in(s: *const c_char, f: *mut File) -> c_int {
     if put_all(f, core::ffi::CStr::from_ptr(s).to_bytes()) {
         0
     } else {
@@ -864,9 +1120,23 @@ pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> c_int {
+    let _entry = crate::sig::enter();
+    take!(f, _held, EOF);
+    puts_in(s, f)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, f: *mut File) -> c_int {
+    let _entry = crate::sig::enter();
+    puts_in(s, f)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
     let _entry = crate::sig::enter();
     let out = std_stream(1);
+    take!(out, _held, EOF);
     if put_all(out, core::ffi::CStr::from_ptr(s).to_bytes()) && put_all(out, b"\n") {
         1
     } else {
@@ -889,21 +1159,41 @@ pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
     put_byte(c, std_stream(1))
 }
 
+// (one load each: no lock)
+
 #[no_mangle]
 pub unsafe extern "C" fn feof(f: *mut File) -> c_int {
-    c_int::from((*f).flags & F_EOF != 0)
+    c_int::from(core::ptr::read_volatile(core::ptr::addr_of!((*f).flags)) & F_EOF != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn feof_unlocked(f: *mut File) -> c_int {
+    feof(f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn ferror(f: *mut File) -> c_int {
-    c_int::from((*f).flags & F_ERR != 0)
+    c_int::from(core::ptr::read_volatile(core::ptr::addr_of!((*f).flags)) & F_ERR != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferror_unlocked(f: *mut File) -> c_int {
+    ferror(f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn clearerr(f: *mut File) {
-    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
     // (a read and a write of the word: no handler between)
-    crate::sig::unseen(|| (*f).flags &= !(F_EOF | F_ERR));
+    let clear = |f: *mut File| {
+        (*f).flags &= !(F_EOF | F_ERR);
+        Some(())
+    };
+    if at_once(f, clear).is_some() {
+        return;
+    }
+    let _entry = crate::sig::enter();
+    take!(f, _held);
+    clear(f);
 }
 
 #[no_mangle]
@@ -912,43 +1202,49 @@ pub unsafe extern "C" fn fileno(f: *mut File) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fileno_unlocked(f: *mut File) -> c_int {
+    fileno(f)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fseek(f: *mut File, off: c_long, whence: c_int) -> c_int {
     let _entry = crate::sig::enter();
+    take!(f, _held, -1);
     if !flush(f) {
         return -1;
     }
-    let f = &mut *f;
     // SEEK_CUR is relative to the *logical* position: the read-ahead has not been consumed. Seek
     // first and drop the buffered input only if that worked (a failed seek changes nothing).
     let adjust = if whence == fd::SEEK_CUR {
-        -((f.rlen - f.rpos) as c_long) - c_long::from(f.ungot >= 0)
+        -(((*f).rlen - (*f).rpos) as c_long) - c_long::from((*f).ungot >= 0)
     } else {
         0
     };
-    if held(|| fd::lseek(f.fd, off + adjust, whence)) < 0 {
+    if held(|| fd::lseek((*f).fd, off + adjust, whence)) < 0 {
         return -1;
     }
-    f.rpos = 0;
-    f.rlen = 0;
-    f.ungot = -1;
-    f.flags &= !F_EOF;
+    (*f).rpos = 0;
+    (*f).rlen = 0;
+    (*f).ungot = -1;
+    (*f).flags &= !F_EOF;
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn ftell(f: *mut File) -> c_long {
     let _entry = crate::sig::enter();
-    let f = &mut *f;
-    let pos = held(|| fd::lseek(f.fd, 0, fd::SEEK_CUR));
+    take!(f, _held, -1);
+    let pos = held(|| fd::lseek((*f).fd, 0, fd::SEEK_CUR));
     if pos < 0 {
         return -1;
     }
-    pos - (f.rlen - f.rpos) as c_long - c_long::from(f.ungot >= 0) + f.wlen as c_long
+    pos - ((*f).rlen - (*f).rpos) as c_long - c_long::from((*f).ungot >= 0) + (*f).wlen as c_long
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rewind(f: *mut File) {
     let _entry = crate::sig::enter();
+    take!(f, _held);
     fseek(f, 0, fd::SEEK_SET);
     clearerr(f);
 }
@@ -961,14 +1257,14 @@ pub unsafe extern "C" fn setvbuf(
     size: usize,
 ) -> c_int {
     let _entry = crate::sig::enter();
+    take!(f, _held, -1);
     if !flush(f) {
         return -1;
     }
-    let f = &mut *f;
     let _ = (buf, size); // the library keeps its own buffer
     match mode {
         0..=2 => {
-            f.set_mode(mode as u32);
+            File::set_mode(f, mode as u32);
             0
         }
         _ => -1,
@@ -1023,13 +1319,20 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn perror(msg: *const c_char) {
     let _entry = crate::sig::enter();
-    let e = crate::errno::message(*crate::errno::__errno_location());
+    let code = *crate::errno::__errno_location();
+    let e = crate::errno::message(code);
+    let err = std_stream(2);
+    // (one message, whole; with the lock refused nothing is written)
+    let mut rec = Hold::new();
+    let Ok(_held) = rec.take(err) else {
+        return;
+    };
     if !msg.is_null() && *msg != 0 {
-        write_stderr(core::ffi::CStr::from_ptr(msg).to_bytes());
-        write_stderr(b": ");
+        put(err, core::ffi::CStr::from_ptr(msg).to_bytes());
+        put(err, b": ");
     }
-    write_stderr(&e[..e.len() - 1]);
-    write_stderr(b"\n");
+    put(err, &e[..e.len() - 1]);
+    put(err, b"\n");
 }
 
 #[no_mangle]
@@ -1038,6 +1341,8 @@ pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const c_char, ap: *const u
     let Some(out) = crate::stdio::render(fmt, ap) else {
         return -1;
     };
+    // (rendered with no lock: it allocates, and reads the caller's strings)
+    take!(f, _held, -1);
     if put_all(f, &out) {
         out.len() as c_int
     } else {

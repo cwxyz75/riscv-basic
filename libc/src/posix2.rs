@@ -168,6 +168,9 @@ pub unsafe extern "C" fn verror(status: c_int, errnum: c_int, fmt: *const c_char
     let _entry = crate::sig::enter();
     let err = crate::file::stderr.0;
     crate::file::fflush(crate::file::stdout.0);
+    // (the message whole; a refused lock leaves each call below to fail by itself)
+    let mut rec = crate::file::Hold::new();
+    let _held = rec.take(err);
     let prog = crate::start::program_name();
     crate::file::fputs(prog, err);
     crate::file::fputs(c": ".as_ptr(), err);
@@ -197,6 +200,9 @@ pub unsafe extern "C" fn verror_at_line(
     let _entry = crate::sig::enter();
     let err = crate::file::stderr.0;
     crate::file::fflush(crate::file::stdout.0);
+    // (the message whole; a refused lock leaves each call below to fail by itself)
+    let mut rec = crate::file::Hold::new();
+    let _held = rec.take(err);
     let prog = crate::start::program_name();
     crate::file::fputs(prog, err);
     crate::file::fputs(c":".as_ptr(), err);

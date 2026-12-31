@@ -390,6 +390,7 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
         // (and the signal frames live below: a `siglongjmp` out of a handler drops its frame)
         env.add(PARKED_WORD).write(
             u64::from(me.nparked.load(Ordering::Relaxed))
+                | u64::from(me.nholds.load(Ordering::Relaxed)) << 8
                 | u64::from(me.frames.load(Ordering::Relaxed)) << 32,
         );
         env.add(DEPTH_WORD).write(
@@ -406,6 +407,14 @@ extern "C" fn __os_setjmp_mark(env: *mut u64) -> c_int {
 /// the depth is the frame's.
 #[no_mangle]
 extern "C" fn __os_longjmp_mark(env: *const u64) {
+    // (the stream calls the jump leaves give up their locks, before a delivery below can run anything)
+    // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
+    let holds = unsafe { env.add(PARKED_WORD).read() } as u32 >> 8;
+    if me().nholds.load(Ordering::Relaxed) > holds {
+        me().depth.fetch_add(1, Ordering::Relaxed);
+        crate::file::pop_holds(holds);
+        me().depth.fetch_sub(1, Ordering::SeqCst);
+    }
     // (a jump to where no more handlers run than when a wait under a mask of its own began leaves that wait for good, whether or not the
     // mask is saved; one inside a handler the wait ran does not. Nothing is told here: what follows tells the mask then in force)
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
@@ -432,7 +441,7 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     // SAFETY: as in [`__os_setjmp_mark`].
     let (word, inside) = unsafe { (env.add(PARKED_WORD).read(), env.add(DEPTH_WORD).read()) };
     let depth = inside as u32;
-    let (parked, frames) = (word as u32, (word >> 32) as u32);
+    let (parked, frames) = (word as u32 & 0xff, (word >> 32) as u32);
     let dropped = frames < me.frames.load(Ordering::Relaxed);
     if dropped {
         me.frames.store(frames, Ordering::Relaxed);
