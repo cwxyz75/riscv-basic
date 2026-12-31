@@ -890,15 +890,23 @@ static void first_handler(int sig, siginfo_t *si, void *p) {
     (void)sig, (void)si, (void)p;
     first_runs++;
 }
+// Near the top of the thread's stack: a jump to here is above every record a delivery left on it.
+static volatile uintptr_t gap_base;
+static void go_above(int sig, siginfo_t *si, void *p) {
+    go_away(sig, si, p);
+    UC_SP((ucontext_t *)p) = gap_base;
+}
 // The breakpoint's handler: for good to the loop, or past the breakpoint.
 static void at_the_point(int sig, siginfo_t *si, void *p) {
     gap_hit++;
     if (gap_leaves)
-        go_away(sig, si, p);
+        go_above(sig, si, p);
     else
         UC_PC((ucontext_t *)p) += 4;
 }
 static void *gap_thread(void *a) {
+    volatile char top = 0;
+    gap_base = ((uintptr_t)&top - 64) & ~(uintptr_t)15;
     if (gap_at)
         __os_trap_gap(gap_at);
     for (;;)
@@ -924,7 +932,7 @@ static void second_at(const char *what, int at, int leaves, int flags, void (*se
         setup();
         set_for(SIGUSR1, first, flags);
         set_for(SIGTRAP, at_the_point, 0);
-        set_for(SIGURG, go_away, 0);
+        set_for(SIGURG, go_above, 0);
         CHECK(signal(SIGUSR2, on_reach) != SIG_ERR);
         gap_at = at, gap_leaves = leaves, gap_wait = call, away_left = 1;
         CHECK(pthread_create(&t, 0, gap_thread, 0) == 0);
