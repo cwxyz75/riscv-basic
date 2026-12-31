@@ -375,6 +375,34 @@ fn lazy_of(bits: u64, clean: u64, dirty: u64) -> kcore::fp::Lazy {
     }
 }
 
+/// Test kernels: put this hart's vector configuration in the reset state, `vill`, and drop its claim on the unit (a thread whose state
+/// it held loads its saved copy again). For a timing test that needs every hart in one configuration
+/// (`smp_tests::warm_the_cpu_expiry`, T284).
+#[cfg(not(feature = "release"))]
+pub fn reset_vector_config() {
+    crate::irq::off(|| {
+        kcore::fp::ClaimCells::clear(&VecCells, hart());
+        // SAFETY: the unit is on for one `vsetvl`, with interrupts off, and off again as the kernel keeps it: no kernel code holds
+        // anything in it, and the claim on whatever thread's state it held is dropped above (that state was saved at the thread's trap
+        // entry). An illegal `vtype` (a reserved bit set) cannot trap: it only sets `vill`.
+        unsafe {
+            core::arch::asm!(
+                "csrs sstatus, {on}",
+                ".option push",
+                ".option arch, +v",
+                "vsetvl {vl}, zero, {vt}",
+                ".option pop",
+                "csrc sstatus, {off}",
+                vl = out(reg) _,
+                vt = in(reg) 1u64 << 8,
+                on = in(reg) 1u64 << 9,
+                off = in(reg) VS_MASK,
+                options(nomem, nostack),
+            );
+        }
+    });
+}
+
 /// Save what the user left dirty in the FP and vector units with no lock, when this hart's claim names the running thread (so its
 /// registers are in the unit and its saved copy is at a known address): the trap paths that take no lock (L12b, L12c) use it so that a thread
 /// whose compiled code touches vector registers (the whole user build is RVA23U64) still gets the quiet path. Returns false if state is
