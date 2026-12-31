@@ -1412,7 +1412,12 @@ fn pause_stat(a: [u64; 6]) -> u64 {
         match a[1] {
             216 => match crate::pause::covering(a[2], now, a[3]) {
                 kcore::pause::Cover::Pause { hart, late_us } => {
+                    crate::pause::say(hart, late_us);
                     kcore::pause::encode(Some((hart, late_us)))
+                }
+                kcore::pause::Cover::OneHart { hart, late_us } => {
+                    crate::pause::say(hart, late_us);
+                    0
                 }
                 _ => 0,
             },

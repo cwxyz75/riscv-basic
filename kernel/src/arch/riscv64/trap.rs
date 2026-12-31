@@ -264,6 +264,11 @@ trap_entry:
     sd   t0, 16(sp)              # the user's sp
     csrw sscratch, zero          # in the kernel now: a trap here is a kernel trap
 3:
+    # (T284, test kernels: when this trap began, kept in its own frame's unused x0 slot, so that nested traps keep their own)
+    .if {record}
+    csrr t0, time
+    sd   t0, 0(sp)
+    .endif
     csrr t0, sepc
     sd   t0, 256(sp)
     csrr t0, scause
@@ -278,6 +283,18 @@ trap_entry:
 trap_epilogue:                   # a frame at sp (also entered by `enter_user_frame`): restore it and return
     ld   t0, 256(sp)
     csrw sepc, t0
+    # (T284, test kernels: the return a late timer interrupt is judged against; t0 and t1 are restored from the frame below)
+    .if {record}
+    sd   t0, {resume_pc}(tp)
+    csrr t1, time
+    sd   t1, {resume_at}(tp)
+    ld   t1, 264(sp)
+    sd   t1, {resume_cause}(tp)
+    ld   t1, 136(sp)
+    sd   t1, {resume_a7}(tp)
+    ld   t1, 0(sp)
+    sd   t1, {resume_in}(tp)
+    .endif
     ld   t0, 280(sp)
     csrw sstatus, t0
     andi t1, t0, 256             # SPP: was the trap taken from the kernel?
@@ -350,7 +367,13 @@ trap_epilogue:                   # a frame at sp (also entered by `enter_user_fr
     ld   x31, 248(sp)
     ld   sp, 16(sp)
     sret
-"#
+"#,
+    record = const cfg!(feature = "test-knobs") as usize,
+    resume_pc = const core::mem::offset_of!(crate::percpu::PerHart, resume_pc),
+    resume_at = const core::mem::offset_of!(crate::percpu::PerHart, resume_at),
+    resume_cause = const core::mem::offset_of!(crate::percpu::PerHart, resume_cause),
+    resume_a7 = const core::mem::offset_of!(crate::percpu::PerHart, resume_a7),
+    resume_in = const core::mem::offset_of!(crate::percpu::PerHart, resume_in),
 );
 
 extern "C" {
@@ -649,7 +672,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             .timer_ticks
             .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         // (T284: how late this hart took its timer, measured before any lock is waited for)
-        crate::pause::timer_taken();
+        crate::pause::timer_taken(&interrupted_at(frame));
         // L12b: a tick that interrupted user mode does more only when something needs it: the user's FP registers are dirty
         // (saving them touches the FP tables), the hart must switch threads, a kill or stop was recorded since this hart last
         // returned to user mode, or the heap is low. Otherwise the thread resumes with no lock at all.
@@ -750,6 +773,15 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
     }
 }
 
+/// What a timer interrupt interrupted, for the pause detector's record of a late one.
+fn interrupted_at(frame: &TrapFrame) -> crate::pause::Interrupted {
+    crate::pause::Interrupted {
+        pc: frame.sepc,
+        ra: frame.arg(1),
+        user: frame.sstatus & (1 << 8) == 0,
+    }
+}
+
 /// T206: an interrupt taken inside `irq::window()` of a syscall (or of a teardown its thread makes on its way out; never on a page fault's path, KW1), on the user thread's kernel stack above its ecall frame. It never switches, never takes the
 /// heap's service and never touches the FP unit (a kernel frame); it records what the interrupt asked for in `need_resched` and returns with interrupts off
 /// (SPIE cleared), so the window sees exactly this trap and then makes the switch itself at its own depth.
@@ -763,7 +795,7 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         crate::percpu::this()
             .timer_ticks
             .fetch_add(1, Ordering::SeqCst);
-        crate::pause::timer_taken();
+        crate::pause::timer_taken(&interrupted_at(frame));
         if crate::thread::timer_interrupt() {
             crate::percpu::this()
                 .need_resched

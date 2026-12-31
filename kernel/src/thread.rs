@@ -1231,12 +1231,14 @@ fn idle_main(_: usize) {
         crate::stalldiag::before_halt(hart(), idle_from, ev);
         // (the latency trace: the span ends before the halt, which an interrupt ends at once, and another begins after it)
         crate::latency::interrupts_on();
+        crate::pause::halting();
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::pause::halted();
         crate::latency::switch_in();
         crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
@@ -2213,6 +2215,7 @@ fn reschedule() {
         .store(false, Ordering::Relaxed);
     // First, tell the harts that should look at the run queues (a wake or a priority change on
     // this hart found something better for them). They are poked, never changed from here.
+    let leaving = crate::percpu::this().running.load(Ordering::Relaxed);
     let Some((old, new)) = pick_next() else {
         finish_switch();
         return;
@@ -2227,6 +2230,7 @@ fn reschedule() {
     // and reads the process's marks after that; a kick that is over-sent is harmless, and none is lost)
     kcore::attention::leave(&crate::percpu::this().cur_pid);
     crate::latency::switch_out();
+    crate::pause::switching(leaving);
     // The thread it leaves is in transit (`Sched2::displaced`: any state) until the incoming thread's `switch_done`, so no other hart can wake-and-run it, pull
     // it or reap it before its context is saved.
     // (AC6: the window counts of this thread's call stay with the thread, on its stack; the hart starts the next thread at 0)

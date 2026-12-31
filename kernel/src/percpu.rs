@@ -102,6 +102,8 @@ pub const IPI_RESCHED: u32 = 1;
 pub const IPI_IRQ: u32 = 4;
 /// Stop here until the frame ledger's audit is done (MLK1, `quiesce`).
 pub const IPI_PAUSE: u32 = 8;
+/// (Test kernels) Hold the handler 6 ms with interrupts off: the planted delay of `a_late_timer_interrupt_names_what_held_it`.
+pub const IPI_LATE_PLANT: u32 = 16;
 
 /// The lock-order checker's record of what a hart holds. Touched only by its own hart with interrupts off (X6).
 pub struct HeldCell(core::cell::UnsafeCell<klock::Held>);
@@ -269,6 +271,19 @@ pub struct PerHart {
     /// Offset 16: the top of this hart's emergency stack, which the trap entry switches to when a trap
     /// is taken with `sp` inside a kernel stack's guard region (a kernel stack overflow).
     pub emergency_top: AtomicU64,
+    /// (T284, test kernels) The last return from a trap on this hart, written by `trap_epilogue`: the pc returned to, the `time`
+    /// counter, and the frame's `scause` and `a7`. What a late timer interrupt is judged against (`kcore::pause::late_kind`).
+    pub resume_pc: AtomicU64,
+    pub resume_at: AtomicU64,
+    pub resume_cause: AtomicU64,
+    pub resume_a7: AtomicU64,
+    pub resume_in: AtomicU64,
+    /// (T284, test kernels) The hart's last switch: when, and the thread it left.
+    pub switch_at: AtomicU64,
+    pub switch_from: AtomicU64,
+    /// (T284, test kernels) The idle loop's last halt: when it began and ended (`time` counter).
+    pub halt_in: AtomicU64,
+    pub halt_out: AtomicU64,
     /// Dense index of this hart (0 is the boot hart).
     pub index: AtomicUsize,
     /// The SBI hart id.
@@ -594,6 +609,15 @@ impl PerHart {
             kstack_top: AtomicU64::new(0),
             scratch_sp: AtomicU64::new(0),
             emergency_top: AtomicU64::new(0),
+            resume_pc: AtomicU64::new(0),
+            resume_at: AtomicU64::new(0),
+            resume_cause: AtomicU64::new(0),
+            resume_a7: AtomicU64::new(0),
+            resume_in: AtomicU64::new(0),
+            switch_at: AtomicU64::new(0),
+            switch_from: AtomicU64::new(0),
+            halt_in: AtomicU64::new(0),
+            halt_out: AtomicU64::new(0),
             index: AtomicUsize::new(0),
             hart_id: AtomicUsize::new(0),
             online: AtomicBool::new(false),

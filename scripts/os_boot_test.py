@@ -26,9 +26,11 @@ lines (`kcore::testlog`), so the two cannot share a misreading of the format.
 """
 import contextlib
 import io
+import bisect
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -65,7 +67,7 @@ REQUIRED = [
     # S2: threads, timer, scheduler
     "the_boot_thread_is_not_charged_for_boot", "timer_ticks_advance", "a_large_allocation_is_a_frame_run_that_comes_back_exactly", "a_large_table_asks_for_no_run_above_the_stated_order", "the_early_boot_arena_kept_its_margin", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "a_frame_is_taken_under_the_memory_locks_and_the_heap", "slabs_refill_inline_without_a_pool", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "a_pager_need_is_taken_only_by_its_thread", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "user_mode_ticks_take_no_timer_ticks", "user_clock_get_and_yield_take_no_timer_ticks", "threads_start_run_and_finish", "many_threads_do_not_leak",
     "sleep_wakes_on_time", "idle_runs_when_nothing_else_does",
-    "wake_before_block_is_not_lost", "producer_consumer_loses_no_wakeup",
+    "a_late_timer_interrupt_names_what_held_it", "wake_before_block_is_not_lost", "producer_consumer_loses_no_wakeup",
     "equal_priority_hogs_share_the_cpu", "two_waiters_on_one_queue_wake_in_order",
     "a_thread_can_spawn_threads", "joining_nothing_does_not_hang",
     "stack_guard_damage_is_detected", "a_freed_stack_that_is_written_is_caught", "the_stack_budget_check_trips_on_deep_recursion", "fp_unit_is_off", "scheduler_class_is_fixed_priority",
@@ -994,6 +996,70 @@ def host_udp_client(hostport, emit):
     emit("##HOSTNET udp_echo " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
 
 
+# (T284) An address in the pause detector's `late-irq` record: the kernel prints link addresses as `kernel:0x<addr>`.
+LATE_PC = re.compile(rb"kernel:(0x[0-9a-f]+)")
+
+
+def demangle(name):
+    """A mangled Rust name as a path of its identifiers, near enough to find the function (anything else as it is)."""
+    if not name.startswith(("_ZN", "_R")):
+        return name
+    token = re.compile(r"Cs[0-9a-zA-Z]+_|B[0-9a-zA-Z]*_|s[0-9a-zA-Z]*_|(\d+)_?")
+    parts, i = [], 2 if name.startswith("_R") else 3
+    while i < len(name):
+        m = token.match(name, i)
+        if m and m.group(1):
+            n = int(m.group(1))
+            parts.append(name[m.end():m.end() + n])
+            i = m.end() + n
+        else:
+            i = m.end() if m else i + 1
+    if parts and re.fullmatch(r"h[0-9a-f]{16}", parts[-1]):
+        parts.pop()
+    return "::".join(p for p in parts if p) or name
+
+
+def symbolizer(kernel):
+    """A function that adds `<name+offset>` after each `kernel:0x` address of a serial line, from the ELF's symbol table."""
+    table = []
+
+    def load():
+        with open(kernel, "rb") as f:
+            data = f.read()
+        shoff = struct.unpack_from("<Q", data, 0x28)[0]
+        shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+        secs = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+        for _, typ, _, _, off, size, link, _, _, entsize in secs:
+            if typ != 2:  # (SHT_SYMTAB)
+                continue
+            stroff = secs[link][4]
+            for j in range(size // entsize):
+                st_name, st_info, _, _, value, st_size = struct.unpack_from("<IBBHQQ", data, off + j * entsize)
+                if st_info & 0xF == 2:  # (STT_FUNC)
+                    end = data.index(b"\0", stroff + st_name)
+                    table.append((value, st_size, data[stroff + st_name:end].decode("latin-1")))
+        table.sort()
+
+    def name(m):
+        addr = int(m.group(1), 16)
+        i = bisect.bisect_right(table, (addr, float("inf"), "")) - 1
+        if i < 0 or addr >= table[i][0] + max(table[i][1], 1):
+            return m.group(0)
+        return m.group(0) + f" <{demangle(table[i][2])}+{addr - table[i][0]:#x}>".encode()
+
+    def annotate(raw):
+        if b"late-irq" not in raw:
+            return raw
+        try:
+            if not table:
+                load()
+        except (OSError, ValueError, struct.error, IndexError):
+            return raw  # (the line without names is still the record)
+        return LATE_PC.sub(name, raw)
+
+    return annotate
+
+
 def run_streaming(cmd):
     """Run QEMU, collect its output, and (when the guest announces its UDP echo program) run the host client against it."""
     import threading
@@ -1003,12 +1069,14 @@ def run_streaming(cmd):
     # (T284: the injector's `##HOSTSTALL` lines go into the log between the guest's whole lines)
     stall = host_stall.from_env(proc, chunks.append)
     last_out = [time.monotonic()]
+    annotate = symbolizer(cmd[cmd.index("-kernel") + 1]) if "-kernel" in cmd else lambda raw: raw
     client = []
     tcp_client = []
     http_client = []
 
     def pump():
         for raw in proc.stdout:
+            raw = annotate(raw)
             chunks.append(raw)
             last_out[0] = time.monotonic()
             stop_at_verdict(proc, raw)
@@ -2143,6 +2211,8 @@ def parse(lines):
             panics.append(line[8:])
         elif HOSTSTALL.match(line):
             LAST_HOSTSTALLS.append(float(HOSTSTALL.match(line)[2]))
+        elif line.startswith("##LATEIRQ late-irq: "):
+            pass  # (T284: what a late timer interrupt interrupted; a diagnostic, never a verdict)
         elif PAUSE.match(line):
             pass  # (T284: a window of a timing test that a pause of the host covered, re-sampled; it stays in the serial log)
         elif line.startswith("##SCHED "):

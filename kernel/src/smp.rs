@@ -95,6 +95,12 @@ pub fn ipi_interrupt() -> u32 {
         // (MLK1: the frame ledger's audit stops every other hart where it takes an interrupt, which is outside every section and frame operation)
         crate::quiesce::park();
     }
+    if cfg!(feature = "test-knobs") && reasons & percpu::IPI_LATE_PLANT != 0 {
+        let until = crate::timer::now_ns().saturating_add(6_000_000);
+        while crate::timer::now_ns() < until {
+            core::hint::spin_loop();
+        }
+    }
     if reasons & percpu::IPI_RESCHED != 0 {
         me.resched_ipis.fetch_add(1, Ordering::SeqCst);
     }
