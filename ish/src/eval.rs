@@ -636,6 +636,7 @@ impl<H: Host> Shell<H> {
                     def: def.clone(),
                     env: BTreeMap::new(),
                     module: self.module.clone(),
+                    block: self.host.block(),
                 });
                 let key = match &self.module {
                     Some(m) => format!("{m}::{name}"),
@@ -741,6 +742,7 @@ impl<H: Host> Shell<H> {
                     def: def.clone(),
                     env: self.snapshot(),
                     module: self.module.clone(),
+                    block: self.host.block(),
                 });
                 let top = self.frames.len() - 1;
                 self.frames[top].defers.push(c);
@@ -817,6 +819,13 @@ impl<H: Host> Shell<H> {
     pub fn call_closure(&mut self, c: &Rc<Closure>, args: Vec<Val>) -> Res<Val> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(error("calls nested too deeply"));
+        }
+        // (a function made in a block does not outlive it: run later it would have its caller's wider table)
+        if !self.host.in_force(c.block) {
+            let who = c.def.name.as_deref().unwrap_or("a function");
+            return Err(error(&format!(
+                "{who} was made in a `confine` block that has ended"
+            )));
         }
         let def = c.def.clone();
         let mut params = BTreeMap::new();
@@ -1103,6 +1112,7 @@ impl<H: Host> Shell<H> {
                 def: def.clone(),
                 env: self.snapshot(),
                 module: self.module.clone(),
+                block: self.host.block(),
             })),
             Part::Glob(pat) => {
                 if !sole {
