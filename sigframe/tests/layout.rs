@@ -207,3 +207,45 @@ fn a_broken_record_is_refused_and_short_buffers_are() {
     assert!(!read_it(&f[..f.len() - 1]));
     assert!(!write(&mut f[1..], 0, &d.0, &d.1, &g, &fl, &v, 16, &d.2));
 }
+
+#[test]
+fn relocate_moves_the_context_and_the_trailers_pc_alone() {
+    let vlenb = 16;
+    let mut general: General = core::array::from_fn(|i| 0x100 + i as u64);
+    general[31] = 0x5000; // the pc
+    general[4] = 0x5008;
+    let trailer = Trailer {
+        pc: 0x5000,
+        call: 0x5010,
+        arriving: 0x5018,
+        ..Trailer::default()
+    };
+    let mut frame = vec![0u8; frame_size(vlenb)];
+    let vector = vec![0u8; vector_state_len(vlenb)];
+    assert!(write(
+        &mut frame,
+        0x8000,
+        &Info::default(),
+        &Context::default(),
+        &general,
+        &[0; 33],
+        &vector,
+        vlenb,
+        &trailer
+    ));
+    relocate(&mut frame, vlenb, |v| {
+        (0x5000..0x6000).contains(&v).then(|| v + 0x1_0000)
+    });
+    let (mut g, mut f, mut v) = ([0; 32], [0; 33], vector.clone());
+    let (_, after) = read(&frame, &mut g, &mut f, &mut v, vlenb).unwrap();
+    general[31] = 0x15000;
+    general[4] = 0x15008;
+    assert_eq!(g, general);
+    assert_eq!(after.pc, 0x15000);
+    // (what the trailer says of the stack is not an address in the library, whatever it looks like)
+    assert_eq!((after.call, after.arriving), (0x5010, 0x5018));
+    // (and a frame with no trailer is left alone)
+    let mut broken = vec![0u8; frame_size(vlenb)];
+    relocate(&mut broken, vlenb, |_| Some(1));
+    assert!(broken.iter().all(|&b| b == 0));
+}

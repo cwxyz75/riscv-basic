@@ -603,11 +603,18 @@ fn block_on(
     // (a call made by a handler leaves what the call it interrupted has heard as it was)
     let outer = me.ran.load(Ordering::Relaxed);
     let mut kept = first;
+    // (a handler run in the call may `fork`: the child has none of the parent's kept calls, nor places for them. Each kept id is
+    // known by the generation of the attempt that first answered it)
+    let mut kept_in = (first, FORKS.load(Ordering::Relaxed));
     // whether the call was already resumed for a NO_MEMORY that kept it (WN6)
     let mut resumed_for_memory = false;
     // the place of this call's id among the parked ones
-    let mut slot: Option<usize> = None;
+    let mut slot: Option<(usize, u32)> = None;
     let r = loop {
+        let forks = FORKS.load(Ordering::Relaxed);
+        if slot.is_some_and(|(_, of)| of != forks) {
+            slot = None;
+        }
         me.ran.store(0, Ordering::Relaxed);
         let depth = me.depth.load(Ordering::Relaxed);
         // (the place this call's id would be parked in is taken for as long as a handler can run while the call is made)
@@ -620,7 +627,7 @@ fn block_on(
         let calling = me.calling.load(Ordering::Relaxed);
         let record = ServerCall {
             left: AtomicBool::new(false),
-            nparked: slot.map_or(n, |i| i as u32),
+            nparked: slot.map_or(n, |(i, _)| i as u32),
             calling,
             level: level(me),
         };
@@ -631,6 +638,7 @@ fn block_on(
             me.calling.store(1, Ordering::SeqCst);
             me.depth.store(0, Ordering::SeqCst);
         }
+        let resumes = kept;
         let r = attempt(kept);
         me.depth.store(depth, Ordering::SeqCst);
         me.in_call.store(around, Ordering::SeqCst);
@@ -639,8 +647,21 @@ fn block_on(
             crate::sigctx::came_back();
         }
         me.calling.store(calling, Ordering::SeqCst);
-        if reserved {
+        if reserved && FORKS.load(Ordering::Relaxed) == forks {
             me.nparked.store(n, Ordering::SeqCst);
+        }
+        // (the kernel knows the id only in the process that made the call: the server has read the request and the parent takes
+        // its reply, so the child is answered as interrupted, with no id to resume, and nothing is sent again, `SA_RESTART` or not)
+        if resumes.is_some()
+            && FORKS.load(Ordering::Relaxed) != kept_in.1
+            && matches!(r, Err(CallError::Status(_)))
+        {
+            break Err(CallError::Status(Status::Interrupted.code()));
+        }
+        if let Err(CallError::Interrupted(id) | CallError::Kept(_, id)) = r {
+            if kept_in.0 != Some(id) {
+                kept_in = (Some(id), forks);
+            }
         }
         match r {
             Err(CallError::Interrupted(id)) => {
@@ -648,10 +669,10 @@ fn block_on(
                     let n = me.nparked.load(Ordering::Relaxed) as usize;
                     if n < PARKED {
                         me.nparked.store(n as u32 + 1, Ordering::Relaxed);
-                        slot = Some(n);
+                        slot = Some((n, FORKS.load(Ordering::Relaxed)));
                     }
                 }
-                if let Some(i) = slot {
+                if let Some((i, _)) = slot {
                     me.parked[i].store(id, Ordering::Relaxed);
                 }
                 deliver_from(true, false);
@@ -703,12 +724,17 @@ fn block_on(
     if r.is_ok() {
         me.effect.store(1, Ordering::Relaxed);
     }
-    if let Some(i) = slot {
-        me.nparked.store(i as u32, Ordering::Relaxed);
+    if let Some((i, of)) = slot {
+        if of == FORKS.load(Ordering::Relaxed) {
+            me.nparked.store(i as u32, Ordering::Relaxed);
+        }
     }
     me.ran.store(outer, Ordering::Relaxed);
     r
 }
+
+/// The `fork`s between this process and the first: what a call that was under way tells a child from its parent by.
+static FORKS: AtomicU32 = AtomicU32::new(0);
 
 /// The signal state a `vfork` child must not change for its parent: saved when `vfork` is called, put back when the child ends
 /// (the signals that arrived meanwhile stay pending).
@@ -1083,6 +1109,7 @@ pub fn fork_child() -> bool {
     let me = me();
     me.pending.store(0, Ordering::SeqCst);
     me.nparked.store(0, Ordering::Relaxed);
+    FORKS.fetch_add(1, Ordering::Relaxed);
     me.poke.store(0, Ordering::SeqCst);
     me.cancel.fetch_and(
         crate::cancel::DISABLED | crate::cancel::ASYNC,

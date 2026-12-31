@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,6 +27,9 @@
 int __os_sig_thread_running(void);
 int __os_sig_thread_crash(int locked);
 int __os_sig_areas(void);
+int __os_test_in_library(uintptr_t pc);
+int __os_handler_path(void);
+int __os_test_hold_library_address(const int *go);
 int __os_thread_frames(pthread_t t);
 void *__os_silent_pager(size_t bytes);
 #endif
@@ -494,7 +498,375 @@ static void fork_in_handler(int sig, siginfo_t *si, void *uc) {
     if (forked == -1) forked = fork();
 }
 
+/* ---- fork in a handler over a wait: the child returns into the library it has, which is not where its parent's was ---- */
+
+#define FCHECK(x)                                                                                                                  \
+    do {                                                                                                                           \
+        if (!(x)) {                                                                                                                \
+            printf("FAIL line %d (%s): %s (errno %d)\n", __LINE__, forked == 0 ? "child" : "parent", #x, errno);                  \
+            fflush(stdout);                                                                                                        \
+            _exit(1);                                                                                                              \
+        }                                                                                                                          \
+    } while (0)
+
+static pthread_mutex_t fm;
+static pthread_t fholder, fmain;
+static atomic_int holding, let_go;
+static FILE *fstream;
+static int fpipe[2];
+static volatile sig_atomic_t again;
+
+static void nap(void) {
+    struct timespec t = {0, 10 * 1000 * 1000};
+    nanosleep(&t, NULL);
+}
+
+static void block(int sig) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, sig);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);
+}
+
+static void catch_with(int sig, void (*h)(int), int flags) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = h;
+    a.sa_flags = flags;
+    sigemptyset(&a.sa_mask);
+    FCHECK(sigaction(sig, &a, NULL) == 0);
+}
+
+/* The end of a case: the child of the handler's `fork` exits 0, and its parent waits (a bounded time) for that. */
+static void both(void) {
+    FCHECK(forked >= 0);
+    if (forked == 0) _exit(0);
+    int st = 0;
+    for (int i = 0; i < 1000; i++) {
+        if (waitpid(forked, &st, WNOHANG) == forked) {
+            if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+                printf("FAIL: the child ended %#x\n", st);
+                fflush(stdout);
+                _exit(1);
+            }
+            return;
+        }
+        nap();
+    }
+    kill(forked, SIGKILL);
+    FCHECK(!"the child ends");
+}
+
+static void *hold_mutex(void *arg) {
+    block(SIGALRM);
+    block(SIGUSR1);
+    pthread_mutex_lock(&fm);
+    atomic_store(&holding, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&let_go); i++) nap();
+    pthread_mutex_unlock(&fm);
+    return arg;
+}
+
+static void *hold_stream(void *arg) {
+    block(SIGALRM);
+    flockfile(fstream);
+    atomic_store(&holding, 1);
+    for (int i = 0; i < 1000 && !atomic_load(&let_go); i++) nap();
+    funlockfile(fstream);
+    return arg;
+}
+
+static void hold(void *(*f)(void *)) {
+    atomic_store(&holding, 0);
+    atomic_store(&let_go, 0);
+    FCHECK(pthread_create(&fholder, NULL, f, NULL) == 0);
+    for (int i = 0; i < 1000 && !atomic_load(&holding); i++) nap();
+}
+
+/* (the holder lets go and ends, so that the process is one thread when it forks) */
+static void end_holder(void) {
+    atomic_store(&let_go, 1);
+    pthread_join(fholder, NULL);
+}
+
+static void fork_after_holder(int sig) {
+    (void)sig;
+    end_holder();
+    forked = fork();
+    /* a fork of a fork, the same frames under it */
+    if (again && forked == 0) {
+        again = 0;
+        forked = fork();
+    }
+}
+
+static void fork_only(int sig) {
+    (void)sig;
+    forked = fork();
+}
+
+static void mutex_case(int protocol, int twice) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    if (protocol) pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&fm, &a);
+    forked = -1;
+    again = twice;
+    catch_with(SIGALRM, fork_after_holder, SA_RESTART);
+    hold(hold_mutex);
+    alarm(1);
+    FCHECK(pthread_mutex_lock(&fm) == 0);
+    FCHECK(pthread_mutex_unlock(&fm) == 0);
+    both();
+}
+
+static void over_mutex(void) { mutex_case(0, 0); }
+static void over_pi_mutex(void) { mutex_case(1, 0); }
+static void over_mutex_twice(void) { mutex_case(0, 1); }
+static void over_pi_mutex_twice(void) { mutex_case(1, 1); }
+
+static void over_stream(void) {
+    FCHECK(pipe(fpipe) == 0 && (fstream = fdopen(fpipe[1], "w")) != NULL);
+    forked = -1;
+    catch_with(SIGALRM, fork_after_holder, SA_RESTART);
+    hold(hold_stream);
+    alarm(1);
+    FCHECK(fputs("x", fstream) >= 0);
+    both();
+}
+
+static void drain_and_fork(int sig) {
+    (void)sig;
+    char b[512];
+    fcntl(fpipe[0], F_SETFL, O_NONBLOCK);
+    for (int i = 0; i < 100000 && read(fpipe[0], b, sizeof b) > 0; i++) {
+    }
+    forked = fork();
+}
+
+static void over_write(void) {
+    FCHECK(pipe(fpipe) == 0);
+    fcntl(fpipe[1], F_SETFL, O_NONBLOCK);
+    char b[512];
+    memset(b, '.', sizeof b);
+    for (int i = 0; i < 100000 && write(fpipe[1], b, sizeof b) > 0; i++) {
+    }
+    for (int i = 0; i < 4096 && write(fpipe[1], b, 1) > 0; i++) {
+    }
+    fcntl(fpipe[1], F_SETFL, 0);
+    forked = -1;
+    catch_with(SIGALRM, drain_and_fork, SA_RESTART);
+    alarm(1);
+    FCHECK(write(fpipe[1], "x", 1) == 1);
+    both();
+}
+
+static void feed_and_fork(int sig) {
+    (void)sig;
+    if (write(fpipe[1], "ab", 2) != 2) _exit(2);
+    forked = fork();
+}
+
+/* A blocked read that the handler gives two bytes: with SA_RESTART it goes on in both and each takes one of them; without, both
+ * are EINTR and the bytes stay. None is lost and none read twice. */
+static void over_read_with(int flags) {
+    FCHECK(pipe(fpipe) == 0);
+    int got[2];
+    FCHECK(pipe(got) == 0);
+    forked = -1;
+    catch_with(SIGALRM, feed_and_fork, flags);
+    alarm(1);
+    char c = 0;
+    ssize_t n = read(fpipe[0], &c, 1);
+    if (flags) {
+        FCHECK(n == 1 && (c == 'a' || c == 'b'));
+    } else {
+        FCHECK(n == -1 && errno == EINTR);
+    }
+    if (forked == 0) {
+        if (flags) FCHECK(write(got[1], &c, 1) == 1);
+        _exit(0);
+    }
+    both();
+    if (flags) {
+        char other = 0;
+        FCHECK(read(got[0], &other, 1) == 1);
+        FCHECK((c == 'a' && other == 'b') || (c == 'b' && other == 'a'));
+    } else {
+        char two[3] = {0};
+        FCHECK(read(fpipe[0], two, 2) == 2 && !strcmp(two, "ab"));
+    }
+}
+
+static void over_read(void) { over_read_with(SA_RESTART); }
+static void over_read_interrupted(void) { over_read_with(0); }
+
+static void over_sigsuspend(void) {
+    forked = -1;
+    block(SIGALRM);
+    catch_with(SIGALRM, fork_only, SA_RESTART);
+    sigset_t none;
+    sigemptyset(&none);
+    alarm(1);
+    FCHECK(sigsuspend(&none) == -1 && errno == EINTR);
+    both();
+}
+
+static void over_sleep(void) {
+    forked = -1;
+    catch_with(SIGALRM, fork_only, SA_RESTART);
+    alarm(1);
+    struct timespec t = {2, 0};
+    FCHECK(nanosleep(&t, NULL) == -1 && errno == EINTR);
+    both();
+}
+
+/* A handler over a wait in a handler over program code. */
+static void outer_waits(int sig) {
+    (void)sig;
+    alarm(1);
+    FCHECK(pthread_mutex_lock(&fm) == 0);
+    FCHECK(pthread_mutex_unlock(&fm) == 0);
+}
+
+static void *send_usr1(void *arg) {
+    block(SIGALRM);
+    block(SIGUSR1);
+    for (int i = 0; i < 20; i++) nap();
+    pthread_mutex_lock(&fm);
+    atomic_store(&holding, 1);
+    pthread_kill(fmain, SIGUSR1);
+    for (int i = 0; i < 1000 && !atomic_load(&let_go); i++) nap();
+    pthread_mutex_unlock(&fm);
+    return arg;
+}
+
+static void nested_case(int twice) {
+    pthread_mutex_init(&fm, NULL);
+    forked = -1;
+    again = twice;
+    fmain = pthread_self();
+    catch_with(SIGUSR1, outer_waits, SA_RESTART);
+    catch_with(SIGALRM, fork_after_holder, SA_RESTART);
+    atomic_store(&holding, 0);
+    atomic_store(&let_go, 0);
+    FCHECK(pthread_create(&fholder, NULL, send_usr1, NULL) == 0);
+    for (int i = 0; i < 1000 && forked == -1; i++) nap();
+    both();
+}
+
+static void nested_waits(void) { nested_case(0); }
+static void nested_twice(void) { nested_case(1); }
+
+/* A thread that is not the main one: the process has two, so `fork` is refused and the wait goes on. */
+static void fork_refused(int sig) {
+    (void)sig;
+    pid_t p = fork();
+    if (p != -1 || errno != ENOSYS) _exit(3);
+    again = 1;
+    atomic_store(&let_go, 1);
+}
+
+static void *other_waits(void *arg) {
+    FCHECK(pthread_mutex_lock(&fm) == 0);
+    FCHECK(pthread_mutex_unlock(&fm) == 0);
+    return arg;
+}
+
+static void on_another_thread(void) {
+    pthread_mutex_init(&fm, NULL);
+    again = 0;
+    catch_with(SIGUSR1, fork_refused, SA_RESTART);
+    hold(hold_mutex);
+    pthread_t t;
+    FCHECK(pthread_create(&t, NULL, other_waits, NULL) == 0);
+    for (int i = 0; i < 20; i++) nap();
+    FCHECK(pthread_kill(t, SIGUSR1) == 0);
+    FCHECK(pthread_join(t, NULL) == 0);
+    FCHECK(pthread_join(fholder, NULL) == 0);
+    FCHECK(again == 1);
+}
+
+/* A frame taken inside `clock_gettime`, which holds the data page's address in a register: the handler forks when the signal
+ * found the thread in the library. */
+static void fork_in_library(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)si;
+    uintptr_t *pc = (uintptr_t *)((ucontext_t *)uc)->uc_mcontext.__gregs;
+    if (forked != -1 || !__os_test_in_library(*pc)) return;
+    /* (the frame is one the signal thread made) */
+    if (!(__os_handler_path() >> 8)) _exit(4);
+    forked = fork();
+}
+
+static void in_clock_gettime(void) {
+    forked = -1;
+    FCHECK(on(SIGALRM, fork_in_library, SA_RESTART) == 0);
+    struct itimerval every = {{0, 3000}, {0, 3000}}, off = {{0, 0}, {0, 0}};
+    FCHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+    struct timespec first, now;
+    FCHECK(clock_gettime(CLOCK_MONOTONIC, &first) == 0);
+    now = first;
+    while (forked == -1 && now.tv_sec - first.tv_sec < 20) clock_gettime(CLOCK_MONOTONIC, &now);
+    setitimer(ITIMER_REAL, &off, NULL);
+    FCHECK(forked >= 0);
+    time_t was = now.tv_sec;
+    for (int i = 0; i < 1000; i++) FCHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec >= was);
+    both();
+}
+
+/* A frame taken in the program's own code while a register holds an address of the library's (a stub's, about to call). */
+static volatile int hold_go;
+
+static void fork_and_go(int sig) {
+    (void)sig;
+    forked = fork();
+    hold_go = 1;
+}
+
+static void holding_an_address(void) {
+    forked = -1;
+    hold_go = 0;
+    catch_with(SIGALRM, fork_and_go, SA_RESTART);
+    alarm(1);
+    FCHECK(__os_test_hold_library_address((const int *)&hold_go));
+    both();
+}
+
+static int fork_over_waits(void) {
+    static const struct {
+        const char *what;
+        void (*run)(void);
+    } cases[] = {
+        {"a mutex wait", over_mutex},
+        {"a priority-inheritance mutex wait", over_pi_mutex},
+        {"a mutex wait, a fork of a fork", over_mutex_twice},
+        {"a priority-inheritance mutex wait, a fork of a fork", over_pi_mutex_twice},
+        {"a stream's lock", over_stream},
+        {"a blocked write", over_write},
+        {"a blocked read", over_read},
+        {"a blocked read without SA_RESTART", over_read_interrupted},
+        {"sigsuspend", over_sigsuspend},
+        {"nanosleep", over_sleep},
+        {"a handler over a wait in a handler", nested_waits},
+        {"the same, a fork of a fork", nested_twice},
+        {"a thread that is not the main one", on_another_thread},
+        {"clock_gettime", in_clock_gettime},
+        {"a register that holds a library address", holding_an_address},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int s = in_child(cases[i].run);
+        if (s != 0) {
+            printf("FAIL: fork in a handler over %s: ended %d\n", cases[i].what, s);
+            fflush(stdout);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int fork_inside(void) {
+    if (fork_over_waits()) return 1;
     CHECK(on(SIGSEGV, fork_in_handler, 0) == 0);
     volatile char *h = hole();
     char got = h[0];

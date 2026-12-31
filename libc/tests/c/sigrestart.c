@@ -33,6 +33,7 @@ int __os_test_reply(uint64_t ch, uint64_t id, uint32_t txid, uint64_t a);
 int __os_test_waiting(uint64_t server);
 int __os_test_reply_accept(uint64_t server, uint64_t id);
 uint64_t __os_test_debug_stat(uint64_t which, uint64_t arg);
+int __os_test_parked(void);
 
 #define CHECK(x)                                                                                                                                       \
     do {                                                                                                                                               \
@@ -310,6 +311,149 @@ static void write_once(void) {
         for (int after = 0; after < 2; after++) interrupted(1, flags, after);
 }
 
+/* A handler that forks over a call the server has read: the parent takes the reply; the child, which has not got the kept call,
+ * is EINTR whatever the flags and sends nothing, and has no place taken for one. The server is a process of its own, so that
+ * the caller has one thread and may fork. */
+static volatile pid_t forked_child = -1;
+
+static void forks(int sig) {
+    (void)sig;
+    forked_child = fork();
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+}
+
+static void fork_over_kept(int flags) {
+    int status = -1;
+    uint32_t tx = 0;
+    CHECK(__os_test_channel(ends) == 0);
+    hits = 0;
+    forked_child = -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = forks;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = flags;
+    CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+    pid_t server = fork();
+    CHECK(server >= 0);
+    if (server == 0) {
+        uint64_t id = __os_test_read(ends[1], 5000, &tx);
+        CHECK(id != 0);
+        sleep_ms(2500); /* past the caller's alarm */
+        CHECK(__os_test_reply(ends[1], id, tx, 1) == 0);
+        CHECK(__os_test_read(ends[1], 500, &tx) == 0); /* never sent twice */
+        _exit(0);
+    }
+    alarm(1);
+    errno = 0;
+    long long r = __os_test_call(ends[0]);
+    CHECK(hits == 1 && forked_child >= 0);
+    CHECK(__os_test_parked() == 0 && __os_test_depth() == 0);
+    if (forked_child == 0) {
+        CHECK(r == -1 && errno == EINTR);
+        _exit(0);
+    }
+    CHECK(r == 1);
+    CHECK(waitpid(forked_child, &status, 0) == forked_child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(waitpid(server, &status, 0) == server && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* The same over an accept, which its caller resumes by itself: the child is EINTR there too. */
+static void fork_over_accept(void) {
+    int status = -1;
+    uint32_t tx = 0;
+    CHECK(__os_test_channel(ends) == 0);
+    CHECK(__os_test_waiting(ends[1]) == 0);
+    hits = 0;
+    forked_child = -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = forks;
+    sigemptyset(&sa.sa_mask);
+    CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+    pid_t server = fork();
+    CHECK(server >= 0);
+    if (server == 0) {
+        uint64_t id = __os_test_read(ends[1], 5000, &tx);
+        CHECK(id != 0);
+        sleep_ms(2500);
+        CHECK(__os_test_reply_accept(ends[1], id) == 0);
+        CHECK(__os_test_read(ends[1], 500, &tx) == 0);
+        _exit(0);
+    }
+    alarm(1);
+    errno = 0;
+    int r = __os_test_accept(ends[0]);
+    CHECK(hits == 1 && forked_child >= 0);
+    if (forked_child == 0) {
+        CHECK(r == -1 && errno == EINTR);
+        _exit(0);
+    }
+    CHECK(r == 0);
+    CHECK(waitpid(forked_child, &status, 0) == forked_child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(waitpid(server, &status, 0) == server && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* A kept call inside a handler over a kept call, and the fork in the inner handler: in the child both are EINTR, and it has no
+ * place taken for a call of its parent's, inside the outer handler either. */
+static uint64_t inner_ends[2];
+
+static void calls_then_forks(int sig) {
+    (void)sig;
+    if (__atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST) == 2) {
+        forked_child = fork();
+        return;
+    }
+    alarm(1);
+    errno = 0;
+    long long r = __os_test_call(inner_ends[0]);
+    if (forked_child == 0) {
+        CHECK(r == -1 && errno == EINTR);
+        CHECK(__os_test_parked() == 0); /* nor the outer call's */
+    } else {
+        CHECK(r == 1);
+    }
+}
+
+static void fork_over_two_kept(void) {
+    int status = -1;
+    uint32_t tx = 0, tx2 = 0;
+    CHECK(__os_test_channel(ends) == 0);
+    CHECK(__os_test_channel(inner_ends) == 0);
+    hits = 0;
+    forked_child = -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = calls_then_forks;
+    sa.sa_flags = SA_RESTART | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+    pid_t server = fork();
+    CHECK(server >= 0);
+    if (server == 0) {
+        uint64_t outer = __os_test_read(ends[1], 5000, &tx);
+        uint64_t inner = __os_test_read(inner_ends[1], 5000, &tx2);
+        CHECK(outer != 0 && inner != 0);
+        sleep_ms(2500);
+        CHECK(__os_test_reply(inner_ends[1], inner, tx2, 1) == 0);
+        CHECK(__os_test_reply(ends[1], outer, tx, 1) == 0);
+        CHECK(__os_test_read(ends[1], 500, &tx) == 0 && __os_test_read(inner_ends[1], 100, &tx2) == 0);
+        _exit(0);
+    }
+    alarm(1);
+    errno = 0;
+    long long r = __os_test_call(ends[0]);
+    CHECK(hits == 2 && forked_child >= 0);
+    CHECK(__os_test_parked() == 0 && __os_test_depth() == 0);
+    if (forked_child == 0) {
+        CHECK(r == -1 && errno == EINTR);
+        _exit(0);
+    }
+    CHECK(r == 1);
+    CHECK(waitpid(forked_child, &status, 0) == forked_child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(waitpid(server, &status, 0) == server && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void room(void) {
     for (int flags = 0; flags <= SA_RESTART; flags += SA_RESTART)
         for (int after = 0; after < 2; after++) interrupted(2, flags, after);
@@ -564,7 +708,12 @@ static void refused(void) {
 }
 
 int sigrestart_test(const char *which, const char *dir) {
-    if (!strcmp(which, "room")) {
+    if (!strcmp(which, "forkkept")) {
+        fork_over_kept(0);
+        fork_over_kept(SA_RESTART);
+        fork_over_accept();
+        fork_over_two_kept();
+    } else if (!strcmp(which, "room")) {
         room();
         real_room(dir);
     } else if (!strcmp(which, "writeonce")) {

@@ -203,6 +203,22 @@ pub fn set_base(frame: &mut [u8], vlenb: usize, base: u32) {
     put32(frame, trailer_at(vlenb) + TRAILER_BASE, base);
 }
 
+/// Change the addresses a frame holds: each of the context's `pc` and `x1` to `x31` for which `to` answers another value, and
+/// the trailer's `pc`, which a return compares with the context's. (A `fork` child, whose system library is not where its
+/// parent's was.) Nothing for a frame that is short or has no trailer.
+pub fn relocate(frame: &mut [u8], vlenb: usize, to: impl Fn(u64) -> Option<u64>) {
+    let t = trailer_at(vlenb);
+    if frame.len() < frame_size(vlenb) || get(frame, t) != TRAILER_MAGIC {
+        return;
+    }
+    let registers = (0..32).map(|i| UC + UC_REGS + 8 * i);
+    for at in registers.chain([t + 32]) {
+        if let Some(v) = to(get(frame, at)) {
+            put(frame, at, v);
+        }
+    }
+}
+
 /// The trailer of a frame and the `pc` its context now says, or `None` if `frame` is short or its trailer is not one.
 pub fn left_at(frame: &[u8], vlenb: usize) -> Option<(Trailer, u64)> {
     let t = trailer_at(vlenb);

@@ -125,6 +125,45 @@ pub extern "C" fn __os_test_debug_stat(which: u64, arg: u64) -> u64 {
     sys::debug_stat2(which, arg)
 }
 
+/// Whether `pc` is in the system library this process has mapped.
+#[no_mangle]
+pub extern "C" fn __os_test_in_library(pc: usize) -> c_int {
+    let (lo, hi) = rt::library::text();
+    c_int::from((lo..hi).contains(&pc))
+}
+
+/// Spin in the program's own code with an address of the system library's in a register until `*go` is not 0, as a stub does for
+/// a few instructions before it calls: whether the register still says an address in the library.
+///
+/// # Safety
+/// `go` points at a word that another writes.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_hold_library_address(go: *const c_int) -> c_int {
+    let after: usize;
+    // SAFETY: reads `*go` alone.
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "lw {t}, 0({go})",
+            "beqz {t}, 1b",
+            "# {a}",
+            go = in(reg) go,
+            t = out(reg) _,
+            a = inout(reg) rt::library::text().0 => after,
+        );
+    }
+    __os_test_in_library(after)
+}
+
+/// The places the calling thread has taken for kept calls.
+#[no_mangle]
+pub extern "C" fn __os_test_parked() -> c_int {
+    rt::tls::current().map_or(0, |t| {
+        // SAFETY: the calling thread's own block.
+        unsafe { (*t.as_ptr()).signal.nparked.load(Ordering::Relaxed) as c_int }
+    })
+}
+
 /// The calling thread's library depth: 0 in the program's own code.
 #[no_mangle]
 pub extern "C" fn __os_test_depth() -> c_int {
