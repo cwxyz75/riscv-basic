@@ -1422,13 +1422,10 @@ fn pause_stat(a: [u64; 6]) -> u64 {
                 _ => 0,
             },
             217 => crate::pause::paused_in(a[2], now),
+            // (the full way of 451, `stamp_call` refused: it stamps nothing, and no earlier stamp may span what it does)
             451 => {
-                if a[2] == 0 {
-                    crate::pause::ran_unbroken();
-                } else {
-                    crate::pause::unstamp();
-                }
-                (crate::percpu::this().index.load(Ordering::Relaxed) as u64).wrapping_add(1)
+                crate::pause::unstamp();
+                0
             }
             452 => {
                 let h = a[2] as usize;
@@ -1436,20 +1433,19 @@ fn pause_stat(a: [u64; 6]) -> u64 {
                     return 0;
                 }
                 if a[3] == 0 {
-                    crate::smp::TAIL_PLANT_HART.store(0, Ordering::SeqCst);
                     crate::smp::LATE_PLANT_NS
                         .store(crate::smp::LATE_PLANT_DEFAULT_NS, Ordering::SeqCst);
                     return 1;
                 }
                 crate::smp::LATE_PLANT_NS.store(a[3].min(20_000_000), Ordering::SeqCst);
-                if a[4] == 1 {
-                    crate::smp::TAIL_PLANT_HART.store(a[2].wrapping_add(1), Ordering::SeqCst);
-                } else {
-                    crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
-                }
+                crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
                 1
             }
             _ => {
+                crate::pause::STAMPER.store(
+                    crate::percpu::this().cur_pid.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
                 crate::pause::watch(a[2].min(60_000).saturating_mul(1_000_000));
                 0
             }

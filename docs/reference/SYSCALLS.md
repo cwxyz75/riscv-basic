@@ -659,14 +659,13 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
 
 - 451 (T284, OD501): the calling thread is running on its hart now. A test's load calls it every few microseconds, so that a gap
   of 2 ms or more between two calls with no interrupt between them, or an interrupt that is the first since the last call, shows the
-  time the hart executed nothing. `a2` 1 takes the hart's stamp back instead: a stamping thread calls so before it blocks or ends,
-  or the hart's idle time would read as a stop. The kernel takes it back itself where a trap from user mode does more than the
-  straight line (a slow tail: a switch or heap service; a slow FP save; a fault), so that time is never read as a stop; the
-  straight-line entry and exit of a call are not seen. Returns the hart plus one.
-- 452 (T284, OD501): holds hart `a2`, interrupts off, for `a3` nanoseconds (at most 20 ms), in an interrupt handler (`a4` 0) or
-  in the tail of its next system call (`a4` 1): the planted kernel delay of the latency check's negative control. `a3` 0 drops a
-  plant not yet taken and puts the delay's length back. Returns 1, or 0 for a hart that has not started and in a kernel built
-  without `test-knobs`.
+  time the hart executed nothing. `a2` 1 takes the hart's stamp back instead: a stamping thread calls so before it makes another
+  call, blocks or ends. Only a thread of the process that last turned the watch on (218) stamps, and the call then does nothing else
+  (no tail, no heap service), so that no kernel work lies between two stamps; a fault of the thread takes the stamp back. From
+  another process, or with a kill or stop to look at, it takes the hart's stamp back, stamps none and returns 0. Returns the hart plus one otherwise.
+- 452 (T284, OD501): holds hart `a2` in its interrupt handler, interrupts off, for `a3` nanoseconds (at most 20 ms): the planted
+  kernel delay of the latency check's negative control. `a3` 0 puts the delay's length back. Returns 1, or 0 for a hart that has
+  not started and in a kernel built without `test-knobs`.
 
 - 219 is not part of the detector but sits beside it (T226, OD160; the same kernels as 216 to 218, a release kernel answers 0 and does nothing): a **test-only pin**. The next user
   thread the calling thread creates (`thread_spawn`, `process_start`) is placed only on the hart it is created on, instead of anywhere;

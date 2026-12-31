@@ -145,6 +145,10 @@ pub fn interrupted() {
     }
 }
 
+/// The process whose threads may stamp by `debug_stat` 451: the one that last turned the watch on (218, which needs the debug
+/// resource). 0: none.
+pub static STAMPER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The calling thread is running on its hart now. Only for a thread that spins without blocking while a timing test watches (the
 /// latency test's load; `ran_unbroken` for the CPU timers' spinners): see `kcore::pause::stopped_for`. A thread that may end while
 /// a test watches calls `unstamp` first.
@@ -181,10 +185,10 @@ fn stamp() -> Option<(u64, u64)> {
 
 /// `ran`, for a thread whose timer the host may hold back past its own resuming: the emulator runs a resumed hart before it delivers
 /// what fell due meanwhile, so by the next interrupt the thread has stamped again and `interrupted` sees no stop. **No** interrupt
-/// between two stamps means no kernel code ran on the hart between them (it enters only by one; a user thread that stamps by a
-/// system call also enters by it, and the kernel takes the stamp back where that call's path does more than the straight line:
-/// a slow tail, a slow FP save, a fault), so a gap of `PAUSED_MIN_US` or more
-/// between them is time the hart executed nothing (or firmware in machine mode, which no count sees). Kept like `interrupted`'s stops.
+/// between two stamps means no kernel code ran on the hart between them (it enters only by one; a user thread stamps by a system
+/// call that does nothing else, `arch::riscv64::trap::stamp_call`, and a fault of its own takes the stamp back), so a gap of `PAUSED_MIN_US` or
+/// more between them is time the hart executed nothing (or firmware in machine mode, which no count sees). Kept like
+/// `interrupted`'s stops.
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub fn ran_unbroken() {
     let was = crate::irq::save_and_disable();

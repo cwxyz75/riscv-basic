@@ -66948,7 +66948,7 @@ extern "C" fn rt_hog_stamping(_: usize) -> ! {
 }
 
 /// `debug_stat` 451: the calling thread is running on its hart now (`end` 1: it takes its stamp back); the hart plus one (0: the
-/// kernel does not answer).
+/// call stamped nothing).
 fn stamp_hart(end: usize) -> u64 {
     let r = rt::syscall(
         nr_debug_stat(),
@@ -66961,12 +66961,11 @@ fn stamp_hart(end: usize) -> u64 {
     }
 }
 
-/// `debug_stat` 452: hold hart `hart` for `ns` nanoseconds, in an interrupt handler (`mode` 0) or in its next system call's tail
-/// (`mode` 1); `ns` 0 puts the plant back. 0: this kernel plants nothing.
-fn plant_delay(hart: usize, ns: usize, mode: usize) -> u64 {
+/// `debug_stat` 452: hold hart `hart` for `ns` nanoseconds in an interrupt handler; `ns` 0 puts the delay's length back. 0: this kernel plants nothing.
+fn plant_delay(hart: usize, ns: usize) -> u64 {
     let r = rt::syscall(
         nr_debug_stat(),
-        [rt::debug::handle() as usize, 452, hart, ns, mode, 0],
+        [rt::debug::handle() as usize, 452, hart, ns, 0, 0],
     );
     if r.status == 0 {
         r.a1 as u64
@@ -66977,7 +66976,7 @@ fn plant_delay(hart: usize, ns: usize, mode: usize) -> u64 {
 
 /// The control's planted kernel delay: hart `RT_PROBE_HART - 1` (the probe is pinned there) held for 10 ms with interrupts off,
 /// every 14 ms. One hart alone, running kernel code: nothing the pause detector may excuse.
-extern "C" fn rt_planter(mode: usize) -> ! {
+extern "C" fn rt_planter(_: usize) -> ! {
     let gate = sys::event_create().a1 as u64;
     loop {
         sys::object_wait(gate, 1 << 24, sys::clock_get() + 14);
@@ -66986,10 +66985,10 @@ extern "C" fn rt_planter(mode: usize) -> ! {
         }
         let h = RT_PROBE_HART.load(Ordering::SeqCst);
         if h != 0 {
-            plant_delay(h as usize - 1, 10_000_000, mode);
+            plant_delay(h as usize - 1, 10_000_000);
         }
     }
-    plant_delay(0, 0, 0);
+    plant_delay(0, 0);
     sys::handle_close(gate);
     sys::thread_exit(0)
 }
@@ -67174,7 +67173,7 @@ fn rt_pauses_said() -> alloc::string::String {
 }
 
 /// The probe's worst and second-worst lateness (microseconds) at `prio` with a hog on every hart.
-fn worst_lateness_us(prio: u32, plant: Option<usize>) -> Result<(u64, u64), Detail> {
+fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let harts = job_use(root_job()?, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
@@ -67193,8 +67192,8 @@ fn worst_lateness_us(prio: u32, plant: Option<usize>) -> Result<(u64, u64), Deta
     }
     nap_ticks(5); // the hogs are running, one per hart
     RT_PROBE_HART.store(0, Ordering::SeqCst);
-    let planter = if let Some(mode) = plant {
-        let p = new_thread(rt_planter, mode)?;
+    let planter = if plant {
+        let p = new_thread(rt_planter, 0)?;
         // (the probe stays on the hart it is made on, so the planter knows which to hold)
         sys::debug_stat(219);
         Some(p)
@@ -67225,7 +67224,7 @@ fn worst_lateness_us(prio: u32, plant: Option<usize>) -> Result<(u64, u64), Deta
 }
 
 fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not() -> Outcome {
-    let (rt, second) = worst_lateness_us(40, None)?;
+    let (rt, second) = worst_lateness_us(40, false)?;
     println!("##BENCH rt_user_latency_max_us {rt} us");
     // (QEMU on a loaded host delivers a timer interrupt up to a few ms late, and a pause of the host delays one wake: the bound is on the second-worst of
     // the 30 samples, which a scheduler that delays every wake still fails, and the worst only has to stay within a hundredth of a second: T219)
@@ -67235,7 +67234,7 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
         rt_pauses_said()
     );
     // the negative control: at the hogs' priority the wake waits for a slice to end
-    let (normal, _) = worst_lateness_us(10, None)?;
+    let (normal, _) = worst_lateness_us(10, false)?;
     ensure!(
         normal > RT_CONTROL_BOUND_US,
         "an equal-priority probe was only {normal} us late: the hogs are not loading the harts{}",
@@ -67244,40 +67243,32 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
     Ok(())
 }
 
-/// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, in an
-/// interrupt handler and in a system call's tail, fails the bound with no window excused. A try that a real pause of the host
-/// touched is made again, at most five times.
+/// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, fails the bound
+/// with no window excused. A try that a real pause of the host touched is made again, at most five times.
 fn the_real_time_latency_check_fails_when_the_kernel_is_late() -> Outcome {
     // (with one hart the detector counts that hart alone as a pause, and there is no other to send the hold from; a kernel that
-    // does not answer 451 or plants nothing has no control)
-    if job_use(root_job()?, R::Processors)?.0 < 2 || stamp_hart(1) == 0 || plant_delay(0, 0, 0) == 0
-    {
+    // plants nothing has no control)
+    if job_use(root_job()?, R::Processors)?.0 < 2 || plant_delay(0, 0) == 0 {
         return Ok(());
     }
-    for mode in 0..2 {
-        let mut last = (0, 0);
-        let mut gave_up = 0;
-        let mut failed_as_it_must = false;
-        for _ in 0..5 {
-            match worst_lateness_us(40, Some(mode)) {
-                Ok((_, second)) => {
-                    let retaken = RT_RETAKEN.load(Ordering::SeqCst);
-                    failed_as_it_must = second > RT_BOUND_US && retaken == 0;
-                    if failed_as_it_must {
-                        break;
-                    }
-                    last = (second, retaken);
+    let mut last = (0, 0);
+    let mut gave_up = 0;
+    for _ in 0..5 {
+        match worst_lateness_us(40, true) {
+            Ok((_, second)) => {
+                let retaken = RT_RETAKEN.load(Ordering::SeqCst);
+                if second > RT_BOUND_US && retaken == 0 {
+                    return Ok(());
                 }
-                Err(_) => gave_up += 1,
+                last = (second, retaken);
             }
+            Err(_) => gave_up += 1,
         }
-        let (second, retaken) = last;
-        ensure!(
-            failed_as_it_must,
-            "a hart held 10 ms in every 14 by the kernel (mode {mode}) never failed the latency bound with no window excused (last: second worst {second} us, {retaken} windows taken again; {gave_up} tries ended early)"
-        );
     }
-    Ok(())
+    let (second, retaken) = last;
+    Err(detail(&alloc::format!(
+        "a hart held 10 ms in every 14 by the kernel never failed the latency bound with no window excused (last: second worst {second} us, {retaken} windows taken again; {gave_up} tries ended early)"
+    )))
 }
 
 // --- Timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) ---------------------------------------------------------
