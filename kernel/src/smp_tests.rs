@@ -1062,10 +1062,37 @@ fn say_passed_at_arming(passed: u32) {
 /// then fires in the call, which the spinners' count does not see, and the window measures nothing.
 const PASSED_AT_ARMING_MAX: u32 = 3;
 
+/// The vector configuration every hart is put in before the CPU timers' check: `vill`, the reset state (a reserved `vtype` bit).
+///
+/// The emulator keys its translated code on the hart's vector configuration (`vtype`, `vill`, whether `vl` is the maximum), with the
+/// vector unit off or on, and a hart keeps what was last set on it. The first pass of the expiry under a configuration the emulator
+/// has not seen translates the whole path anew, 1 to 3 ms on a loaded host, which the spinner's CPU clock is charged, with no hart
+/// stopped and no interrupt late for any witness to see (T284, OD507). Hardware has no such cost.
+fn vector_config_reset(_: usize) {
+    crate::fp::reset_vector_config();
+}
+
+/// One vector configuration on every hart, and one expiry of each CPU clock under it that is not judged for lateness, so that
+/// every window the check judges runs code already translated (`vector_config_reset`). No thread that runs afterwards in these
+/// tests sets a configuration.
+fn warm_the_cpu_expiry() -> Result<(), String> {
+    for h in 0..smp::started() {
+        thread::join(thread::spawn_on("vec_reset", 20, vector_config_reset, 0, h));
+    }
+    // (the last hart: the arming reaches it by an inter-hart interrupt, when there is more than one)
+    thread_cpu_timer_round(smp::started().min(CPU_SEEN.len()) - 1, None, false)?;
+    // (a process's clock: its expiry is a path of its own)
+    match joining_window().0 {
+        Err(e) if !e.contains(" ns late;") => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Round one of the CPU timers' check, on hart `h`: a thread pinned to it spins and a timer on its CPU clock must fire within the bound.
 /// `plant`: the hart's inter-hart interrupt handler is held that long (ns) with interrupts off as the timer is armed, so that the kernel is late.
+/// `judged`: whether the lateness is held to the bound (`false`: the warm-up, which only asks that the timer fires, and not early).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
-fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
+fn thread_cpu_timer_round(h: usize, plant: Option<u64>, judged: bool) -> Result<(), String> {
     use crate::user::timers::probe;
     use kcore::timer::CpuSubject;
     let n = smp::started().min(CPU_SEEN.len());
@@ -1118,6 +1145,9 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
             ));
         }
         let at = seen_here.load(Ordering::SeqCst);
+        if !judged && at >= deadline {
+            break; // (an early timer falls through: it fails in the warm-up too)
+        }
         // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
         // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
         let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
@@ -1187,7 +1217,7 @@ fn the_cpu_timer_check_fails_when_the_kernel_is_late() -> Result<(), String> {
     }
     let mut last = String::new();
     for _ in 0..5 {
-        let r = witnessed(|| thread_cpu_timer_round(h, Some(10 * MS)));
+        let r = witnessed(|| thread_cpu_timer_round(h, Some(10 * MS), true));
         crate::smp::LATE_PLANT_NS.store(crate::smp::LATE_PLANT_DEFAULT_NS, Ordering::SeqCst);
         match r {
             Err(e)
@@ -1223,8 +1253,9 @@ fn cpu_timer_rounds() -> Result<(), String> {
     use kcore::timer::CpuSubject;
     let n = smp::started().min(CPU_SEEN.len());
     let step = 5 * MS;
+    warm_the_cpu_expiry()?;
     for h in 0..n {
-        thread_cpu_timer_round(h, None)?;
+        thread_cpu_timer_round(h, None, true)?;
     }
     // the process: one thread per hart
     let table = thread::clock_table();

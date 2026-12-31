@@ -239,7 +239,7 @@ uses bits 16-25 of that word for `handler_base`, and no count is needed: each ho
 gives up every hold at that level or deeper. `siglongjmp` passes the destination's level, a handler's changed `pc` the left
 call's, `pthread_exit` and `exit` pass 0. `jmp_buf`'s layout is untouched, and there is no `nholds`.
 
-## Addendum, 2026-12-31: the walk and a holder that starts to wait (OD507)
+## Addendum, 2026-12-31: the walk and a holder that starts to wait (OD508)
 
 The walk as first built skipped a stream only if its holder was already waiting for input when the walk looked; a holder that began
 to wait afterwards, or that held the stream by `flockfile`, left `exit` waiting for the input. Now the walk queues (`lock.rs`,
