@@ -16,6 +16,17 @@ int unlink(const char *path);
 char *getcwd(char *buf, size_t size);
 int chdir(const char *path);
 int access(const char *path, int mode);
+/* (mprotect is here: POSIX programs ask before they use it) */
+#define _POSIX_MEMORY_PROTECTION 200809L
+#define _POSIX_TIMERS 200809L
+#define _POSIX_REALTIME_SIGNALS 200809L
+#define _POSIX_MONOTONIC_CLOCK 200809L
+#define _POSIX_MAPPED_FILES 200809L
+#define _POSIX_THREAD_PROCESS_SHARED 200809L
+#define _POSIX_CLOCK_SELECTION 200809L
+#define _POSIX_CPUTIME 200809L
+#define _POSIX_THREAD_CPUTIME 200809L
+
 #define F_OK 0
 #define X_OK 1
 #define W_OK 2
@@ -39,6 +50,7 @@ pid_t getpid(void);
 long syscall(long number, ...);
 int pause(void);
 pid_t getppid(void);
+pid_t gettid(void);
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
@@ -99,14 +111,29 @@ long fpathconf(int fd, int name);
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_STREAM_MAX 5
+#define _SC_MAPPED_FILES 16
+#define _SC_THREAD_STACK_MIN 75
+#define _SC_THREAD_PROCESS_SHARED 82
+#define _SC_CLOCK_SELECTION 137
 #define _SC_THREAD_KEYS_MAX 74
 #define _SC_NPROCESSORS_CONF 83
 #define _SC_NPROCESSORS_ONLN 84
 #define _SC_ATEXIT_MAX 87
 #define _SC_SEM_NSEMS_MAX 32 /* -1: no limit */
+#define _SC_REALTIME_SIGNALS 9
+#define _SC_RTSIG_MAX 31
+#define _SC_SIGQUEUE_MAX 34 /* -1: no limit but the sender's memory */
 #define _SC_SEM_VALUE_MAX 33
+#define _SC_TIMERS 11
+#define _SC_DELAYTIMER_MAX 26
+#define _SC_MONOTONIC_CLOCK 149
+#define _SC_CPUTIME 138
+#define _SC_THREAD_CPUTIME 139
 int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
 int setpgid(pid_t pid, pid_t pgid);
 pid_t getpgrp(void);
+/* (XSI, obsolescent: the Open POSIX cases use it) */
+static inline int setpgrp(void) { return setpgid(0, 0); }
+pid_t getpgid(pid_t pid);
 #endif

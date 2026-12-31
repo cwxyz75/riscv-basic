@@ -1,7 +1,7 @@
 #ifndef _OS_SYS_SIGNALFD_H
 #define _OS_SYS_SIGNALFD_H
 /* Linux's signalfd (EPL2, OD280), with its numbers and layout. A signal is read here only while it is pending, so block it first.
- * Of `struct signalfd_siginfo` the library knows the number, the sender (0 when the system sent it or passed it on), its user and,
+ * Of `struct signalfd_siginfo` the library knows the number, the sender (0 when the system sent it or passed it on), its user, a timer's value and overrun,
  * for SIGCHLD, the child, its status and why; the rest reads as zero. A program started with `posix_spawn` or `exec` does not get
  * one. */
 #include <signal.h>

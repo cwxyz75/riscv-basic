@@ -384,12 +384,10 @@ fn wake(w: &World, ids: &[u64]) {
     }
 }
 
-/// The wakes of a hot call's answer: the threads it names, and those it owed (`Shared::take_owed`).
-fn act(w: &World, ans: &Answer) {
+/// The wakes of a hot call's answer: the threads it names, and those on its chain (`Answer::drain_wakes`).
+fn act(w: &World, ans: &mut Answer) {
     let mut ids: Vec<u64> = ans.threads().iter().copied().collect();
-    if ans.owed() {
-        w.shared.take_owed(&mut |t| ids.push(t));
-    }
+    ans.drain_wakes(w.shared.recs(), &mut |t| ids.push(t));
     wake(w, &ids);
 }
 
@@ -469,7 +467,7 @@ fn writer(w: Arc<World>, mut jobs: Jobs) {
             wake(&w, &[WAITER]);
         }
     } else {
-        act(&w, &ans);
+        act(&w, &mut ans);
     }
     finished(&w);
 }
@@ -1398,7 +1396,7 @@ fn put_back_model() {
             let timers = TimerSet::new();
             let mut ans = Answer::new();
             ans.fit(&shared2).unwrap();
-            let mut out = Vec::new();
+            let mut round = hot::PollRound::EMPTY;
             let mut cx = Cx {
                 shared: &shared2,
                 table: &mut rtable,
@@ -1411,7 +1409,7 @@ fn put_back_model() {
                 &btable,
                 port,
                 (4, true),
-                &mut out,
+                &mut round,
                 &mut cx,
                 |items, cx: &mut Cx<'_>| {
                     assert_eq!(items.len(), 1, "the one-shot binding is reported");
@@ -1486,14 +1484,14 @@ fn put_back_order_model() {
         ok: bool,
     ) -> Vec<u64> {
         hot_run(shared, |v, jobs| {
-            let mut out = Vec::new();
+            let mut round = hot::PollRound::EMPTY;
             let mut keys = Vec::new();
             let _ = hot::port_poll(
                 v,
                 table,
                 port,
                 (max, true),
-                &mut out,
+                &mut round,
                 jobs,
                 |items, _: &mut Jobs| {
                     for it in items {

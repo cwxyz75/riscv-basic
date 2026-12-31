@@ -27,6 +27,7 @@ pub(crate) mod locks;
 use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;
 use crate::poll::{Look, Watchers};
+use crate::sync::Mutex;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_void};
@@ -36,7 +37,6 @@ use proto::file::{flags as pf, rights, status as ps, MAX_IO};
 use rt::abi::rights::Rights;
 use rt::abi::status::Status;
 use rt::fs::Fs;
-use rt::sync::Mutex;
 use sockshim::{Kind, Local};
 use waitcore::bindset::Watch;
 
@@ -87,21 +87,27 @@ pub fn set_limits(soft: u64, hard: u64) -> Result<(), c_int> {
 /// which it starts with anyway. (Taken out of the environment again by the started program's start-up.)
 pub fn limits_env() -> Option<Vec<u8>> {
     let (soft, hard) = limits();
-    if (soft, hard) == (DEFAULT_SOFT as u64, HARD_LIMIT as u64) {
+    let (cpu_soft, cpu_hard) = crate::ptimer::cpu_limits();
+    if (soft, hard) == (DEFAULT_SOFT as u64, HARD_LIMIT as u64)
+        && (cpu_soft, cpu_hard) == (u64::MAX, u64::MAX)
+    {
         return None;
     }
-    Some(alloc::format!("{LIMITS_ENV}={soft}:{hard}").into_bytes())
+    Some(alloc::format!("{LIMITS_ENV}={soft}:{hard}:{cpu_soft}:{cpu_hard}").into_bytes())
 }
 
-/// Take the limits a parent passed on (`soft:hard`); anything else leaves the defaults.
+/// Take the limits a parent passed on (`soft:hard:cpu soft:cpu hard`); anything else leaves the defaults.
 pub fn inherit_limits(v: &[u8]) {
     let parsed = core::str::from_utf8(v).ok().and_then(|v| {
-        let (soft, hard) = v.split_once(':')?;
-        Some((soft.parse::<u64>().ok()?, hard.parse::<u64>().ok()?))
+        let mut n = v.split(':').map(|x| x.parse::<u64>().ok());
+        Some((n.next()??, n.next()??, n.next()??, n.next()??))
     });
-    if let Some((soft, hard)) = parsed {
+    if let Some((soft, hard, cpu_soft, cpu_hard)) = parsed {
         // (a hard limit above the library's own is not one: `set_limits` refuses it)
         let _ = set_limits(soft, hard);
+        if cpu_hard != u64::MAX || cpu_soft != u64::MAX {
+            let _ = crate::ptimer::set_cpu_limits(cpu_soft, cpu_hard);
+        }
     }
 }
 
@@ -294,7 +300,7 @@ impl File {
             } else {
                 off + done as u64
             };
-            let r = rt::sys::stream_xfer(self.stream, false, rest.as_mut_ptr(), rest.len(), at);
+            let r = rt::rpc::stream_xfer(self.stream, false, rest.as_mut_ptr(), rest.len(), at);
             if r.status != 0 {
                 return if done == 0 {
                     Err(stream_err(r.status))
@@ -328,7 +334,7 @@ impl File {
                 off + done as u64
             };
             let r =
-                rt::sys::stream_xfer(self.stream, true, rest.as_ptr() as *mut u8, rest.len(), at);
+                rt::rpc::stream_xfer(self.stream, true, rest.as_ptr() as *mut u8, rest.len(), at);
             if r.status != 0 {
                 match room.after(self.ch, self.stream, r.status, r.a2, at, rest.len()) {
                     Ok(true) => continue,
@@ -510,6 +516,17 @@ static FDS: Mutex<Tables> = Mutex::new(Tables {
     own: Table::new(),
     vfork: None,
 });
+
+/// One try to write `bytes` to standard error, that waits for nothing: no lock that is held is waited for, and a full stream takes what it
+/// takes. A file is not written. For the signal thread's watchdog, when the library's own state may be broken (SGN3).
+pub(crate) fn try_stderr(bytes: &[u8]) {
+    let Some(table) = FDS.try_lock() else {
+        return;
+    };
+    if let Some(Entry::Stream(s)) = table.get(2) {
+        rt::sys::socket_write(s.h, bytes.as_ptr(), bytes.len());
+    }
+}
 
 /// The description behind `fd` exactly as the table has it, held for as long as the caller keeps it.
 pub(crate) fn lookup_raw(fd: c_int) -> Option<Entry> {
@@ -796,6 +813,7 @@ pub unsafe extern "C" fn socketpair(
     protocol: c_int,
     fds: *mut c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     const AF_UNIX: c_int = 1;
     if domain != AF_UNIX {
         errno::set(97); // EAFNOSUPPORT
@@ -843,9 +861,9 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         -19 => 28,          // ENOSPC: NoSpace, a stream write that a full volume refused (STR10)
         -20 => 105, // ENOBUFS: Budget, a write the server's own budget of unwritten data refused (STR10)
         -9 => 27,   // EFBIG: TOO_BIG, a stream write past the largest size a file may have
-        -14 => 4,   // EINTR: a stream call that a signal interrupted (no byte had moved)
+        -14 | -18 => 4, // EINTR: a call that a signal interrupted (no byte had moved), or whose request was not read (NOT_DELIVERED)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        _ => 5,     // EIO
+        _ => 5,         // EIO
     }
 }
 
@@ -933,6 +951,41 @@ pub fn fork_child() {
     if let Some((_, child)) = t.vfork.take() {
         core::mem::forget(core::mem::replace(&mut t.own, child));
     }
+}
+
+/// In a `fork` child (SGN6): the `/proc` mount is the parent's connection, on which the process server knows `self` as the parent. The child gets
+/// one of its own, tagged with its PID; where that cannot be made it has no `/proc` (never the parent's `self`).
+pub fn retag_proc(pid: u32) {
+    if crate::pids::conn() == 0 {
+        return;
+    }
+    let mut t = TABLE.lock();
+    let Some(i) = t
+        .mounts
+        .iter()
+        .position(|(at, _)| at.len() == 1 && at[0] == b"proc")
+    else {
+        return;
+    };
+    let old = t.mounts[i].1;
+    let own = dir_view(old)
+        .clone_conn_bare(rights::READ | rights::ENUMERATE)
+        .ok()
+        .map(|c| c.ch)
+        .filter(|&h| {
+            let sent = rt::pid::tag(h, pid) == 0;
+            if !sent {
+                rt::sys::handle_close(h);
+            }
+            sent
+        });
+    match own {
+        Some(h) => t.mounts[i].1 = h,
+        None => {
+            t.mounts.remove(i);
+        }
+    }
+    rt::sys::handle_close(old);
 }
 
 /// A view of a directory's connection for one call: `Fs` keeps no state a call needs but the connection, so views of one connection need no scheme of
@@ -1072,6 +1125,8 @@ pub const AT_FDCWD: c_int = -100;
 
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _mode: c_int) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     open_bytes(path_or!(path, -1), flags)
 }
 
@@ -1213,6 +1268,8 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     _mode: c_int,
 ) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     let p = path_or!(path, -1);
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
         return open_bytes(p, flags);
@@ -1244,6 +1301,7 @@ fn open_cwd(table: Option<&pathres::Table>, p: &[u8]) -> Result<(Fs, pathres::Co
 /// `chdir`: open the directory (following links), make it the cwd and remember its path.
 #[no_mangle]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let p = path_or!(path, -1);
     match open_cwd(None, p) {
         Ok((fs, abs)) => {
@@ -1276,6 +1334,7 @@ pub(crate) fn adopt_cwd(h: u64, path: &[u8]) {
 /// `getcwd`: the cwd as an absolute path string; `ENOENT` if the program was not told its cwd.
 #[no_mangle]
 pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
+    let _entry = crate::sig::enter();
     let cwd = TABLE.lock().cwd.clone();
     let Some(cwd) = cwd else {
         errno::set(2);
@@ -1293,6 +1352,8 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     let e = usize::try_from(fd).ok().and_then(|i| FDS.lock().take(i));
     match e {
         // (dropped with no lock held: the last descriptor of a description closes it; a call another thread is inside holds it
@@ -1334,11 +1395,14 @@ fn read_probe() {
 /// How often this process has taken the allocator's central lock (a test reads it).
 #[no_mangle]
 pub extern "C" fn __os_heap_central_takes() -> core::ffi::c_ulong {
+    let _entry = crate::sig::enter();
     rt::heap::HEAP.central_takes() as core::ffi::c_ulong
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     let Some(entry) = lookup(fd) else {
         errno::set(9);
         return -1;
@@ -1426,6 +1490,8 @@ fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     let data: &[u8] = if n == 0 {
         &[]
     } else {
@@ -1445,9 +1511,16 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 errno::set(9);
                 return -1;
             }
-            let h = s.h;
+            let (h, tty) = (s.h, s.tty);
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
+                     // (SGN11: a background write under `TOSTOP` is SIGTTOU)
+            if tty {
+                if let Err(e) = crate::jobctl::check(h, true) {
+                    errno::set(e);
+                    return -1;
+                }
+            }
             write_stream(h, data, false, gate)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
@@ -1619,9 +1692,16 @@ pub(crate) fn writev_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
                 errno::set(9);
                 return Some(-1);
             }
-            let h = s.h;
+            let (h, tty) = (s.h, s.tty);
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
+                     // (SGN11, as `write`)
+            if tty {
+                if let Err(e) = crate::jobctl::check(h, true) {
+                    errno::set(e);
+                    return Some(-1);
+                }
+            }
             Some(write_streamv(h, iov, false, gate))
         }
         Entry::Socket(s) => Some(crate::socket::send_signallingv(s, iov, false, None, false)),
@@ -1693,6 +1773,9 @@ pub(crate) fn writev_file<'a>(
             ];
             let r = rt::sys::stream_writev(f.stream, args.as_ptr(), rt::abi::stream::ARGS_BYTES);
             if r.status != 0 {
+                if rt::rpc::ran_handlers(r.status) {
+                    continue;
+                }
                 match room.after(
                     f.ch,
                     f.stream,
@@ -1778,6 +1861,8 @@ fn write_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
 /// `pread`: read at `off` of a file without moving the descriptor's offset (`ESPIPE` for a stream or a socket).
 #[no_mangle]
 pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_long) -> isize {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     if off < 0 {
         errno::set(22);
         return -1;
@@ -1811,6 +1896,8 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
 /// `pwrite`: write at `off` of a file without moving the descriptor's offset (and without appending: the offset is the offset).
 #[no_mangle]
 pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_long) -> isize {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     if off < 0 {
         errno::set(22);
         return -1;
@@ -1848,6 +1935,7 @@ pub const SEEK_END: c_int = 2;
 
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
+    let _entry = crate::sig::enter();
     let Some(f) = file(fd) else {
         errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
         return -1;
@@ -1894,6 +1982,7 @@ pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
 /// `ftruncate`: set the size of an open file (the server grows with zeros or cuts).
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(f) = file(fd) else {
         errno::set(22);
         return -1;
@@ -1921,6 +2010,8 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
 /// a socket has nothing to commit.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd has nothing to commit)
         Some(Entry::File(f)) => match conn(f.ch).sync() {
@@ -1937,6 +2028,8 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     fsync(fd)
 }
 
@@ -2000,7 +2093,13 @@ pub(crate) struct Passing {
     /// Files with no stream that the bundle shares by appending: the start sets append on them once it has succeeded (a refused start changes nothing).
     pub(crate) appends: Vec<Arc<File>>,
     pub(crate) entries: Vec<(usize, Entry)>,
+    /// What only an `exec` in place keeps (SGN9).
+    pub(crate) keep: Option<crate::spawn::Keep>,
     pub(crate) cwd: Option<(Vec<u8>, u64)>,
+    /// `exec` only: `alarm`'s next expiry on the monotonic clock and its interval, which the program takes over (ns).
+    pub(crate) alarm: Option<(u64, u64)>,
+    /// `exec` only: what turns the wall-clock timerfds that cross, each with a number of its descriptor.
+    pub(crate) walls: Vec<(u32, crate::ptimer::Fd)>,
 }
 
 impl Drop for Passing {
@@ -2043,6 +2142,14 @@ impl Spawned {
             t: t.map_err(table_errno)?,
             cwd: None,
             names,
+        })
+    }
+
+    /// The files that are close-on-exec: an `exec` releases the record locks on them.
+    pub(crate) fn closing_on_exec(&self) -> impl Iterator<Item = &File> {
+        self.t.iter().filter_map(|(i, e)| match e {
+            Entry::File(f) if self.t.cloexec(i) == Some(true) => Some(&**f),
+            _ => None,
         })
     }
 
@@ -2130,6 +2237,9 @@ impl Spawned {
             appends: Vec::new(),
             entries,
             cwd: None,
+            keep: None,
+            alarm: None,
+            walls: Vec::new(),
         };
         let own = self.cwd.as_ref().map(|(c, h)| (c.clone(), *h));
         let (comps, h) = match own {
@@ -2166,12 +2276,14 @@ impl Spawned {
 /// two-way, so a pipe is one used one way).
 #[no_mangle]
 pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
+    let _entry = crate::sig::enter();
     pipe2(fds, 0)
 }
 
 /// `pipe2`: `pipe` with `O_CLOEXEC` (both descriptors close-on-exec) and `O_NONBLOCK` (both ends non-blocking). Packet mode (`O_DIRECT`) is not here: `EINVAL`.
 #[no_mangle]
 pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     const O_NONBLOCK: c_int = 0o4000;
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         errno::set(22);
@@ -2254,6 +2366,9 @@ pub fn vfork_leave() {
 /// defaults.
 #[no_mangle]
 pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
+    // F_SETLKW is a cancellation point (POSIX).
+    let _point = (cmd == 7).then(crate::cancel::point);
+    let _entry = crate::sig::enter();
     // F_GETLK, F_SETLK, F_SETLKW (STR13): record locks held through the file's server (`locks.rs`); `arg` is the pointer to the `struct flock`.
     if (5..=7).contains(&cmd) {
         return locks::fcntl_lock(fd, cmd, arg);
@@ -2474,6 +2589,7 @@ pub fn is_tty(fd: c_int) -> bool {
 
 #[no_mangle]
 pub extern "C" fn isatty(fd: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let tty = is_tty(fd);
     if !tty {
         errno::set(25); // ENOTTY
@@ -2509,6 +2625,7 @@ fn with_parent<R>(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     unlink_b(path_or!(path, -1))
 }
 
@@ -2524,11 +2641,13 @@ pub(crate) fn unlink_b(p: &[u8]) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     unlink(path)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     mkdir_b(path_or!(path, -1), mode)
 }
 
@@ -2665,7 +2784,7 @@ pub const S_IFSOCK: u32 = 0o140_000;
 pub static DEFAULT_UID: AtomicU32 = AtomicU32::new(1000);
 pub static DEFAULT_GID: AtomicU32 = AtomicU32::new(1000);
 /// The file-creation mask (`umask`).
-static UMASK: AtomicU32 = AtomicU32::new(0o022);
+pub(crate) static UMASK: AtomicU32 = AtomicU32::new(0o022);
 
 fn fnv(parts: &[Vec<u8>]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2775,6 +2894,7 @@ fn pc_value(name: c_int) -> core::ffi::c_long {
 /// `pathconf`: `path` is resolved as `stat` does and fails as `stat` would; then the figure for `name`.
 #[no_mangle]
 pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> core::ffi::c_long {
+    let _entry = crate::sig::enter();
     let mut st = core::mem::MaybeUninit::<Stat>::zeroed();
     if stat_path(path, st.as_mut_ptr(), false) != 0 {
         return -1;
@@ -2785,6 +2905,7 @@ pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> core::ffi
 /// `fpathconf`: `EBADF` for a descriptor that is not open, else the figure for `name`.
 #[no_mangle]
 pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> core::ffi::c_long {
+    let _entry = crate::sig::enter();
     if lookup(fd).is_none() {
         errno::set(9); // EBADF
         return -1;
@@ -2794,11 +2915,13 @@ pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> core::ffi::c_long {
 
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat) -> c_int {
+    let _entry = crate::sig::enter();
     stat_path(path, out, false)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
+    let _entry = crate::sig::enter();
     stat_path(path, out, true)
 }
 
@@ -2886,6 +3009,7 @@ unsafe fn memfd_stat(f: &File, out: *mut Stat) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => memfd_stat(&f, out),
         Some(Entry::File(f)) => match conn(f.ch).fstat() {
@@ -2984,6 +3108,7 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
+    let _entry = crate::sig::enter();
     chmod_b(path_or!(path, -1), mode)
 }
 
@@ -2997,6 +3122,7 @@ pub(crate) fn chmod_b(p: &[u8], mode: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn chown(path: *const c_char, uid: c_int, gid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     chown_b(path_or!(path, -1), uid, gid)
 }
 
@@ -3018,6 +3144,7 @@ pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
 /// `fchmod`: the descriptor's own connection is used, so it needs write access (a read-only descriptor gets `EACCES`).
 #[no_mangle]
 pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd keeps no mode of its own)
         Some(Entry::Socket(_) | Entry::Unix(_)) => 0, // (nor does a socket's descriptor, as on Linux)
@@ -3038,6 +3165,7 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0,
         Some(Entry::Socket(_) | Entry::Unix(_)) => 0,
@@ -3074,6 +3202,7 @@ pub const X_OK: c_int = 1;
 /// execute bit is advisory data, read as such (`PATH` lookup, `test -x`).
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     access_b(path_or!(path, -1), mode)
 }
 
@@ -3093,6 +3222,7 @@ pub(crate) unsafe fn access_b(p: &[u8], mode: c_int) -> c_int {
 /// `readlink`: the target text of a symlink, not NUL-terminated, truncated to `size`.
 #[no_mangle]
 pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize {
+    let _entry = crate::sig::enter();
     readlink_b(path_or!(path, -1), buf, size)
 }
 
@@ -3111,6 +3241,7 @@ pub(crate) unsafe fn readlink_b(p: &[u8], buf: *mut c_char, size: usize) -> isiz
 /// `symlink`: the server refuses a target that is absolute or climbs above the connection root (`EINVAL`).
 #[no_mangle]
 pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     symlink_b(path_or!(target, -1), path_or!(linkpath, -1))
 }
 
@@ -3135,6 +3266,7 @@ pub extern "C" fn link(_old: *const c_char, _new: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     rename_b(path_or!(from, -1), path_or!(to, -1))
 }
 
@@ -3204,8 +3336,7 @@ unsafe fn read_stream(
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> isize {
-    let tty = fd == 0 && is_tty(0);
-    if !tty {
+    if !is_tty(fd) {
         // (nothing to look at: straight into the caller's buffer, so that a pipe read allocates nothing)
         let out = core::slice::from_raw_parts_mut(buf, n.min(CHUNK));
         return match crate::sig::stream_read(h, out, gate, pair) {
@@ -3230,41 +3361,49 @@ unsafe fn read_stream(
     // (VTIME is counted from the call, not from each retry after a lost race)
     let vtime_deadline =
         rt::sys::clock_get() + u64::from(crate::term::TERM_VTIME.load(Ordering::Relaxed)) * 100;
+    let iov = [[seen.as_mut_ptr() as u64, want as u64]];
+    const ENDS: u32 =
+        rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED | rt::abi::signals::WRITE_CLOSED;
     loop {
-        // a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second (at once for 0)
-        if crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
-            && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0
-            && gate.flags() & NONBLOCK == 0
-        {
-            match crate::sig::wait_any(
-                &[(
-                    h,
-                    rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
-                )],
-                vtime_deadline,
-                true,
-            ) {
-                crate::sig::Wait::Timeout => return 0,
-                crate::sig::Wait::Interrupted => {
-                    errno::set(4);
-                    return -1;
-                }
-                crate::sig::Wait::NoRoom => {
-                    errno::set(12);
-                    return -1;
-                }
-                crate::sig::Wait::Ready(_) => {}
-            }
-        }
-        // the wait: a peek that blocks as a read does (nothing is taken), for something to be there
-        let iov = [[seen.as_mut_ptr() as u64, want as u64]];
-        match crate::sig::stream_readv(h, &iov, true, false, gate, false) {
-            Err(e) if e == 4 || e == 11 || e == 12 => {
-                errno::set(e); // EINTR, EAGAIN or ENOMEM
+        // (SGN11: from the background the read is SIGTTIN, or EIO; it is looked at again after every wait, and before the take)
+        let wake = match crate::jobctl::check(h, false) {
+            Ok(w) => w,
+            Err(e) => {
+                errno::set(e);
                 return -1;
             }
-            Ok(0) | Err(_) => return 0,
-            Ok(_) => {}
+        };
+        // is something there: a peek that does not wait (nothing is taken)
+        let there = rt::sys::socket_xferv(h, false, &iov, rt::abi::socket_read_flags::PEEK);
+        match there.status() {
+            Some(Status::Ok) if there.a1 != 0 => {}
+            Some(Status::ShouldWait) => {
+                if gate.flags() & NONBLOCK != 0 {
+                    errno::set(11); // EAGAIN
+                    return -1;
+                }
+                // (a terminal in non-canonical mode with VMIN = 0: the read gives up after VTIME tenths of a second, at once for 0)
+                let timed = crate::term::TERM_RAWISH.load(Ordering::Relaxed) != 0
+                    && crate::term::TERM_VMIN.load(Ordering::Relaxed) == 0;
+                let deadline = if timed { vtime_deadline } else { u64::MAX };
+                match crate::sig::wait_any(&[(h, ENDS | wake)], deadline, true) {
+                    crate::sig::Wait::Timeout => return 0,
+                    crate::sig::Wait::Interrupted => {
+                        errno::set(4);
+                        return -1;
+                    }
+                    crate::sig::Wait::NoRoom => {
+                        errno::set(12);
+                        return -1;
+                    }
+                    crate::sig::Wait::Ready(_) => continue,
+                }
+            }
+            Some(Status::InvalidArgs) => {
+                errno::set(14);
+                return -1;
+            }
+            _ => return 0,
         }
         // the take: look again and take up to the cut, with no wait, one reader of this process at a time
         let _one = TTY_READ.lock();

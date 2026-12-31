@@ -6,14 +6,14 @@
 //! each wake names the kind it wants (the protocol is `kshared::usync`'s).
 
 use crate::errno;
-use crate::thread::{deadline_of_ptr, wait_on, wake_on, Timespec};
+use crate::sync::Mutex;
+use crate::thread::{deadline_of_ptr, wait_on, wake_on, Timespec, EDEADLK};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use kshared::usync;
 use rt::abi::futex_flags::SHARED;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 
 const EBUSY: c_int = 16;
 const EINVAL: c_int = 22;
@@ -243,7 +243,10 @@ fn unlock(w: &AtomicU32, flags: u64) {
 pub struct RwLock {
     word: AtomicU64,
     flags: u32,
-    reserved: u32,
+    /// The kernel's id of the thread that has the write lock (0: none has it), so that the holder's next lock call is `EDEADLK`, as glibc's. A thread
+    /// writes its own id here after it has the lock, and the unlock that releases a write lock clears it first (whoever calls it), so a thread that
+    /// reads its own id holds the lock. The low 32 bits of the id: ids are never used again, and two alike are 2^32 threads apart.
+    writer: AtomicU32,
 }
 
 // (the futex word is the low half of `word`)
@@ -276,7 +279,7 @@ impl usync::RwFutex for RwFutex {
 pub unsafe extern "C" fn pthread_rwlock_init(l: *mut RwLock, attr: *const PsAttr) -> c_int {
     (*l).word.store(0, Ordering::Relaxed);
     (*l).flags = if attr.is_null() { 0 } else { (*attr).pshared };
-    (*l).reserved = 0;
+    (*l).writer.store(0, Ordering::Relaxed);
     0
 }
 
@@ -313,7 +316,16 @@ fn rw_deadline(wait: Wait) -> Option<u64> {
     }
 }
 
+/// Whether the calling thread holds the write lock.
+unsafe fn holds_write(l: *mut RwLock) -> bool {
+    let me = crate::thread::my_tid() as u32;
+    me != 0 && (*l).writer.load(Ordering::Relaxed) == me
+}
+
 unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
+    if wait != Wait::Never && holds_write(l) {
+        return EDEADLK;
+    }
     let flags = (*l).flags;
     rw_result(usync::rw_read(
         &(*l).word,
@@ -324,12 +336,24 @@ unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
 }
 
 unsafe fn wr_lock(l: *mut RwLock, wait: Wait) -> c_int {
+    if wait != Wait::Never && holds_write(l) {
+        return EDEADLK;
+    }
     let flags = (*l).flags;
-    rw_result(usync::rw_write(
+    let rc = rw_result(usync::rw_write(
         &(*l).word,
         rw_deadline(wait),
         &RwFutex(futex_flags(flags)),
-    ))
+    ));
+    if rc == 0 {
+        (*l).writer
+            .store(crate::thread::my_tid() as u32, Ordering::Relaxed);
+    }
+    rc
+}
+
+unsafe fn valid_nanoseconds(abs: *const Timespec) -> bool {
+    (0..1_000_000_000).contains(&(*abs).tv_nsec)
 }
 
 #[no_mangle]
@@ -342,6 +366,9 @@ pub unsafe extern "C" fn pthread_rwlock_tryrdlock(l: *mut RwLock) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_timedrdlock(l: *mut RwLock, abs: *const Timespec) -> c_int {
+    if !valid_nanoseconds(abs) {
+        return EINVAL; // (as glibc: before anything else)
+    }
     rd_lock(l, Wait::Until(deadline_of_ptr(abs)))
 }
 #[no_mangle]
@@ -354,6 +381,9 @@ pub unsafe extern "C" fn pthread_rwlock_trywrlock(l: *mut RwLock) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_timedwrlock(l: *mut RwLock, abs: *const Timespec) -> c_int {
+    if !valid_nanoseconds(abs) {
+        return EINVAL;
+    }
     wr_lock(l, Wait::Until(deadline_of_ptr(abs)))
 }
 
@@ -361,6 +391,11 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(l: *mut RwLock, abs: *const 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_unlock(l: *mut RwLock) -> c_int {
     let flags = (*l).flags;
+    // (before the release, so that the next writer's id is stored after this; by the word and not the caller, so that an unlock by a thread that
+    // does not hold it, which POSIX leaves undefined, leaves no holder's id on a free lock)
+    if (*l).word.load(Ordering::Relaxed) as u32 & usync::RW_WRITER != 0 {
+        (*l).writer.store(0, Ordering::Relaxed);
+    }
     if usync::rw_unlock(
         &(*l).word,
         prefers_readers(flags),
@@ -451,6 +486,8 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
                 .compare_exchange(w, w - 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                // (taken: a cancellation that came meanwhile waits for the next point)
+                crate::cancel::moved();
                 return 0;
             }
             continue;
@@ -463,12 +500,31 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
             Wait::Forever => u64::MAX,
             Wait::Until(ms) => ms,
         };
+        if crate::sig::cannot_hear() {
+            errno::set(12);
+            return -1;
+        }
         (*s).word.fetch_add(SEM_WAITER, Ordering::SeqCst);
+        crate::sig::clear_ran();
         let r = wait_on((*s).futex(), 0, deadline, flags);
         (*s).word.fetch_sub(SEM_WAITER, Ordering::SeqCst);
+        if crate::cancel::interrupts() {
+            // (a post's wake may have been this thread's, which takes nothing: it is passed on)
+            let w = (*s).word.load(Ordering::SeqCst);
+            if w as u32 != 0 && w >= SEM_WAITER {
+                wake_on((*s).futex(), 1, flags);
+            }
+            errno::set(4);
+            return -1; // (the thread ends as `sem_wait` returns)
+        }
         match crate::thread::wait_result(r) {
             Ok(Status::TimedOut) => {
                 errno::set(ETIMEDOUT);
+                return -1;
+            }
+            // (`sem_wait` is EINTR after any handler, `SA_RESTART` or not: USER-VIEW-SPEC "EINTR")
+            Ok(Status::Interrupted) if !crate::sig::ran_no_handler() => {
+                errno::set(4);
                 return -1;
             }
             Ok(_) => {}
@@ -482,6 +538,7 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_wait(s: *mut Sem) -> c_int {
+    let _point = crate::cancel::point();
     sem_take(s, Wait::Forever)
 }
 
@@ -492,6 +549,7 @@ pub unsafe extern "C" fn sem_trywait(s: *mut Sem) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_timedwait(s: *mut Sem, abs: *const Timespec) -> c_int {
+    let _point = crate::cancel::point();
     if (*abs).tv_nsec < 0 || (*abs).tv_nsec >= 1_000_000_000 {
         // (a value that can be had without waiting is still had, but a time that is not one is refused)
         if (*s).word.load(Ordering::SeqCst) as u32 == 0 {
@@ -552,22 +610,25 @@ struct Named {
 
 static NAMED: Mutex<Vec<Named>> = Mutex::new(Vec::new());
 
-/// `/tmp/sem.NAME` for a semaphore `name` (`/NAME`, one slash, first, then at least one character), NUL terminated; the errno if the name is no good.
+/// `/tmp/sem.NAME` for a semaphore `name` (`/NAME` or `NAME`: at least one character, no slash but leading ones), NUL terminated; the errno if the name is no good.
 fn named_path(name: *const c_char) -> Result<(Vec<u8>, Vec<u8>), c_int> {
     named_path_in(name, b"/tmp/sem.")
 }
 
-/// `prefix` and the name's part after its slash, NUL terminated (`named_path`'s rule, for another family of names).
+/// `prefix` and the name without its leading slashes, NUL terminated (`named_path`'s rule, for another family of names).
 fn named_path_in(name: *const c_char, prefix: &[u8]) -> Result<(Vec<u8>, Vec<u8>), c_int> {
     if name.is_null() {
         return Err(EINVAL);
     }
     // SAFETY: the caller's NUL-terminated string.
     let bytes = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
-    if bytes.len() < 2 || bytes[0] != b'/' || bytes[1..].contains(&b'/') {
+    // (as glibc: the slashes a name begins with are not part of it, and a name with none is the same object)
+    let start = bytes.iter().position(|&c| c != b'/').unwrap_or(bytes.len());
+    let rest = &bytes[start..];
+    if rest.is_empty() || rest.contains(&b'/') {
         return Err(EINVAL);
     }
-    if bytes.len() - 1 > NAME_MAX - 4 {
+    if rest.len() > NAME_MAX - 4 {
         return Err(ENAMETOOLONG);
     }
     let mut path = Vec::new();
@@ -575,9 +636,9 @@ fn named_path_in(name: *const c_char, prefix: &[u8]) -> Result<(Vec<u8>, Vec<u8>
         return Err(ENOMEM);
     }
     path.extend_from_slice(prefix);
-    path.extend_from_slice(&bytes[1..]);
+    path.extend_from_slice(rest);
     path.push(0);
-    Ok((path, bytes.to_vec()))
+    Ok((path, rest.to_vec()))
 }
 
 const O_RDWR: c_int = 2;
@@ -593,6 +654,7 @@ const O_TRUNC: c_int = 0x200;
 /// (`EINVAL` for any other bit); the name is `/NAME` as for `sem_open`.
 #[no_mangle]
 pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: c_uint) -> c_int {
+    let _entry = crate::sig::enter();
     let (path, _) = match named_path_in(name, b"/tmp/shm.") {
         Ok(p) => p,
         Err(e) => {
@@ -614,6 +676,7 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: c_uin
 /// `shm_unlink(name)`: remove the name; mappings and descriptors already made keep the object. `ENOENT` for a name nobody made.
 #[no_mangle]
 pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     match named_path_in(name, b"/tmp/shm.") {
         Ok((path, _)) => crate::fd::unlink(path.as_ptr() as *const c_char),
         Err(e) => {
@@ -699,6 +762,7 @@ pub unsafe extern "C" fn sem_open(
     _mode: c_uint,
     value: c_uint,
 ) -> *mut Sem {
+    let _entry = crate::sig::enter();
     let failed = core::ptr::null_mut();
     let (path, key) = match named_path(name) {
         Ok(p) => p,
@@ -797,6 +861,7 @@ pub unsafe extern "C" fn sem_open(
 /// Close one open of a named semaphore: the last close in the process unmaps it. `-1` (`EINVAL`) for a pointer `sem_open` did not return.
 #[no_mangle]
 pub unsafe extern "C" fn sem_close(s: *mut Sem) -> c_int {
+    let _entry = crate::sig::enter();
     let mut table = NAMED.lock();
     let Some(at) = table.iter().position(|n| n.sem == s as usize) else {
         errno::set(EINVAL);
@@ -813,6 +878,7 @@ pub unsafe extern "C" fn sem_close(s: *mut Sem) -> c_int {
 /// Remove a name: later opens do not find it (the semaphore lives on for those that have it open). `ENOENT` for a name nobody made.
 #[no_mangle]
 pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let (path, key) = match named_path(name) {
         Ok(p) => p,
         Err(e) => {

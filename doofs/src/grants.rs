@@ -5,8 +5,8 @@
 //!
 //! * **Blocks are promised before a page can go dirty** (ST7: no page goes dirty without a grant, so every dirty page has a promise). A request names the first page that lacks leave and the bytes
 //!   the write wants; the server grants `max(asked, 64 pages)` (at most [`MAX_GRANT_PAGES`]) in **records of at most 64 pages, one promise each** (`Fs::reserve_pages`; **one promise is spent by
-//!   exactly one transaction**), or as many as fit. Short of blocks it takes back the **spare grants** first (oldest first, by an **idle-only** `pager_revoke` (T394, the pull rule): a file with a stream-write call that has asked for leave and not returned answers busy and gives nothing; `pager_revoke`: the unspent pages come back, a record none of whose pages
-//!   was spent gives its whole promise back and one with some spent is priced again for those), then commits once (what a transaction retired becomes free), and only then refuses with `NO_SPACE`
+//!   exactly one transaction**), or as many as fit. **A page is in one live record at most** (one not taken back): what a record holds already is granted again with no new promise, so a request asked again (a write that a signal interrupted and the library retried posts its request anew, and the first may still be queued or granted) or one that overlaps an earlier grant holds nothing twice; and since a grant over a dirty page sets a bit that `pager_revoke` counts, what a revoke takes back is never taken to say that a dirty page needs no promise (`still_held`). Short of blocks it takes back the **spare grants** first (oldest first, by an **idle-only** `pager_revoke` (T394, the pull rule): a file with a stream-write call that has asked for leave and not returned answers busy and gives nothing; `pager_revoke`: the unspent pages come back, a record none of whose pages
+//!   was spent gives its whole promise back and one with some spent is priced again for those), then commits once (what a transaction retired becomes free), and only then refuses with `NO_SPACE`, or with `BUDGET` if the file itself holds promises for ranges the asking call is not writing (`has_other_ranges`: a write interrupted and not made again), so that the writer asks `MakeRoom`, which, the call having returned, takes the file's own spares too, idle-only (as a fault's request does)
 //!   (a full disk is a refusal at the write, never after it).
 //! * **The dirty budget** (a tenth of RAM for the volume; the figure is the server's): at the budget the server is to write back at once ([`Grants::wants_writeback`]). At twice the budget, after
 //!   the spare grants were taken back, a request with 0 (a stream write) is granted as far as the budget allows and the rest refused at once with `BUDGET` (the library asks the server to make
@@ -84,6 +84,21 @@ fn push<T>(v: &mut FVec<T>, x: T) -> Result<(), T> {
     // (into reserved room: it cannot be refused)
     let _ = v.try_push(x);
     Ok(())
+}
+
+/// The pages of a record (`window`, counted as `counted`) that may still be dirty after `pager_revoke` took `back` grants of it back. Not `counted - back` alone: a grant over a page that is dirty
+/// already (a request asked again after its writer stored) sets a bit that the revoke counts, so no fewer than the dirty pages (all of them if the kernel cannot say).
+fn still_held<P: Pages>(
+    p: &mut P,
+    node: NodeId,
+    window: (u64, u64),
+    counted: u64,
+    back: u64,
+) -> u64 {
+    let dirty = p
+        .dirty(node, window.0, window.1)
+        .map_or(counted, |l| l.runs.iter().map(|&(_, n)| n).sum());
+    counted.saturating_sub(back).max(dirty.min(counted))
 }
 
 /// One grant of at most 64 pages with its promise.
@@ -207,6 +222,9 @@ pub struct Grants {
     /// The file a request is for while it is served: its own spare grants are not taken back to make room for it (a write larger than the room looks at the whole of itself before its first byte, so the grants of its
     /// first part are what it waits to use, and a server that took them back would be asked for them again, for ever).
     keep: Option<NodeId>,
+    /// No call of `keep`'s file is waiting to use the leave it was granted (a `MakeRoom` with nothing left to wait for: the call has returned; a fault: it takes no claim), so its own spare grants are room too, taken **idle-only** like any
+    /// other file's (another thread's call makes it busy).
+    own_spare: bool,
     /// The request being served is a fault's (a stream write's request is refused with `BUDGET`, not `NO_SPACE`, while a shortage of blocks is a busy file's: T394).
     by_fault: bool,
     /// **Busy** (T394, the pull rule): an idle-only revoke of a spare record answered busy in the request being served (a stream-write call of that file has asked for leave and not returned: its grants are not taken back from
@@ -261,6 +279,7 @@ impl Grants {
             writing: false,
             serving: false,
             keep: None,
+            own_spare: false,
             by_fault: false,
             busy: false,
             look: 1,
@@ -394,6 +413,11 @@ impl Grants {
         self.writing = !self.files.is_empty();
     }
 
+    /// The file whose spare grants are not to be taken back.
+    fn keep_spares(&self) -> Option<NodeId> {
+        self.keep.filter(|_| !self.own_spare)
+    }
+
     /// Take the spare grants back, oldest first, until `done` says enough (it is looked at after each file). Each record is revoked (`pager_revoke`: the unspent pages), a record with nothing spent
     /// gives its promise back whole, one with some spent is priced again for those. Returns the files visited.
     fn take_spares<P: Pages, D: Device>(
@@ -405,7 +429,7 @@ impl Grants {
         self.took = 0;
         // (the files that were busy stay in the list of spares, marked, and are not looked at again by this request)
         while !done(self, fs) {
-            let (keep, look, files) = (self.keep, self.look, &self.files);
+            let (keep, look, files) = (self.keep_spares(), self.look, &self.files);
             let Some((&st, &node)) = self
                 .spare
                 .iter()
@@ -444,7 +468,8 @@ impl Grants {
                 };
                 took_here = true;
                 recs[i].revoked = true;
-                if back >= pages {
+                let kept = still_held(p, node, (first, pages), recs[i].counted, back);
+                if kept == 0 {
                     // (nothing of it was spent: the record and its promise go)
                     if let Some(r) = recs.remove(i) {
                         self.total -= r.counted;
@@ -454,12 +479,11 @@ impl Grants {
                     }
                     continue;
                 }
-                self.total -= back.min(recs[i].counted);
-                recs[i].counted -= back.min(recs[i].counted);
+                self.total -= recs[i].counted - kept;
+                recs[i].counted = kept;
                 // (priced again for the pages that were spent)
-                let spent = recs[i].counted;
                 if let Some(pr) = recs[i].promise.as_mut() {
-                    let _ = fs.shrink_promise(pr, spent.max(1));
+                    let _ = fs.shrink_promise(pr, kept);
                 }
                 i += 1;
             }
@@ -517,9 +541,8 @@ impl Grants {
             };
             took = true;
             recs[i].revoked = true;
-            // (taken back whole, or clean whatever was spent: nothing is left to write)
-            let clean =
-                back >= pages || p.dirty(node, first, pages).is_ok_and(|l| l.runs.is_empty());
+            // (clean, whatever was spent: nothing is left to write)
+            let clean = p.dirty(node, first, pages).is_ok_and(|l| l.runs.is_empty());
             if clean {
                 if let Some(r) = recs.remove(i) {
                     self.total -= r.counted.min(self.total);
@@ -529,11 +552,11 @@ impl Grants {
                 }
                 continue;
             }
-            self.total -= back.min(recs[i].counted);
-            recs[i].counted -= back.min(recs[i].counted);
-            let spent = recs[i].counted;
+            let kept = still_held(p, node, (first, pages), recs[i].counted, back);
+            self.total -= recs[i].counted - kept;
+            recs[i].counted = kept;
             if let Some(pr) = recs[i].promise.as_mut() {
-                let _ = fs.shrink_promise(pr, spent.max(1));
+                let _ = fs.shrink_promise(pr, kept.max(1));
             }
             i += 1;
         }
@@ -574,7 +597,7 @@ impl Grants {
             if self.short {
                 return None;
             }
-            if own_only || !self.spare.values().any(|n| Some(*n) != self.keep) {
+            if own_only || !self.spare.values().any(|n| Some(*n) != self.keep_spares()) {
                 break;
             }
             // one spare file at a time, until a promise fits or none is left (a busy file gives nothing: the loop ends)
@@ -603,7 +626,6 @@ impl Grants {
         // (two rounds: first the records that do not meet the pages the request is for; then, as the last resort before `NO_SPACE`, the requesting file's own records that do too, since the rest of what they
         // hold is a grant the writer can ask for again: a shortage is `NO_SPACE` only when it would remain with every promise given back. **A file whose write failed is not tried again in the request**, in
         // either round, and a failed write does not count against the bound: a failing disk is the pass's to report, and ends a `MakeRoom` with its error)
-        self.call += 1;
         let call = self.call;
         for last_resort in [false, true] {
             self.round += 1;
@@ -699,8 +721,10 @@ impl Grants {
         self.short = false;
         self.keep = Some(node);
         self.by_fault = fault;
+        self.own_spare = fault;
         let answer = self.request_for(p, cache, fs, wall, node, offset, length, fault);
         self.by_fault = false;
+        self.own_spare = false;
         self.keep = None;
         answer
     }
@@ -721,8 +745,11 @@ impl Grants {
         if self.total >= self.budget && !self.writing && !self.serving && !self.lazy {
             self.writing = true;
         }
+        // (asked again, by a retried or a stale request: what a record of the file holds already costs no block and no room)
+        let most = asked.min(MAX_GRANT_PAGES);
+        let have = self.covered_to(node, first, &[], first.saturating_add(MAX_GRANT_PAGES)) - first;
         let limit = self.budget.saturating_mul(2);
-        if self.total >= limit {
+        if self.total >= limit && have < most {
             self.take_spares(p, fs, |g, _| g.total < limit);
         }
         let held_here = self
@@ -730,7 +757,7 @@ impl Grants {
             .iter()
             .any(|h| matches!(h, Held::Fault(h) if h.node == node && h.offset / PAGE == first));
         let mut room = limit.saturating_sub(self.total);
-        if room == 0 {
+        if room == 0 && have == 0 {
             if fault {
                 if self.writing
                     && !held_here
@@ -752,7 +779,13 @@ impl Grants {
                 return self.refuse_for_budget(p, cache, fs, wall, node, first, asked);
             }
         }
-        let want = asked.clamp(MAX_RUN_PAGES, MAX_GRANT_PAGES).min(room.max(1));
+        let want = if have >= most {
+            have.min(MAX_GRANT_PAGES)
+        } else {
+            asked
+                .clamp(MAX_RUN_PAGES, MAX_GRANT_PAGES)
+                .min(room.saturating_add(have))
+        };
         self.grant(p, cache, fs, wall, node, first, asked, want)
     }
 
@@ -854,7 +887,7 @@ impl Grants {
 
     /// Write back the taken-back records of `node` whose window meets `first..first + count`, before a grant is made there: a record's writeback writes the whole of its window, and the pages of
     /// the new grant would be dirty in it beyond its (smaller) promise. **Its bound:** a grant is at most 256 pages, so it meets at most five records of 64 (and a few of smaller ones), and each is one
-    /// transaction: up to about five transactions are made before the request is answered. It is done for correctness, not for room, and only for the file the request is for.
+    /// transaction: up to about five transactions are made before the request is answered (`grant` calls it again after each promise, since making room may take a record back; a record is written once). It is done for correctness, not for room, and only for the file the request is for.
     #[allow(clippy::too_many_arguments)]
     fn settle<P: Pages, D: Device>(
         &mut self,
@@ -936,7 +969,74 @@ impl Grants {
         largest(self, fs, c)
     }
 
-    /// Promise blocks for `want` pages from `first` in records of at most 64, and grant them.
+    /// The first page at or after `from` of `node` that no live record (one not taken back) and no piece of `made` covers; the walk stops once at or past `end` (a file may have thousands of records in a row).
+    fn covered_to(
+        &self,
+        node: NodeId,
+        from: u64,
+        made: &[(u64, u64, Reservation)],
+        end: u64,
+    ) -> u64 {
+        let recs = self.files.get(&node).map(|f| &f.recs);
+        let mut at = from;
+        // (each turn moves past at least one more piece, or ends)
+        while at < end {
+            let holds = |first: u64, pages: u64| first <= at && at < first + pages;
+            let next = recs
+                .into_iter()
+                .flatten()
+                .filter(|r| !r.revoked && holds(r.first, r.pages))
+                .map(|r| r.first + r.pages)
+                .chain(
+                    made.iter()
+                        .filter(|(first, n, _)| holds(*first, *n))
+                        .map(|(first, n, _)| first + n),
+                )
+                .next();
+            match next {
+                Some(end) => at = end,
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// Where the next such record or piece after page `at` starts, no further than `end`.
+    fn gap_end(&self, node: NodeId, at: u64, end: u64, made: &[(u64, u64, Reservation)]) -> u64 {
+        self.files
+            .get(&node)
+            .into_iter()
+            .flat_map(|f| &f.recs)
+            .filter(|r| !r.revoked)
+            .map(|r| r.first)
+            .chain(made.iter().map(|m| m.0))
+            .filter(|&first| first > at)
+            .fold(end, u64::min)
+    }
+
+    /// Has `node` a live record with nothing dirty that a call asking for `[first, first + asked)` cannot be waiting to use: one past what it asks for, or one before it with a page between that has no leave
+    /// (the call has leave for every page from its start to `first`)?
+    fn has_other_ranges<P: Pages>(&self, p: &mut P, node: NodeId, first: u64, asked: u64) -> bool {
+        let Some(recs) = self.files.get(&node).map(|f| &f.recs) else {
+            return false;
+        };
+        let mut low = first;
+        while let Some(r) = recs
+            .iter()
+            .find(|r| !r.revoked && r.first < low && low <= r.first + r.pages)
+        {
+            low = r.first;
+        }
+        recs.iter().any(|r| {
+            !r.revoked
+                && (r.first + r.pages < low || r.first >= first.saturating_add(asked))
+                && p.dirty(node, r.first, r.pages)
+                    .is_ok_and(|l| l.runs.is_empty())
+        })
+    }
+
+    /// Grant `want` pages from `first`: promise blocks, in records of at most 64 pages, for those of them that no record of the file holds already (**a page is in one live record at most**: a request
+    /// asked again, by a write that a signal interrupted and the library retried, or one that overlaps an earlier one, holds no second promise).
     #[allow(clippy::too_many_arguments)]
     fn grant<P: Pages, D: Device>(
         &mut self,
@@ -952,25 +1052,30 @@ impl Grants {
         self.window = (first, first.saturating_add(asked));
         self.more_to_write = false;
         self.req_writes = 0;
+        // (one number for the whole grant: a file whose write failed is not tried again in it)
+        self.call += 1;
         // (a taken-back record of the file whose window the grant meets is written first)
         if let Err(st) = self.settle(p, cache, fs, wall, node, first, want) {
-            self.stats.refused_space += 1;
-            p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), st);
-            return Answer::Refused(st);
+            return self.refuse_for_settle(p, node, first, asked, st);
         }
         let mut committed = false;
         let mut heavy_failed = false;
         let mut made: FVec<(u64, u64, Reservation)> = FVec::new();
-        let mut got = 0;
-        while got < want {
+        let end = first.saturating_add(want);
+        // (looked at afresh each turn: making room may write or drop a record that was counted, and its pages are then promised again)
+        loop {
+            let at = self.covered_to(node, first, &made, end);
+            if at >= end {
+                break;
+            }
             // (the place of the promise in the list first: a promise made has somewhere to be)
             if made.try_reserve(1).is_err() {
                 self.short = true;
                 break;
             }
-            let c = (want - got).min(MAX_RUN_PAGES);
-            // (the pages asked for are made room for, by taking spares back and writing back; the pages beyond them are speculation and are granted only if a plain promise fits)
-            let need = asked.saturating_sub(got).min(c);
+            let stop = self.gap_end(node, at, end, &made);
+            let c = (stop - at).min(MAX_RUN_PAGES);
+            let need = first.saturating_add(asked).saturating_sub(at).min(c);
             let r = if need == 0 {
                 self.reserve(fs, c)
             } else {
@@ -985,22 +1090,53 @@ impl Grants {
                     &mut heavy_failed,
                 )
             };
+            // (`promise` may have taken back one of this file's own records with a dirty page (`own_spare`: a fault, a `MakeRoom`): it is written before any grant is made over its window, as at the start (B1))
+            if let Err(st) = self.settle(p, cache, fs, wall, node, first, want) {
+                for r in r.into_iter().chain(made.into_iter().map(|m| m.2)) {
+                    let _ = fs.release_promise(r);
+                }
+                return self.refuse_for_settle(p, node, first, asked, st);
+            }
+            // (making room may have written or dropped a record that was counted. One ahead: the gap is longer, and one promise for it costs less than two. One behind: the pieces after it stand beyond a hole, so all are given
+            // back. Records only go here, so this ends)
+            let behind = self.covered_to(node, first, &made, at) < at;
+            if behind || self.gap_end(node, at, end, &made) > stop {
+                if let Some(r) = r {
+                    let _ = fs.release_promise(r);
+                }
+                if behind {
+                    while let Some((_, _, r)) = made.pop() {
+                        let _ = fs.release_promise(r);
+                    }
+                }
+                heavy_failed = false;
+                continue;
+            }
             let Some(r) = r else { break };
             let n = r.pages();
             // (into the room made above)
-            if let Err((_, _, r)) = push(&mut made, (first + got, n, r)) {
+            if let Err((_, _, r)) = push(&mut made, (at, n, r)) {
                 let _ = fs.release_promise(r);
                 break;
             }
-            got += n;
         }
-        if made.is_empty() {
+        let got = self.covered_to(node, first, &made, end).min(end) - first;
+        if got == 0 {
+            // (pieces beyond a hole that could not be filled)
+            while let Some((_, _, r)) = made.pop() {
+                let _ = fs.release_promise(r);
+            }
             if self.short {
                 return self.refuse_for_memory(p, node, first, asked);
             }
             // (the shortage is a busy file's grants, which an idle-only revoke does not take back: not a full volume. A stream write is refused for the budget and asks `MakeRoom`, which waits for it; a fault, which
             // cannot wait here, is refused as it was)
-            if self.busy || self.more_to_write {
+            // (the shortage may be promises for ranges of this file that the asking call is not writing, abandoned by a write that was interrupted and not made again: a `MakeRoom`, made when this call has
+            // returned, takes them back, so the call is refused for the budget and asks; a fault has taken them already)
+            if self.busy
+                || self.more_to_write
+                || (!self.by_fault && self.has_other_ranges(p, node, first, asked))
+            {
                 if self.by_fault {
                     // (a fault is held, never refused: it is served again when a writeback ends or the kernel says a busy file is idle)
                     let held_here = self.held.iter().any(
@@ -1064,20 +1200,20 @@ impl Grants {
             p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), status::NO_SPACE);
             return Answer::Refused(status::NO_SPACE);
         }
-        let mut left = granted;
         if let Some(file) = fresh {
             let _ = self.files.insert_reserved(node, file);
         }
         let Some(recs) = self.files.get_mut(&node).map(|f| &mut f.recs) else {
             return Answer::Refused(status::NO_MEMORY);
         };
+        let mut new_pages = 0;
         for (at, n, r) in made {
-            if left == 0 {
+            let used = n.min((first + granted).saturating_sub(at));
+            if used == 0 {
                 let _ = fs.release_promise(r);
                 continue;
             }
-            let used = n.min(left);
-            left -= used;
+            new_pages += used;
             self.total += used;
             self.next_id += 1;
             let rec = Rec {
@@ -1091,7 +1227,7 @@ impl Grants {
             // (into the room made above)
             let _ = push(recs, rec);
         }
-        self.stats.granted_pages += granted;
+        self.stats.granted_pages += new_pages;
         // (a fault that waited on a page the grant covers is satisfied by it)
         self.held.retain(|h| match h {
             Held::Fault(h) => {
@@ -1101,6 +1237,20 @@ impl Grants {
         });
         self.touch(node);
         Answer::Granted(granted)
+    }
+
+    /// A record the grant's window meets could not be written (`settle`).
+    fn refuse_for_settle<P: Pages>(
+        &mut self,
+        p: &mut P,
+        node: NodeId,
+        first: u64,
+        asked: u64,
+        st: i32,
+    ) -> Answer {
+        self.stats.refused_space += 1;
+        p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), st);
+        Answer::Refused(st)
     }
 
     fn refuse_for_memory<P: Pages>(
@@ -1337,6 +1487,8 @@ impl Grants {
         let asked = (in_page + length).div_ceil(PAGE).clamp(1, MAX_GRANT_PAGES);
         let limit = self.budget.saturating_mul(2);
         self.keep = Some(r.node);
+        // (the file's own spares only when no writeback it waits for is left to make room, or the pass has nothing more to try: a fault served just before it keeps its page)
+        self.own_spare = !left || idle;
         if self.total >= limit {
             self.take_spares(p, fs, |g, _| g.total < limit);
         }
@@ -1354,15 +1506,17 @@ impl Grants {
                 Answer::Granted(n) => Some(Ok((n * PAGE).saturating_sub(in_page).min(length))),
                 // (refused for space while records it named are still to be written: what they free is waited for, the pass is running; at its end the refusal stands)
                 Answer::Refused(st) if st == status::NO_SPACE && left && !idle => None,
+                // (at its end with such a record still there, the writeback's error says why: `settle` answers NO_SPACE for a device that failed)
+                Answer::Refused(st) if st == status::NO_SPACE && left => Some(Err(self.failure())),
                 // (the room is short of what a busy file holds, which an idle-only revoke does not take back: it waits, and is looked at again when the kernel says the file is idle (the notice), a writeback ends or a record is
                 // written. A writer is never answered "nothing allowed" for it: the library would fail the live writer with `BUDGET`, `Room::after`)
                 Answer::Refused(st)
                     if st == status::BUDGET
-                        && (left || self.busy || (self.more_to_write && !idle)) =>
+                        && (self.busy || ((left || self.more_to_write) && !idle)) =>
                 {
                     None
                 }
-                // (a record the bound of the request left unwritten at the end of the pass: the pass's own error ends it)
+                // (at the end of the pass with a record that could not be written, or one the bound of the request left unwritten: the pass's own error ends it)
                 Answer::Refused(st) if st == status::BUDGET => Some(Err(self.failure())),
                 Answer::Refused(st) => Some(Err(RoomError::Status(st))),
                 Answer::Held => None,
@@ -1381,6 +1535,7 @@ impl Grants {
             None
         };
         self.keep = None;
+        self.own_spare = false;
         // (parked for a busy file: when it is looked at again, after the notice, the records that are dirty then are what it waits for)
         if out.is_none() && self.busy {
             r.rescan = true;
@@ -1503,9 +1658,9 @@ impl Grants {
         let (first, pages) = (rec.first, rec.pages);
         if !rec.revoked {
             if let Ok(b) = p.revoke(node, first, pages) {
-                let back = (b / PAGE).min(rec.counted);
-                rec.counted -= back;
-                self.total -= back;
+                let kept = still_held(p, node, (first, pages), rec.counted, b / PAGE);
+                self.total -= rec.counted - kept;
+                rec.counted = kept;
             }
             rec.revoked = true;
         }

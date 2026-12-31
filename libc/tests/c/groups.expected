@@ -1,0 +1,24 @@
+three of the children are a group: 1
+a signal to the group ends the three: 1
+then the group has none to wait for: 1
+the other runs on: 1
+and is taken by a wait for the caller's group: 1
+no such group, no such process: 1
+a new session, led by the child: 1
+a child in another session is not moved: 1
+a process that is no child is not moved: 1
+no group of another session is joined: 1
+kill(0) runs the caller's own handler before it returns: 1
+and reaches the group's other members: 1
+two threads in waitpid get one child each: 1
+then ECHILD: 1
+an orphan is adopted: 1
+and is not its grandparent's to wait for: 1
+a blocked SIGTERM from another process stays pending: 1
+and sigwait takes it: 1
+a stop and a going on are reported: 1
+a default signal ends a program that does nothing about it: 1
+a waiter in a handler holds up no other: 1
+and takes the next child itself: 1
+a default signal let in by sigsuspend ends the program: 1
+one blocked by sigsuspend waits until it is over: 1

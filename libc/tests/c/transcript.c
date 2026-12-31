@@ -801,7 +801,7 @@ int signals_test(int argc, char **argv);
 int mmap_test(int argc, char **argv);
 #define RUN_MMAP(argc, argv) ((argc) > 1 && strcmp((argv)[1], "mmap") == 0)
 int pts_test(int argc, char **argv);
-#define RUN_PTS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pts") == 0)
+#define RUN_PTS(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "pts") == 0 || (strcmp((argv)[1], "verify") == 0 && getenv("PTS_CASE"))))
 int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
 int edquot_test(void);
@@ -824,6 +824,8 @@ int fork_test(const char *which, const char *dir);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
 int spawnmany_test(int argc, char **argv);
 #define RUN_SPAWNMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "spawnmany") == 0)
+int chaintmp_test(int argc, char **argv);
+#define RUN_CHAINTMP(argc, argv) ((argc) > 1 && strcmp((argv)[1], "chaintmp") == 0)
 int pshared_test(void);
 #define RUN_PSHARED(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pshared") == 0)
 int malloc_test(void);
@@ -832,6 +834,24 @@ int fdthreads_test(int argc, char **argv);
 #define RUN_FDTHREADS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdthreads") == 0)
 int limits_test(int argc, char **argv);
 #define RUN_LIMITS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "limits") == 0)
+int tls_test(int argc, char **argv);
+#define RUN_TLS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "tls") == 0)
+int stdiocost_test(const char *what);
+#define RUN_STDIOCOST(argc, argv) ((argc) > 2 && strcmp((argv)[1], "stdiocost") == 0)
+int eintr_test(int argc, char **argv);
+int sigrt_test(const char *what, const char *path);
+#define RUN_SIGRT(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigrt") == 0)
+int sigasync_test(const char *what);
+#define RUN_SIGASYNC(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigasync") == 0)
+int timers_test(int argc, char **argv);
+#define RUN_TIMERS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "timers") == 0)
+int cancel_test(void);
+#define RUN_CANCEL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "cancel") == 0)
+int faults_test(const char *which, const char *arg);
+#define RUN_FAULTS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "faults") == 0)
+int sigrestart_test(const char *which, const char *dir);
+#define RUN_SIGRESTART(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigrestart") == 0)
+#define RUN_EINTR(argc, argv) ((argc) > 1 && strcmp((argv)[1], "eintr") == 0)
 int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
 int files_test(const char *dir);
@@ -867,7 +887,13 @@ int shareflags_test(int argc, char **argv);
 int prefork_test(int argc, char **argv);
 #define RUN_PREFORK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "prefork") == 0)
 int pidfd_test(int argc, char **argv);
+int groups_test(int argc, char **argv);
+#define RUN_GROUPS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "groups") == 0)
+int exec_test(int argc, char **argv);
+#define RUN_EXEC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "exec") == 0)
 #define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
+int pids_test(int argc, char **argv);
+#define RUN_PIDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pids") == 0)
 int memfd_test(int argc, char **argv);
 #define RUN_MEMFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memfd") == 0)
 int msgs_test(int argc, char **argv);
@@ -915,6 +941,8 @@ static int fork_test(const char *which, const char *dir) { (void)which; (void)di
 #define RUN_FORK(argc, argv) 0
 static int spawnmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_SPAWNMANY(argc, argv) 0
+static int chaintmp_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_CHAINTMP(argc, argv) 0
 static int pshared_test(void) { return 0; }
 #define RUN_PSHARED(argc, argv) 0
 static int malloc_test(void) { return 0; }
@@ -923,8 +951,26 @@ static int fdthreads_test(int argc, char **argv) { (void)argc; (void)argv; retur
 #define RUN_MALLOC(argc, argv) 0
 static int limits_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_LIMITS(argc, argv) 0
+static int sigrestart_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
+#define RUN_SIGRESTART(argc, argv) 0
+static int eintr_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+static int faults_test(const char *which, const char *arg) { (void)which; (void)arg; return 0; }
+#define RUN_FAULTS(argc, argv) 0
+static int sigasync_test(const char *what) { (void)what; return 0; }
+static int sigrt_test(const char *what, const char *path) { (void)what; (void)path; return 0; }
+#define RUN_SIGRT(argc, argv) 0
+#define RUN_SIGASYNC(argc, argv) 0
+static int timers_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_TIMERS(argc, argv) 0
+static int cancel_test(void) { return 0; }
+#define RUN_CANCEL(argc, argv) 0
+#define RUN_EINTR(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
+static int tls_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_TLS(argc, argv) 0
+static int stdiocost_test(const char *what) { (void)what; return 0; }
+#define RUN_STDIOCOST(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
 static int locks_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
@@ -958,6 +1004,12 @@ static int prefork_test(int argc, char **argv) { (void)argc; (void)argv; return 
 #define RUN_PREFORK(argc, argv) 0
 static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PIDFD(argc, argv) 0
+static int groups_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_GROUPS(argc, argv) 0
+static int exec_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_EXEC(argc, argv) 0
+static int pids_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PIDS(argc, argv) 0
 static int memfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_MEMFD(argc, argv) 0
 static int msgs_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -1039,10 +1091,20 @@ int main(int argc, char **argv) {
     if (RUN_TRIM(argc, argv)) return trim_test();
     if (RUN_FORK(argc, argv)) return fork_test(argv[2], argc > 3 ? argv[3] : ".");
     if (RUN_SPAWNMANY(argc, argv)) return spawnmany_test(argc, argv);
+    if (RUN_CHAINTMP(argc, argv)) return chaintmp_test(argc, argv);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
     if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
+    if (RUN_TLS(argc, argv)) return tls_test(argc, argv);
+    if (RUN_STDIOCOST(argc, argv)) return stdiocost_test(argv[2]);
+    if (RUN_FAULTS(argc, argv)) return faults_test(argv[2], argc > 3 ? argv[3] : "/tmp");
+    if (RUN_SIGRESTART(argc, argv)) return sigrestart_test(argv[2], argc > 3 ? argv[3] : "/tmp");
+    if (RUN_EINTR(argc, argv)) return eintr_test(argc, argv);
+    if (RUN_SIGASYNC(argc, argv)) return sigasync_test(argv[2]);
+    if (RUN_SIGRT(argc, argv)) return sigrt_test(argv[2], "/bin/ctest");
+    if (RUN_CANCEL(argc, argv)) return cancel_test();
+    if (RUN_TIMERS(argc, argv)) return timers_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
     if (RUN_LOCKS(argc, argv)) return locks_test(argv[2], argc > 3 ? argv[3] : "/tmp");
@@ -1058,6 +1120,9 @@ int main(int argc, char **argv) {
     if (RUN_SHAREFLAGS(argc, argv)) return shareflags_test(argc, argv);
     if (RUN_PREFORK(argc, argv)) return prefork_test(argc, argv);
     if (RUN_PIDFD(argc, argv)) return pidfd_test(argc, argv);
+    if (RUN_GROUPS(argc, argv)) return groups_test(argc, argv);
+    if (RUN_EXEC(argc, argv)) return exec_test(argc, argv);
+    if (RUN_PIDS(argc, argv)) return pids_test(argc, argv);
     if (RUN_MEMFD(argc, argv)) return memfd_test(argc, argv);
     if (RUN_MSGS(argc, argv)) return msgs_test(argc, argv);
     if (RUN_PIPES(argc, argv)) return pipes_test(argc, argv);

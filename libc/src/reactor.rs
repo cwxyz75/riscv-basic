@@ -1,252 +1,327 @@
-//! The process's one port (LSC5, OD280, OD377): the machine under [`waitcore`]. The signal channel and every child's process handle are
-//! bound to it once; a waiting thread binds its own objects to it for the time of the wait. It is made when first needed and lives as
-//! long as the process; a `fork` child makes its own.
+//! What a blocking call hears beside its own objects (SGN7): what the process server writes to this process's connection (`proto::pid::push`:
+//! signals, its children's ends and stops, its own parent and group), and a change that another thread made (`sigwait`'s).
 //!
-//! **Locks.** `OPENING` (making the port, once) and `STATE` (the waiters, and the recording of what is taken from the port: one per
-//! process, as the port is). A signal check takes `STATE` only when the port or a stopped child has something to tell; a call that
-//! is about to sleep takes it to register, to look after each wake and to leave. Nothing that blocks is done under it. The order is `STATE`, then `spawn`'s `CHILDREN`, then
-//! `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none with one after it). Nothing that
-//! holds `CHILDREN` or `TABLE` calls into this module.
+//! **Who reads the connection.** The signal thread when it runs (it is bound to the connection). Otherwise the thread that waits or asks:
+//! a program with one thread sleeps on the connection itself and needs no port, no thread and no lock shared with anything that blocks. A
+//! program with more threads and something to hear starts the signal thread, and each waiter then sleeps on a word of its own
+//! (`spawn.rs`), so that an event wakes the one it is for.
+//!
+//! **What the server cannot write** for want of memory or quota it holds, and raises [`proto::pid::ASK`] on this end: whoever reads the
+//! connection asks for it (`rt::pid::take`: the bit is cleared, then it asks), so every wait on the connection waits for the bit too. An
+//! ask that is itself refused stays noted ([`refused`]): a call that waits for what the server holds answers `ENOMEM`, and the next look
+//! asks again. Nothing is asked again by time.
+//!
+//! **No process server** (a kernel test's program): there is no connection; a child is heard of by its process handle (`spawn::scan_all`).
+//!
+//! **Locks.** `DRAIN` (one reader of the connection at a time, so that what it says is recorded in the order it was written). The order is
+//! `DRAIN`, then `spawn`'s `CHILDREN`, then `sig`'s `VFORK_SAVED`, then `sig`'s `TABLE` (each may be taken with those before it held, none
+//! with one after it). Nothing that holds `CHILDREN` or `TABLE` calls into this module, but for [`refused`], one load, and
+//! [`acknowledge`], one write that waits for nothing. Nothing under `DRAIN` waits for a client or for time: the
+//! calls made under it (an `ACK` whose write was refused or whose answer says what it let through has been written, and
+//! `CHILDREN`'s pages) are answered at once.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use rt::abi::port_flags;
-use rt::abi::signals as sg;
-use rt::abi::status::Status;
-use rt::sync::Mutex;
+use crate::sync::Mutex;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rt::sys;
-use waitcore::{Bound, Outcome, State, BATCH};
 
-/// The port and the event behind its kick (0: not made).
-static PORT: AtomicU64 = AtomicU64::new(0);
-static KICK: AtomicU64 = AtomicU64::new(0);
-static OPENING: Mutex<()> = Mutex::new(());
-static STATE: Mutex<State<usize>> = Mutex::new(State::new());
-const KICKED: u32 = 1 << 24; // (a user bit of the event)
-/// `waitcore`'s count of changes and its flag of a take under way: words of their own, read with no lock.
-static CHANGES: AtomicU64 = AtomicU64::new(0);
-static TAKING: AtomicBool = AtomicBool::new(false);
+static DRAIN: Mutex<()> = Mutex::new(());
+/// What is kept of asking for what the server holds.
+static ASKED: rt::pid::Asked = rt::pid::Asked::new();
+/// What a wait on the connection wakes for.
+pub const HEARS: u32 = rt::abi::signals::READABLE | proto::pid::ASK;
+/// The signals taken that the server has not been told of (it refused the write).
+static UNACKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A count of the changes recorded (`sigwait`'s waiters sleep on it).
+static CHANGES: AtomicU32 = AtomicU32::new(0);
 
-struct Libc {
-    port: u64,
+/// `fork` holds the reader's lock over the copy of the memory: the signal thread takes it.
+pub(crate) fn fork_lock() -> crate::sync::MutexGuard<'static, ()> {
+    DRAIN.lock()
 }
 
-/// Make the port, if it is not there: false when the process may not or cannot have one.
-fn open() -> Option<Libc> {
-    let port = PORT.load(Ordering::Acquire);
-    if port != 0 {
-        return Some(Libc { port });
-    }
-    let _g = OPENING.lock();
-    let port = PORT.load(Ordering::Acquire);
-    if port != 0 {
-        return Some(Libc { port });
-    }
-    let p = sys::port_create();
-    if p.status != 0 {
-        return None;
-    }
-    let port = p.a1 as u64;
-    let e = sys::event_create();
-    if e.status != 0 {
-        sys::handle_close(port);
-        return None;
-    }
-    let kick = e.a1 as u64;
-    let chan = crate::sig::channel();
-    let bound = sys::port_bind(port, kick, KICKED, waitcore::KEY_KICK).status == 0
-        && (chan == 0
-            || sys::port_bind(port, chan, sg::READABLE, waitcore::KEY_SIGNALS).status == 0);
-    if !bound {
-        sys::handle_close(kick);
-        sys::handle_close(port);
-        return None;
-    }
-    KICK.store(kick, Ordering::Relaxed);
-    PORT.store(port, Ordering::Release);
-    Some(Libc { port })
+/// In a `fork` child: let go of it.
+pub(crate) fn fork_child_unlock() {
+    // SAFETY: the calling thread is the copy of the one that holds it (its guard is the parent's and is never dropped here).
+    unsafe { DRAIN.force_unlock() };
 }
 
-/// The port, if it is made.
-fn made() -> Option<Libc> {
-    let port = PORT.load(Ordering::Acquire);
-    (port != 0).then_some(Libc { port })
-}
-
-impl waitcore::Env for Libc {
-    /// The address of the word a parked thread sleeps on, on its own stack for as long as its wait is in the state's list.
-    type Waker = usize;
-
-    fn locked<R>(&self, f: impl FnOnce(&mut State<usize>) -> R) -> R {
-        f(&mut STATE.lock())
+/// Ask for the children an `exec`'s program is owed (`spawn::take_children`): under `DRAIN`, so that one walk is made at a time and
+/// nothing is read meanwhile. On a thread of the program's only: it uses the heap. Refused, they are asked for again at the next wait.
+pub fn list_children() {
+    let conn = crate::pids::conn();
+    if conn == 0 || !crate::spawn::children_owed() || crate::spawn::in_vfork_child() {
+        return;
     }
-
-    fn bind(&self, key: u64, object: u64, mask: u32) -> Bound {
-        let r = sys::port_bind_flags(self.port, object, mask, key, port_flags::ONESHOT);
-        match r.status() {
-            Some(Status::Ok) => Bound::Ok,
-            Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
-            _ => Bound::Gone,
+    crate::sig::quietly(|| {
+        let _one = DRAIN.lock();
+        if !crate::spawn::take_children(conn) {
+            crate::spawn::refused();
         }
-    }
+    });
+}
 
-    fn bind_bytes(&self, key: u64, object: u64, mask: u32, need: u64) -> Bound {
-        let cap = if need & waitcore::CAPPED != 0 {
-            port_flags::CAPPED
-        } else {
-            0
-        };
-        let r = sys::port_bind_bytes(
-            self.port,
-            object,
-            mask,
-            key,
-            port_flags::ONESHOT | cap,
-            need as u32,
-        );
-        match r.status() {
-            Some(Status::Ok) => Bound::Ok,
-            Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
-            _ => Bound::Gone,
+/// Take what the server has written: true if it wrote anything. Never blocks. (A `vfork` child leaves it: it is its parent's.)
+pub fn drain() -> bool {
+    let conn = crate::pids::conn();
+    if conn == 0 || crate::spawn::in_vfork_child() {
+        return false;
+    }
+    crate::sig::quietly(|| {
+        let _one = DRAIN.lock();
+        take_in(conn)
+    })
+}
+
+/// [`drain`]'s reading and acknowledging, with `DRAIN` held.
+fn take_in(conn: u64) -> bool {
+    let (any, taken) = read(conn);
+    // (recorded here: the server forgets them now)
+    // (one the server could not be told is told with the next)
+    let taken = taken | UNACKED.swap(0, Ordering::SeqCst);
+    if taken != 0 && !rt::pid::ack(conn, taken) {
+        UNACKED.fetch_or(taken, Ordering::SeqCst);
+    }
+    any
+}
+
+/// Read what the server has written, with `DRAIN` held: whether it wrote anything, and the signals to say are taken.
+fn read(conn: u64) -> (bool, u64) {
+    let (mut any, mut taken) = (false, 0u64);
+    let was_refused = ASKED.refused();
+    let asked = rt::pid::take(conn, &ASKED, &mut |p| {
+        use rt::pid::Push;
+        any = true;
+        match p {
+            Push::Signal {
+                sig,
+                sender,
+                code,
+                value,
+            } => {
+                if (1..=64).contains(&sig) {
+                    taken |= 1 << (sig - 1);
+                    let from = crate::sig::Sender {
+                        pid: sender,
+                        code: code as i8,
+                        status: 0,
+                        value,
+                    };
+                    crate::sig::post_from(sig as core::ffi::c_int, from);
+                }
+            }
+            // (acknowledged when the program has taken the last of them: the server holds the next until then)
+            Push::Queued {
+                sig,
+                sender,
+                n,
+                records,
+                more,
+            } => {
+                let records = records
+                    .iter()
+                    .take(n as usize)
+                    .map(|r| cfmt::sigrt::Record {
+                        code: r.code,
+                        pid: sender,
+                        value: r.value,
+                    });
+                crate::sig::post_batch(sig.min(64) as core::ffi::c_int, records, more);
+            }
+            Push::Ppid(p) => crate::pids::set_ppid(p),
+            Push::Pgrp(g) => crate::pids::set_pgrp(g),
+            Push::Exited {
+                child,
+                code,
+                released,
+                koid,
+            } => crate::spawn::child_exited(child, code, released, koid),
+            Push::Stopped { child, sig, turn } => {
+                crate::spawn::child_stopped(child, sig as u8, turn)
+            }
+            Push::Continued { child, turn } => crate::spawn::child_continued(child, turn),
+            Push::Gone { child } => crate::spawn::child_gone(child),
+            // (a C program starts no chain: the shell does)
+            Push::ChainEnded { .. } => {}
+            Push::Moved { child, pgrp } => crate::spawn::child_moved(child, pgrp),
         }
-    }
-
-    fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound {
-        let r = sys::port_bind_flags(self.port, object, mask, key, port_flags::EDGE);
-        match r.status() {
-            Some(Status::Ok) => Bound::Ok,
-            Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
-            _ => Bound::Gone,
+    });
+    if asked.is_err() {
+        crate::spawn::refused();
+        // (once: a thread that looks asks again, and must not wake the others each time)
+        if !was_refused {
+            crate::sig::rouse();
         }
+        any = true;
     }
-
-    fn unbind(&self, key: u64) {
-        sys::port_unbind(self.port, key);
+    if any {
+        changed();
     }
+    (any, taken)
+}
 
-    fn take(&self, keys: &mut [u64; BATCH]) -> usize {
-        let mut packets = [rt::PortPacket::default(); BATCH];
-        let r = sys::port_wait_many(self.port, &mut packets, 0);
-        if r.status != 0 {
-            return 0;
-        }
-        for (k, p) in keys.iter_mut().zip(&packets[..r.a1]) {
-            *k = p.key;
-        }
-        r.a1
-    }
-
-    fn source(&self, key: u64) -> bool {
-        if key == waitcore::KEY_SIGNALS {
-            return crate::sig::drain_channel();
-        }
-        let (kind, child) = waitcore::split_key(key);
-        crate::spawn::child_event(kind, child)
-    }
-
-    fn urgent(&self) -> bool {
-        crate::sig::urgent()
-    }
-
-    fn changes(&self) -> u64 {
-        CHANGES.load(Ordering::SeqCst)
-    }
-
-    fn add_change(&self) {
-        CHANGES.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn port_ready(&self) -> bool {
-        let r = sys::object_signals(self.port);
-        r.status != 0 || r.a1 as u32 & sg::READABLE != 0
-    }
-
-    fn set_taking(&self, on: bool) {
-        TAKING.store(on, Ordering::SeqCst);
-    }
-
-    fn taking(&self) -> bool {
-        TAKING.load(Ordering::SeqCst)
-    }
-
-    fn kick(&self, on: bool) {
-        let (clear, set) = if on { (0, KICKED) } else { (KICKED, 0) };
-        sys::object_signal(KICK.load(Ordering::Relaxed), clear, set);
-    }
-
-    fn wait_port(&self, deadline: u64) {
-        sys::object_wait(self.port, sg::READABLE, deadline);
-    }
-
-    fn prepare_park(&self, w: usize) {
-        word(w).store(0, Ordering::Release);
-    }
-
-    fn park(&self, w: usize, deadline: u64) {
-        sys::futex_wait(word(w).as_ptr(), 0, deadline);
-    }
-
-    fn unpark(&self, w: usize) {
-        word(w).store(1, Ordering::Release);
-        sys::futex_wake(word(w).as_ptr(), 1);
-    }
-
-    fn expired(&self, deadline: u64) -> bool {
-        deadline != u64::MAX && sys::clock_get() >= deadline
+/// Say that the batches of the signals of `mask` are taken: written, or else told with the next acknowledgement the server takes
+/// ([`unacked`]). It waits for nothing, so the signal table's lock may be held (and a `vfork` child says it for its parent, whose
+/// queue it took from).
+pub(crate) fn acknowledge(mask: u64) {
+    let conn = crate::pids::conn();
+    if conn != 0 && !rt::pid::try_ack(conn, mask) {
+        UNACKED.fetch_or(mask, Ordering::SeqCst);
     }
 }
 
-fn word<'a>(w: usize) -> &'a AtomicU32 {
-    // SAFETY: `w` is the address of the word `wait` below keeps on its stack until `waitcore::wait` has taken its waiter off the
-    // list; the word is used by that thread, and by others only under the state's lock while the waiter is on the list.
-    unsafe { &*(w as *const AtomicU32) }
+/// The signals of which the server may hold more behind a batch that has been taken whole, and those being asked for now.
+static EXPECTING: AtomicU64 = AtomicU64::new(0);
+static ASKING: AtomicU64 = AtomicU64::new(0);
+
+/// A batch of `sig`'s bit has been taken whole: there may be more.
+pub(crate) fn expect(bit: u64) {
+    EXPECTING.fetch_or(bit, Ordering::SeqCst);
 }
 
-/// Has nothing but `items` any way to end a wait? One thing to wait for, no other thread, no signal channel and no port (so no
-/// child that runs: one is bound to the port when it is taken): then there is nothing to hear beside it, the wait is on the object alone and no port is made (a `fork` child that only
-/// reads a pipe costs its job no objects).
-pub fn nothing_else(items: &[(u64, u32)]) -> bool {
-    items.len() == 1
-        && PORT.load(Ordering::Acquire) == 0
-        && crate::sig::channel() == 0
-        && crate::thread::single_threaded()
+/// A batch of `sig`'s bit has arrived.
+pub(crate) fn arrived(bit: u64) {
+    EXPECTING.fetch_and(!bit, Ordering::SeqCst);
+    // (it was heard that the last was taken: saying so again would take this one)
+    UNACKED.fetch_and(!bit, Ordering::SeqCst);
 }
 
-/// The count of changes recorded so far (read before looking at what a change would alter, then given to [`wait`]).
-pub fn changes() -> u64 {
-    CHANGES.load(Ordering::SeqCst)
+/// The server may hold more of a signal whose batch is taken: it is asked for, and has arrived when this returns, so that the
+/// signal chosen next is the lowest of all that are pending. Not with the table's lock held.
+pub(crate) fn catch_up() {
+    if EXPECTING.load(Ordering::SeqCst) | ASKING.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    ask(false);
 }
 
-/// A signal check: take what is on the port, a poll. Before there is a port the signal channel is read itself.
+/// What the server writes once it has done with what was written to it is here when this returns.
+pub(crate) fn settle() {
+    ask(true);
+}
+
+/// Under `DRAIN`, so that no handler runs on this thread meanwhile (one would be run, and not counted, inside the call) and
+/// another thread that would choose a signal waits for the answer.
+fn ask(always: bool) {
+    let conn = crate::pids::conn();
+    if conn == 0 || crate::spawn::in_vfork_child() {
+        return;
+    }
+    crate::sig::quietly(|| {
+        let _one = DRAIN.lock();
+        // (`ASKING` is set before `EXPECTING` is cleared: who sees neither has nothing to wait for)
+        ASKING.store(EXPECTING.load(Ordering::SeqCst), Ordering::SeqCst);
+        let was = EXPECTING.swap(0, Ordering::SeqCst);
+        ASKING.fetch_or(was, Ordering::SeqCst);
+        if was != 0 || always {
+            // (read first: a batch already here clears what need not be said of it, and said again it would take that one.
+            // Only read: an acknowledgement written now could be noted as unheard and then said twice)
+            let mine = if UNACKED.load(Ordering::SeqCst) != 0 {
+                read(conn).1
+            } else {
+                0
+            };
+            // (with what the server could not be told, or it sends nothing more of those)
+            let taken = mine | UNACKED.swap(0, Ordering::SeqCst);
+            if !rt::pid::sync(conn, taken) {
+                UNACKED.fetch_or(taken, Ordering::SeqCst);
+                EXPECTING.fetch_or(was, Ordering::SeqCst);
+            }
+            // (refused or not: what is already written is taken in)
+            take_in(conn);
+        }
+        ASKING.store(0, Ordering::SeqCst);
+    })
+}
+
+/// Whether an ask is refused and not yet made good: a wait for what the server holds calls [`check`], which asks again, and if it is still
+/// so answers `ENOMEM`.
+pub fn refused() -> bool {
+    ASKED.refused()
+}
+
+/// A test's hook: the next [`check`] finds an ask to make again, as after a refusal.
+pub(crate) fn pretend_refused() {
+    ASKED.pretend_refused();
+}
+
+/// Whether the server still has to be told that signals were taken (it refused to be).
+pub fn unacked() -> bool {
+    UNACKED.load(Ordering::SeqCst) != 0
+}
+
+/// A look for signals: with no process server, at the children (only with a handler of `SIGCHLD` to run).
+pub fn look() {
+    if crate::pids::conn() == 0 {
+        crate::spawn::scan_if_caught();
+    }
+}
+
+/// What there is to hear, for a call that asks: unless the signal thread hears it. With no process server, the children are looked at.
 pub fn check() {
-    match made() {
-        Some(env) => waitcore::check(&env),
-        None => {
-            crate::sig::drain_channel();
+    crate::ptimer::catch_up();
+    // (a signal the server was not told is taken is not sent again until it is: told now, whoever reads the connection)
+    // (and an ask that was refused is made again at any look, the signal thread's to read or not: no bit says so)
+    if UNACKED.load(Ordering::SeqCst) != 0 || ASKED.refused() {
+        drain();
+    }
+    if crate::pids::conn() == 0 {
+        // (with a handler or without: a `SIGCHLD` that is blocked must be seen pending)
+        if !crate::spawn::in_vfork_child() {
+            crate::spawn::scan_all();
         }
+    } else if !crate::sigthread::running() {
+        drain();
     }
 }
 
-/// The signal channel was heard of by a port of the caller's own (a set's, `poll.rs`).
-pub fn hear_signals() {
-    match made() {
-        Some(env) => waitcore::hear(&env, waitcore::KEY_SIGNALS),
-        None => {
-            crate::sig::drain_channel();
-        }
+/// The word that counts the changes, and its value now (read before looking at what a change would alter, then given to [`sleep`]).
+pub fn changes() -> (&'static AtomicU32, u32) {
+    (&CHANGES, CHANGES.load(Ordering::SeqCst))
+}
+
+/// The `sigwait`s that sleep on a port and hear the changes by the [`bell`]: with no signal thread they sleep on the server's connection (or with no
+/// server, on the children), where the futex on [`CHANGES`] does not reach them.
+static DEAF: AtomicU32 = AtomicU32::new(0);
+
+/// Tell the threads that wait for a change (`sigwait`): after it is recorded.
+pub fn changed() {
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wake(CHANGES.as_ptr(), u32::MAX);
+    // (both `SeqCst`, as the sleeper's count and read are: it sees the change, or it is counted here and the bell rings)
+    if DEAF.load(Ordering::SeqCst) != 0 {
+        ring();
     }
 }
 
-/// So was child `child` (`kind` is `waitcore::KIND_CHILD_*`).
-pub fn hear_child(kind: u64, child: u64) {
-    match made() {
-        Some(env) => waitcore::hear(&env, waitcore::child_key(kind, child)),
-        None => {
-            crate::spawn::child_event(kind, child);
-        }
+/// Count the calling thread among [`changed`]'s ringers' listeners, until [`deaf_end`]: before it binds the [`bell`] and reads the word.
+pub(crate) fn deaf_begin() {
+    DEAF.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn deaf_end() {
+    DEAF.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Whether the calling thread sleeps on the connection itself, to read it: nothing else does. A program with threads starts the signal
+/// thread for it (refused: the thread sleeps on the connection all the same, and reads what wakes it).
+pub fn reads_here() -> bool {
+    if crate::pids::conn() == 0 || crate::sigthread::running() {
+        return false;
+    }
+    crate::thread::single_threaded() || crate::sigthread::need(false).is_err()
+}
+
+/// Sleep until `word` is no longer `seen`, or `until`; the thread may be woken for anything, and looks again.
+pub fn sleep(word: &AtomicU32, seen: u32, until: u64) {
+    if reads_here() {
+        sys::object_wait_c(crate::sig::poke(), crate::pids::conn(), HEARS, until);
+        drain();
+    } else {
+        sys::futex_wait_c(crate::sig::poke(), word.as_ptr(), seen, until, 0, 0);
     }
 }
 
-/// The event that says what a set's port binds has changed (a child was started, an alarm was set): each set of a process with
+/// The event that says what a set's port binds has changed (a child was started): each set of a process with
 /// threads binds it, edge-triggered. 0: not made.
 static BELL_EVENT: AtomicU64 = AtomicU64::new(0);
 pub const BELL: u32 = 1 << 24; // (a user bit of the event)
@@ -280,66 +355,17 @@ pub fn ring() {
     }
 }
 
-/// Tell the waiters of a change that did not come through the port.
-///
-/// With no port yet there is no one parked on it, but a thread that is about to open it has read the count: the count is bumped all the same, so that its
-/// wait sees the change and does not park on it (a `raise` before the first wait of a program must not be lost, NR13).
-pub fn changed() {
-    if let Some(env) = made() {
-        waitcore::changed(&env);
-    } else {
-        CHANGES.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Wait on the port for one of `items`, a change after `seen`, or `deadline`; item `i` waits for READABLE as `bytes[i]` queued bytes (`waitcore::wait_bytes`; D32; no entry or 0: the
-/// end's own READABLE). `None`: there is no port to wait on.
-pub fn wait_bytes(
-    items: &[(u64, u32)],
-    bytes: &[u64],
-    deadline: u64,
-    seen: u64,
-) -> Option<Outcome> {
-    let env = open()?;
-    let parked = AtomicU32::new(0);
-    Some(waitcore::wait_bytes(
-        &env,
-        parked.as_ptr() as usize,
-        items,
-        bytes,
-        deadline,
-        seen,
-    ))
-}
-
-/// Bind a child's process handle: its end, and its stops and its going on (RESUMED, NR13), under the child's number. False when there is no port or no room.
-pub fn watch_child(h: u64, child: u64) -> bool {
-    let Some(env) = open() else {
-        return false;
-    };
-    let end = waitcore::child_key(waitcore::KIND_CHILD_END, child);
-    let stop = waitcore::child_key(waitcore::KIND_CHILD_STOP, child);
-    waitcore::watch(
-        &env,
-        h,
-        (end, sg::TERMINATED),
-        (stop, sg::STOPPED | sg::RESUMED),
-    )
-}
-
-/// In a `fork` child: the copied handles to the parent's port are closed (the port and its bindings are the parent's); it makes its own.
+/// In a `fork` child: the copied handles are closed; it makes its own.
 pub fn fork_child() {
-    let port = PORT.swap(0, Ordering::AcqRel);
-    if port != 0 {
-        sys::handle_close(port);
-        sys::handle_close(KICK.swap(0, Ordering::Relaxed));
-    }
+    UNACKED.store(0, Ordering::SeqCst);
+    EXPECTING.store(0, Ordering::SeqCst);
+    ASKING.store(0, Ordering::SeqCst);
+    ASKED.reset();
+    DEAF.store(0, Ordering::SeqCst);
     let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
     if bell != 0 {
         sys::handle_close(bell);
     }
-    *STATE.lock() = State::new();
-    TAKING.store(false, Ordering::SeqCst);
 }
 
 /// The system calls the process has made since the first time this was asked (LSC5's acceptance check counts those of a read).

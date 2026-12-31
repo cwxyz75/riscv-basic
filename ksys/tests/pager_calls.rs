@@ -140,12 +140,12 @@ impl W {
             }
         }
         let mut out = Vec::new();
-        for b in bodies {
+        for mut b in bodies {
             out.push((b.id, b.end));
             pager_destroyed(
                 &mut self.env,
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
-                b,
+                &mut b,
             );
         }
         out
@@ -1249,7 +1249,7 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
             Handle(w.pager),
         )
         .unwrap();
-    let body =
+    let mut body =
         w.us.objs()
             .take_cleanups()
             .into_iter()
@@ -1262,7 +1262,7 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let _ = mem.fam(need.vmo).vmos.still_needed(need);
     mem.jobs();
-    pager_destroyed(&mut w.env, &mut mem, body);
+    pager_destroyed(&mut w.env, &mut mem, &mut body);
     drop(mem);
     assert_eq!(w.woken(), vec![10]);
     assert!(

@@ -996,6 +996,107 @@ pub mod faultalloc {
     /// Every class-R allocation from the Nth on fails, not just the Nth (what exhaustion with the reserve in force looks like, KT9).
     static PERSIST: AtomicBool = AtomicBool::new(false);
 
+    static AT_PARK: AtomicU64 = AtomicU64::new(0); // the thread to arm at its next park, plus one
+
+    /// Every hot call takes the full path (WN3, `debug_stat` 444): the hot path's fallbacks are the only way a wait that sleeps reaches it, and a test
+    /// cannot make them at will.
+    static FULL_PATH: AtomicBool = AtomicBool::new(false);
+    /// The thread whose calls find no section for their context at entry, plus one (WN5, `debug_stat` 447): as a hart with no spare and a heap that
+    /// refuses one, which a test cannot bring about at will.
+    static NO_SECTION: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_no_section(on: bool) {
+        NO_SECTION.store(
+            if on {
+                crate::thread::current().saturating_add(1)
+            } else {
+                0
+            },
+            Relaxed,
+        );
+    }
+
+    pub fn no_section() -> bool {
+        NO_SECTION.load(Relaxed) == crate::thread::current().saturating_add(1)
+    }
+
+    /// Sections made since boot because a hart had no spare (`debug_stat` 445, WN3).
+    pub static SECTIONS_MADE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_full_path(on: bool) {
+        FULL_PATH.store(on, Relaxed);
+    }
+
+    pub fn full_path() -> bool {
+        FULL_PATH.load(Relaxed)
+    }
+
+    static AT_CALL_WAKE: AtomicU64 = AtomicU64::new(0); // the thread to arm when its `channel_call` next wakes, plus one
+
+    /// Arm persistently, when the calling thread's `channel_call` next wakes from its wait for the reply (WN6: its entry and its send may be
+    /// refused, what the test is about is what follows the reply).
+    pub fn arm_at_call_wake() {
+        AT_CALL_WAKE.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread's `channel_call` has woken.
+    pub fn at_call_wake() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_CALL_WAKE
+            .compare_exchange(me, 0, Relaxed, Relaxed)
+            .is_ok()
+        {
+            arm_persist(1);
+        }
+    }
+
+    static AT_WAIT_HALF: AtomicU64 = AtomicU64::new(0); // the thread to arm at its next `channel_reply_wait` wait half, plus one
+
+    /// Arm persistently, at the calling thread's next `channel_reply_wait` wait half (WN3: its write half may be refused, its wait may not).
+    pub fn arm_at_wait_half() {
+        AT_WAIT_HALF.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread's `channel_reply_wait` has sent its message and waits now.
+    pub fn at_wait_half() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_WAIT_HALF
+            .compare_exchange(me, 0, Relaxed, Relaxed)
+            .is_ok()
+        {
+            arm_persist(1);
+        }
+    }
+
+    /// Arm persistently, at the calling thread's next park of a call (WN2: a call sleeps before it is parked, and a sleeper makes its rooms again when it
+    /// wakes, waiting for the memory).
+    pub fn arm_at_park() {
+        AT_PARK.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread is about to park a call.
+    pub fn at_park() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_PARK.compare_exchange(me, 0, Relaxed, Relaxed).is_ok() {
+            arm_persist(1);
+        }
+    }
+
+    static AT_PARKED: AtomicU64 = AtomicU64::new(0); // the thread that finds no section after its next parked wait, plus one
+
+    /// The calling thread finds no section (`set_no_section`) from the next time one of its calls gives the hart's back to sleep (`CallCx::park`).
+    pub fn arm_at_parked_wait() {
+        AT_PARKED.store(crate::thread::current().saturating_add(1), Relaxed);
+    }
+
+    /// The calling thread's call has given its section back and is about to wait.
+    pub fn at_parked_wait() {
+        let me = crate::thread::current().saturating_add(1);
+        if AT_PARKED.compare_exchange(me, 0, Relaxed, Relaxed).is_ok() {
+            set_no_section(true);
+        }
+    }
+
     /// `arm`, persistent.
     pub fn arm_persist(n: u64) {
         arm(n);
@@ -1018,8 +1119,14 @@ pub mod faultalloc {
     /// Disarm; whether the failure was injected.
     pub fn disarm() -> bool {
         ARMED.store(0, Relaxed);
+        AT_PARK.store(0, Relaxed);
+        AT_WAIT_HALF.store(0, Relaxed);
+        AT_CALL_WAKE.store(0, Relaxed);
+        AT_PARKED.store(0, Relaxed);
         PAUSED.store(false, Relaxed);
         PERSIST.store(false, Relaxed);
+        FULL_PATH.store(false, Relaxed);
+        NO_SECTION.store(0, Relaxed);
         FIRED.load(Relaxed)
     }
 

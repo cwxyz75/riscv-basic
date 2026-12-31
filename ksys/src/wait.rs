@@ -184,7 +184,7 @@ pub fn reply_wait_record<M: PhysMem>(
 /// writable before anything is taken (INVALID_ARGS, nothing changes), and the poll (`ipc::port_poll_with`, the hot poll over the registry's own view) takes the
 /// items out, the records are written, and only then are the items taken for good: a write that fails puts them back, so a packet is never taken and lost. The
 /// caller's handle table is only looked at (no `HT`). The number of records written (0: nothing ready).
-#[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
+#[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`), and a round is at most POLL_ROUND records
 pub fn port_poll_many<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &dyn kcore::hview::Lookup,
@@ -201,36 +201,76 @@ pub fn port_poll_many<M: PhysMem>(
         e if e == crate::refuse() => e,
         _ => Status::InvalidArgs,
     })?;
-    let mut out: Vec<ipc::PortItem> = Vec::new();
     ipc::port_poll_with(
         objs,
         handles,
         h,
         (cap, rec >= abi::limits::PORT_PACKET_BYTES),
-        &mut out,
         mem,
-        |items, mem| write_records(space, mem, buf, items, rec),
+        |items, done, mem| {
+            write_records(items, rec, &mut |at, bytes| {
+                let to = buf + (done * rec + at) as u64;
+                copy_to_user_verified_in(space, mem, to, bytes)
+            })
+        },
         |mem| mem.ledger(),
     )
 }
 
-/// The records of a poll written to `buf` (verified writable): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them, for
-/// a record below 48: only signal packets are written to one, and their payload is zero). The buffer is made before anything is written (NO_MEMORY:
-/// the poll puts its items back). A frame of its own (KT13).
+/// Where a round's records go: `put(at, bytes)` writes `bytes` at `at` from the round's first record.
+pub type Put<'a> = dyn FnMut(usize, &[u8]) -> Result<(), Status> + 'a;
+
+/// One round of a poll's records, from the stack (WN4): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them, for a
+/// record below 48: only signal packets are written to one, and their payload is zero). Records of up to 48 bytes go in one piece; a longer one is its
+/// 48 bytes and then its zeros. A round holds at most `POLL_ROUND` items. Public for the kernel's hot `port_wait`.
+pub fn write_records(items: &[ipc::PortItem], rec: usize, put: &mut Put<'_>) -> Result<(), Status> {
+    if rec <= abi::limits::PORT_PACKET_BYTES {
+        write_short(items, rec, put)
+    } else {
+        write_long(items, rec, put)
+    }
+}
+
+/// [`write_records`] of records of up to 48 bytes (a frame of its own: KT13).
 #[inline(never)]
-fn write_records<M: PhysMem>(
-    space: &mut dyn kcore::usercopy::SpaceAt,
-    mem: &mut dyn MemAccess<M>,
-    buf: u64,
-    items: &[ipc::PortItem],
-    rec: usize,
-) -> Result<(), Status> {
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes
-        .try_reserve_exact(items.len().saturating_mul(rec))
-        .map_err(|_| Status::NoMemory)?;
-    packet_records(&mut bytes, items, rec);
-    copy_to_user_verified_in(space, mem, buf, &bytes)
+fn write_short(items: &[ipc::PortItem], rec: usize, put: &mut Put<'_>) -> Result<(), Status> {
+    let mut bytes = [0u8; ipc::hot::POLL_ROUND * abi::limits::PORT_PACKET_BYTES];
+    let len = fill_short(items, rec, &mut bytes);
+    put(0, bytes.get(..len).unwrap_or(&bytes))
+}
+
+/// The records of [`write_short`] encoded into `bytes`: how many bytes they take.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most POLL_ROUND records of at most 48 bytes
+#[inline(never)]
+fn fill_short(items: &[ipc::PortItem], rec: usize, bytes: &mut [u8]) -> usize {
+    let mut len = 0;
+    for item in items {
+        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
+        encode_record(&mut one, item);
+        if let (Some(to), Some(from)) = (bytes.get_mut(len..len + rec), one.get(..rec)) {
+            to.copy_from_slice(from);
+            len += rec;
+        }
+    }
+    len
+}
+
+/// The zeros of a long record's tail.
+static ZEROS: [u8; abi::limits::PORT_PACKET_MAX_RECORD] = [0; abi::limits::PORT_PACKET_MAX_RECORD];
+
+/// [`write_records`] of records above 48 bytes (a frame of its own: KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most POLL_ROUND records of at most PORT_PACKET_MAX_RECORD bytes, above 48
+#[inline(never)]
+fn write_long(items: &[ipc::PortItem], rec: usize, put: &mut Put<'_>) -> Result<(), Status> {
+    for (i, item) in items.iter().enumerate() {
+        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
+        encode_record(&mut one, item);
+        let at = i * rec;
+        put(at, &one)?;
+        let tail = rec - one.len();
+        put(at + one.len(), ZEROS.get(..tail).unwrap_or(&ZEROS))?;
+    }
+    Ok(())
 }
 
 /// One item as the 48-byte record the kernel knows (`abi::port_packet`). Public for the kernel's hot `port_wait` (OSP4 part 3), which writes the same records.
@@ -248,19 +288,6 @@ pub fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc:
             out[pp::OFF_KIND..pp::OFF_KIND + 4].copy_from_slice(&pp::USER.to_le_bytes());
             out[pp::OFF_PAYLOAD..pp::OFF_PAYLOAD + pp::PAYLOAD_BYTES].copy_from_slice(payload);
         }
-    }
-}
-
-/// `port_poll_many`'s records, into `bytes` (room for them was reserved): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them,
-/// for a record below 48: only signal packets are written to one, and their payload is zero).
-#[inline(never)]
-fn packet_records(bytes: &mut Vec<u8>, got: &[ipc::PortItem], rec: usize) {
-    for item in got {
-        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
-        encode_record(&mut one, item);
-        let n = rec.min(one.len());
-        bytes.extend_from_slice(one.get(..n).unwrap_or(&one));
-        bytes.resize(bytes.len().saturating_add(rec.saturating_sub(n)), 0);
     }
 }
 
@@ -1331,7 +1358,9 @@ fn call_record_in<M: PhysMem>(
     ptr: u64,
     request: bool,
 ) -> Result<CallRecord, Status> {
-    let rec = copy_from_user_in(space, mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
+    // (on the stack: a resume reads the record with the heap refusing, WN8)
+    let mut rec = [0u8; abi::CHANNEL_CALL_ARGS_BYTES];
+    kcore::usercopy::copy_from_user_into_in(space, mem, ptr, &mut rec)?;
     let r = CallRecord {
         req_bytes: le64(&rec, 0),
         req_handles: le64(&rec, 8),
@@ -1479,7 +1508,7 @@ pub fn channel_call_end<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     c: &Call,
 ) {
-    ipc::call_end(&mut objs.view(), c.end, c.id, mem.ledger());
+    ipc::call_end_owed(objs, c.end, c.id, mem.ledger());
     objs.release_noted();
 }
 
@@ -1750,6 +1779,11 @@ fn call_interrupted<M: PhysMem>(
 /// the reply stays staged in the call's record and the call is parked (CALL3), its id in `a3`, for `channel_call_resume` to take with buffers that work. Any other
 /// answer passes.
 pub fn channel_call_keep_failed(objs: &mut kcore::ipc::Kobjs, c: &Call, r: Reply) -> Reply {
+    // (WN6: a take refused for the section's room is no failure yet: the kernel makes the room once and takes again, or keeps the call then,
+    // `channel_call_unroomed`)
+    if objs.answer().take_refused() {
+        return r;
+    }
     if let Err((
         Status::InvalidArgs | Status::Quota | Status::NoMemory | Status::BufferTooSmall,
         ..,
@@ -1771,6 +1805,18 @@ pub fn channel_call_park(objs: &mut kcore::ipc::Kobjs, c: &Call) -> bool {
         return true;
     }
     false
+}
+
+/// The room for a reply that was found could not be made (WN6: [`kcore::observe::Answer::take_refused`], and one refit refused). A killed caller's call
+/// ends, as any call of a thread on its way out. Else the call is **kept** with its reply (CALL3): NO_MEMORY, and its id is answered in `a3` for
+/// `channel_call_resume`. `None`: the reply cannot be kept because another read of the end holds it (or it has gone meanwhile): the caller waits for
+/// that again, as for a take that found nothing.
+pub fn channel_call_unroomed(
+    objs: &mut kcore::ipc::Kobjs,
+    c: &Call,
+    killed: bool,
+) -> Option<Reply> {
+    (killed || channel_call_park(objs, c)).then(|| fail(Status::NoMemory))
 }
 
 /// `channel_call_reply_deferred`'s read of the reply (take, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's

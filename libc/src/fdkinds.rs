@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::sync::Mutex;
 use rt::abi::signals as sg;
-use rt::sync::Mutex;
 use rt::sys;
 use waitcore::bindset::Watch;
 use waitcore::{evcount, sigfd};
@@ -42,6 +42,8 @@ const O_CLOEXEC: c_int = 0o2000000;
 
 const EFD_SEMAPHORE: c_int = 1;
 const TFD_TIMER_ABSTIME: c_int = 1;
+const TFD_TIMER_CANCEL_ON_SET: c_int = 2;
+const ECANCELED: c_int = 125;
 
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
@@ -130,6 +132,8 @@ pub struct SignalSet {
     /// This process's event (a `fork` child is given another); 0: there was no room for one.
     event: AtomicU64,
     mask: AtomicU64,
+    /// When the mask was last changed, in the count of signals sent to threads: what is pending under the new one is told again from then (0: never).
+    since: AtomicU64,
     /// The signals of the mask that were pending when the event was last told.
     told: AtomicU64,
 }
@@ -184,9 +188,57 @@ pub(crate) enum View {
 
 /// A pidfd (DSC5): a duplicate of a child's process handle, and the pid and koid `waitid(P_PIDFD)` and `pidfd_send_signal` find the child by.
 pub struct PidFd {
-    handle: u64,
+    /// The process under the PID when last looked ([`PidFd::process`]).
+    handle: AtomicU64,
+    /// The handles of the processes it had before (an `exec`'s): closed with the descriptor, as a wait may be bound to one.
+    retired: Mutex<Vec<u64>>,
     pid: c_int,
+    /// Names the PID whatever `exec`s it makes.
     koid: u64,
+}
+
+impl PidFd {
+    /// The process that has the PID: the handle held, or, once that process has ended, the one that took its place by `exec` (SGN9; the
+    /// server ends the old one only when the PID is the new one's). 0: the descriptor was made with none, the PID being over.
+    fn process(&self) -> u64 {
+        let ended = |h: u64| sys::object_signals(h).a1 as u32 & sg::TERMINATED != 0;
+        let h = self.handle.load(Ordering::SeqCst);
+        let pidd = crate::pids::conn();
+        // (a descriptor from another program over a socket has no PID to ask by)
+        if h == 0 || self.pid == 0 || pidd == 0 || !ended(h) {
+            return h;
+        }
+        // (the one the server names may have been replaced in turn: asked again while it names another that is over)
+        let mut last = sys::koids(h).a1;
+        let new = loop {
+            let Ok((new, koid)) = rt::pid::pidfd_named(pidd, self.pid as u32) else {
+                return h;
+            };
+            let named = sys::koids(new).a1;
+            if koid != self.koid || named == last {
+                sys::handle_close(new);
+                return h;
+            }
+            if !ended(new) {
+                break new;
+            }
+            sys::handle_close(new);
+            last = named;
+        };
+        let mut retired = self.retired.lock();
+        let kept = retired.try_reserve(1).is_ok();
+        if !kept
+            || self
+                .handle
+                .compare_exchange(h, new, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            sys::handle_close(new);
+            return self.handle.load(Ordering::SeqCst);
+        }
+        retired.push(h);
+        new
+    }
 }
 
 pub enum Kind {
@@ -213,12 +265,16 @@ impl Drop for Special {
         match &self.kind {
             Kind::Event(_) => {}
             Kind::Timer(h) => {
+                crate::ptimer::fd_closed(*h);
                 sys::handle_close(*h);
             }
             Kind::Signal(s) => crate::sig::unwatch_signals(s),
             Kind::Pid(p) => {
-                if p.handle != 0 {
-                    sys::handle_close(p.handle);
+                let h = p.handle.load(Ordering::SeqCst);
+                for &h in p.retired.lock().iter().chain([&h]) {
+                    if h != 0 {
+                        sys::handle_close(h);
+                    }
                 }
             }
         }
@@ -279,7 +335,7 @@ impl Special {
                 mask: s.mask.load(Ordering::SeqCst),
             },
             Kind::Pid(p) => View::Pid {
-                handle: p.handle,
+                handle: p.process(),
                 pid: p.pid,
                 koid: p.koid,
             },
@@ -292,6 +348,17 @@ impl Special {
 
     pub fn watch(&self, set: &Weak<crate::poll::Set>) {
         self.watchers.lock().add(set);
+    }
+
+    /// The signals a signalfd reads and when that was last changed ([`SignalSet`]); `None` for anything else.
+    pub(crate) fn signal_mask(&self) -> Option<(u64, u64)> {
+        match &self.kind {
+            Kind::Signal(s) => Some((
+                s.mask.load(Ordering::SeqCst),
+                s.since.load(Ordering::SeqCst),
+            )),
+            _ => None,
+        }
     }
 
     /// What `poll` and epoll are told of it, asked for `want`.
@@ -346,7 +413,8 @@ impl Special {
             }
             Kind::Pid(p) => {
                 // (`sockshim`'s table: TERMINATED is POLLIN. One that was over when it was made has no handle and is always ready)
-                if p.handle == 0 {
+                let h = p.process();
+                if h == 0 {
                     POLLIN
                 } else {
                     let mask = sockshim::signals_to_watch(
@@ -357,14 +425,14 @@ impl Special {
                     );
                     if mask != 0 {
                         watch.push(Watch {
-                            object: p.handle,
+                            object: h,
                             mask,
                             edge: false,
                         });
                     }
                     sockshim::events(
                         sockshim::Kind::Process,
-                        sys::object_signals(p.handle).a1 as u32,
+                        sys::object_signals(h).a1 as u32,
                         sockshim::Local::default(),
                     )
                 }
@@ -392,7 +460,11 @@ impl Special {
 
     /// Sleep until `object` has one of `mask`; `Err(errno)`.
     fn sleep(object: u64, mask: u32) -> Result<(), c_int> {
-        match crate::sig::wait_any(&[(object, mask)], u64::MAX, true) {
+        Self::slept(crate::sig::wait_any(&[(object, mask)], u64::MAX, true))
+    }
+
+    fn slept(w: Wait) -> Result<(), c_int> {
+        match w {
             Wait::Interrupted => Err(EINTR),
             Wait::NoRoom => Err(ENOMEM),
             _ => Ok(()),
@@ -413,7 +485,12 @@ impl Special {
         loop {
             let got = match &self.kind {
                 Kind::Event(c) => evcount::take(c, c.semaphore),
-                Kind::Timer(h) => Some(sys::timer_take(*h).a1 as u64).filter(|&k| k != 0),
+                Kind::Timer(h) => {
+                    if crate::ptimer::fd_cancelled(*h) {
+                        return fail(ECANCELED);
+                    }
+                    Some(sys::timer_take(*h).a1 as u64).filter(|&k| k != 0)
+                }
                 Kind::Signal(_) => return fail(EBADF),
                 Kind::Pid(_) => return fail(EINVAL), // (a pidfd is not read: Linux's answer)
             };
@@ -509,7 +586,7 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
             let info = Siginfo {
                 signo: signo as u32,
                 errno: 0,
-                code: i32::from(from.code),
+                code: from.code,
                 pid: from.pid,
                 uid: if from.pid != 0 {
                     crate::compat::getuid()
@@ -519,10 +596,17 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
                 fd: 0,
                 tid: 0,
                 band: 0,
-                overrun: 0,
+                overrun: from.timer.map_or(0, |t| t.overrun as u32),
                 trapno: 0,
                 status: i32::from(from.status),
-                rest: [0; 84],
+                rest: {
+                    // (`ssi_int` and `ssi_ptr`: `sigqueue`'s value, or a timer's)
+                    let value = if signo == 17 { 0 } else { from.value };
+                    let mut rest = [0; 84];
+                    rest[..4].copy_from_slice(&(value as u32).to_le_bytes());
+                    rest[4..12].copy_from_slice(&value.to_le_bytes());
+                    rest
+                },
             };
             // SAFETY: the caller's contract: `done < room` records fit in `out`, at any alignment.
             unsafe { (out as *mut Siginfo).add(done).write_unaligned(info) };
@@ -538,7 +622,14 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
         if event == 0 {
             return fail(ENOMEM); // (no room for one in this `fork` child)
         }
-        if let Err(e) = Special::sleep(event, READABLE) {
+        // (registered while it sleeps: a change of the set's mask by another thread wakes it)
+        let set = s as *const SignalSet as usize;
+        if !crate::sigsend::reading(set, true) {
+            return fail(ENOMEM);
+        }
+        let slept = Special::slept(crate::sig::wait_signalfd(&[(event, READABLE)], &s.mask));
+        crate::sigsend::reading(set, false);
+        if let Err(e) = slept {
             return fail(e);
         }
     }
@@ -591,6 +682,7 @@ pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_i
     let set = Arc::new(SignalSet {
         event: AtomicU64::new(e.a1 as u64),
         mask: AtomicU64::new(mask),
+        since: AtomicU64::new(0),
         told: AtomicU64::new(0),
     });
     crate::sig::watch_signals(set.clone());
@@ -601,6 +693,7 @@ pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_i
 
 #[no_mangle]
 pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
         return fail(EINVAL) as c_int;
     }
@@ -626,6 +719,7 @@ pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
+    let _entry = crate::sig::enter();
     if crate::fd::read(fd, value as *mut c_void, 8) == 8 {
         0
     } else {
@@ -635,6 +729,7 @@ pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
+    let _entry = crate::sig::enter();
     // SAFETY: 8 bytes of a local.
     let n = unsafe { crate::fd::write(fd, core::ptr::addr_of!(value) as *const c_void, 8) };
     if n == 8 {
@@ -688,12 +783,25 @@ fn timer_of(fd: c_int) -> Result<(Arc<Special>, u64), c_int> {
     }
 }
 
+/// The handle of the timer of a timerfd.
+pub(crate) fn timer_handle(f: &Special) -> Option<u64> {
+    match f.kind {
+        Kind::Timer(h) => Some(h),
+        _ => None,
+    }
+}
+
 /// What is left of the timer and its period.
 fn setting(h: u64) -> Itimerspec {
     let mut s = Itimerspec {
         interval: timespec(0),
         value: timespec(0),
     };
+    if let Some((left, period)) = crate::ptimer::fd_left(h) {
+        s.value = timespec(left);
+        s.interval = timespec(period);
+        return s;
+    }
     if let Ok(i) = sys::timer_record(h) {
         if i.armed != 0 {
             let now = sys::clock_ns();
@@ -714,6 +822,7 @@ fn setting(h: u64) -> Itimerspec {
 
 #[no_mangle]
 pub extern "C" fn timerfd_create(clockid: c_int, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME)
         || flags & !(O_NONBLOCK | O_CLOEXEC) != 0
     {
@@ -736,11 +845,11 @@ pub unsafe extern "C" fn timerfd_settime(
     value: *const Itimerspec,
     old: *mut Itimerspec,
 ) -> c_int {
-    // (`TFD_TIMER_CANCEL_ON_SET` is refused: nothing tells of a step of the wall clock)
-    if flags & !TFD_TIMER_ABSTIME != 0 {
+    let _entry = crate::sig::enter();
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return fail(EINVAL) as c_int;
     }
-    let (_f, h) = match timer_of(fd) {
+    let (f, h) = match timer_of(fd) {
         Ok(x) => x,
         Err(e) => return fail(e) as c_int,
     };
@@ -750,19 +859,27 @@ pub unsafe extern "C" fn timerfd_settime(
         return fail(EINVAL) as c_int;
     };
     let was = setting(h);
-    let r = if value_ns == 0 {
-        sys::timer_cancel(h)
-    } else {
-        // (the C library has no wall clock: CLOCK_REALTIME is the monotonic one, as `clock_gettime` says)
-        let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
-            value_ns
+    // (an absolute time on the wall clock is armed on the monotonic one, and turned again at each step; `TFD_TIMER_CANCEL_ON_SET`, which is for
+    // such a time alone, has the step cancel it instead, as Linux)
+    let real = (f.clock == CLOCK_REALTIME && flags & TFD_TIMER_ABSTIME != 0 && value_ns != 0)
+        .then_some((value_ns, period, flags & TFD_TIMER_CANCEL_ON_SET != 0));
+    if let Err(e) = crate::ptimer::fd_arm(h, real) {
+        return fail(e) as c_int;
+    }
+    if real.is_none() {
+        let r = if value_ns == 0 {
+            sys::timer_cancel(h)
         } else {
-            sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)
+            let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
+                value_ns
+            } else {
+                sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)
+            };
+            sys::timer_set(h, deadline, period, rt::abi::timer::SLACK_KEEP)
         };
-        sys::timer_set(h, deadline, period, rt::abi::timer::SLACK_KEEP)
-    };
-    if r.status != 0 {
-        return fail(ENOMEM) as c_int;
+        if r.status != 0 {
+            return fail(ENOMEM) as c_int;
+        }
     }
     if !old.is_null() {
         // SAFETY: the caller's `itimerspec`.
@@ -773,6 +890,7 @@ pub unsafe extern "C" fn timerfd_settime(
 
 #[no_mangle]
 pub unsafe extern "C" fn timerfd_gettime(fd: c_int, value: *mut Itimerspec) -> c_int {
+    let _entry = crate::sig::enter();
     let (_f, h) = match timer_of(fd) {
         Ok(x) => x,
         Err(e) => return fail(e) as c_int,
@@ -786,6 +904,7 @@ pub unsafe extern "C" fn timerfd_gettime(fd: c_int, value: *mut Itimerspec) -> c
 
 #[no_mangle]
 pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return fail(EINVAL) as c_int;
     }
@@ -803,7 +922,11 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
         s.mask.store(mask, Ordering::SeqCst);
         // (a new mask tells of what is pending in it again, as Linux wakes the descriptor)
         s.told.store(0, Ordering::SeqCst);
-        crate::sig::publish_signals();
+        s.since.store(crate::sig::sent_now(), Ordering::SeqCst);
+        crate::sig::publish_signals(s);
+        // (a signal sent to one thread alone is on no event: the sets that hold this look at it again)
+        let sets = f.watchers.lock().list();
+        crate::poll::tell(sets, f.uid, true);
         return fd;
     }
     match from_signal(mask, flags & O_NONBLOCK != 0) {
@@ -818,7 +941,13 @@ const PIDFD_NONBLOCK: c_int = O_NONBLOCK;
 
 /// A pidfd made from the handle a starter held (`handle` 0: the process was over), as a started program is told of it.
 pub(crate) fn from_pid(handle: u64, pid: c_int, koid: u64, nonblock: bool) -> Arc<Special> {
-    Special::new(Kind::Pid(PidFd { handle, pid, koid }), nonblock)
+    let p = PidFd {
+        handle: AtomicU64::new(handle),
+        retired: Mutex::new(Vec::new()),
+        pid,
+        koid,
+    };
+    Special::new(Kind::Pid(p), nonblock)
 }
 
 /// What `waitid(P_PIDFD)` needs of the descriptor `fd`: `EBADF` if it is not open, `EINVAL` if it is not a pidfd.
@@ -843,10 +972,11 @@ pub(crate) fn pidfd_of(fd: c_int) -> Result<PidView, c_int> {
     }
 }
 
-/// `pidfd_open(pid, flags)`: a descriptor for a child of this process (`ESRCH` for any other process: until the process server can give a handle to a process that is not a child, there
-/// is none to hold, SGN7). `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
+/// `pidfd_open(pid, flags)`: a descriptor for a child of this process, or for another in view (the process server gives the handle, SGN7; `ESRCH` out of view).
+/// `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
 #[no_mangle]
 pub extern "C" fn pidfd_open(pid: c_int, flags: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if flags & !(PIDFD_NONBLOCK as u32) != 0 || pid <= 0 {
         return fail(EINVAL) as c_int;
     }
@@ -867,6 +997,7 @@ pub extern "C" fn pidfd_send_signal(
     info: *const c_void,
     flags: u32,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     if flags != 0 || !info.is_null() {
         return fail(EINVAL) as c_int;
     }
@@ -878,7 +1009,7 @@ pub extern "C" fn pidfd_send_signal(
     };
     crate::spawn::pid_signal(
         &crate::spawn::PidRef {
-            handle: p.handle,
+            handle: p.process(),
             pid: p.pid,
             koid: p.koid,
         },
@@ -898,6 +1029,7 @@ pub unsafe extern "C" fn syscall(
     _e: usize,
     _f: usize,
 ) -> i64 {
+    let _entry = crate::sig::enter();
     match number {
         434 => pidfd_open(a as c_int, b as u32) as i64,
         424 => pidfd_send_signal(a as c_int, b as c_int, c as *const c_void, d as u32) as i64,
@@ -980,6 +1112,7 @@ fn seals_of(vmo: u64) -> Result<u64, c_int> {
 /// are the kernel's and the offset is shared by every holder of the stream. Without `MFD_ALLOW_SEALING` it starts sealed against more seals (`F_SEAL_SEAL`), as Linux's does.
 #[no_mangle]
 pub unsafe extern "C" fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> c_int {
+    let _entry = crate::sig::enter();
     if name.is_null() {
         return fail(14) as c_int; // EFAULT
     }

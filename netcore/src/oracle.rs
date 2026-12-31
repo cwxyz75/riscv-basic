@@ -76,6 +76,9 @@ impl Core {
         if frames != self.pending_frames {
             return Err("pending_frames is wrong");
         }
+        if self.pending_frames > crate::neighbour_share(self.slab.limit_slots()) {
+            return Err("the neighbour queues hold more than their share");
+        }
         if held != self.slab.used() {
             return Err("a slot is in no queue, or in two");
         }

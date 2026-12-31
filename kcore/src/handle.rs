@@ -498,6 +498,20 @@ impl HandleTable {
         entry
     }
 
+    /// [`close`](Self::close) for a handle **whose value only the kernel's own code holds** (an exception room's handle to its thread): no wait was
+    /// registered through it and no binding was made through it, each of which names the value, so its removal is told to nobody and needs no room
+    /// for a note (T417: a thread that ends with every allocation refused has none).
+    pub fn close_private<T: Object>(
+        &mut self,
+        reg: &mut crate::object::ObjsCx<'_, T>,
+        h: Handle,
+    ) -> Result<(), Status> {
+        let slot = self.decode(h).ok_or(Status::BadHandle)?;
+        let entry = self.remove(slot);
+        reg.release(entry.obj);
+        Ok(())
+    }
+
     /// Close a handle and release its reference.
     pub fn close<T: Object>(
         &mut self,

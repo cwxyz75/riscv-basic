@@ -27,31 +27,48 @@ fn wfi_returns_with_interrupts_masked() -> Result<(), String> {
 }
 
 static RT_ARRIVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// Which harts ran a probe (a flag for each hart: a table sized for the machine, OD279).
+/// Which harts held a probe (a flag for each hart: a table sized for the machine, OD279).
 static RT_HARTS: percpu::Table<core::sync::atomic::AtomicBool> =
     percpu::Table::new(core::sync::atomic::AtomicBool::new(false), || {
         core::sync::atomic::AtomicBool::new(false)
     });
 static RT_WAIT_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn rt_probe(n: usize) {
-    RT_HARTS
-        .get(percpu::this().index.load(Ordering::Relaxed))
-        .store(true, Ordering::SeqCst);
+/// Count this probe in and spin until the count of all the probes' arrivals is `all`: whether it was before `deadline`.
+fn rt_meet(all: usize, deadline: u64) -> bool {
     RT_ARRIVED.fetch_add(1, Ordering::SeqCst);
-    let deadline = thread::ticks() + 2000; // (well above the watchdog's 500 ms)
-    while RT_ARRIVED.load(Ordering::SeqCst) < n {
-        if thread::ticks() > deadline {
+    while RT_ARRIVED.load(Ordering::SeqCst) < all {
+        if RT_WAIT_FAILED.load(Ordering::SeqCst) || thread::ticks() > deadline {
             RT_WAIT_FAILED.store(true, Ordering::SeqCst);
-            return;
+            return false;
         }
         core::hint::spin_loop();
     }
+    true
+}
+
+fn rt_probe(n: usize) {
+    // (the bound of a failing run, well above the watchdog's 500 ms)
+    let deadline = thread::ticks() + 2000;
+    // (interrupts on until every probe has run: a spawn may still need an answer from a hart that already has one)
+    if !rt_meet(n, deadline) {
+        return;
+    }
+    // With interrupts off and no call that blocks, a probe keeps its hart until it is done here: `n` counted in at once
+    // are `n` threads running on `n` harts at the same moment. (A hart noted on the way says nothing of that: the thread can be
+    // moved after, and its hart taken by another.)
+    crate::irq::off(|| {
+        RT_HARTS
+            .get(percpu::this().index.load(Ordering::Relaxed))
+            .store(true, Ordering::SeqCst);
+        // (each counts in a second time: `2 * n` is every probe here)
+        rt_meet(2 * n, deadline);
+    });
 }
 
 /// SCHED-SMP-SPEC task 11: as many real-time threads as there are harts, all above the thread that starts them, all free to
-/// run anywhere, take every hart at once (each waits for the others to arrive, so one hart running two of them in turn would
-/// time out): the push marks and pulls spread them, and the starting thread is preempted to make room.
+/// run anywhere, hold every hart at once (each waits, keeping its hart, for the others to do the same, so one hart with two of
+/// them would time out): the push marks and pulls spread them, and the starting thread is preempted to make room.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn rt_threads_take_the_harts() -> Result<(), String> {
     let n = smp::started();
@@ -73,7 +90,9 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     }
     if RT_WAIT_FAILED.load(Ordering::SeqCst) {
         return Err(format!(
-            "the real-time threads did not run at once on {n} harts (harts used: {:?}; ipis {:?}; timer {:?}; online {:?})",
+            "the real-time threads did not run at once on {n} harts ({} of {} arrivals; harts held: {:?}; ipis {:?}; timer {:?}; online {:?})",
+            RT_ARRIVED.load(Ordering::SeqCst),
+            2 * n,
             rt_harts_used(),
             (0..n).map(|i| percpu::hart(i).resched_ipis.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
             (0..n).map(|i| percpu::hart(i).timer_ticks.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
@@ -82,12 +101,12 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     }
     let used = rt_harts_used();
     if used.len() != n {
-        return Err(format!("{n} threads ran on harts {used:?}"));
+        return Err(format!("{n} threads held harts {used:?}"));
     }
     Ok(())
 }
 
-/// The harts a probe ran on, lowest first.
+/// The harts a probe held, lowest first.
 fn rt_harts_used() -> alloc::vec::Vec<usize> {
     RT_HARTS
         .iter()
@@ -870,6 +889,10 @@ pub const TESTS: &[Test] = &[
         "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
         cpu_timers_are_late_by_no_more_than_the_interrupt_latency,
     ),
+    (
+        "the_cpu_timer_check_fails_when_the_kernel_is_late",
+        the_cpu_timer_check_fails_when_the_kernel_is_late,
+    ),
     ("smp_churn_stress", smp_churn_stress),
 ];
 
@@ -1005,20 +1028,189 @@ fn cpu_spinner(arg: usize) {
             CPU_GAP[arg].store(now.saturating_sub(last), Ordering::Relaxed);
         }
         last = now;
-        if CPU_WATCH.load(Ordering::Relaxed)
+        let fired = CPU_WATCH.load(Ordering::Relaxed)
             && CPU_SEEN[arg].load(Ordering::Relaxed) == 0
-            && fired_total(n) > CPU_FIRED_BASE.load(Ordering::Relaxed)
-        {
+            && fired_total(n) > CPU_FIRED_BASE.load(Ordering::Relaxed);
+        // (the pause detector's stamp: a hart shown to have executed nothing is evidence, whatever it had armed. After the look at the
+        // count, so that the interrupts that made it true are followed by a stamp before this thread gives its stamp up)
+        crate::pause::ran_unbroken();
+        if fired {
             CPU_SEEN_AT[arg].store(now, Ordering::Relaxed);
+            // (the charge takes this hart's run-queue lock with interrupts off: a wait there is the kernel's, and no stamp may span it)
+            crate::pause::unstamp();
             CPU_SEEN[arg].store(thread::charge_and_cpu_ns(), Ordering::Relaxed);
         }
         core::hint::spin_loop();
     }
+    crate::pause::unstamp();
 }
 
 /// The lateness this check allows a CPU timer: the interrupt's latency, and nothing else (`kcore::cpuclock`: the clock has no slack). A timer interrupt under
 /// the emulator arrives within a few hundred microseconds of the programmed time; this is several times that, for a loaded host.
 const CPU_TIMER_LATE_MAX: u64 = 4 * MS;
+
+/// Say that a window is taken again because its clock had passed the deadline at the arming (test kernels' serial line).
+fn say_passed_at_arming(passed: u32) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        crate::console::Console,
+        "cpu timers: the CPU clock had passed the deadline when the arming returned; window taken again ({passed})"
+    );
+}
+
+/// The most windows in a row taken again because the CPU clock had reached the deadline by the time the arming returned: the timer
+/// then fires in the call, which the spinners' count does not see, and the window measures nothing.
+const PASSED_AT_ARMING_MAX: u32 = 3;
+
+/// Round one of the CPU timers' check, on hart `h`: a thread pinned to it spins and a timer on its CPU clock must fire within the bound.
+/// `plant`: the hart's inter-hart interrupt handler is held that long (ns) with interrupts off as the timer is armed, so that the kernel is late.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
+    use crate::user::timers::probe;
+    use kcore::timer::CpuSubject;
+    let n = smp::started().min(CPU_SEEN.len());
+    let step = 5 * MS;
+    let seen_here = &CPU_SEEN[h];
+    // (T345: the spinner's CPU time is the guest's clock while it runs, so a stop of the host's vCPU threads inside the window is charged to it and reads as a late
+    // interrupt. A window that a pause covered, two harts' interrupts more than the bound late inside it, is taken again, at most three in a row (`kcore::pause`,
+    // as `harts_go_offline_and_come_back`; or one hart shown not to have run by the spinner's stamps, OD500); no heartbeat, which would arm every hart 1 ms ahead and hide a CPU alarm that a hart took late on its own.)
+    let mut rs = kcore::pause::Resampler::new();
+    let mut passed = 0;
+    loop {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        CPU_STOP.store(false, Ordering::SeqCst);
+        CPU_WATCH.store(false, Ordering::SeqCst);
+        seen_here.store(0, Ordering::SeqCst);
+        CPU_GAP[h].store(0, Ordering::SeqCst);
+        let tid = thread::spawn_on("cpu_spin", 20, cpu_spinner, h, h);
+        thread::sleep_ns(2 * MS); // (it runs)
+        CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
+        CPU_WATCH.store(true, Ordering::SeqCst);
+        thread::charge_running();
+        let deadline = thread::cpu_ns(tid) + step;
+        let n0 = thread::now_ns();
+        if let Some(ns) = plant {
+            crate::smp::LATE_PLANT_NS.store(ns, Ordering::SeqCst);
+            crate::smp::send_ipi(h, percpu::IPI_LATE_PLANT);
+        }
+        let armed = probe::arm_cpu(t, CpuSubject::Thread(tid), deadline);
+        thread::charge_running();
+        if armed.is_ok() && thread::cpu_ns(tid) >= deadline && passed < PASSED_AT_ARMING_MAX {
+            // (the host held this thread between reading the clock and arming)
+            passed += 1;
+            say_passed_at_arming(passed);
+            CPU_STOP.store(true, Ordering::SeqCst);
+            thread::join(tid);
+            probe::close(t);
+            continue;
+        }
+        let seen = wait_for(100, || seen_here.load(Ordering::SeqCst) != 0);
+        let n1 = thread::now_ns();
+        CPU_STOP.store(true, Ordering::SeqCst);
+        thread::join(tid);
+        probe::close(t);
+        armed.map_err(|e| format!("timer_set on a CPU clock: {e:?}"))?;
+        if !seen {
+            return Err(format!(
+                "the timer for {step} ns of CPU time on hart {h} did not fire in 100 ms; armed (us from now):{}; harts late now (us): {:?}",
+                crate::pause::armed_report(),
+                crate::pause::overdue_now()
+            ));
+        }
+        let at = seen_here.load(Ordering::SeqCst);
+        // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
+        // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
+        let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
+        let bad =
+            at < deadline || at - deadline - own_pause_ns.min(at - deadline) > CPU_TIMER_LATE_MAX;
+        let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
+            kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+            _ => None,
+        };
+        let verdict = if bad && at >= deadline {
+            rs.judge(pause, CPU_TIMER_LATE_MAX / 1000)
+        } else {
+            kcore::pause::Verdict::Keep
+        };
+        match verdict {
+            kcore::pause::Verdict::Retake { hart, late_us } => {
+                crate::pause::report(
+                    "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                    hart,
+                    late_us,
+                );
+                continue;
+            }
+            kcore::pause::Verdict::GiveUp { hart, late_us } => {
+                crate::pause::report(
+                    "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                    hart,
+                    late_us,
+                );
+            }
+            kcore::pause::Verdict::Keep => {}
+        }
+        if bad {
+            // (what tells a host pause from the kernel taking the alarm late: the harts' interrupts that were late inside the window, and what each has armed now)
+            return Err(format!(
+                "the thread on hart {h} had run {at} ns when its timer was seen to fire, the deadline was {deadline} ({} ns {}); windows taken again for a host pause: {}; \
+                 host paused in the window (us, summed): {}; on hart {h} (taken off the lateness): {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us; the spinner's longest gap between two looks at the clock: {} us",
+                at.abs_diff(deadline),
+                if at < deadline { "early" } else { "late" },
+                rs.retaken,
+                crate::pause::paused_in(n0, n1),
+                own_pause_ns / 1000,
+                crate::pause::armed_report(),
+                crate::pause::overdue_now(),
+                n1.saturating_sub(n0) / 1000,
+                CPU_GAP[h].load(Ordering::SeqCst) / 1000
+            ));
+        }
+        break;
+    }
+    Ok(())
+}
+
+/// The check's windows are judged with the pause detector's witness (`pause::witness`): a hart that the host did not run, with no
+/// timer interrupt armed, leaves no late one behind, only the stamps of the thread that spins on it.
+fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), String> {
+    witnessed(cpu_timer_rounds)
+}
+
+/// The control of the check above: the kernel 10 ms late at taking the arming on a hart fails it, with no window excused: a witness
+/// that took the held handler for a host stop would take the window again. Tried a few times, since a real pause may take one again,
+/// and a timer interrupt late inside the hold comes off the lateness.
+fn the_cpu_timer_check_fails_when_the_kernel_is_late() -> Result<(), String> {
+    let h = smp::started().min(CPU_SEEN.len()) - 1;
+    if h == 0 {
+        return Ok(()); // (one hart: no other hart to hold)
+    }
+    let mut last = String::new();
+    for _ in 0..5 {
+        let r = witnessed(|| thread_cpu_timer_round(h, Some(10 * MS)));
+        crate::smp::LATE_PLANT_NS.store(crate::smp::LATE_PLANT_DEFAULT_NS, Ordering::SeqCst);
+        match r {
+            Err(e)
+                if e.contains(" ns late)")
+                    && e.contains("windows taken again for a host pause: 0;") =>
+            {
+                return Ok(())
+            }
+            Err(e) => last = e,
+            Ok(()) => last = String::from("the check passed"),
+        }
+    }
+    Err(format!(
+        "a timer armed 10 ms late by the kernel never failed the check with no window excused; the last try: {last}"
+    ))
+}
+
+fn witnessed(check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    crate::pause::witness(60_000 * MS);
+    let r = check();
+    crate::pause::witness(0);
+    r
+}
 
 /// OF2 (SYSCALLS.md "CPU clocks"; INVARIANTS TM3): a timer on a thread's CPU clock fires when the thread has run for its deadline, no earlier and late by no more
 /// than the interrupt latency; one on a process's CPU clock counts every thread of the process and is late by no more than one latency per thread that
@@ -1026,92 +1218,13 @@ const CPU_TIMER_LATE_MAX: u64 = 4 * MS;
 /// the arming reaches the spinner's hart with an IPI) for 5 ms of its CPU time. Round two: one thread per hart in a process with a CPU clock, one timer for 20
 /// ms of the process's CPU time. The figures come from the spinner itself, read when it sees the expiry counted (no lock).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
-fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), String> {
+fn cpu_timer_rounds() -> Result<(), String> {
     use crate::user::timers::probe;
     use kcore::timer::CpuSubject;
     let n = smp::started().min(CPU_SEEN.len());
     let step = 5 * MS;
-    for (h, seen_here) in CPU_SEEN.iter().enumerate().take(n) {
-        // (T345: the spinner's CPU time is the guest's clock while it runs, so a stop of the host's vCPU threads inside the window is charged to it and reads as a late
-        // interrupt. A window that a pause covered, two harts' interrupts more than the bound late inside it, is taken again, at most three in a row (`kcore::pause`,
-        // as `harts_go_offline_and_come_back`); no heartbeat, which would arm every hart 1 ms ahead and hide a CPU alarm that a hart took late on its own.)
-        let mut rs = kcore::pause::Resampler::new();
-        loop {
-            let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
-            CPU_STOP.store(false, Ordering::SeqCst);
-            CPU_WATCH.store(false, Ordering::SeqCst);
-            seen_here.store(0, Ordering::SeqCst);
-            let tid = thread::spawn_on("cpu_spin", 20, cpu_spinner, h, h);
-            thread::sleep_ns(2 * MS); // (it runs)
-            CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
-            CPU_WATCH.store(true, Ordering::SeqCst);
-            thread::charge_running();
-            let deadline = thread::cpu_ns(tid) + step;
-            let n0 = thread::now_ns();
-            let armed = probe::arm_cpu(t, CpuSubject::Thread(tid), deadline);
-            let seen = wait_for(100, || seen_here.load(Ordering::SeqCst) != 0);
-            let n1 = thread::now_ns();
-            CPU_STOP.store(true, Ordering::SeqCst);
-            thread::join(tid);
-            probe::close(t);
-            armed.map_err(|e| format!("timer_set on a CPU clock: {e:?}"))?;
-            if !seen {
-                return Err(format!(
-                    "the timer for {step} ns of CPU time on hart {h} did not fire in 100 ms; armed (us from now):{}; harts late now (us): {:?}",
-                    crate::pause::armed_report(),
-                    crate::pause::overdue_now()
-                ));
-            }
-            let at = seen_here.load(Ordering::SeqCst);
-            // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
-            // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
-            let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
-            let bad = at < deadline
-                || at - deadline - own_pause_ns.min(at - deadline) > CPU_TIMER_LATE_MAX;
-            let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
-                kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
-                _ => None,
-            };
-            let verdict = if bad {
-                rs.judge(pause, CPU_TIMER_LATE_MAX / 1000)
-            } else {
-                kcore::pause::Verdict::Keep
-            };
-            match verdict {
-                kcore::pause::Verdict::Retake { hart, late_us } => {
-                    crate::pause::report(
-                        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
-                        hart,
-                        late_us,
-                    );
-                    continue;
-                }
-                kcore::pause::Verdict::GiveUp { hart, late_us } => {
-                    crate::pause::report(
-                        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
-                        hart,
-                        late_us,
-                    );
-                }
-                kcore::pause::Verdict::Keep => {}
-            }
-            if bad {
-                // (what tells a host pause from the kernel taking the alarm late: the harts' interrupts that were late inside the window, and what each has armed now)
-                return Err(format!(
-                    "the thread on hart {h} had run {at} ns when its timer was seen to fire, the deadline was {deadline} ({} ns {}); windows taken again for a host pause: {}; \
-                     host paused in the window (us, summed): {}; on hart {h} (taken off the lateness): {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
-                    at.abs_diff(deadline),
-                    if at < deadline { "early" } else { "late" },
-                    rs.retaken,
-                    crate::pause::paused_in(n0, n1),
-                    own_pause_ns / 1000,
-                    crate::pause::armed_report(),
-                    crate::pause::overdue_now(),
-                    n1.saturating_sub(n0) / 1000
-                ));
-            }
-            break;
-        }
+    for h in 0..n {
+        thread_cpu_timer_round(h, None)?;
     }
     // the process: one thread per hart
     let table = thread::clock_table();
@@ -1146,19 +1259,31 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
                     .collect::<alloc::vec::Vec<_>>()
             ));
         }
+        let mut passed = 0;
         loop {
             let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
             CPU_WATCH.store(false, Ordering::SeqCst);
+            thread::sleep_ns(2 * MS);
+            // (cleared after the sleep: a spinner that saw the last window's count just before the watch ended has stored by now)
             for slot in CPU_SEEN.iter().chain(CPU_GAP.iter()) {
                 slot.store(0, Ordering::SeqCst);
             }
-            thread::sleep_ns(2 * MS);
             CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
             CPU_WATCH.store(true, Ordering::SeqCst);
             thread::charge_running();
             let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 4 * step;
             let n0 = thread::now_ns();
             let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
+            thread::charge_running();
+            if armed.is_ok()
+                && thread::cpu_source().process_cpu(tag).unwrap_or(0) >= deadline
+                && passed < PASSED_AT_ARMING_MAX
+            {
+                passed += 1;
+                say_passed_at_arming(passed);
+                probe::close(t);
+                continue;
+            }
             let all = wait_for(200, || {
                 (0..n).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
             });
@@ -1182,7 +1307,7 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
                 kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
                 _ => None,
             };
-            let verdict = if bad {
+            let verdict = if bad && total >= deadline {
                 rs.judge(pause, CPU_TIMER_LATE_MAX / 1000)
             } else {
                 kcore::pause::Verdict::Keep
@@ -1250,12 +1375,38 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
 /// the two threads would have run 30 ms more than the deadline between them.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Result<(), String> {
+    let mut rs = kcore::pause::Resampler::new();
+    loop {
+        let (r, n0, n1) = joining_window();
+        let Err(e) = r else { return Ok(()) };
+        if !e.contains(" ns late;") {
+            return Err(e);
+        }
+        let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
+            kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+            _ => None,
+        };
+        match rs.judge(pause, CPU_TIMER_LATE_MAX / 1000) {
+            kcore::pause::Verdict::Retake { hart, late_us } => crate::pause::report(
+                "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                hart,
+                late_us,
+            ),
+            _ => return Err(e),
+        }
+    }
+}
+
+/// One window of the check above: what it found, and the window (ns; empty when it failed before the timer was armed).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn joining_window() -> (Result<(), String>, u64, u64) {
+    let (mut n0, mut n1) = (0, 0);
     use crate::user::timers::probe;
     use kcore::timer::CpuSubject;
     let table = thread::clock_table();
-    let tag = table
-        .alloc()
-        .ok_or_else(|| String::from("no clock record"))?;
+    let Some(tag) = table.alloc() else {
+        return (Err(String::from("no clock record")), 0, 0);
+    };
     CPU_STOP.store(false, Ordering::SeqCst);
     CPU_WATCH.store(false, Ordering::SeqCst);
     for slot in CPU_SEEN.iter() {
@@ -1277,7 +1428,7 @@ fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Re
         CPU_WATCH.store(true, Ordering::SeqCst);
         thread::charge_running();
         let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 40 * MS;
-        let n0 = thread::now_ns();
+        n0 = thread::now_ns();
         let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
         thread::sleep_ns(10 * MS);
         table.thread_started(tag);
@@ -1291,7 +1442,7 @@ fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Re
         let both = wait_for(200, || {
             (0..2).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
         });
-        let n1 = thread::now_ns();
+        n1 = thread::now_ns();
         CPU_STOP.store(true, Ordering::SeqCst);
         probe::close(t);
         armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
@@ -1321,7 +1472,7 @@ fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Re
         table.thread_ended(tag);
     }
     table.free(tag);
-    r
+    (r, n0, n1)
 }
 
 /// A periodic timer set on the last hart and taken from hart 0 fires its next period on hart 0, whose hardware timer the take armed (the home hart idle: it

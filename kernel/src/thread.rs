@@ -175,10 +175,17 @@ pub struct ThreadRec {
     user: UnsafeCell<Option<UserBinding>>,
     /// The process of `user`, mirrored for the one reader that is another hart's, the panic report (display only: it may see the old pid). 0: none.
     user_pid: AtomicU64,
-    /// The thread's observer record (`Registry::obs_rec_of`), cached when the full path admits it and cleared when it is retired (OSP4 part 3: a hot call registers a
-    /// wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted. `Relaxed`: the value is the thread's own, and the retire writes it
-    /// after the thread can make no call.
+    /// The thread's observer record (`Registry::obs_rec_of`): a user thread is made with one (WN2), bound where its id is assigned (`register_kthread_inner`) and cleared
+    /// when it is retired at the thread's end; a wait registers by it with no look in any map. `u32::MAX`: none (a kernel thread, or a thread that has ended). `Relaxed`: the
+    /// value is set before the record is published, and the retire writes it after the thread can make no call.
     obs_rec: AtomicU32,
+    /// The thread's own section (WN2; `Section::new_own`), for its waits: made with a user thread, `None` for a kernel thread. **Taken and put back only by the thread
+    /// itself** (`own_sec_take`, `own_sec_put`, interrupts off), as `user`; dropped with the record.
+    own_sec: UnsafeCell<Option<kcore::fbox::FBox<kcore::observe::Section>>>,
+    /// Debug builds: the thread's call holds a section of its hart's (`CallCx`), so it may not sleep for something a program controls. Written and read
+    /// by the thread itself.
+    #[cfg(debug_assertions)]
+    hart_section: core::sync::atomic::AtomicBool,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -245,7 +252,7 @@ fn pi_reset(pi: &mut PiSlot, tid: Tid, base: Prio) {
 }
 
 // SAFETY: every field is immutable from the insert, an atomic, or a cell whose rule is stated on it: `ctx` is touched only by the switch of its own thread (TR1),
-// `user` only by the thread itself, `stack` only under the shard's lock (or by the thread's own exit in a negative-control kernel).
+// `user` and `own_sec` only by the thread itself, `stack` only under the shard's lock (or by the thread's own exit in a negative-control kernel).
 unsafe impl Sync for ThreadRec {}
 // SAFETY: as above; the record is made on one hart and freed on any (the epoch frees it).
 unsafe impl Send for ThreadRec {}
@@ -273,6 +280,9 @@ impl ThreadRec {
             user: UnsafeCell::new(None),
             user_pid: AtomicU64::new(0),
             obs_rec: AtomicU32::new(u32::MAX),
+            own_sec: UnsafeCell::new(None),
+            #[cfg(debug_assertions)]
+            hart_section: core::sync::atomic::AtomicBool::new(false),
             paying: core::sync::atomic::AtomicBool::new(false),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
@@ -329,6 +339,16 @@ const _: () = assert!(
         )
         // (ORG4: the section of the call the thread sleeps in, its room for wakes given back while it sleeps: one per thread, as a thread is in one call)
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
+        // (WN2: what is made with the thread: its own section, the two rooms of `OWN_NOTES` entries, and its set of kept calls)
+        + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
+        + kcore::job::charged_bytes(
+            (kcore::observe::OWN_NOTES * core::mem::size_of::<(kcore::object::ObjId, u64, u64)>())
+                as u64
+        )
+        + kcore::job::charged_bytes(
+            (kcore::observe::OWN_NOTES * core::mem::size_of::<kcore::object::ObjId>()) as u64
+        )
+        + kcore::job::charged_bytes(core::mem::size_of::<kcore::parkedset::ParkedSet>() as u64)
         <= kcore::job::KERNEL_THREAD_BYTES
 );
 
@@ -587,11 +607,10 @@ pub fn try_user_label() -> Option<(kcore::name::DisplayName, u64)> {
     })
 }
 
-/// Cache (or clear: `None`) thread `tid`'s observer record (OSP4 part 3; no lock): set by the full path where it admits the thread (for itself), cleared where it
-/// retires it (the thread can make no call by then).
-pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
+/// Forget thread `tid`'s observer record (no lock): where the thread's end retires it (the thread can make no call by then).
+pub fn clear_obs_rec(tid: Tid) {
     let _ = with_rec(tid, |r| {
-        r.obs_rec.store(rec.unwrap_or(u32::MAX), Ordering::Relaxed);
+        r.obs_rec.store(u32::MAX, Ordering::Relaxed);
     });
 }
 
@@ -1212,12 +1231,14 @@ fn idle_main(_: usize) {
         crate::stalldiag::before_halt(hart(), idle_from, ev);
         // (the latency trace: the span ends before the halt, which an interrupt ends at once, and another begins after it)
         crate::latency::interrupts_on();
+        crate::pause::halting();
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::pause::halted();
         crate::latency::switch_in();
         crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
@@ -1355,7 +1376,8 @@ fn hart_change(
             return Err(Status::TimedOut);
         }
         crate::smp::send_ipi(v, crate::percpu::IPI_RESCHED);
-        sleep_ns(100_000);
+        // (the hart leaves by the scheduler's own work)
+        bounded_sleep(|| sleep_ns(100_000));
     }
     if !online {
         // (ODV1, defensive: an offline hart stays in its idle loop and keeps arming and serving the starvation bound itself, so nothing is lost here; the other online
@@ -1446,10 +1468,11 @@ pub fn spawn_boot(
     arg: usize,
 ) -> Tid {
     let thread = new_boot_kthread(kind, name, entry, arg);
-    register_kthread(thread, prio, default_affinity(), 0, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, default_affinity(), 0, DEFAULT_SLACK)
 }
 
-/// `spawn_boot` for a thread born with its process's CPU clock (OF2): the first thread of a program the boot loader starts.
+/// `spawn_boot` for a thread born with its process's CPU clock (OF2): the first thread of a program the boot loader starts, with what a user thread is
+/// made with (`prepare_wait_state`).
 pub fn spawn_boot_clocked(
     kind: BootKthread,
     name: &'static str,
@@ -1457,14 +1480,15 @@ pub fn spawn_boot_clocked(
     entry: fn(usize),
     arg: usize,
     clock: kcore::cpuclock::ClockTag,
-    part: Option<kcore::fbox::FBox<ksys::UserPart>>,
+    (mut part, wait): (Option<kcore::fbox::FBox<ksys::UserPart>>, WaitState),
 ) -> Tid {
     let mut thread = new_boot_kthread(kind, name, entry, arg);
+    wait.give(&mut thread, part.as_deref_mut());
     if part.is_some() {
         USER_PARTS.fetch_add(1, Ordering::AcqRel);
     }
     thread.part = part;
-    register_kthread(thread, prio, None, clock, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, None, clock, DEFAULT_SLACK)
 }
 
 /// (self-test; the boot's kernel threads come through `spawn_boot`) Create a thread that may run on any hart, whatever the default is.
@@ -1483,7 +1507,7 @@ pub fn spawn_free_clocked(
     clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, false);
-    register_kthread(thread, prio, None, clock, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, None, clock, DEFAULT_SLACK)
 }
 
 /// (self-test) Create a thread that runs only on hart `hart`.
@@ -1517,12 +1541,19 @@ fn spawn_with_affinity(
     affinity: Option<usize>,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, detached);
-    register_kthread(thread, prio, affinity, 0, DEFAULT_SLACK)
+    register_kthread(boxed(thread), prio, affinity, 0, DEFAULT_SLACK)
+}
+
+/// A thread's record in its table node. **A record goes down the spawn path as this, never by value:** the path is the deepest the
+/// kernel has (the scheduler's maps grow and split under it, KT13), and each frame a record passed through by value held a copy of it.
+#[inline(never)]
+fn boxed(thread: ThreadRec) -> NodeBox<ThreadRec> {
+    heap::nofail(|| NodeBox::new(thread))
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the priority passed by kernel code is valid (it was chosen in this crate)
 fn register_kthread(
-    thread: ThreadRec,
+    thread: NodeBox<ThreadRec>,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
@@ -1536,7 +1567,7 @@ fn register_kthread(
 }
 
 fn register_kthread_inner(
-    thread: ThreadRec,
+    thread: NodeBox<ThreadRec>,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
@@ -1546,8 +1577,9 @@ fn register_kthread_inner(
         heap::nofail(|| {
             // (the record's room is made here, before any lock: nothing is allocated under the shard's lock, KT9; the thread's own cell is the one its record
             // holds, which the scheduler's record shares)
-            let home = thread.home.clone();
-            let mut node = Some(NodeBox::new(thread));
+            let mut thread = thread;
+            let home = thread.value_mut().home.clone();
+            let mut node = Some(thread);
             let table = tab();
             // (P6 of LA6, TTB1: the record goes into the table **before the thread can run**: `spawn_published` calls the first closure after it chose the id and
             // before it made the scheduler's record and queued it, so a hart that pulls or wakes the new thread finds its record, and the insert moved from the
@@ -1564,6 +1596,13 @@ fn register_kthread_inner(
                         if let Some(mut n) = node.take() {
                             n.value_mut().tid = tid;
                             pi_reset(&mut n.value_mut().pi, tid, prio);
+                            // (WN2: a user thread's wait record is its own from here, before it can run)
+                            let rec = n.value_mut().obs_rec.load(Ordering::Relaxed);
+                            if rec != u32::MAX {
+                                if let Some(shared) = crate::user::obj_shared() {
+                                    shared.obs_bind(rec, tid);
+                                }
+                            }
                             if let Some(p) = n.value_mut().part.as_deref_mut() {
                                 p.published(tid);
                                 p.set_slack_default(slack);
@@ -1572,11 +1611,15 @@ fn register_kthread_inner(
                         }
                     },
                     |tid| {
-                        if let Some((d, stack)) = table.remove_with(tid, |r| {
+                        if let Some((d, (stack, rec))) = table.remove_with(tid, |r| {
                             // SAFETY: inside `remove_with`, the shard's lock is held, and the thread never ran: nothing else takes the stack.
-                            Some(unsafe { r.take_stack() })
+                            let stack = unsafe { r.take_stack() };
+                            Some((stack, r.obs_rec.load(Ordering::Relaxed)))
                         }) {
                             drop(stack); // (after the shard's lock, as the reap does)
+                            if let Some(shared) = crate::user::obj_shared() {
+                                shared.obs_retire(rec); // (bound above; no record, `u32::MAX`, is left alone)
+                            }
                             table.retire(d);
                         }
                     },
@@ -1618,7 +1661,7 @@ pub fn start_pin_probe(h: usize) -> bool {
     }
     PIN_PROBE_END.store(false, Ordering::SeqCst);
     let thread = new_kthread("pin_probe", pin_probe, 0, false);
-    match register_kthread_inner(thread, 20, Some(h), 0, DEFAULT_SLACK) {
+    match register_kthread_inner(boxed(thread), 20, Some(h), 0, DEFAULT_SLACK) {
         Some(tid) => {
             PIN_PROBE.store(tid, Ordering::SeqCst);
             true
@@ -1639,7 +1682,107 @@ pub fn end_pin_probe() -> bool {
     join(tid)
 }
 
-/// A user thread's kernel stack and its spare FP and vector records, made before the call that creates the thread changes anything (KT9, T177, T388: running out
+/// What a user thread's waits need, made with the thread (WN2): its wait record, its own section and its set of kept calls. No wait admits or
+/// allocates any of them. Dropping it frees them and gives the record back.
+pub struct WaitState {
+    obs: kcore::observe::ObsHold<'static, kcore::ipc::KObj>,
+    sec: kcore::fbox::FBox<kcore::observe::Section>,
+    calls: kcore::fbox::FBox<kcore::parkedset::ParkedSet>,
+}
+
+impl WaitState {
+    /// Into the record and the user part of a thread that is not published yet; the record index is bound where the id is assigned.
+    fn give(self, thread: &mut ThreadRec, part: Option<&mut ksys::UserPart>) {
+        *thread.obs_rec.get_mut() = self.obs.keep();
+        *thread.own_sec.get_mut() = Some(self.sec);
+        debug_assert!(part.is_some(), "a user thread has its user part");
+        if let Some(part) = part {
+            part.set_calls(self.calls);
+        }
+    }
+}
+
+/// `None`: no memory, with nothing kept. (A record is never the shortage: the table has one for every kernel-stack slot.)
+pub fn prepare_wait_state() -> Option<WaitState> {
+    let obs = crate::user::obj_shared()?.obs_hold();
+    debug_assert!(obs.is_some(), "a wait record for every kernel-stack slot");
+    Some(WaitState {
+        obs: obs?,
+        sec: kcore::observe::Section::new_own().ok()?,
+        calls: kcore::fbox::FBox::try_new(kcore::parkedset::ParkedSet::new()).ok()?,
+    })
+}
+
+/// The calling thread's own section, taken out for a call (WN3 is the first to run one on it). `None`: a kernel thread, or it is out already.
+pub fn own_sec_take() -> Option<kcore::fbox::FBox<kcore::observe::Section>> {
+    irq::off(|| {
+        // SAFETY: the running thread's own record, with interrupts off: only the thread itself reads or writes `own_sec` once the record is published.
+        unsafe { (*running_rec().own_sec.get()).take() }
+    })
+}
+
+/// Note that the calling thread's call holds (`true`) or no longer holds a section of its hart's (`call::CallCx`). Debug builds only.
+pub fn hold_hart_section(held: bool) {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| {
+        running_rec()
+            .hart_section
+            .store(held, core::sync::atomic::Ordering::Relaxed)
+    });
+    #[cfg(not(debug_assertions))]
+    let _ = held;
+}
+
+/// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
+/// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
+#[track_caller]
+fn assert_no_hart_section() {
+    // (two negative controls keep the hart's section through a sleep on purpose, for their own test to catch)
+    #[cfg(debug_assertions)]
+    if !cfg!(any(
+        feature = "fault-wait-on-hart-section",
+        feature = "fault-wake-waits-for-room"
+    )) {
+        let held = crate::irq::off(|| {
+            running_rec()
+                .hart_section
+                .load(core::sync::atomic::Ordering::Relaxed)
+        });
+        assert!(!held, "a call sleeps holding a section of its hart's");
+    }
+}
+
+/// Run `f`, whose sleeps end by the kernel's own work or the machine's (a deferred worker's completion, a device's answer) and not when a program
+/// likes: a call holding a section of its hart's may make them.
+pub fn bounded_sleep<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(debug_assertions)]
+    let held = crate::irq::off(|| {
+        running_rec()
+            .hart_section
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    });
+    let r = f();
+    #[cfg(debug_assertions)]
+    hold_hart_section(held);
+    r
+}
+
+/// Run `f`, a sleep whose length a program controls, made by code that may hold a section of its hart's and cannot give it back: a hold that is
+/// known and not fixed (D42). [`bounded_sleep`]'s effect on the assertion, under a name that claims nothing.
+pub fn sleep_keeping_section<R>(f: impl FnOnce() -> R) -> R {
+    bounded_sleep(f)
+}
+
+/// The section [`own_sec_take`] gave goes back to the calling thread's record.
+pub fn own_sec_put(s: kcore::fbox::FBox<kcore::observe::Section>) {
+    let old = irq::off(|| {
+        // SAFETY: as in `own_sec_take`.
+        unsafe { (*running_rec().own_sec.get()).replace(s) }
+    });
+    debug_assert!(old.is_none(), "a thread has one own section");
+}
+
+/// A user thread's kernel stack, its spare FP and vector records and its wait state, made before the call that creates the thread changes anything (KT9, T177, T388: running out
 /// of stack or register-state memory is `NO_MEMORY` for `thread_spawn` and `process_start`, with nothing done, and the thread's first use of either unit
 /// allocates nothing). Dropping it frees them.
 pub struct PreparedThread(kcore::fbox::FBox<Prepared>);
@@ -1648,14 +1791,20 @@ pub struct PreparedThread(kcore::fbox::FBox<Prepared>);
 struct Prepared {
     stack: crate::kstack::KStack,
     spares: crate::fp::Spares,
+    wait: WaitState,
 }
 
 pub fn prepare_user_thread() -> Option<PreparedThread> {
     let stack = crate::kstack::alloc_for_user()?;
     let spares = crate::fp::make_spares()?;
-    kcore::fbox::FBox::try_new(Prepared { stack, spares })
-        .ok()
-        .map(PreparedThread)
+    let wait = prepare_wait_state()?;
+    kcore::fbox::FBox::try_new(Prepared {
+        stack,
+        spares,
+        wait,
+    })
+    .ok()
+    .map(PreparedThread)
 }
 
 /// Spawn a detached thread that may run on any hart, on the stack `prepare_user_thread` made.
@@ -1673,21 +1822,40 @@ pub fn spawn_prepared(
 ) -> Tid {
     // (class N from here: the stack and the register-state records were the room that could be refused)
     heap::nofail(|| {
-        let Prepared { stack, spares } = p.0.into_inner();
-        // (before the record is published, nobody else can see the part: the spares go in with no lock)
-        if let Some(part) = part.as_deref_mut() {
-            part.set_spares(spares.fp, spares.vec);
-        }
-        let mut thread = kthread_on(stack, name, entry, arg, true);
-        // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
-        if part.is_some() {
-            USER_PARTS.fetch_add(1, Ordering::AcqRel);
-        }
-        thread.part = part;
+        // (the record is built in a frame of its own, which is gone before the spawn goes down: KT13, [`boxed`])
+        let thread = user_record(p, name, entry, arg, part.take());
         // (a thread made by another has its creator's timer slack, as Linux's; the creator is the thread running here, in `thread_spawn` or `process_start`)
         let slack = irq::off(|| sched().timer_slack_of(running_here())).unwrap_or(DEFAULT_SLACK);
         register_kthread(thread, prio, pin, clock, slack)
     })
+}
+
+/// The record of the user thread [`spawn_prepared`] spawns, complete, in its table node.
+#[inline(never)]
+fn user_record(
+    p: PreparedThread,
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+    mut part: Option<kcore::fbox::FBox<ksys::UserPart>>,
+) -> NodeBox<ThreadRec> {
+    let Prepared {
+        stack,
+        spares,
+        wait,
+    } = p.0.into_inner();
+    // (before the record is published, nobody else can see the part: the spares go in with no lock)
+    if let Some(part) = part.as_deref_mut() {
+        part.set_spares(spares.fp, spares.vec);
+    }
+    let mut thread = kthread_on(stack, name, entry, arg, true);
+    wait.give(&mut thread, part.as_deref_mut());
+    // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
+    if part.is_some() {
+        USER_PARTS.fetch_add(1, Ordering::AcqRel);
+    }
+    thread.part = part;
+    boxed(thread)
 }
 
 /// Where the timers of `tids` sit, for a failure message (T287, T49: a stopped vCPU shows every deadline on an online hart that has
@@ -2047,6 +2215,7 @@ fn reschedule() {
         .store(false, Ordering::Relaxed);
     // First, tell the harts that should look at the run queues (a wake or a priority change on
     // this hart found something better for them). They are poked, never changed from here.
+    let leaving = crate::percpu::this().running.load(Ordering::Relaxed);
     let Some((old, new)) = pick_next() else {
         finish_switch();
         return;
@@ -2061,6 +2230,7 @@ fn reschedule() {
     // and reads the process's marks after that; a kick that is over-sent is harmless, and none is lost)
     kcore::attention::leave(&crate::percpu::this().cur_pid);
     crate::latency::switch_out();
+    crate::pause::switching(leaving);
     // The thread it leaves is in transit (`Sched2::displaced`: any state) until the incoming thread's `switch_done`, so no other hart can wake-and-run it, pull
     // it or reap it before its context is saved.
     // (AC6: the window counts of this thread's call stay with the thread, on its stack; the hart starts the next thread at 0)
@@ -2320,7 +2490,7 @@ fn hart_states_text(started: usize) -> alloc::string::String {
                 sc.queued_on(i),
                 sc.resched_pending(i),
                 sc.in_transit(i),
-                sc.next_event_on(i),
+                sc.peek_event_on(i),
             )
         })
         .collect();
@@ -2597,6 +2767,7 @@ pub fn park_state(tid: Tid) -> Option<kcore::park::ParkState> {
 /// the wake had already arrived (a test reads it, `wake_before_block_is_not_lost`: a fact about the call, not about the clock).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn block() -> bool {
+    assert_no_hart_section();
     // (MM8) a page the call made visible or replaced may be shown stale through other mappings until the call ends; a thread that sleeps
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
@@ -2632,6 +2803,7 @@ pub fn wake_counted(tid: Tid) -> bool {
 /// end before its deadline.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 fn sleep_until(deadline: u64) {
+    assert_no_hart_section();
     loop {
         let done = irq::off(|| {
             if now_ns() >= deadline {
@@ -2901,24 +3073,31 @@ pub fn pi_call_resume(tid: Tid, call: u64, reader: u64) {
     }
 }
 
-/// The calling thread keeps call `r` parked (CALL3): the oldest it keeps goes out of its array when the array is full, and is returned for the caller to end. Under the
-/// thread's own lock, which comes before `OBJ`, and nothing else. `Err`: no memory for the thread's array (made at its first park, outside the lock, and it can say no):
-/// the call is not kept.
-pub fn park_call(
-    r: kcore::parkedset::ParkedRef,
-) -> Result<Option<kcore::parkedset::ParkedRef>, ()> {
-    let p = own_part().ok_or(())?;
-    // (the set is boxed, so a thread's record stays small)
-    let fresh = if p.lock().calls.is_none() {
-        Some(kcore::fbox::FBox::try_new(kcore::parkedset::ParkedSet::new()).map_err(|_| ())?)
-    } else {
-        None
-    };
-    let mut g = p.lock();
-    if g.calls.is_none() {
-        g.calls = fresh;
+/// What the calling thread was made with (`debug_stat` 442, WN2): its wait record, bound to it (1), its own section (2) and its set of kept calls (4).
+pub fn wait_state() -> u64 {
+    let me = current();
+    let mut state = u64::from(obs_rec(me).is_some_and(|rec| {
+        crate::user::obj_shared().is_some_and(|s| s.recs().thread(rec) == Some(me))
+    }));
+    if let Some(s) = own_sec_take() {
+        state |= u64::from(s.own_of_thread()) << 1;
+        own_sec_put(s);
     }
-    Ok(g.calls.as_mut().and_then(|c| c.push(r)))
+    state | u64::from(own_part().is_some_and(|p| p.lock().calls.is_some())) << 2
+}
+
+/// The calling thread keeps call `r` parked (CALL3): the oldest it keeps goes out of its array when the array is full, and is returned for the caller to end. Under the
+/// thread's own lock, which comes before `OBJ`, and nothing else. The array is made with the thread (WN2): no memory is taken.
+pub fn park_call(r: kcore::parkedset::ParkedRef) -> Option<kcore::parkedset::ParkedRef> {
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::at_park();
+    let p = own_part();
+    let mut g = p.as_ref().map(|p| p.lock());
+    let Some(calls) = g.as_mut().and_then(|g| g.calls.as_mut()) else {
+        debug_assert!(false, "a thread that calls has its set of kept calls");
+        return Some(r); // (nobody would hold it: the caller ends it)
+    };
+    calls.push(r)
 }
 
 /// Does the calling thread keep call `id` of end `end` parked (CALL3)?
@@ -3199,6 +3378,7 @@ pub enum Registered {
 /// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
+    assert_no_hart_section();
     let mut slept = false;
     loop {
         let _ = sched().prepare_block_on(hart());
@@ -3281,6 +3461,7 @@ fn wait_at(
     mut register: impl FnMut() -> Registered,
     deadline: u64,
 ) -> Waited {
+    assert_no_hart_section();
     let mut slept = false;
     let mut met_run = 0u32;
     loop {

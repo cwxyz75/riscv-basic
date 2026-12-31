@@ -1528,3 +1528,47 @@ fn a_peek_from_a_serial_of_a_call_request_that_holds_slots_is_refused() {
     assert_eq!(from(&mut w, 0).unwrap().1, 0);
     assert_eq!(from(&mut w, 1), Err(Status::BadState));
 }
+
+/// WN5: `handle_close` makes nothing, so it runs on a thread's own section when the heap refuses one, and that section has room for 4 references
+/// owed: the parked calls abandoned with the handle may hold replies that owe many more. Each is released as it is owed, and the room is still there.
+#[test]
+fn a_close_on_a_threads_own_section_abandons_parked_calls_with_more_replies_than_its_room() {
+    let mut w = world();
+    let base = w.reg.cx().queued_bytes_scan();
+    let other = w
+        .caller
+        .duplicate(&mut w.reg.cx(), w.a, abi::rights::Rights::SAME)
+        .unwrap();
+    for n in 1..=2u64 {
+        let id = w.call_with(n, &[]);
+        assert_eq!(w.serve(), id);
+        assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+        let events: Vec<Handle> = (0..6)
+            .map(|_| event_create(&mut w.reg.cx(), &mut w.server).unwrap())
+            .collect();
+        w.reply(id, &events).unwrap();
+    }
+    let live = w.reg.cx().live();
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.reg.sec, &mut *own);
+    for _ in 0..2 {
+        // (twice over one section: what the first close leaves of its room serves the second)
+        let h = w
+            .caller
+            .duplicate(&mut w.reg.cx(), other, abi::rights::Rights::SAME)
+            .unwrap();
+        let a = if w.caller.get(w.a).is_ok() { w.a } else { h };
+        let mut c = w.reg.cx();
+        w.caller.close(&mut c, a).unwrap();
+        let gone = c.take_gone();
+        end_bindings_made_through(&mut c, &mut w.jobs, &gone);
+        c.put_gone(gone);
+        c.release_noted();
+        assert_eq!(c.answer().gone_short(), 0);
+    }
+    while w.reg.cx().take_cleanup().is_some() {}
+    std::mem::swap(&mut w.reg.sec, &mut *own);
+    assert_eq!(w.reg.cx().live(), live - 12, "the replies' events went");
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
+    w.reg.cx().obs_audit().unwrap();
+}

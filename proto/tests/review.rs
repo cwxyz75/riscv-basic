@@ -166,6 +166,8 @@ fn accepted_input_round_trips() {
     .encode()
     .unwrap();
     let seed_spawn = Spawn {
+        bound: false,
+        in_job: false,
         txid: 2,
         image_offset: 16,
         image_len: 256,

@@ -196,6 +196,7 @@ pub unsafe extern "C" fn memchr(s: *const c_void, c: c_int, n: usize) -> *mut c_
 
 #[no_mangle]
 pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
+    let _entry = crate::sig::enter();
     let n = len(s) + 1;
     let d = crate::stdlib::malloc(n) as *mut c_char;
     if !d.is_null() {

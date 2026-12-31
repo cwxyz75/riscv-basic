@@ -4,27 +4,16 @@ use super::*;
 use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
-/// An R point of the blocking calls (T177): make the calling thread known to the observers, with room for everything it can register or be woken by.
-/// Idempotent; no memory is `NoMemory` and nothing has changed.
-pub(super) fn admit_caller(cx: &mut super::call::CallCx) -> Result<(), ReplyErr> {
-    let me = thread::current();
-    if thread::obs_rec(me).is_some() {
-        return Ok(());
-    }
-    let rec = cx
-        .objs()
-        .obs_admit(me)
-        .map_err(|_| (Status::NoMemory, None, None))?;
-    // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`, and for the registrations here: ORG2 (K22)
-    // keeps no map from a thread to its record; the call that admits writes it)
-    thread::set_obs_rec(me, Some(rec));
-    Ok(())
+/// The room a woken call's section gave back for its sleep is made again, **once** (WN6): `Ok` at once for a thread's own section, which gave none
+/// (WN3). No collector kick, no window, no sleep and no second try (CONCURRENCY rule 4): what the caller does when it is refused is to keep
+/// what it could not take.
+fn refit_once(objs: &mut ipc::Kobjs) -> Result<(), kcore::fmap::NoMem> {
+    objs.obs_awake().map_err(|_| kcore::fmap::NoMem)
 }
 
-/// The call is awake: the room its section gave back for the sleep is made again, and the call waits for the memory when the heap has none (garbage may hold it: the
-/// collector is asked, then a preemption point, then 1 ms sleeps), because a removed-handle note the rest of the call makes must find its room (K22). A killed
-/// process stops waiting: its teardown ends the bindings of the handles it still holds. No lock is held here.
-pub(super) fn awake(objs: &mut ipc::Kobjs) {
+/// Negative control `fault-wake-waits-for-room`: the loop before WN6, which a woken `channel_call` waited for memory in.
+#[cfg(feature = "fault-wake-waits-for-room")]
+fn awake(objs: &mut ipc::Kobjs) {
     let mut tries = 0u32;
     while objs.obs_awake().is_err() {
         if super::lifecycle::killed_now().is_some() {
@@ -42,8 +31,10 @@ pub(super) fn awake(objs: &mut ipc::Kobjs) {
 
 /// The registration of thread `me`'s wait goes (it was woken another way, or its wait ended): its record from its own thread record (no map, ORG2).
 fn forget_wait(objs: &mut ipc::Kobjs, me: Tid) {
-    // (awake: the room for the wakes the rest of the call may make, which the sleep gave back)
-    awake(objs);
+    // (a wait runs on its thread's own section, WN3, which gave no room back: the refit cannot be refused. The negative control
+    // `fault-wait-on-hart-section` runs waits elsewhere)
+    debug_assert!(objs.on_own_section() || cfg!(feature = "fault-wait-on-hart-section"));
+    let _ = refit_once(objs);
     if let Some(rec) = thread::obs_rec(me) {
         objs.obs_forget_rec(rec);
     }
@@ -59,9 +50,9 @@ fn register_wait_kind(
     h: Handle,
     kind: ObsKind,
 ) -> thread::Registered {
-    // (a thread admitted before it waits: `admit_caller`, an R point of every blocking call)
+    // (a user thread is made with its record, WN2)
     let Some(rec) = thread::obs_rec(me) else {
-        debug_assert!(false, "a thread registers only after it is admitted");
+        debug_assert!(false, "a user thread has a wait record");
         return thread::Registered::Poll;
     };
     if matches!(
@@ -145,7 +136,6 @@ fn sleep_on_object(
     (h, mask, deadline): (Handle, u32, u64),
     min: u64,
 ) -> Result<Option<u32>, ReplyErr> {
-    admit_caller(cx)?;
     let me = thread::current();
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
@@ -1003,7 +993,6 @@ fn port_block(
     port: kcore::object::ObjId,
     deadline: u64,
 ) -> Result<bool, ReplyErr> {
-    admit_caller(cx)?;
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
     let (mut objs, caller) = cx.split();
@@ -1016,8 +1005,9 @@ fn port_block(
         objs.view()
             .port_waiter_leave(r, thread::current_port_assoc())
     });
-    // (awake: the room for the wakes the rest of the call may make, which the sleep gave back)
-    awake(&mut objs);
+    // (as `forget_wait`: the port wait is on its thread's own section, WN3)
+    debug_assert!(objs.on_own_section() || cfg!(feature = "fault-wait-on-hart-section"));
+    let _ = refit_once(&mut objs);
     let gone = aspace.killed().is_some() || interrupted_now();
     if granted && (gone || waited == thread::Waited::Stop) {
         objs.view()
@@ -1077,12 +1067,11 @@ fn register_port_wait(
     filed: &core::cell::Cell<bool>,
 ) -> thread::Registered {
     let Some(rec) = rec else {
-        debug_assert!(false, "a thread registers only after it is admitted");
+        debug_assert!(false, "a user thread has a wait record");
         return thread::Registered::Poll;
     };
     // (a wait that goes round while still filed stays where it is: filing again would make it the most recent)
     if filed.get() && reg.shared().port_waiting(rec) {
-        objs.obs_idle();
         return thread::Registered::Yes;
     }
     let via = Via {
@@ -1099,7 +1088,6 @@ fn register_port_wait(
             filed.set(true);
             super::call::wake_answer(reg, objs.answer());
             if reg.shared().port_waiting(rec) {
-                objs.obs_idle();
                 thread::Registered::Yes
             } else {
                 thread::Registered::Met
@@ -1132,7 +1120,10 @@ fn port_poll_admitted(
     (port, granted): (Option<kcore::object::ObjId>, bool),
 ) -> Result<usize, ReplyErr> {
     let Some(port) = port else {
-        return port_poll_free(cx, h, shape);
+        // (a poll that met a port the look did not: what it woke is made before anything can wait, a chain crosses no preemption point)
+        let r = port_poll_free(cx, h, shape);
+        cx.wake_now();
+        return r;
     };
     let admitted = cx
         .objs()
@@ -1225,6 +1216,8 @@ pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> R
     // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
+    // (WN3: the write half, which may have moved handles, ends here; the wait, which moves none, runs on the thread's own section)
+    cx.go_to_own();
     reply_wait_wait(cx, wait)
 }
 
@@ -1274,6 +1267,8 @@ fn reply_wait_read(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<ksys::Re
 /// a refusal (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
 /// is waited for **here** and the wait made again.
 pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::at_wait_half();
     let r = loop {
         let r = port_wait_many(cx, a);
         if !refused_with_need(&r) {
@@ -1390,11 +1385,10 @@ pub(super) fn channel_call_resume(cx: &mut super::call::CallCx, a: [u64; 6]) -> 
     r
 }
 
-/// The resume's work up to the reply (a frame of its own: KT13): admitted, the call found and registered again, the donation graph told, the reply waited for. The
+/// The resume's work up to the reply (a frame of its own: KT13): the call found and registered again, the donation graph told, the reply waited for. The
 /// wait registers on the record again, in the sleep, which also looks first: a reply that came while the call was parked is taken at once.
 #[inline(never)]
 fn resume_inner(cx: &mut super::call::CallCx, a: [u64; 6], call: &mut Option<ksys::Call>) -> Reply {
-    admit_caller(cx)?;
     let me = thread::current();
     let resumed = resume_begin(cx, me, a, call).map_err(|e| (e, None, None))?;
     thread::pi_call_resume(me, resumed.call_no, resumed.reader.unwrap_or(0));
@@ -1447,12 +1441,10 @@ fn channel_call_inner(
     staged: Option<ksys::Staged>,
     made: &mut Option<ksys::Call>,
 ) -> Reply {
-    // (before anything is sent: the wait below registers without allocating)
-    admit_caller(cx)?;
     let call = made.insert(call_send_free(cx, a, staged)?);
     // (the request is queued and this thread blocks next: the server it wakes, made now, runs on this hart, L24)
     super::wake::ask_sync_wake();
-    cx.wake_now();
+    cx.end_send();
     // Wait for the reply to this call (or the peer closing, or the deadline).
     call_reply(cx, call)
 }
@@ -1467,23 +1459,17 @@ pub(super) fn call_finish(cx: &mut super::call::CallCx, call: &ksys::Call) {
         return;
     }
     release_held(cx, call.held());
-    let parked = thread::park_call(kcore::parkedset::ParkedRef {
+    let pushed = thread::park_call(kcore::parkedset::ParkedRef {
         end: call.end,
         id: call.id,
     });
-    let Ok(pushed) = parked else {
-        // (no memory for the thread's array: the call is not kept, and its record goes; a resume of its id is BAD_STATE)
-        let mut objs = cx.objs();
-        let mut mem = crate::vmofam::Session::call();
-        ipc::call_end(&mut objs.view(), call.end, call.id, mem.ledger());
-        objs.release_noted();
-        return;
-    };
     if let Some(old) = pushed {
         // (the call a fifth park pushed out: its record goes, its reply is freed with its handles closed, and a later reply to it is CALLER_GONE)
         let mut objs = cx.objs();
         let mut mem = crate::vmofam::Session::call();
-        ipc::call_end(&mut objs.view(), old.end, old.id, mem.ledger());
+        // (WN6: the oldest's unread reply may carry up to `MAX_MSG_HANDLES`, and a call kept after a refused refit has no room for a note: its
+        // references go straight on the call's dying list)
+        ipc::call_end_owed(&mut objs, old.end, old.id, mem.ledger());
         objs.release_noted();
     }
     if let Some(p) = thread::own_part() {
@@ -1586,11 +1572,25 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
         // (never for a killed caller, whose wait ends at once: it would loop here for ever, re-review A1; `ksys::channel_call_waits_again`)
         let (mut r, again) = call_take(cx, call, &mut deferred);
+        // (WN6: the reply was found and not taken, the section having no room for its notes)
+        if cx.sec().answer().take_refused() {
+            match call_unroomed(cx, call) {
+                Unroomed::Take => continue,
+                Unroomed::Wait => {
+                    cx.end_send();
+                    wait = true;
+                    continue;
+                }
+                Unroomed::Over(r) => return r,
+            }
+        }
         if let Some(d) = deferred {
             // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
             // read, so the commit always answers)
             r = call_copied(cx, call, d);
         } else if again {
+            // (what the take that found nothing woke and owes is settled before the sleep)
+            cx.end_send();
             wait = true;
             continue;
         }
@@ -1599,6 +1599,8 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         if refused_with_need(&r) {
             // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
             thread::pi_call_end(me);
+            // (the buffer's page is a pager's to supply: the call waits on its own section, and takes the reply there as after the sleep for it)
+            let _ = cx.park();
             match need_wait_in_call() {
                 Ok(()) => continue,
                 // (the reply is staged: the call is parked for `channel_call_resume`, as for a copy that failed, so the request that was run is not lost, NR1)
@@ -1616,6 +1618,36 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
     }
 }
 
+/// What [`call_reply`] does after a take that was refused for room (WN6).
+enum Unroomed {
+    /// The room is made: take the reply again.
+    Take,
+    /// The reply could not be kept either, another read of the end holding it: wait for that again.
+    Wait,
+    /// The call is over: kept (NO_MEMORY with its id), or its caller is being killed.
+    Over(Reply),
+}
+
+/// The one refit for a reply found (WN6): a section that gave its room back for the sleep makes it again, and a thread's own section, which takes
+/// no reply with a handle, is left for one that may. Refused, the call is kept with its reply (`ksys::channel_call_unroomed`). A frame of its own (KT13).
+#[inline(never)]
+fn call_unroomed(cx: &mut super::call::CallCx, call: &ksys::Call) -> Unroomed {
+    cx.sec().answer().clear_refused();
+    let made = if cx.sec().own_of_thread() {
+        cx.go_to_full()
+    } else {
+        refit_once(&mut cx.objs())
+    };
+    if made.is_ok() {
+        return Unroomed::Take;
+    }
+    let killed = super::lifecycle::killed_now().is_some();
+    match ksys::channel_call_unroomed(&mut cx.objs(), call, killed) {
+        Some(r) => Unroomed::Over(r),
+        None => Unroomed::Wait,
+    }
+}
+
 /// The sleep of `call_reply`: until the reply, the peer closing, a kill, an interrupt or the deadline. The look at the table takes its `HT` (the peek reads the
 /// table's room, which only its writer knows).
 #[inline(never)]
@@ -1623,6 +1655,12 @@ fn call_sleep(cx: &mut super::call::CallCx, call: &ksys::Call, me: Tid) {
     let Some(reg) = super::registry() else {
         return;
     };
+    // (the reply is the server's to make: no section of the hart's is held through the sleep, or through a suspension at its head. A reply with no handle
+    // is taken on the own section; one with handles finds no room there and `call_unroomed` makes a full one, WN6. The negative control keeps the
+    // hart's, which its wait for room after the wake is about)
+    if !cfg!(feature = "fault-wake-waits-for-room") {
+        let _ = cx.park();
+    }
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
     let (cell, aspace) = (caller.handles, caller.aspace);
@@ -1637,7 +1675,11 @@ fn call_sleep(cx: &mut super::call::CallCx, call: &ksys::Call, me: Tid) {
         || register_wait_kind(&mut objs, &handles, me, call.ch, ObsKind::Call(call.id)),
         call.deadline,
     );
-    // (the registration stays until the call ends: `call_end_free`; only the room the sleep gave back is made again)
+    // (the registration stays until the call ends: `call_end_free`. The room the sleep gave back is made again only when there is a reply to
+    // take, WN6: `call_unroomed`)
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::at_call_wake();
+    #[cfg(feature = "fault-wake-waits-for-room")]
     awake(&mut objs);
 }
 

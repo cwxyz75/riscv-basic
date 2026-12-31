@@ -6,6 +6,8 @@
 #![no_main]
 // Test failures carry a fixed 200-byte message buffer by design (there is no allocator).
 #![allow(clippy::result_large_err)]
+// (DL5's test of `#[thread_local]`; user space is built on the pinned nightly)
+#![feature(thread_local)]
 
 extern crate alloc;
 
@@ -304,6 +306,27 @@ impl LockTakes {
             return Ok(None);
         };
         Ok((raw.hart == own.hart).then_some((own, raw)))
+    }
+
+    /// As `bracket`, for one class alone, over `f` and then `hold`: `(the takes the readings cost by themselves, the raw takes around the two)`. A few
+    /// calls of its own against `bracket`'s hundreds, so it is short against a time slice. A reading between the two says that `f` ran on the hart of
+    /// the outer ones, however long `hold` is; its own section is in both figures.
+    fn bracket_one(
+        class: usize,
+        f: &mut dyn FnMut() -> Outcome,
+        hold: &mut dyn FnMut(),
+    ) -> Result<Option<(u64, u64)>, Detail> {
+        let read = || Self::read(310, class);
+        let a = read();
+        let b = read();
+        let c = read();
+        f()?;
+        let d = read();
+        hold();
+        let e = read();
+        let hart = |v: u64| v >> 48;
+        let same = [b, c, d, e].iter().all(|v| hart(*v) == hart(a));
+        Ok((same && e != u64::MAX).then(|| (2 * (b - a), e - c)))
     }
 
     /// The element-wise least of two deltas: extra takes from the hart's other work (a tick, a tail, another thread) only add, to the bracket and to
@@ -6470,6 +6493,1147 @@ extern "C" fn handle_reply_server(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+static KEPT_OUTCOME: AtomicU64 = AtomicU64::new(0);
+
+/// WN2 (acceptance): keeping a call takes no memory: a thread's first park, with the heap refusing, keeps the call, and a resume takes its reply.
+fn a_kept_call_is_kept_with_the_heap_refusing() -> Outcome {
+    /// A thread that has kept no call yet calls on the channel end `arg` with a reply buffer that is not there, so the call is kept (CALL3); under `fault-alloc` every
+    /// allocation from the park on is refused (`debug_stat` 443). 1: the call was kept and resumed; else the line that failed.
+    extern "C" fn kept_call_thread(client: usize) -> ! {
+        let req = 9u32.to_le_bytes();
+        let mut reply = [0u8; 8];
+        let mut got = [0u64; 1];
+        let args = |rep: u64, handles: u64| CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 4,
+            req_nhandles: 0,
+            rep_bytes: rep,
+            rep_handles: handles,
+            rep_max_bytes: 8,
+            rep_max_handles: 1,
+            deadline: sys::clock_get() + 5000,
+        };
+        let faults = sys::debug_stat(203) != 0;
+        if faults {
+            sys::debug_stat(443);
+        }
+        let bad = sys::channel_call(client as u64, &args(0x10, got.as_mut_ptr() as u64));
+        if faults {
+            sys::debug_stat(201);
+        }
+        let out = if st(bad) != Some(S::InvalidArgs) {
+            100 + bad.status as u64
+        } else if bad.a3 == 0 {
+            2
+        } else {
+            let r = sys::channel_call_resume(
+                client as u64,
+                bad.a3 as u64,
+                &args(reply.as_mut_ptr() as u64, got.as_mut_ptr() as u64),
+            );
+            if r.status == 0 && reply[..4] == req {
+                sys::handle_close(got[0]);
+                1
+            } else {
+                200 + r.status as u64
+            }
+        };
+        KEPT_OUTCOME.store(out, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+
+    let (client, server) = channel()?;
+    let e = event()?;
+    ACT_B.store(server, Ordering::SeqCst);
+    INTR_H.store(e, Ordering::SeqCst);
+    let s = new_thread(handle_reply_server, 0)?;
+    let t = new_thread(kept_call_thread, client as usize)?;
+    wait_signal(t, sig::TERMINATED, 10_000, "the caller ends")?;
+    ensure_eq!(
+        KEPT_OUTCOME.load(Ordering::SeqCst),
+        1,
+        "the call was kept and resumed"
+    );
+    sys::handle_close(client);
+    wait_signal(s, sig::TERMINATED, 5000, "the server ends")?;
+    for h in [t, s, server, e] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// WN2: what the calling thread was made with, as `debug_stat` 442 answers it: its wait record (1), its own section (2) and its set of kept calls (4).
+const WAIT_STATE: u64 = 442;
+const WAIT_STATE_ALL: u64 = 7;
+static FIRST_WAIT_STATE: AtomicU64 = AtomicU64::new(0);
+static FIRST_WAIT_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static FIRST_WAIT_AFTER: AtomicU64 = AtomicU64::new(0);
+
+/// WN2 (acceptance): a user thread is made with its wait record, so its first wait admits nothing: a new thread has its record, its own section and its set of
+/// kept calls before its first blocking call, and has the same after it. Under `fault-alloc` that wait, which sleeps, is made with every allocation
+/// refused and is not refused (WN3).
+fn a_threads_first_wait_admits_nothing() -> Outcome {
+    /// A thread that has made no blocking call: it asks what it has, then makes its first wait on the event `arg`.
+    extern "C" fn first_wait_thread(arg: usize) -> ! {
+        FIRST_WAIT_STATE.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
+        // (under `fault-alloc` every allocation of this thread is refused)
+        let faults = sys::debug_stat(203) != 0;
+        if faults {
+            sys::debug_stat2(208, 1);
+        }
+        let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 1);
+        if faults {
+            sys::debug_stat(201);
+        }
+        FIRST_WAIT_STATUS.store(r.status as u64, Ordering::SeqCst);
+        FIRST_WAIT_AFTER.store(sys::debug_stat(WAIT_STATE), Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+
+    let e = event()?;
+    let t = new_thread(first_wait_thread, e as usize)?;
+    wait_signal(t, sig::TERMINATED, 5000, "the thread ends")?;
+    ensure_eq!(
+        FIRST_WAIT_STATE.load(Ordering::SeqCst),
+        WAIT_STATE_ALL,
+        "record, own section and parked set before the first wait"
+    );
+    let status = FIRST_WAIT_STATUS.load(Ordering::SeqCst);
+    ensure_eq!(
+        status,
+        S::TimedOut.code() as i64 as u64,
+        "the first wait said"
+    );
+    ensure_eq!(
+        FIRST_WAIT_AFTER.load(Ordering::SeqCst),
+        WAIT_STATE_ALL,
+        "and after a wait that slept"
+    );
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// WN3's waits, each made by a new thread with every allocation of its own refused (`fault-alloc`).
+/// The user signal the event waits are for.
+const WN3_BIT: u32 = 1 << 24;
+const WN3_WAITS: [&str; 6] = [
+    "object_wait that times out",
+    "object_wait ended by a signal",
+    "object_wait_bytes",
+    "port_wait_many on an empty port",
+    "port_wait_many woken by port_queue",
+    "channel_reply_wait whose wait times out",
+];
+static WN3_H: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static WN3_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN3_A: AtomicU64 = AtomicU64::new(0);
+static WN3_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static WN3_ASLEEP: AtomicU64 = AtomicU64::new(0);
+
+/// The wait `case` of [`WN3_WAITS`] over the handles in [`WN3_H`] (the event or socket end or port; the server end; the reply id): its status and the
+/// register that says what it delivered (`a1`, or `a2` for `channel_reply_wait`).
+fn wn3_wait(case: usize, deadline: u64) -> (u64, u64) {
+    let [h, server, id] = [0, 1, 2].map(|i| WN3_H[i].load(Ordering::SeqCst));
+    let mut packets = [rt::PortPacket::default(); 4];
+    let r = match case {
+        0 => sys::object_wait(h, WN3_BIT, deadline),
+        1 => sys::object_wait(h, WN3_BIT, deadline + 5000),
+        2 => sys::object_wait_bytes(h, sig::READABLE, 4, 0, deadline),
+        3 => sys::port_wait_many(h, &mut packets, deadline),
+        4 => sys::port_wait_many(h, &mut packets, deadline + 5000),
+        _ => sys::channel_reply_wait_id(server, id, b"re", &[], h, &mut packets, deadline),
+    };
+    let a = if case == 5 { r.a2 } else { r.a1 };
+    (r.status as u64, a as u64)
+}
+
+/// A thread that makes wait `arg` with every class-R allocation of its own refused.
+extern "C" fn wn3_refused_waiter(case: usize) -> ! {
+    let refusing = sweep_stat(203, 0) != 0;
+    // (the buffers' pages are there before the arming: a buffer's page is the caller's, not the wait's)
+    core::hint::black_box([0u8; 1024]);
+    let deadline = sys::clock_get() + 20;
+    if refusing {
+        // (`channel_reply_wait`'s write half may be refused: its arming is at the wait half)
+        if case == 5 {
+            sweep_stat(446, 0);
+        } else {
+            sweep_stat(208, 1);
+            // (and no section for a context on the hart: a spare with room enough would let a wait that takes one pass with nothing allocated; a wait
+            // on its thread's own section asks for none)
+            sweep_stat(447, 1);
+        }
+    }
+    let (status, a) = wn3_wait(case, deadline);
+    if refusing {
+        sweep_stat(201, 0);
+    }
+    WN3_STATUS.store(status, Ordering::SeqCst);
+    WN3_A.store(a, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The caller of `channel_reply_wait`'s case: one call, which the reply ends.
+extern "C" fn wn3_caller(client: usize) -> ! {
+    let req = 5u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    sys::channel_call(client as u64, &args);
+    sys::thread_exit(0)
+}
+
+/// The handles one case waits over, made; what to close after it.
+fn wn3_setup(case: usize) -> Result<Vec<u64>, Detail> {
+    let mut made = Vec::new();
+    let (h, server, id) = match case {
+        0 | 1 => (event()?, 0, 0),
+        2 => {
+            let (a, b) = socket()?;
+            made.push(a);
+            (b, 0, 0)
+        }
+        3 | 4 => (port()?, 0, 0),
+        _ => {
+            let (client, server) = channel()?;
+            let t = new_thread(wn3_caller, client as usize)?;
+            wait_signal(server, sig::READABLE, 5000, "the request arrives")?;
+            let mut buf = [0u8; 8];
+            let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!(st(r), Some(S::Ok), "the request");
+            made.extend([client, server, t]);
+            (port()?, server, r.a3 as u64)
+        }
+    };
+    made.push(h);
+    for (slot, v) in WN3_H.iter().zip([h, server, id]) {
+        slot.store(v, Ordering::SeqCst);
+    }
+    Ok(made)
+}
+
+/// One case of `a_wait_is_never_refused_for_memory`.
+fn wn3_refused_case(case: usize, path: &str) -> Outcome {
+    let what = WN3_WAITS[case];
+    let made = wn3_setup(case)?;
+    WN3_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(wn3_refused_waiter, case)?;
+    nap_ticks(8);
+    if case == 1 {
+        ensure_eq!(
+            st(sys::object_signal(made[made.len() - 1], 0, WN3_BIT)),
+            Some(S::Ok),
+            "signal"
+        );
+    } else if case == 4 {
+        sys::port_queue(made[made.len() - 1], 1, [0; 4]);
+    }
+    let ended = wait_signal(t, sig::TERMINATED, 3000, what);
+    // (a waiter that did not end is let go: it waits for memory)
+    sweep_stat(201, 0);
+    ended?;
+    let status = WN3_STATUS.load(Ordering::SeqCst);
+    let want = match case {
+        1 | 4 => S::Ok,
+        _ => S::TimedOut,
+    };
+    ensure_eq!(status, want.code() as i64 as u64, "{} ({})", what, path);
+    if case == 4 || case == 5 {
+        ensure_eq!(
+            WN3_A.load(Ordering::SeqCst),
+            1,
+            "{} ({}): delivered",
+            what,
+            path
+        );
+    }
+    sys::handle_close(t);
+    for h in made {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// WN3 (acceptance): a wait is never refused for memory: with every class-R allocation of the waiting thread refused (a `fault-alloc` kernel; without
+/// one the same waits run unarmed), each wait that sleeps ends as it says, on the hot path and on the full one.
+fn a_wait_is_never_refused_for_memory() -> Outcome {
+    for path in ["hot", "full"] {
+        for case in 0..WN3_WAITS.len() {
+            sweep_stat(444, u64::from(path == "full"));
+            let r = wn3_refused_case(case, path);
+            sweep_stat(201, 0);
+            r?;
+        }
+    }
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: waits ran with the heap refusing");
+    }
+    Ok(())
+}
+
+/// WN6's caller: the channel end it calls on, what its call and its resume answered, and how many handles the resume took.
+static WN6_CH: AtomicU64 = AtomicU64::new(0);
+static WN6_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN6_ID: AtomicU64 = AtomicU64::new(0);
+static WN6_RESUMED: AtomicU64 = AtomicU64::new(u64::MAX);
+static WN6_HANDLES: AtomicU64 = AtomicU64::new(0);
+
+/// Answers the caller's first call with no handle: a new channel's first call takes the full path, which makes its end's room for calls, so that
+/// the next one can be hot.
+fn wn6_warm_up(server: u64) -> Outcome {
+    wait_signal(server, sig::READABLE, 5000, "the first request arrives")?;
+    let mut buf = [0u8; 8];
+    let request = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(st(request), Some(S::Ok), "the first request");
+    let replied = sys::channel_reply(
+        server,
+        request.a3 as u64,
+        b"yes!".as_ptr(),
+        4,
+        core::ptr::null(),
+        0,
+    );
+    ensure_eq!(st(replied), Some(S::Ok), "the first reply");
+    Ok(())
+}
+
+/// WN6's server: reads the request, waits until the caller is asleep, answers with two events. The request's reply id.
+fn wn6_serve(server: u64) -> Result<u64, Detail> {
+    wait_signal(server, sig::READABLE, 5000, "the request arrives")?;
+    let mut buf = [0u8; 8];
+    let request = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(st(request), Some(S::Ok), "the request");
+    let id = request.a3 as u64;
+    nap_ticks(8);
+    let events = [event()?, event()?];
+    let replied = sys::channel_reply(server, id, b"yes!".as_ptr(), 4, events.as_ptr(), 2);
+    ensure_eq!(st(replied), Some(S::Ok), "the reply");
+    Ok(id)
+}
+
+/// One WN6 call and what it must come to. `cold`: the hot path, sent to the full path's reply half by a reply buffer that cannot be written.
+fn wn6_round(cold: bool) -> Outcome {
+    let (client, server) = channel()?;
+    WN6_CH.store(client, Ordering::SeqCst);
+    WN6_STATUS.store(u64::MAX, Ordering::SeqCst);
+    WN6_RESUMED.store(u64::MAX, Ordering::SeqCst);
+    WN6_ID.store(0, Ordering::SeqCst);
+    let refusing = sweep_stat(203, 0) != 0;
+    let t = new_thread(wn6_caller, usize::from(cold))?;
+    if cold {
+        wn6_warm_up(server)?;
+    }
+    let id = wn6_serve(server)?;
+    let ended = wait_signal(
+        t,
+        sig::TERMINATED,
+        3000,
+        "the call returns with the heap refusing",
+    );
+    // (a caller that did not return is let go: it waits for memory)
+    sweep_stat(201, 0);
+    ended?;
+    let status = WN6_STATUS.load(Ordering::SeqCst) as i64;
+    if refusing || cold {
+        let want = if refusing {
+            S::NoMemory
+        } else {
+            S::InvalidArgs
+        };
+        ensure_eq!(status, i64::from(want.code()), "the call");
+        ensure_eq!(WN6_ID.load(Ordering::SeqCst), id, "the call is kept");
+        ensure_eq!(WN6_RESUMED.load(Ordering::SeqCst), 0, "the resume");
+    } else {
+        ensure_eq!(status, 0, "the call");
+    }
+    ensure_eq!(WN6_HANDLES.load(Ordering::SeqCst), 2, "both handles");
+    let mut buf = [0u8; 8];
+    let second = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(second),
+        Some(S::ShouldWait),
+        "the server saw one request"
+    );
+    sys::handle_close(t);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// WN6 (acceptance): a call never waits for memory after its reply came: refused what it needs to take the reply, it returns NO_MEMORY with the
+/// call's id at once, and the resume takes the reply whole. The server sees one request. Twice: on the full path with every allocation of the
+/// caller refused from its wake on, and on the hot path's cold end, on the thread's own section with none to be had for the take. (Without
+/// `fault-alloc`, the same two calls unarmed.)
+fn a_call_never_waits_for_memory_after_its_reply_came() -> Outcome {
+    wn6_round(false)?;
+    wn6_round(true)?;
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: a call was woken with the heap refusing");
+    }
+    Ok(())
+}
+
+/// One `channel_call`, refused from its wake on (a `fault-alloc` kernel; `cold`: see `wn6_round`); a call that is kept is resumed with memory.
+extern "C" fn wn6_caller(cold: usize) -> ! {
+    let client = WN6_CH.load(Ordering::SeqCst);
+    let req = 6u32.to_le_bytes();
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 2];
+    let mut args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 2,
+        deadline: sys::clock_get() + 5000,
+    };
+    if cold != 0 {
+        sys::channel_call(client, &args);
+        args.deadline = sys::clock_get() + 5000;
+        args.rep_bytes = 16;
+    }
+    if sweep_stat(203, 0) != 0 {
+        if cold != 0 {
+            sweep_stat(447, 1);
+        } else {
+            sweep_stat(444, 1);
+            sweep_stat(449, 0);
+        }
+    }
+    let r = sys::channel_call(client, &args);
+    sweep_stat(201, 0);
+    WN6_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    let mut taken = r.a2;
+    if r.status != S::Ok.code() && r.a3 != 0 {
+        WN6_ID.store(r.a3 as u64, Ordering::SeqCst);
+        args.rep_bytes = reply.as_mut_ptr() as u64;
+        let again = sys::channel_call_resume(client, r.a3 as u64, &args);
+        WN6_RESUMED.store(again.status as i64 as u64, Ordering::SeqCst);
+        taken = again.a2;
+    }
+    WN6_HANDLES.store(taken as u64, Ordering::SeqCst);
+    for h in got {
+        if h != 0 {
+            sys::handle_close(h);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread whose allocations are counted from the wake: armed never to fail, paused until the waker lets the count go.
+extern "C" fn wn3_counted_waiter(case: usize) -> ! {
+    core::hint::black_box([0u8; 1024]);
+    let deadline = sys::clock_get() + 20;
+    sweep_stat(208, u64::MAX);
+    sweep_stat(207, 1);
+    WN3_ASLEEP.store(1, Ordering::SeqCst);
+    let (status, _) = wn3_wait(case, deadline);
+    WN3_ALLOCS.store(sweep_stat(202, 0), Ordering::SeqCst);
+    sweep_stat(201, 0);
+    WN3_STATUS.store(status, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// WN3 (acceptance): a woken wait makes nothing: no allocation from the wake to the return (`object_wait` and `port_wait_many` on the full path).
+fn a_woken_wait_makes_no_allocation() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        return Ok(());
+    }
+    for case in [1, 4] {
+        let made = wn3_setup(case)?;
+        WN3_STATUS.store(u64::MAX, Ordering::SeqCst);
+        WN3_ASLEEP.store(0, Ordering::SeqCst);
+        sweep_stat(444, 1);
+        let t = new_thread(wn3_counted_waiter, case)?;
+        while WN3_ASLEEP.load(Ordering::SeqCst) == 0 {
+            sys::thread_yield();
+        }
+        nap_ticks(15);
+        sweep_stat(207, 0);
+        if case == 1 {
+            ensure_eq!(
+                st(sys::object_signal(made[made.len() - 1], 0, WN3_BIT)),
+                Some(S::Ok),
+                "signal"
+            );
+        } else {
+            sys::port_queue(made[made.len() - 1], 1, [0; 4]);
+        }
+        let ended = wait_signal(t, sig::TERMINATED, 3000, WN3_WAITS[case]);
+        sweep_stat(201, 0);
+        ended?;
+        ensure_eq!(WN3_STATUS.load(Ordering::SeqCst), 0, "{}", WN3_WAITS[case]);
+        ensure_eq!(
+            WN3_ALLOCS.load(Ordering::SeqCst),
+            0,
+            "{}: allocations from the wake to the return",
+            WN3_WAITS[case]
+        );
+        sys::handle_close(t);
+        for h in made {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
+static WN3_GO: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that sleeps in `object_wait` on the event `arg` once it is told to.
+extern "C" fn wn3_sleeper(arg: usize) -> ! {
+    while WN3_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    WN3_ASLEEP.store(1, Ordering::SeqCst);
+    sys::object_wait(arg as u64, WN3_BIT, sys::clock_get() + 5000);
+    sys::thread_exit(0)
+}
+
+/// Yield until `ticks` have passed (no system call that takes a section).
+fn wn3_yield_for(ticks: u64) {
+    let until = sys::clock_get() + ticks;
+    while sys::clock_get() < until {
+        sys::thread_yield();
+    }
+}
+
+/// The one-hart body of `a_hart_keeps_its_spare_while_a_thread_sleeps`.
+fn wn3_spare_body() -> Outcome {
+    let e = event()?;
+    let spare = event()?;
+    WN3_GO.store(0, Ordering::SeqCst);
+    WN3_ASLEEP.store(0, Ordering::SeqCst);
+    let t = new_thread(wn3_sleeper, e as usize)?;
+    sweep_stat(444, 1);
+    // (this read leaves the hart with its spare)
+    let before = sweep_stat(445, 0);
+    WN3_GO.store(1, Ordering::SeqCst);
+    while WN3_ASLEEP.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    wn3_yield_for(20);
+    sys::handle_close(spare);
+    let after = sweep_stat(445, 0);
+    sweep_stat(201, 0);
+    ensure_eq!(st(sys::object_signal(e, 0, WN3_BIT)), Some(S::Ok), "signal");
+    wait_signal(t, sig::TERMINATED, 3000, "the sleeper ends")?;
+    ensure_eq!(after, before, "a call after a thread slept made a section");
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// WN3 (acceptance): a thread asleep in a wait holds nothing of its hart's: the next call on the hart finds the spare section (on one hart, the
+/// others offline).
+fn a_hart_keeps_its_spare_while_a_thread_sleeps() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        return Ok(());
+    }
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let mut n = 0;
+    while st(sys::hart_info(res, n)) == Some(S::Ok) {
+        n += 1;
+    }
+    for i in 1..n {
+        ensure_eq!(st(sys::hart_set_online(res, i, 0)), Some(S::Ok), "offline");
+    }
+    let r = wn3_spare_body();
+    sweep_stat(201, 0);
+    for i in 1..n {
+        sys::hart_set_online(res, i, 1);
+    }
+    r
+}
+
+/// Run `call` with no section to be had at its entry and every class-R allocation of this thread refused (a `fault-alloc` kernel; without one the
+/// call runs unarmed). Its result is not NO_MEMORY, whatever else it is, and no note of a removed handle found the thread's section full.
+fn wn5_refused(what: &str, full: bool, call: impl FnOnce() -> Ret) -> Result<Ret, Detail> {
+    let refusing = sweep_stat(203, 0) != 0;
+    if refusing {
+        sweep_stat(444, u64::from(full));
+        sweep_stat(447, 1);
+        sweep_stat(208, 1);
+    }
+    let r = call();
+    if refusing {
+        sweep_stat(201, 0);
+        ensure_eq!(sweep_stat(448, 0), 0, "{}: a note found no room", what);
+    }
+    ensure!(
+        st(r) != Some(S::NoMemory),
+        "{} answered NO_MEMORY (full path: {full})",
+        what
+    );
+    Ok(r)
+}
+
+/// [`wn5_refused`] of a call that succeeds.
+fn wn5_ok(what: &str, full: bool, call: impl FnOnce() -> Ret) -> Outcome {
+    let r = wn5_refused(what, full, call)?;
+    ensure_eq!(st(r), Some(S::Ok), "{}", what);
+    Ok(())
+}
+
+/// The calls on objects of the caller's own that make nothing.
+fn wn5_object_calls(full: bool) -> Outcome {
+    let p = port()?;
+    let (e, gone) = (event()?, event()?);
+    for (key, h) in [(1, e), (2, gone)] {
+        ensure_eq!(st(sys::port_bind(p, h, WN3_BIT, key)), Some(S::Ok), "bind");
+    }
+    wn5_ok("object_signals", full, || sys::object_signals(e))?;
+    wn5_ok("object_signal", full, || sys::object_signal(e, 0, WN3_BIT))?;
+    wn5_ok("port_unbind", full, || sys::port_unbind(p, 1))?;
+    wn5_ok("handle_close", full, || sys::handle_close(gone))?;
+    let (a, b) = channel()?;
+    ensure_eq!(st(sys::port_bind(p, b, WN3_BIT, 3)), Some(S::Ok), "bind");
+    wn5_ok("object_signal_peer", full, || {
+        sys::object_signal_peer(a, 0, WN3_BIT)
+    })?;
+    wn5_ok("handle_close of a channel end", full, || {
+        sys::handle_close(b)
+    })?;
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let armed = [0, sys::clock_get() + 100_000, 0, u64::MAX, 0, 0];
+    ensure_eq!(st(sys::timer_set_record(t, &armed)), Some(S::Ok), "arm");
+    wn5_ok("timer_cancel", full, || sys::timer_cancel(t))?;
+    for h in [p, e, a, t] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A binding made through a handle ends with the handle (L21c): signalling the object through a second handle then queues nothing on the port.
+fn wn5_binding_gone(p: u64, other: u64, what: &str) -> Outcome {
+    ensure_eq!(
+        st(sys::object_signal(other, 0, WN3_BIT)),
+        Some(S::Ok),
+        "signal"
+    );
+    let mut packets = [rt::PortPacket::default(); 1];
+    let r = sys::port_wait_many(p, &mut packets, 0);
+    ensure_eq!(
+        st(r),
+        Some(S::TimedOut),
+        "{}: the binding outlived its handle",
+        what
+    );
+    Ok(())
+}
+
+/// A close on the thread's own section still ends what was made through the handle (the note it takes is kept until the call ends).
+fn wn5_close_ends_its_bindings(full: bool) -> Outcome {
+    let (p, e) = (port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    wn5_ok("handle_close of a bound handle", full, || {
+        sys::handle_close(e)
+    })?;
+    wn5_binding_gone(p, other, "handle_close")?;
+    for h in [p, other] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A handle that leaves the table in the send half of `channel_reply_wait` ends the bindings made through it, as one a `channel_write` sends does.
+fn a_binding_ends_with_a_handle_sent_by_reply_wait() -> Outcome {
+    let (p, idle, e) = (port()?, port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    let (a, b) = channel()?;
+    let mut packets = [rt::PortPacket::default(); 1];
+    let r = sys::channel_reply_wait(a, b"x", &[e], idle, &mut packets, 0);
+    ensure_eq!(
+        (st(r), r.a2),
+        (Some(S::TimedOut), 1),
+        "sent, nothing waited for"
+    );
+    wn5_binding_gone(p, other, "channel_reply_wait")?;
+    for h in [p, idle, other, a, b] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+static WN5_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The client of [`a_binding_ends_with_a_handle_sent_by_channel_call`]: one `channel_call` on `channel` that sends [`WN5_SENT`].
+extern "C" fn wn5_caller(channel: usize) -> ! {
+    let sent = [WN5_SENT.load(Ordering::SeqCst)];
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: b"c".as_ptr() as u64,
+        req_handles: sent.as_ptr() as u64,
+        req_nbytes: 1,
+        req_nhandles: 1,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 3000,
+    };
+    let r = sys::channel_call(channel as u64, &args);
+    sys::thread_exit(i32::from(r.status != 0))
+}
+
+/// A handle sent by a `channel_call` on the full path ends the bindings made through it at the send, not when the reply ends the call.
+fn a_binding_ends_with_a_handle_sent_by_channel_call() -> Outcome {
+    let (p, e) = (port()?, event()?);
+    let other = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(st(sys::port_bind(p, e, WN3_BIT, 7)), Some(S::Ok), "bind");
+    let (a, b) = channel()?;
+    WN5_SENT.store(e, Ordering::SeqCst);
+    // (a `fault-alloc` kernel: the call takes the full path; any other kernel runs whichever path it takes)
+    let selectable = sweep_stat(203, 0) != 0;
+    if selectable {
+        sweep_stat(444, 1);
+    }
+    // (selector 444 is cleared whatever fails here)
+    let served = (|| -> Result<_, Detail> {
+        let t = new_thread(wn5_caller, a as usize)?;
+        wait_signal(b, sig::READABLE, 1000, "the request arrives")?;
+        let mut request = [0u8; 8];
+        let mut got = [0u64; 1];
+        let r = ok(
+            sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
+            "read the request",
+        )?;
+        // (the request is read and not answered: the caller is inside its call)
+        Ok((t, got[0], r.a3, wn5_binding_gone(p, other, "channel_call")))
+    })();
+    if selectable {
+        sweep_stat(444, 0);
+    }
+    let (t, got, id, gone) = served?;
+    ok(
+        sys::channel_reply(b, id as u64, b"r".as_ptr(), 1, core::ptr::null(), 0),
+        "reply",
+    )?;
+    wait_signal(t, sig::TERMINATED, 3000, "the caller ends")?;
+    gone?;
+    for h in [p, other, got, t, a, b] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The socket calls that make nothing: a read, a read into a vector (one that the hot path leaves to the full one for its size), and a shutdown.
+fn wn5_socket_calls(full: bool) -> Outcome {
+    let (a, b) = socket()?;
+    let data = [7u8; 3000];
+    let mut into = [0u8; 3000];
+    let sent = sys::socket_write(a, data.as_ptr(), data.len());
+    ensure_eq!((st(sent), sent.a1), (Some(S::Ok), 3000), "socket_write");
+    let r = wn5_refused("socket_read", full, || {
+        sys::socket_read(b, into.as_mut_ptr(), 100)
+    })?;
+    ensure_eq!((st(r), r.a1), (Some(S::Ok), 100), "socket_read");
+    let iov = [into.as_mut_ptr() as u64, 2000u64];
+    let record = [rt::abi::socket_vec::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = wn5_refused("socket_readv", full, || {
+        sys::socket_readv(b, record.as_ptr(), core::mem::size_of_val(&record))
+    })?;
+    ensure_eq!(st(r), Some(S::Ok), "socket_readv");
+    // (the heap refusing its vector's room, the read is a short one)
+    ensure!(r.a1 > 0 && r.a1 <= 2000, "socket_readv read {}", r.a1);
+    ensure!(into[..r.a1].iter().all(|&x| x == 7), "the bytes read");
+    wn5_ok("socket_shutdown", full, || {
+        sys::socket_shutdown(a, rt::abi::socket_shutdown_how::WRITE)
+    })?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
+/// The calls on threads, processes, jobs and exceptions that make nothing.
+fn wn5_task_calls(full: bool) -> Outcome {
+    let e = event()?;
+    WN3_GO.store(1, Ordering::SeqCst);
+    let t = new_thread(wn3_sleeper, e as usize)?;
+    nap(2)?;
+    wn5_ok("thread_suspend", full, || sys::thread_suspend(t))?;
+    wn5_ok("thread_resume", full, || sys::thread_resume(t))?;
+    wn5_ok("thread_interrupt", full, || sys::thread_interrupt(t))?;
+    wait_signal(t, sig::TERMINATED, 3000, "the interrupted sleeper ends")?;
+    let (p, mine) = launch(71)?;
+    ensure!(reports_arrive(mine, 500), "the child counts");
+    wn5_ok("process_suspend", full, || sys::process_suspend(p))?;
+    wn5_ok("process_resume", full, || sys::process_resume(p))?;
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    wn5_ok("job_kill", full, || sys::job_kill(j, 0))?;
+    sys::process_kill(p, 0);
+    wait_ended(p, 2000)?;
+    let ch = core::cell::Cell::new(0u64);
+    let (q, m) = launch_image_with(IMAGE.load(Ordering::Relaxed), 156, 0, &|q| {
+        ch.set(ok(sys::process_exception_channel(q), "the child's channel")?.a1 as u64);
+        Ok(())
+    })?;
+    let eh = ex2_message(ch.get())?.6;
+    // (no level is left to pass it to: the child ends)
+    wn5_ok("exception_resume", full, || {
+        sys::exception_resume(eh, rt::abi::exception::NEXT)
+    })?;
+    wait_ended(q, 2000)?;
+    for h in [e, t, p, mine, j, q, m, eh, ch.get()] {
+        sys::handle_close(h);
+    }
+    wn8_state_calls(full)
+}
+
+/// WN8: the calls a signal's delivery makes on the stopped thread, and the one that arms its stop's binding again, make nothing either.
+fn wn8_state_calls(full: bool) -> Outcome {
+    let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    wait_signal(t, sig::SUSPENDED, 2000, "the thread stops")?;
+    let mut v = Vec::new();
+    for vlenb in [16usize, 32, 64, 128, 256] {
+        let mut b = vec![0u8; 32 + 32 * vlenb];
+        if st(sys::thread_read_state(t, VECK, b.as_mut_ptr(), b.len())) == Some(S::Ok) {
+            v = b;
+            break;
+        }
+    }
+    ensure!(!v.is_empty(), "the machine has a vector unit");
+    let (mut g, mut f) = ([0u64; 32], [0u64; 33]);
+    let (gp, fp) = (g.as_mut_ptr().cast::<u8>(), f.as_mut_ptr().cast::<u8>());
+    for (kind, at, len) in [
+        (1, gp, 256),
+        (FPK, fp, 264),
+        (VECK, v.as_mut_ptr(), v.len()),
+    ] {
+        wn5_ok("thread_read_state", full, || {
+            sys::thread_read_state(t, kind, at, len)
+        })?;
+        wn5_ok("thread_write_state", full, || {
+            sys::thread_write_state(t, kind, at, len)
+        })?;
+    }
+    let (port, e) = (port()?, event()?);
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            port,
+            e,
+            sig::SIGNALED,
+            1,
+            rt::abi::port_flags::ONESHOT
+        )),
+        Some(S::Ok),
+        "bind"
+    );
+    wn5_ok("port_rearm", full, || sys::port_rearm(port, 1))?;
+    for h in [port, e] {
+        sys::handle_close(h);
+    }
+    olf2_release(t)
+}
+
+/// WN5 (acceptance): a call that makes nothing is never refused for memory, on the hot path or the full one. (On a `fault-alloc` kernel; without one
+/// the same calls run unarmed.)
+fn calls_that_make_nothing_are_never_refused() -> Outcome {
+    for full in [true, false] {
+        wn5_object_calls(full)?;
+        wn5_close_ends_its_bindings(full)?;
+        wn5_socket_calls(full)?;
+        wn5_task_calls(full)?;
+        with_rtc(|res| {
+            let Some(irq) = rtc_object(res)? else {
+                return Ok(());
+            };
+            // (nothing is pending: BAD_STATE, from the call's own body)
+            let r = wn5_refused("interrupt_ack", full, || sys::interrupt_ack(irq));
+            sys::handle_close(irq);
+            r.map(|_| ())
+        })?;
+    }
+    if sweep_stat(203, 0) != 0 {
+        println!("suite: calls that make nothing ran with the heap refusing");
+    }
+    Ok(())
+}
+
+/// WN5 (acceptance): a thread stopped at its return to user code can be suspended, resumed and interrupted out of a wait with the heap refusing.
+fn a_stopped_thread_can_be_resumed_with_the_heap_refusing() -> Outcome {
+    use rt::abi::suspend_flags::AT_USER;
+    let e = event()?;
+    WN3_GO.store(1, Ordering::SeqCst);
+    let t = new_thread(wn3_sleeper, e as usize)?;
+    nap(2)?;
+    wn5_ok("thread_suspend AT_USER", true, || {
+        sys::thread_suspend_flags(t, AT_USER)
+    })?;
+    wn5_ok("thread_resume AT_USER", true, || {
+        sys::thread_resume_flags(t, AT_USER)
+    })?;
+    wn5_ok("thread_suspend AT_USER", true, || {
+        sys::thread_suspend_flags(t, AT_USER)
+    })?;
+    // (the interrupt ends the wait; the thread stays stopped at its return until it is resumed)
+    wn5_ok("thread_interrupt", true, || sys::thread_interrupt(t))?;
+    wait_signal(t, sig::STOPPED_AT_USER, 3000, "stopped at its return")?;
+    wn5_ok("thread_resume AT_USER", true, || {
+        sys::thread_resume_flags(t, AT_USER)
+    })?;
+    wait_signal(t, sig::TERMINATED, 3000, "the resumed thread ends")?;
+    sys::handle_close(t);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// WN8: the supervisor of `a_supervisor_loop_survives_a_refusing_heap`: its port, the handle of the one child it watches, what it says a round is
+/// done on, and its counts (waits that returned, restarts refused).
+static WN8_PORT: AtomicU64 = AtomicU64::new(0);
+static WN8_CHILD: AtomicU64 = AtomicU64::new(0);
+static WN8_ROUND: AtomicU64 = AtomicU64::new(0);
+static WN8_WAKES: AtomicU64 = AtomicU64::new(0);
+static WN8_REFUSED: AtomicU64 = AtomicU64::new(0);
+static WN8_WRONG: AtomicU64 = AtomicU64::new(0);
+const WN8_ROUNDS: u64 = 200;
+const WN8_DONE: u32 = 1 << 24;
+
+/// A child of the supervisor's: a process that is never started, bound to the port for its end.
+fn wn8_child(port: u64, key: u64) -> Result<u64, S> {
+    let r = sys::process_create();
+    if r.status != 0 {
+        return Err(st(r).unwrap_or(S::BadState));
+    }
+    let p = r.a1 as u64;
+    let b = sys::port_bind(port, p, sig::TERMINATED, key);
+    if b.status != 0 {
+        sys::handle_close(p);
+        return Err(st(b).unwrap_or(S::BadState));
+    }
+    Ok(p)
+}
+
+/// The shape of a daemon's supervisor loop (volmgr's): wait for the child's end, take it apart, start it again; refused the restart, say so and
+/// wait again. Armed (`arg` 1, a `fault-alloc` kernel): every allocation of its own is refused from before its first wait.
+extern "C" fn wn8_supervisor(arg: usize) -> ! {
+    let port = WN8_PORT.load(Ordering::SeqCst);
+    let mut packets = [rt::PortPacket::default(); 4];
+    if arg != 0 {
+        // (and no section at entry: what still works is what needs none, WN5)
+        sweep_stat(447, 1);
+        sweep_stat(208, 1);
+    }
+    loop {
+        let r = sys::port_wait_many(port, &mut packets, sys::clock_get() + 10_000);
+        WN8_WAKES.fetch_add(1, Ordering::SeqCst);
+        if r.status != 0 || r.a1 != 1 {
+            WN8_WRONG.store(1 + r.status as u64, Ordering::SeqCst);
+            break;
+        }
+        let key = packets[0].key;
+        // (a key above the rounds is the test's: stop)
+        if key > WN8_ROUNDS {
+            break;
+        }
+        let child = WN8_CHILD.swap(0, Ordering::SeqCst);
+        if sys::port_unbind(port, key).status != 0 || sys::handle_close(child).status != 0 {
+            WN8_WRONG.store(100, Ordering::SeqCst);
+            break;
+        }
+        // (the restart makes a process: refused while armed, the child's next one once disarmed)
+        match wn8_child(port, WN8_ROUNDS) {
+            Ok(p) => {
+                WN8_CHILD.store(p, Ordering::SeqCst);
+            }
+            Err(S::NoMemory) => {
+                WN8_REFUSED.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(_) => {
+                WN8_WRONG.store(101, Ordering::SeqCst);
+                break;
+            }
+        }
+        sys::object_signal(WN8_ROUND.load(Ordering::SeqCst), 0, WN8_DONE);
+    }
+    sweep_stat(201, 0);
+    sys::object_signal(WN8_ROUND.load(Ordering::SeqCst), 0, WN8_DONE);
+    sys::thread_exit(0)
+}
+
+/// One round: the child given to the supervisor ends, and the supervisor says it has dealt with that.
+fn wn8_round(done: u64) -> Outcome {
+    let child = WN8_CHILD.load(Ordering::SeqCst);
+    ensure_eq!(
+        st(sys::process_kill(child, 0)),
+        Some(S::Ok),
+        "the child ends"
+    );
+    wait_signal(done, WN8_DONE, 3000, "the supervisor's round")?;
+    sys::object_signal(done, WN8_DONE, 0);
+    Ok(())
+}
+
+/// WN8 (acceptance): a supervisor's loop with the heap refusing: 200 rounds of wait, child exits, restart refused, back to the wait. It never exits
+/// and never spins (a wait returns once a round), and it starts the child again once disarmed. (On a `fault-alloc` kernel; without one the same
+/// rounds run unarmed and every restart succeeds.)
+fn a_supervisor_loop_survives_a_refusing_heap() -> Outcome {
+    let faults = sweep_stat(203, 0) != 0;
+    let (port, done) = (port()?, event()?);
+    WN8_PORT.store(port, Ordering::SeqCst);
+    WN8_ROUND.store(done, Ordering::SeqCst);
+    for c in [&WN8_WAKES, &WN8_REFUSED, &WN8_WRONG] {
+        c.store(0, Ordering::SeqCst);
+    }
+    let t = new_thread(wn8_supervisor, usize::from(faults))?;
+    let mut key = 0;
+    for round in 0..WN8_ROUNDS {
+        // (the child of a restart that was refused is the test's to give, as the retry's success would be: made here, with memory)
+        if WN8_CHILD.load(Ordering::SeqCst) == 0 {
+            let p = wn8_child(port, round).map_err(|e| detail(&format!("child: {e:?}")))?;
+            WN8_CHILD.store(p, Ordering::SeqCst);
+            key = round;
+        }
+        wn8_round(done)?;
+        ensure_eq!(
+            WN8_WRONG.load(Ordering::SeqCst),
+            0,
+            "round {} (key {})",
+            round,
+            key
+        );
+    }
+    let want = if faults { WN8_ROUNDS } else { 0 };
+    ensure_eq!(WN8_REFUSED.load(Ordering::SeqCst), want, "restarts refused");
+    ensure_eq!(
+        WN8_WAKES.load(Ordering::SeqCst),
+        WN8_ROUNDS,
+        "a wait a round"
+    );
+    // (disarmed, the next end of a child is answered with a new one)
+    sweep_stat(201, 0);
+    if WN8_CHILD.load(Ordering::SeqCst) == 0 {
+        let p = wn8_child(port, 0).map_err(|e| detail(&format!("child: {e:?}")))?;
+        WN8_CHILD.store(p, Ordering::SeqCst);
+    }
+    wn8_round(done)?;
+    ensure_eq!(
+        WN8_REFUSED.load(Ordering::SeqCst),
+        want,
+        "not refused once disarmed"
+    );
+    let again = WN8_CHILD.load(Ordering::SeqCst);
+    ensure!(again != 0, "the child was started again");
+    // (it ends: the last child's end with a key no round has)
+    sys::port_queue(port, WN8_ROUNDS + 1, [0; 4]);
+    wait_signal(t, sig::TERMINATED, 3000, "the supervisor ends")?;
+    sys::process_kill(again, 0);
+    for h in [again, t, port, done] {
+        sys::handle_close(h);
+    }
+    if faults {
+        println!("suite: a supervisor ran with the heap refusing");
+    }
+    Ok(())
+}
+
+/// WN8 (acceptance): a signal is delivered with the heap refusing (`ctest sigasync refused`, which says so itself on a `fault-alloc` kernel).
+fn a_signal_is_delivered_with_the_heap_refusing() -> Outcome {
+    wn8_ctest(
+        &[b"ctest", b"sigasync", b"refused"],
+        "refused the signal thread: ran 200\nrefused the watchdog: ran 200\nrefused the target: ran 200\nrefused the sender: ran 200\n",
+    )
+}
+
+/// T417 (acceptance): a `fork` whose child cannot start its signal thread fails; and a caught fault whose message the signal thread is refused
+/// ends the process by its signal (only a kernel that can refuse). Its line on standard error is best effort: `socket_write` can be refused.
+fn a_caught_fault_with_the_signal_thread_refused_ends_the_process() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        return Ok(());
+    }
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"faults", b"refused"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    print_lines(&out);
+    ensure_eq!(code, 0, "ctest faults refused");
+    let has = |line: &[u8]| out.windows(line.len()).any(|w| w == line);
+    ensure!(
+        has(b"refused fork: failed 1, ENOMEM 1, children left 0, SIGCHLD 0\n"),
+        "a fork whose child cannot take signals did not fail"
+    );
+    ensure!(
+        has(b"refused fork in a handler: failed 1, ENOMEM 1, children left 0, SIGCHLD 0\n"),
+        "a fork in a handler whose child cannot take signals did not fail"
+    );
+    ensure!(
+        has(b"stopped in fork: made 1, stopped 1, exited 41, by signal 0\n"),
+        "a fork whose child is stopped before it answers"
+    );
+    ensure!(
+        has(b"stopped and refused in fork: made 1, stopped 1, exited -1, by signal 9\n"),
+        "a child that was stopped in fork and then cannot take signals"
+    );
+    ensure!(
+        has(b"dead in fork: made 1, stopped 0, exited 7, by signal 0\n"),
+        "a fork whose child ends before it answers"
+    );
+    ensure!(
+        has(b"refused fault: ended 1, by signal 4, exit 0\n"),
+        "the fault did not end the process by its signal"
+    );
+    Ok(())
+}
+
+/// OD493: a `fork` child that a signal ends before it has run was made: `fork` answers its PID, and `waitpid` the signal. (With a PID of a
+/// process server's: only a child that has one can be ended by anything but its parent.)
+fn a_child_a_signal_ends_in_fork_was_made() -> Outcome {
+    children_run(
+        &[b"ctest", b"faults", b"killed", b"registered"],
+        u64::MAX,
+        "killed with its PID, a handler: made 1, stopped 0, exited -1, by signal 9\n\
+         killed before its start, a handler: made 1, stopped 0, exited -1, by signal 9\n\
+         killed with its PID: made 1, stopped 0, exited -1, by signal 9\n\
+         killed before its start: made 1, stopped 0, exited -1, by signal 9\n",
+        0,
+    )
+}
+
+/// WN8 (acceptance): a call ended by a handler is restarted with the heap refusing: one request at the server, the reply taken by the resume.
+fn an_interrupted_call_is_restarted_with_the_heap_refusing() -> Outcome {
+    wn8_ctest(&[b"ctest", b"sigrestart", b"refused", b"/tmp"], "")
+}
+
+/// A WN8 case of `ctest`: exit 0, and `want` with, on a `fault-alloc` kernel, the line that says the refusals were on.
+fn wn8_ctest(args: &[&[u8]], want: &str) -> Outcome {
+    let (code, out) = ctest_case_out(args, u64::MAX, None, true, true)?;
+    let faults = sweep_stat(203, 0) != 0;
+    let mut want = String::from(want);
+    if faults {
+        want.push_str("with the heap refusing\n");
+    }
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest");
+    ensure!(out == want.as_bytes(), "the transcript");
+    if faults {
+        println!("suite: ctest ran with the heap refusing");
+    }
+    Ok(())
+}
+
 /// IPF1 (acceptance): a read takes nothing until its copy has succeeded, also when the message was taken whole with its handles. A `channel_call`
 /// whose reply buffer for the bytes or for the handles is not writable answers INVALID_ARGS, and the reply is still there, with its handle; the same
 /// for a server's `channel_read` of a call request.
@@ -6974,7 +8138,7 @@ fn reply_and_wait_of_a_killed_server_stops_waiting() -> Outcome {
 /// onto its caller's, L24), and the reply's wake puts the client back on its own hart only when no hart runs less urgent work (SCHED-SMP-SPEC 4.4: rule
 /// 3 needs the client above the server, which runs at the client's priority, DC1; rule 4 sends it to an idle hart, and the pair moves from hart to hart,
 /// meeting the other pair's run queues on the way). So the harts beyond the two pairs' run a spinner each, at the pairs' priority: no hart is idle, the
-/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart (once settled: for tens of milliseconds after the second pair starts a pair may be split, so the windows go on until one is quiet, T381). On one hart there is nothing beside the pair to share with:
+/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart (this thread's hart stays busy between windows too: see the probe, T381). On one hart there is nothing beside the pair to share with:
 /// the test is skipped, with a line.
 fn pairs_on_different_harts_share_no_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
@@ -7056,12 +8220,18 @@ fn two_pairs_share_no_lock() -> Outcome {
                 Some(S::Ok),
                 "probe the client"
             );
-            ensure!(
-                sys::object_wait(mc, sig::READABLE, deadline).status == 0,
-                "the client answers a probe"
-            );
+            // (by reads that do not wait, T381: a wait would leave this hart idle, and a wake places a thread on an idle hart when its own runs work as urgent
+            // (SCHED-SMP-SPEC 4.4 rule 4), so the other pair's client would often come here, and the answer would then wake this thread on the hart that pair
+            // had left: the next window's first call would find this pair split and take the run queue of the other pair's hart, window after window)
             let mut n = [0u8; 8];
-            let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            let r = loop {
+                let r = sys::channel_read(mc, n.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+                if st(r) != Some(S::ShouldWait) {
+                    break r;
+                }
+                ensure!(sys::clock_get() < deadline, "the client answers a probe");
+                core::hint::spin_loop();
+            };
             ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
             Ok(u64::from_le_bytes(n))
         };
@@ -7082,13 +8252,9 @@ fn two_pairs_share_no_lock() -> Outcome {
         let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
         let mut counted = 0u32;
         let mut quiet_at = None;
-        // (T381: the pairs do not start on harts of their own: for a while after the second pair is up, one of them is split across two harts or shares a hart with
-        // the other, and each call of a split pair takes the run queue of the other hart, which the other pair's own take finds held. How long that lasts is a matter of
-        // the scheduler's time (ticks, slices), not of calls: 0 to 5 windows of eight calls, about 25 ms each, on a host loaded four times over (the same on `main`),
-        // and eight did not reach its end on the epic gate's runners twice. So the windows go on until one is quiet, within the budget: the least over more windows
-        // is the same claim, and a pair that always shares a lock is still never quiet)
-        for attempt in 0..128 {
-            if counted >= 64 || sys::clock_get() >= until {
+        // (eight counted windows: the least over them. One may be contended: the first, the pairs still finding their harts, or now and then a later one)
+        for attempt in 0..64 {
+            if counted >= 8 || sys::clock_get() >= until {
                 break;
             }
             let c0 = probe(sys::clock_get() + 5000)?;
@@ -7127,7 +8293,7 @@ fn two_pairs_share_no_lock() -> Outcome {
         ensure!(
             counted > 0,
             "no window had the second pair in it ({}; it made fewer than {PROGRESS} calls within eight calls of the first)",
-            if sys::clock_get() >= until { "out of time" } else { "128 tries" }
+            if sys::clock_get() >= until { "out of time" } else { "64 tries" }
         );
         Ok(least_contended)
     })();
@@ -7446,8 +8612,10 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
     );
     // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart. One attempt (SFU3): a hart that went idle
     // after running P's thread published nothing (the switch away clears it), so no hart that runs nothing of P is told either.
+    // (T385: that P is asleep, and so published on no hart, is waited for and not assumed: a kick to a hart where P's thread still runs, its start-up
+    // on a slow host, is right and is not what this test looks for)
     let (p, mine) = launch(16)?;
-    nap(10)?; // (it has run and blocked)
+    process_started_and_blocked(p)?;
     STOP.store(0, Ordering::SeqCst);
     STARTED.store(0, Ordering::SeqCst);
     let mut spinners = Vec::new();
@@ -7463,12 +8631,17 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         }
     }
     nap(10)?; // (the spinners are running)
+    if let Err(e) = process_started_and_blocked(p) {
+        disband(&mut spinners); // (they would hold the other harts for the rest of the suite)
+        sys::process_kill(p, -7);
+        return Err(e);
+    }
     let (k0, f0) = (all(316, harts), all(317, harts));
     let r = (|| -> Outcome {
         ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
         nap(5)?;
         ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
-        nap(5)?;
+        process_started_and_blocked(p)?;
         ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
         wait_ended(p, 1000)
     })();
@@ -11955,7 +13128,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 16, 0)),
+        st(sys::object_wait(e, 1 << 17, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -13170,11 +14343,22 @@ fn wait_signal(h: u64, signal: u32, ticks: u64, what: &str) -> Result<Ret, Detai
 /// store their start argument in one place (`rt::start_arg`), so a thread started with another argument before this one has read its own would change what
 /// this one does (T243: on a loaded four-hart run the first thread was seen starting more than 3 ms late).
 fn started_and_blocked(t: u64) -> Outcome {
+    settled(|| sys::thread_cpu_ns(t).a1 as u64, "the thread")
+}
+
+/// Process `p` has run and none of its threads is running, as `started_and_blocked` says of one thread (the callers' processes have one).
+fn process_started_and_blocked(p: u64) -> Outcome {
+    settled(|| sys::process_cpu_ns(p).a1 as u64, "the process")
+}
+
+/// A CPU time that is above 0 and has not moved over two naps: a running thread's time is brought up to date before it is read (AB6), so
+/// whatever it is the time of is not running.
+fn settled(cpu_ns: impl Fn() -> u64, what: &str) -> Outcome {
     let mut last = 0u64;
     let mut steady = 0u32;
     for _ in 0..400 {
         nap(5)?;
-        let now = sys::thread_cpu_ns(t).a1 as u64;
+        let now = cpu_ns();
         // (it has run at all, and has not moved over two naps: a release build's start-up is well under a millisecond)
         if now > 0 && now == last {
             steady += 1;
@@ -13186,7 +14370,7 @@ fn started_and_blocked(t: u64) -> Outcome {
         }
         last = now;
     }
-    Err(detail("the thread never settled"))
+    Err(detail(&format!("{what} never settled")))
 }
 
 /// `wait_ended` that says what the process and its threads look like when the wait runs out (T243: a failure seen only on the CI runners).
@@ -15357,6 +16541,7 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     const PAGES: u64 = 8192;
     let harts = job_use(root_job()?, R::Processors)?.0;
     let v = vmo(PAGES)?;
+    commit_all(v, PAGES)?;
     let me = me()?;
     let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the first page here")?;
     let mut peers = Vec::new();
@@ -15423,6 +16608,22 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     Ok(())
 }
 
+/// Commit every page of `v` (of `pages`) now, in calls that nothing waits on with a deadline, so that a peer's touch of the whole VMO, which is answered under a
+/// wait's deadline, only maps. **Under QEMU's TCG the first write of a frame that held a program's code costs some twenty times the next one** (the emulator drops
+/// the blocks it translated from it, T315; the guest runs no more instructions): after `a_c_program_waits_for_200_children_by_events` a commit cost 125 us a page
+/// the first time over the frames and 8 us the second, and the first peer's touch of 64 MiB went from 0.9 s to as much as 6.6 s.
+fn commit_all(v: u64, pages: u64) -> Outcome {
+    for at in (0..pages).step_by(1024) {
+        let n = (pages - at).min(1024);
+        ensure_eq!(
+            sys::vmo_commit(v, at * 4096, n * 4096).status,
+            0,
+            "commit the fenced VMO"
+        );
+    }
+    Ok(())
+}
+
 /// OMM2: the walker of `fenced_writers_wake_at_the_walks_end_on_four_harts` (and of the kill test): at priority `FW_PRIO` (0: as it is) a SNAPSHOT of the
 /// first page of `FW_VMO` (whose walk goes over the source's every mapping), the time it made the call in `FW_BEGAN` and the time it returned in `FW_DONE`
 /// it waits for `FW_RELEASE` before it ends, so main can read its priorities after the call.
@@ -15484,6 +16685,7 @@ fn fenced_writers_wake_at_the_walks_end_on_four_harts() -> Outcome {
     const WRITERS: u32 = 4;
     const MAPPERS: u32 = 8;
     let v = vmo(PAGES)?;
+    commit_all(v, PAGES)?;
     let mut writers = Vec::new();
     let mut mappers = Vec::new();
     let (mut joined, mut runs) = (0, 0);
@@ -15626,6 +16828,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     const PAGES: u64 = 8192;
     const RUNS: usize = 3;
     let v = vmo(PAGES)?;
+    commit_all(v, PAGES)?;
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
     let (mut seen, mut runs) = (false, 0);
@@ -21773,7 +22976,8 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         len,
     };
     let (root_mine, root_theirs) = channel()?;
-    let (ctl_mine, ctl_theirs) = channel()?;
+    let pids = PidRig::start()?;
+    let viewer = pids.viewer(1)?;
     let jh = ok(
         sys::handle_duplicate(
             sess,
@@ -21789,14 +22993,14 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         &[
             (Role::ServiceFs, 0),
             (Role::Job, 1),
-            (Role::ServiceProc, 2),
+            (Role::ServicePid, 2),
             (Role::ServiceMemd, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let pd = image
-        .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
+        .spawn_in(&bytes, &[root_theirs, jh, viewer, for_procd], sess)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn procd: {e:?}"));
@@ -21870,7 +23074,6 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         fs.ch,
         v,
         proc_root.ch,
-        ctl_mine,
         scope.listener,
         sess,
         root,
@@ -21880,66 +23083,19 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
     rig.finish()
 }
 
-/// QDEF3: `procd` has no limit of 256 entries. It keys its entries by pid, so 300 entries need one process, not 300: the test hands it 300 `A`
-/// messages (pids 1000 to 1299), each with its own duplicate of **one** child's handle, and reads `/proc`. The running count is kept from the
-/// processes' TERMINATED events (`/proc/loadavg` makes no system call per entry): `300/300` while the child lives and `0/300` once it is ended
-/// and `procd` has seen it; the shell's `D`s then take the entries away. Runs on any boot (the 256 MiB suite's process backstop is 256).
-fn procd_lists_more_than_256_programs() -> Outcome {
-    let bi = boot_image_vmo()?;
-    let start = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
-        let mut path = b"bin/".to_vec();
-        path.extend_from_slice(name);
-        let (off, len) = image_entry(bi, &path)?;
-        let image = rt::spawn::ImageRef {
-            vmo: bi,
-            offset: off,
-            len,
-        };
-        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        image.spawn(&bytes, hs).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
-            d
-        })
-    };
-    let mut procs = KillProcsOnDrop(Vec::new());
-    let child = start(b"spin", vec![], &[])?;
-    procs.0.push(child);
-    let (root_mine, root_theirs) = channel()?;
-    let (ctl_mine, ctl_theirs) = channel()?;
-    let pd = start(
-        b"procd",
-        vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)],
-        &[root_theirs, ctl_theirs],
-    )?;
-    procs.0.push(pd);
-    // the shell's announcements: the process handle with INSPECT, TRANSFER and WAIT (procd watches it for TERMINATED)
-    let pids: Vec<u32> = (1000..1300).collect();
-    for &pid in &pids {
-        let h = weaker(
-            child,
-            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
-        )?;
-        let mut msg = vec![b'A'];
-        msg.extend_from_slice(&pid.to_le_bytes());
-        msg.extend_from_slice(b"sleep");
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl_mine,
-                msg.as_ptr(),
-                msg.len(),
-                [h].as_ptr(),
-                1
-            )),
-            Some(S::Ok),
-            "an announcement"
-        );
+/// QDEF3: `/proc` has no limit of entries. 200 processes, more than one page of the server's (`PAGE_PIDS`): each is listed, the running count is
+/// the server's (`/proc/loadavg` makes no call per entry), an ended one is Z until its parent has waited for it.
+fn procd_lists_more_than_a_page_of_programs() -> Outcome {
+    const N: usize = 200;
+    let mut rig = start_procd(false)?;
+    let mut programs = Vec::new();
+    for _ in 0..N {
+        programs.push(rig.pids.child(rig.pids.conn, 0, Some(b"sleep"))?);
     }
-    let mut root = Fs::new(root_mine);
-    let want: Vec<Vec<u8>> = pids
-        .iter()
-        .map(|p| format!("{p}").into_bytes())
+    // (PID 1 is the server's root, the suite here)
+    let want: Vec<Vec<u8>> = core::iter::once(1)
+        .chain(programs.iter().map(|p| p.pid))
+        .map(|pid| format!("{pid}").into_bytes())
         .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
         .collect();
     let names = |root: &mut Fs| -> Result<Vec<Vec<u8>>, Detail> {
@@ -21950,99 +23106,1580 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             .map(|e| e.name.to_vec())
             .collect())
     };
-    ensure!(
-        memd_until(5000, || Ok(names(&mut root)? == want))?,
-        "300 pid entries and the fixed files (it was 256 entries)"
-    );
-    let loadavg = |root: &mut Fs| -> Result<String, Detail> {
-        let mut f = root
-            .open(b"loadavg", 0, prt::READ)
-            .map_err(|e| msg_e(e, line!()))?;
-        let text = f.read_all().map_err(|e| msg_e(e, line!()))?;
-        f.close();
-        Ok(String::from_utf8_lossy(&text).into_owned())
-    };
+    ensure_eq!(names(&mut rig.root)?, want, "every PID and the fixed files");
+    let last = programs.last().map_or(0, |p| p.pid);
     ensure_eq!(
-        loadavg(&mut root)?,
-        "0.00 0.00 0.00 300/300 1299\n",
+        procd_text(&mut rig.root, b"loadavg")?,
+        format!("0.00 0.00 0.00 {0}/{0} {last}\n", N + 1).into_bytes(),
         "every entry is running"
     );
-    // the child ends: procd sees the 300 ends and counts them out, with no call per entry
-    sys::process_kill(child, -1);
-    wait_ended(child, 5000)?;
+    for p in &programs {
+        sys::process_kill(p.process, -1);
+    }
+    let none = format!("0.00 0.00 0.00 1/{} {last}\n", N + 1).into_bytes();
     ensure!(
-        memd_until(5000, || Ok(
-            loadavg(&mut root)? == "0.00 0.00 0.00 0/300 1299\n"
-        ))?,
-        "none is running and 300 are known: {}",
-        loadavg(&mut root)?
+        memd_until(5000, || Ok(procd_text(&mut rig.root, b"loadavg")? == none))?,
+        "none is running and all are known"
     );
-    let mut status = root
-        .open(b"1000/status", 0, prt::READ)
-        .map_err(|e| msg_e(e, line!()))?;
-    let text = status.read_all().map_err(|e| msg_e(e, line!()))?;
-    status.close();
+    let status = format!("{last}/status").into_bytes();
     ensure!(
-        String::from_utf8_lossy(&text).contains("State:\tZ"),
+        String::from_utf8_lossy(&procd_text(&mut rig.root, &status)?).contains("State:\tZ"),
         "an ended program is Z"
     );
-    // the shell has waited for them all: `D` takes each entry away
-    for &pid in &pids {
-        let mut msg = vec![b'D'];
-        msg.extend_from_slice(&pid.to_le_bytes());
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl_mine,
-                msg.as_ptr(),
-                msg.len(),
-                core::ptr::null(),
-                0
-            )),
-            Some(S::Ok),
-            "a forget"
-        );
+    for p in &programs {
+        rt::pid::reap(rig.pids.conn, p.pid, 0);
     }
-    let fixed: Vec<Vec<u8>> = proto::procfs::SYS_NAMES
-        .iter()
-        .map(|n| n.to_vec())
+    let fixed: Vec<Vec<u8>> = core::iter::once(b"1".to_vec())
+        .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
         .collect();
     ensure!(
-        memd_until(5000, || Ok(names(&mut root)? == fixed))?,
-        "/proc lists none of them once they are forgotten"
+        memd_until(5000, || Ok(names(&mut rig.root)? == fixed))?,
+        "/proc lists none of them once they are waited for"
+    );
+    Ok(())
+}
+
+// ---- the process server, `pidd` (SGN6) ----
+
+/// A `pidd` of the test's own. The suite holds the root connection, so it is PID 1 and sees every process.
+struct PidRig {
+    _procs: KillProcsOnDrop,
+    conn: u64,
+}
+
+impl Drop for PidRig {
+    fn drop(&mut self) {
+        sys::handle_close(self.conn);
+    }
+}
+
+/// A process registered with a `PidRig`: its PID, the connection that is its own, and the process (never started: the server asks only what it is).
+struct Registered {
+    pid: u32,
+    conn: u64,
+    process: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        sys::process_kill(self.process, -1);
+        sys::handle_close(self.process);
+        sys::handle_close(self.conn);
+    }
+}
+
+fn pid_err(e: i32, line: u32) -> Detail {
+    detail(&format!("pidd says {e} (line {line})"))
+}
+
+fn never_started() -> Result<u64, Detail> {
+    Ok(ok(sys::process_create(), "process_create")?.a1 as u64)
+}
+
+impl PidRig {
+    fn start() -> Result<PidRig, Detail> {
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/pidd")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let job = root_job()?;
+        let started = rt::pid::start_server(image, job);
+        sys::handle_close(job);
+        let (p, conn) = started.map_err(|e| pid_err(e, line!()))?;
+        Ok(PidRig {
+            _procs: KillProcsOnDrop(vec![p]),
+            conn,
+        })
+    }
+
+    /// `RESERVE` on `parent` and `BIND` of a new process, which `/proc` would show as `name`.
+    fn child(&self, parent: u64, flags: u16, name: Option<&[u8]>) -> Result<Registered, Detail> {
+        let process = never_started()?;
+        self.register(parent, flags, name, process)
+    }
+
+    fn register(
+        &self,
+        parent: u64,
+        flags: u16,
+        name: Option<&[u8]>,
+        process: u64,
+    ) -> Result<Registered, Detail> {
+        let mut r = rt::pid::reserve(parent, flags).map_err(|e| pid_err(e, line!()))?;
+        let strings = match name {
+            Some(n) => Some(rt::pid::name_strings(n, 0).ok_or_else(|| detail("the strings' VMO"))?),
+            None => None,
+        };
+        rt::pid::bind(parent, r.take_token(), process, strings).map_err(|e| pid_err(e, line!()))?;
+        Ok(Registered {
+            pid: r.pid,
+            conn: r.take_conn(),
+            process,
+        })
+    }
+
+    fn viewer(&self, of: u32) -> Result<u64, Detail> {
+        rt::pid::viewer(self.conn, of).map_err(|e| pid_err(e, line!()))
+    }
+
+    /// Waits until the server has heard the event (a handle closed, a process ended) that leaves `pid` out of the root's view.
+    fn gone(&self, pid: u32) -> Result<bool, Detail> {
+        memd_until(5000, || {
+            Ok(rt::pid::signal(self.conn, pid, 0) == Err(proto::pid::status::NO_PROCESS))
+        })
+    }
+}
+
+/// What signalling `pid` from the connection `from` comes to.
+fn pid_signal(from: u64, pid: u32, sig: u32) -> Result<u32, i32> {
+    rt::pid::signal(from, pid, sig)
+}
+
+/// SGN10: `tcsetpgrp` takes a group of the caller's own session with a terminal, and nothing else; a background group that asks is sent
+/// SIGTTOU; only a service of the system can give a session a terminal; and the terminal goes with its channel.
+fn tcsetpgrp_refuses_a_group_of_another_session() -> Outcome {
+    use proto::pid::{reserve, status};
+    let pids = PidRig::start()?;
+    let session = || pids.child(pids.conn, reserve::NEW_SESSION, None);
+    let (a, b) = (session()?, session()?);
+    ensure_eq!(
+        rt::pid::tcgetpgrp(a.conn),
+        Err(status::NO_TERMINAL),
+        "a session with no terminal"
+    );
+    let keys_a = rt::pid::terminal(pids.conn, a.pid).map_err(|e| pid_err(e, line!()))?;
+    let keys_b = rt::pid::terminal(pids.conn, b.pid).map_err(|e| pid_err(e, line!()))?;
+    let job = |of: &Registered| -> Result<Registered, Detail> {
+        let j = pids.child(of.conn, 0, None)?;
+        rt::pid::setpgid(j.conn, 0, 0).map_err(|e| pid_err(e, line!()))?;
+        Ok(j)
+    };
+    let (mine, behind, theirs) = (job(&a)?, job(&a)?, job(&b)?);
+    ensure_eq!(
+        rt::pid::tcgetpgrp(mine.conn),
+        Ok(a.pid),
+        "the leader's group first"
     );
     ensure_eq!(
-        loadavg(&mut root)?,
-        "0.00 0.00 0.00 0/0 0\n",
-        "and none is known"
+        rt::pid::tcsetpgrp(a.conn, mine.pid, false),
+        Ok(()),
+        "a group of the session"
     );
-    for h in [root.ch, ctl_mine] {
+    for other in [b.pid, theirs.pid, 1, 100_000] {
+        ensure_eq!(
+            rt::pid::tcsetpgrp(mine.conn, other, false),
+            Err(status::PERMISSION),
+            "a group of another session, or none"
+        );
+    }
+    ensure_eq!(
+        rt::pid::tcgetpgrp(a.conn),
+        Ok(mine.pid),
+        "and it is unchanged"
+    );
+    ensure_eq!(
+        rt::pid::tcgetpgrp(theirs.conn),
+        Ok(b.pid),
+        "the other's is its own"
+    );
+    ensure_eq!(
+        rt::pid::tcsetpgrp(behind.conn, behind.pid, false),
+        Err(status::BACKGROUND),
+        "a background group is sent SIGTTOU"
+    );
+    ensure_eq!(
+        rt::pid::tcgetpgrp(a.conn),
+        Ok(mine.pid),
+        "and nothing changes"
+    );
+    // (a session in a scope of its own is no service: it gets no terminal of its own making)
+    let c = pids.child(pids.conn, reserve::NEW_SESSION | reserve::NEW_SCOPE, None)?;
+    ensure_eq!(
+        rt::pid::terminal(c.conn, c.pid),
+        Err(status::DENIED),
+        "only a system service sets a terminal up"
+    );
+    sys::handle_close(keys_a);
+    ensure!(
+        memd_until(5000, || Ok(
+            rt::pid::tcgetpgrp(a.conn) == Err(status::NO_TERMINAL)
+        ))?,
+        "the terminal goes with its channel"
+    );
+    sys::handle_close(keys_b);
+    Ok(())
+}
+
+/// SV2: a `fork` whose parent is killed before it starts the child, which the process server holds by then, leaves no child. (A program it has a
+/// launcher start is not its `fork`'s: it is left.)
+fn a_fork_child_never_started_ends_with_its_parent() -> Outcome {
+    let pids = PidRig::start()?;
+    let parent = pids.child(pids.conn, 0, None)?;
+    let forked = pids.child(parent.conn, proto::pid::reserve::FORK, None)?;
+    // (stopped with its parent before it was started: it says SUSPENDED, and is as unstarted as it was)
+    ok(sys::process_suspend(forked.process), "process_suspend")?;
+    // (reserved after it, not a `fork`: the server must not take this one for the child it is to end)
+    let other = pids.child(parent.conn, 0, None)?;
+    sys::process_kill(parent.process, -1);
+    ensure!(
+        sys::object_wait(
+            forked.process,
+            rt::abi::signals::TERMINATED,
+            sys::clock_get() + 5000
+        )
+        .status
+            == 0,
+        "the child the parent never started is ended"
+    );
+    ensure!(
+        sys::object_wait(
+            other.process,
+            rt::abi::signals::TERMINATED,
+            sys::clock_get() + 200
+        )
+        .status
+            != 0,
+        "a program that is not the parent's fork is left"
+    );
+    Ok(())
+}
+
+/// SGN6: the programs a program starts (a shell's jobs) see and signal each other and it, by the PIDs the server gave; what the signal comes to
+/// is the target's own sets.
+fn a_program_can_signal_what_it_started() -> Outcome {
+    use proto::pid::disposition as d;
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let a = pids.child(shell.conn, 0, None)?;
+    let b = pids.child(shell.conn, 0, None)?;
+    let c = pids.child(a.conn, 0, None)?;
+    ensure!(
+        shell.pid > 1 && a.pid > shell.pid && b.pid > a.pid && c.pid > b.pid,
+        "PIDs rise"
+    );
+    for (from, to) in [
+        (&shell, &a),
+        (&a, &b),
+        (&b, &a),
+        (&a, &c),
+        (&b, &c),
+        (&c, &shell),
+    ] {
+        ensure_eq!(
+            pid_signal(from.conn, to.pid, 28),
+            Ok(d::DEFAULT),
+            "a signal between programs of one scope"
+        );
+    }
+    rt::pid::sets(c.conn, 1 << 27, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 28), Ok(d::KEPT), "caught");
+    rt::pid::sets(c.conn, 0, 1 << 27, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(shell.conn, c.pid, 28), Ok(d::IGNORED), "ignored");
+    ensure_eq!(pid_signal(shell.conn, c.pid, 0), Ok(d::EXISTS), "asked");
+    ensure_eq!(
+        pid_signal(shell.conn, 4000, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "no such process"
+    );
+    let hello = rt::pid::hello(c.conn).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!((hello.pid, hello.ppid), (c.pid, a.pid), "who c is");
+    // (a program's start tells its sets in the one call, in place of what the server had: the library's start)
+    rt::pid::hello_with_sets(c.conn, 0, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        pid_signal(shell.conn, c.pid, 28),
+        Ok(d::DEFAULT),
+        "not ignored"
+    );
+    Ok(())
+}
+
+/// SGN6 (OD435): a program in a new scope sees itself and what it starts, and neither its starter nor the shell.
+fn a_confined_program_sees_only_its_own() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let starter = pids.child(shell.conn, 0, None)?;
+    let confined = pids.child(starter.conn, proto::pid::reserve::NEW_SCOPE, None)?;
+    let own = pids.child(confined.conn, 0, None)?;
+    for out in [1, shell.pid, starter.pid] {
+        ensure_eq!(
+            pid_signal(confined.conn, out, 0),
+            Err(proto::pid::status::NO_PROCESS),
+            "out of its view"
+        );
+        ensure_eq!(
+            pid_signal(own.conn, out, 0),
+            Err(proto::pid::status::NO_PROCESS),
+            "out of its child's view"
+        );
+    }
+    ensure!(
+        pid_signal(confined.conn, own.pid, 0).is_ok(),
+        "what it started"
+    );
+    ensure!(pid_signal(own.conn, confined.pid, 0).is_ok(), "and back");
+    let mut page = [0u32; proto::pid::PAGE_PIDS];
+    let (n, _) = rt::pid::page(confined.conn, 0, 0, &mut page).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(&page[..n], &[confined.pid, own.pid], "the listing");
+    Ok(())
+}
+
+/// Whether `p` has ended with exit code `code` (waiting a moment for it).
+fn pid_ended_with(p: &Registered, code: i64) -> Result<bool, Detail> {
+    let w = sys::object_wait(p.process, signals::TERMINATED, sys::clock_get() + 5000);
+    Ok(w.status == 0 && sys::process_exit_code(p.process).a1 as i64 == code)
+}
+
+/// SGN7: `kill` of a process group, by its leader's PID negated, reaches every member and no other process.
+fn kill_of_a_group_reaches_every_member() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    // (made by `fork`: their parent may still move them)
+    let fork = proto::pid::reserve::FORK;
+    let a = pids.child(shell.conn, fork, None)?;
+    let b = pids.child(shell.conn, fork, None)?;
+    let c = pids.child(shell.conn, fork, None)?;
+    let other = pids.child(shell.conn, fork, None)?;
+    for p in [&a, &b, &c] {
+        rt::pid::setpgid(shell.conn, p.pid, a.pid).map_err(|e| pid_err(e, line!()))?;
+    }
+    rt::pid::kill(shell.conn, -(a.pid as i32), 15).map_err(|e| pid_err(e, line!()))?;
+    for p in [&a, &b, &c] {
+        ensure!(
+            pid_ended_with(p, -2015)?,
+            "a member of the group is ended by SIGTERM"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(other.process).a1 as u32 & signals::TERMINATED,
+        0,
+        "one outside the group runs on"
+    );
+    ensure_eq!(
+        rt::pid::kill(shell.conn, -(other.pid as i32), 15),
+        Err(proto::pid::status::NO_PROCESS),
+        "a PID that leads no group"
+    );
+    Ok(())
+}
+
+/// SGN7: signals sent to a program that is stopped and reads nothing are all there when it looks: the set is what is kept, not the
+/// messages, and a full connection loses none.
+fn a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set() -> Outcome {
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let p = pids.child(shell.conn, 0, None)?;
+    // (all it can catch but those that stop or continue)
+    let sent: u64 = (1..=31u32)
+        .filter(|s| ![9, 18, 19, 20, 21, 22].contains(s))
+        .fold(0, |m, s| m | 1 << (s - 1));
+    rt::pid::sets(p.conn, sent, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(shell.conn, p.pid, 19).map_err(|e| pid_err(e, line!()))?;
+    let numbers: Vec<u32> = (1..=31).filter(|s| sent & 1 << (s - 1) != 0).collect();
+    for i in 0..1000 {
+        pid_signal(shell.conn, p.pid, numbers[i % numbers.len()])
+            .map_err(|e| pid_err(e, line!()))?;
+    }
+    pid_signal(shell.conn, p.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    let mut got = 0u64;
+    let until = sys::clock_get() + 5000;
+    // (bounded: a server that wrote for ever fails here)
+    for _ in 0..10_000 {
+        match rt::pid::pushed(p.conn) {
+            Some(rt::pid::Push::Signal { sig, .. }) => got |= 1 << (sig - 1),
+            Some(_) => {}
+            None if got & sent == sent || sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(p.conn, signals::READABLE, until);
+            }
+        }
+    }
+    ensure_eq!(got & sent, sent, "every signal sent is told of");
+    rt::pid::ack(p.conn, got);
+
+    // A connection that is full (the least capacity, filled by signals acknowledged and never read): what does not fit is written when
+    // there is room, and what is unblocked before it was written is acted on.
+    let q = pids.child(shell.conn, 0, None)?;
+    ensure_eq!(
+        sys::channel_set_capacity(q.conn, 74_344).status,
+        0,
+        "the least capacity"
+    );
+    let (usr1, usr2, term) = (1u64 << 9, 1u64 << 11, 1u64 << 14);
+    rt::pid::sets(q.conn, usr1 | usr2, 0, term).map_err(|e| pid_err(e, line!()))?;
+    let fill = || -> Result<(), Detail> {
+        for _ in 0..2000 {
+            pid_signal(shell.conn, q.pid, 10).map_err(|e| pid_err(e, line!()))?;
+            rt::pid::ack(q.conn, usr1);
+        }
+        Ok(())
+    };
+    fill()?;
+    pid_signal(shell.conn, q.pid, 12).map_err(|e| pid_err(e, line!()))?;
+    let (mut n, mut late) = (0u32, false);
+    let until = sys::clock_get() + 5000;
+    for _ in 0..10_000 {
+        match rt::pid::pushed(q.conn) {
+            Some(rt::pid::Push::Signal { sig, .. }) => {
+                n += 1;
+                late |= sig == 12;
+            }
+            Some(_) => {}
+            None if late || sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(q.conn, signals::READABLE, until);
+            }
+        }
+    }
+    ensure!(late, "what a full connection refused was never written");
+    ensure!(n < 2000, "the connection never filled: {n} messages");
+    // (full again: the blocked signal cannot be written, so the unblocking finds it still the server's)
+    rt::pid::ack(q.conn, usr2);
+    fill()?;
+    pid_signal(shell.conn, q.pid, 15).map_err(|e| pid_err(e, line!()))?;
+    rt::pid::sets(q.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&q, -2015)?,
+        "a signal kept while blocked is acted on once it is not"
+    );
+
+    // Stops and goings on close together leave the server knowing what the process is: it can still be ended.
+    let r = pids.child(shell.conn, 0, None)?;
+    for _ in 0..50 {
+        pid_signal(shell.conn, r.pid, 19).map_err(|e| pid_err(e, line!()))?;
+        pid_signal(shell.conn, r.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    }
+    nap(20)?;
+    pid_signal(shell.conn, r.pid, 15).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&r, -2015)?,
+        "the server took a running process for stopped"
+    );
+    Ok(())
+}
+
+/// What `conn` is next told of a child's end: the child and whether there is nothing to reap.
+fn pid_end_told(conn: u64) -> Result<(u32, bool), Detail> {
+    let until = sys::clock_get() + 5000;
+    for _ in 0..1000 {
+        match rt::pid::pushed(conn) {
+            Some(rt::pid::Push::Exited {
+                child, released, ..
+            }) => return Ok((child, released)),
+            Some(_) => {}
+            None if sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(conn, signals::READABLE, until);
+            }
+        }
+    }
+    Err(detail("no child's end was told"))
+}
+
+/// SGN7 (Q-SGNPUSH): what `pidd` cannot write for want of quota it holds, raising the ask bit on the client's end; an ask that is itself
+/// refused loses nothing, and after the answers the connection is written to again.
+fn a_push_refused_for_room_is_asked_for() -> Outcome {
+    use proto::pid::{disposition, op, Reply, Request, ASK};
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    // (a connection whose queue is charged to a job of its own)
+    let (_root, job) = ipc_limited_job(u64::MAX)?;
+    let c = ok(sys::channel_create_in(job), "a channel in the job")?;
+    let (conn, server) = (c.a1 as u64, c.a2 as u64);
+    let t = ok(sys::channel_create(), "the token")?;
+    let mut rep = [0u8; proto::pid::REPLY_BYTES];
+    let until = sys::clock_get() + 5000;
+    let (n, _) = rt::rpc::call_whole(
+        shell.conn,
+        &Request::new(op::RESERVE).to_bytes(),
+        &[server, t.a2 as u64],
+        &mut rep,
+        &mut [],
+        until,
+    )
+    .map_err(|_| detail("RESERVE"))?;
+    let pid = Reply::decode(&rep[..n]).ok_or_else(|| detail("a reply"))?.a;
+    let process = never_started()?;
+    rt::pid::bind(shell.conn, t.a1 as u64, process, None).map_err(|e| pid_err(e, line!()))?;
+    let held = Registered { pid, conn, process };
+    const USR1: u32 = 10;
+    rt::pid::sets(conn, 1 << (USR1 - 1), 0, 0).map_err(|e| pid_err(e, line!()))?;
+    let limit = |ipc: u64| {
+        let mut limits = OPEN_LIMITS;
+        limits[5] = ipc;
+        ok(sys::job_set_limits(job, &limits), "the job's IPC limit")
+    };
+    limit(job_use(job, R::IpcBytes)?.0)?;
+    ensure_eq!(
+        pid_signal(shell.conn, held.pid, USR1),
+        Ok(disposition::KEPT),
+        "a signal the program catches"
+    );
+    ok(
+        sys::object_wait(conn, ASK, sys::clock_get() + 5000),
+        "the bit that says to ask",
+    )?;
+    ensure_eq!(
+        sys::object_signals(conn).a1 as u32 & signals::READABLE,
+        0,
+        "nothing could be written"
+    );
+    let asked = rt::pid::Asked::new();
+    let mut got = Vec::new();
+    ensure!(
+        rt::pid::take(conn, &asked, &mut |p| got.push(p)).is_err() && got.is_empty(),
+        "an ask that is refused too: {got:?}"
+    );
+    limit(u64::MAX)?;
+    ensure!(
+        rt::pid::take(conn, &asked, &mut |p| got.push(p)).is_ok(),
+        "asked again"
+    );
+    ensure!(
+        matches!(got[..], [rt::pid::Push::Signal { sig: USR1, .. }]),
+        "what was held: {got:?}"
+    );
+    ensure!(rt::pid::ack(conn, 1 << (USR1 - 1)), "taken");
+    pid_signal(shell.conn, held.pid, USR1).map_err(|e| pid_err(e, line!()))?;
+    ok(
+        sys::object_wait(conn, signals::READABLE, sys::clock_get() + 5000),
+        "written again",
+    )?;
+    let (wrote, ask) = (
+        rt::pid::pushed(conn),
+        sys::object_signals(conn).a1 as u32 & ASK,
+    );
+    ensure!(
+        matches!(wrote, Some(rt::pid::Push::Signal { sig: USR1, .. })) && ask == 0,
+        "written, and nothing to ask: {wrote:?} {ask:#x}"
+    );
+    Ok(())
+}
+
+/// What `conn` is next written of queued or bare signals: the values of signal 34 are added to `got`, and they are acknowledged.
+fn pid_queued(conn: u64, got: &mut Vec<u64>, want: usize) -> Result<(), Detail> {
+    let until = sys::clock_get() + 5000;
+    for _ in 0..10_000 {
+        if got.len() >= want {
+            return Ok(());
+        }
+        match rt::pid::pushed(conn) {
+            Some(rt::pid::Push::Queued {
+                sig: 34,
+                n,
+                records,
+                ..
+            }) => {
+                got.extend(records.iter().take(n as usize).map(|r| r.value));
+                rt::pid::ack(conn, 1 << 33);
+            }
+            Some(_) => {}
+            None if sys::clock_get() >= until => break,
+            None => {
+                sys::object_wait(conn, signals::READABLE, until);
+            }
+        }
+    }
+    Err(detail("the queued signals were not all written"))
+}
+
+/// SGN8: a queued signal is memory of its sender's: at its limit `sigqueue` is refused, the target is as able to be signalled as
+/// before and gets what was queued, and what it takes is the sender's again.
+fn a_sender_at_its_limit_gets_eagain_and_the_target_is_unhurt() -> Outcome {
+    use proto::pid::{op, queue, status, Reply, Request};
+    let pids = PidRig::start()?;
+    let shell = pids.child(pids.conn, 0, None)?;
+    let target = pids.child(shell.conn, 0, None)?;
+    rt::pid::sets(target.conn, 1 << 33, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    // (the sender's queued signals are charged where its stash is made: a job of its own here)
+    let (_root, job) = ipc_limited_job(u64::MAX)?;
+    let c = ok(sys::channel_create_in(job), "a stash in the job")?;
+    let mut rep = [0u8; proto::pid::REPLY_BYTES];
+    let mut req = Request {
+        a: target.pid,
+        b: 34,
+        x: [0, u64::from(-1i32 as u32), 0],
+        ..Request::new(op::QUEUE)
+    };
+    req.flags = queue::STASH;
+    let (n, _) = rt::rpc::call_whole(
+        shell.conn,
+        &req.to_bytes(),
+        &[c.a1 as u64, c.a2 as u64],
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 5000,
+    )
+    .map_err(|_| detail("QUEUE with its stash"))?;
+    ensure_eq!(
+        Reply::decode(&rep[..n]).map(|r| r.status),
+        Some(status::OK),
+        "the first"
+    );
+    let mut limits = OPEN_LIMITS;
+    limits[5] = job_use(job, R::IpcBytes)?.0 + 64 * 1024;
+    ok(sys::job_set_limits(job, &limits), "the job's IPC limit")?;
+    let send = |v: u64| rt::pid::queue(shell.conn, target.pid, 34, -1, v);
+    let mut queued = 1u64;
+    let refused = loop {
+        match send(queued) {
+            Ok(_) if queued < 10_000 => queued += 1,
+            other => break other,
+        }
+    };
+    ensure_eq!(refused, Err(status::LIMIT), "at the limit, after {queued}");
+    ensure!(queued > 8, "the limit is no fixed count: {queued}");
+    // (another sender is not hurt, and nor is the target)
+    let other = pids.child(shell.conn, 0, None)?;
+    rt::pid::queue(other.conn, target.pid, 34, -1, 1_000_000).map_err(|e| pid_err(e, line!()))?;
+    let mut got = Vec::new();
+    pid_queued(target.conn, &mut got, queued as usize + 1)?;
+    let mut want: Vec<u64> = (0..queued).collect();
+    want.push(1_000_000);
+    ensure_eq!(got, want, "every one queued, in order");
+    send(queued).map_err(|e| pid_err(e, line!()))?;
+    Ok(())
+}
+
+static TURNS_KILLER: AtomicU64 = AtomicU64::new(0);
+static TURNS_GROUP: AtomicU32 = AtomicU32::new(0);
+static TURNS_ANSWER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+extern "C" fn turns_kill(_arg: usize) -> ! {
+    let r = rt::pid::kill(
+        TURNS_KILLER.load(Ordering::SeqCst),
+        -(TURNS_GROUP.load(Ordering::SeqCst) as i32),
+        9,
+    );
+    TURNS_ANSWER.store(r.err().unwrap_or(0) as u32, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// SGN7: a signal to a group of several hundred is done in turns, with other clients' requests served between. The server is stopped
+/// while the signal and, behind it, requests that move the lowest and the highest member out of the group are queued: the lowest is
+/// moved after the first turn (and has been signalled), the highest before the last (and never is).
+fn others_are_served_between_the_turns_of_a_groups_signal() -> Outcome {
+    use proto::pid::{op, reserve::FORK, Request};
+    const MEMBERS: usize = 600;
+    let pids = PidRig::start()?;
+    let parent = pids.child(pids.conn, 0, None)?;
+    let killer = pids.child(pids.conn, 0, None)?;
+    let join = |pid: u32, group: u32| {
+        rt::pid::setpgid(parent.conn, pid, group).map_err(|e| pid_err(e, line!()))
+    };
+    let leader = rt::pid::reserve(parent.conn, FORK).map_err(|e| pid_err(e, line!()))?;
+    join(leader.pid, 0)?;
+    let first = pids.child(parent.conn, FORK, None)?;
+    join(first.pid, leader.pid)?;
+    let mut members = Vec::new();
+    for _ in 0..MEMBERS {
+        let r = rt::pid::reserve(parent.conn, FORK).map_err(|e| pid_err(e, line!()))?;
+        join(r.pid, leader.pid)?;
+        members.push(r);
+    }
+    let last = pids.child(parent.conn, FORK, None)?;
+    join(last.pid, leader.pid)?;
+    TURNS_KILLER.store(killer.conn, Ordering::SeqCst);
+    TURNS_GROUP.store(leader.pid, Ordering::SeqCst);
+    TURNS_ANSWER.store(u32::MAX, Ordering::SeqCst);
+    let pidd = pids._procs.0[0];
+    ok(sys::process_suspend(pidd), "pidd stopped")?;
+    ok(
+        sys::object_wait(pidd, signals::STOPPED, sys::clock_get() + 5000),
+        "pidd is stopped",
+    )?;
+    let thread = new_thread(turns_kill, 0)?;
+    nap(100)?;
+    let write = |conn: u64, r: Request| {
+        let b = r.to_bytes();
+        ok(
+            sys::channel_write(conn, b.as_ptr(), b.len(), core::ptr::null(), 0),
+            "a request",
+        )
+    };
+    // (a wait takes 16. The server was stopped in one, which the signal's request ends: it may be taken alone, or with what follows.
+    // With 15 requests ahead the moves are behind the first turn in the one case and still before the last in the other)
+    for m in members.iter().take(15) {
+        write(m.conn, Request::new(op::GETPG))?;
+    }
+    // (each moves itself, on its own connection: the parent's fills with the ends of 600 children it never reads, and the server takes no
+    // further request from a connection whose answer it cannot write)
+    for m in [&first, &last] {
+        write(m.conn, Request::new(op::SETPGID))?;
+    }
+    ok(sys::process_resume(pidd), "pidd goes on")?;
+    ok(
+        sys::object_wait(thread, signals::TERMINATED, sys::clock_get() + 30_000),
+        "the signal is answered",
+    )?;
+    sys::handle_close(thread);
+    ensure_eq!(TURNS_ANSWER.load(Ordering::SeqCst), 0, "the signal");
+    ensure!(
+        pid_ended_with(&first, -1)?,
+        "the lowest member was signalled before the request was served"
+    );
+    nap(20)?;
+    ensure_eq!(
+        sys::object_signals(last.process).a1 as u32 & signals::TERMINATED,
+        0,
+        "the highest had left when its turn came"
+    );
+    Ok(())
+}
+
+/// SGN7: `LISTEN` keeps a record until the end its maker holds closes: it takes a channel end that can close, once.
+fn a_listen_needs_a_life_of_its_own() -> Outcome {
+    use proto::pid::{op, status, Reply, Request};
+    let pids = PidRig::start()?;
+    let p = pids.child(pids.conn, 0, None)?;
+    let listen = |life: u64| -> Result<i32, Detail> {
+        let (rx, _other) = channel()?;
+        let req = Request::new(op::LISTEN).to_bytes();
+        let mut rep = [0u8; proto::pid::REPLY_BYTES];
+        let mut hs = [0u64; 1];
+        let (n, _) = rt::rpc::call(
+            p.conn,
+            &req,
+            &[dup_of(rx)?, life],
+            &mut rep,
+            &mut hs,
+            sys::clock_get() + 5000,
+        )
+        .map_err(|_| msg_at(line!()))?;
+        sys::handle_close(rx);
+        sys::handle_close(_other);
+        Ok(Reply::decode(&rep[..n])
+            .ok_or_else(|| detail("a reply"))?
+            .status)
+    };
+    ensure_eq!(
+        listen(event()?)?,
+        status::BAD_REQUEST,
+        "an event never says it is closed"
+    );
+    let (keep, life) = channel()?;
+    let again = dup_of(life)?;
+    ensure_eq!(listen(life)?, status::OK, "a channel end");
+    ensure_eq!(listen(again)?, status::BAD_REQUEST, "the same end twice");
+    sys::handle_close(keep);
+    Ok(())
+}
+
+/// SGN7: a program whose parent ends becomes the child of its session's starter, which is told when it ends and reaps it.
+fn an_orphan_is_reaped() -> Outcome {
+    let pids = PidRig::start()?;
+    // (as `sessiond`: it starts a session's leader, and hears of the orphans)
+    let starter = pids.child(pids.conn, 0, None)?;
+    let leader = pids.child(starter.conn, proto::pid::reserve::NEW_SESSION, None)?;
+    let middle = pids.child(leader.conn, 0, None)?;
+    let grandchild = pids.child(middle.conn, 0, None)?;
+    sys::process_kill(middle.process, -1);
+    ensure_eq!(
+        pid_end_told(leader.conn)?,
+        (middle.pid, false),
+        "a parent is told of its child"
+    );
+    // (a child is reaped by its number and its process's koid: a word about an earlier holder of the number frees nothing)
+    let koid = sys::koids(middle.process).a1 as u64;
+    rt::pid::reap(leader.conn, middle.pid, koid + 1);
+    ensure!(
+        pid_signal(leader.conn, middle.pid, 0).is_ok(),
+        "another process's koid reaps nothing"
+    );
+    rt::pid::reap(leader.conn, middle.pid, koid);
+    ensure_eq!(
+        pid_signal(leader.conn, middle.pid, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "reaped by its own"
+    );
+    let until = sys::clock_get() + 5000;
+    loop {
+        let h = rt::pid::hello(grandchild.conn).map_err(|e| pid_err(e, line!()))?;
+        if h.ppid == starter.pid {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the orphan was given no new parent"
+        );
+        nap(5)?;
+    }
+    sys::process_kill(grandchild.process, -1);
+    ensure_eq!(
+        pid_end_told(starter.conn)?,
+        (grandchild.pid, false),
+        "the starter is told of the orphan's end"
+    );
+    rt::pid::reap(starter.conn, grandchild.pid, 0);
+    ensure_eq!(
+        pid_signal(starter.conn, grandchild.pid, 0),
+        Err(proto::pid::status::NO_PROCESS),
+        "reaped"
+    );
+    Ok(())
+}
+
+/// SGN7: a program signals, opens and identifies only what is in its scope or in one nested inside it, by whatever name.
+fn a_program_out_of_scope_cannot_be_signalled() -> Outcome {
+    use proto::pid::status::NO_PROCESS;
+    let pids = PidRig::start()?;
+    let new = proto::pid::reserve::NEW_SCOPE;
+    let a = pids.child(pids.conn, new, None)?;
+    let b = pids.child(pids.conn, new, None)?;
+    let fork = proto::pid::reserve::FORK;
+    let inner = pids.child(a.conn, fork, None)?;
+    rt::pid::setpgid(a.conn, inner.pid, inner.pid).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(b.conn, a.pid, 9), Err(NO_PROCESS), "by PID");
+    ensure_eq!(
+        rt::pid::kill(b.conn, -(inner.pid as i32), 9),
+        Err(NO_PROCESS),
+        "by group"
+    );
+    let koid = sys::koids(a.process).a1 as u64;
+    ensure_eq!(
+        rt::pid::signal_koid(b.conn, 9, koid),
+        Err(NO_PROCESS),
+        "by koid"
+    );
+    ensure_eq!(rt::pid::pidfd(b.conn, a.pid), Err(NO_PROCESS), "opened");
+    // (everyone in view is not those outside it)
+    let _ = rt::pid::kill(b.conn, -1, 9);
+    nap(20)?;
+    for p in [&a, &inner] {
+        ensure_eq!(
+            sys::object_signals(p.process).a1 as u32 & signals::TERMINATED,
+            0,
+            "nothing outside the sender's view was ended"
+        );
+    }
+    // (and into a scope nested in one's own it may)
+    pid_signal(a.conn, inner.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&inner, -1)?,
+        "a nested scope's program is ended"
+    );
+    // A group made outside the scope is neither joined nor named.
+    rt::pid::setpgid(a.conn, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        rt::pid::setpgid(b.conn, 0, a.pid),
+        Err(proto::pid::status::PERMISSION),
+        "joined"
+    );
+    // A ticket names its maker to who receives it at the end it was made for, and to nobody else.
+    let at = sys::koids(b.conn).a1 as u64;
+    for (end, want) in [(at, Ok(a.pid)), (at + 1, Err(NO_PROCESS))] {
+        let t = rt::pid::ticket(a.conn, at).map_err(|e| pid_err(e, line!()))?;
+        ensure_eq!(rt::pid::who(pids.conn, t, end), want, "who a ticket names");
+    }
+    // A process with an `exec` prepared, whose signals are kept, is still ended by what none can catch.
+    let held = pids.child(a.conn, 0, None)?;
+    let fresh = rt::pid::exec_prepare(held.conn).map_err(|e| pid_err(e, line!()))?;
+    pid_signal(a.conn, held.pid, 9).map_err(|e| pid_err(e, line!()))?;
+    ensure!(
+        pid_ended_with(&held, -1)?,
+        "made immune by preparing an exec"
+    );
+    sys::handle_close(fresh);
+    Ok(())
+}
+
+/// SGN7: process groups, sessions, waits and orphans as a C program sees them (`ctest groups`, `libc/tests/c/groups.c`): its
+/// transcript is the host's (`groups.expected`, held to the host's own run by `posix_tests.py`).
+fn process_groups_sessions_and_waits_as_the_host() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/groups.expected");
+    children_run(&[b"ctest", b"groups"], u64::MAX, WANT, 0)
+}
+
+/// SGN7: two threads in `waitpid(-1)` are given one child each (`ctest groups two`).
+fn two_threads_in_waitpid_get_one_child_each() -> Outcome {
+    children_run(
+        &[b"ctest", b"groups", b"two"],
+        u64::MAX,
+        "two threads in waitpid get one child each: 1\nthen ECHILD: 1\n",
+        0,
+    )
+}
+
+/// SGN9: `exec.c`'s transcript, held to the host's own run by `posix_tests.py`: the suite runs one case of it at a time.
+fn exec_case(case: &str) -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/exec.expected");
+    let mut want = Vec::new();
+    for line in WANT.lines().filter(|l| l.split(':').next() == Some(case)) {
+        want.extend_from_slice(line.as_bytes());
+        want.push(b'\n');
+    }
+    ensure!(!want.is_empty(), "exec.expected has no line of the case");
+    exec_run(case, &want)
+}
+
+fn exec_run(case: &str, want: &[u8]) -> Outcome {
+    let args: [&[u8]; 3] = [b"ctest", b"exec", case.as_bytes()];
+    let (code, got) = ctest_case_out(&args, u64::MAX, None, true, true)?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    if got != want {
+        return Err(detail(&format!(
+            "exit {code}; printed {:?}",
+            String::from_utf8_lossy(&got[..got.len().min(400)])
+        )));
+    }
+    ensure_eq!(code, 0, "the program's exit code");
+    Ok(())
+}
+
+fn exec_keeps_the_pid_the_parent_and_the_group() -> Outcome {
+    exec_case("keeps")
+}
+
+fn a_failed_exec_changes_nothing() -> Outcome {
+    exec_case("failed")
+}
+
+fn a_vfork_child_that_execs_leaves_its_parent_running() -> Outcome {
+    exec_case("vfork")
+}
+
+fn a_signal_sent_during_exec_reaches_the_new_program() -> Outcome {
+    exec_case("signal")
+}
+
+fn fcntl_locks_survive_exec() -> Outcome {
+    exec_case("locks")
+}
+
+fn a_chain_of_100_execs_holds_one_process() -> Outcome {
+    exec_case("chain")
+}
+
+fn two_forked_children_exec_and_one_again() -> Outcome {
+    exec_case("twice")
+}
+
+fn two_threads_that_exec_make_one_program() -> Outcome {
+    exec_case("threads")
+}
+
+fn alarm_is_the_pids_over_an_exec() -> Outcome {
+    exec_case("alarm")
+}
+
+fn a_handler_that_waits_does_not_stop_a_start_or_an_exec() -> Outcome {
+    exec_case("handlers")
+}
+
+fn a_listener_is_named_after_an_exec() -> Outcome {
+    exec_case("listener")
+}
+
+fn an_execs_program_waits_for_the_children_from_before() -> Outcome {
+    exec_case("children")
+}
+
+fn a_pidfd_follows_its_pid_over_an_exec() -> Outcome {
+    exec_run("pidfd", b"pidfd: it follows the pid over an exec: 1\n")
+}
+
+fn a_c_program_execs_a_rust_one() -> Outcome {
+    exec_run(
+        "rust",
+        b"args=hello from-c\nrust: a Rust program takes the C program's place: 1\n",
+    )
+}
+
+/// The next thing the server pushed on `conn` within five seconds; `None` if it pushed nothing.
+fn pid_next_push(conn: u64) -> Option<rt::pid::Push> {
+    let w = sys::object_wait(conn, signals::READABLE, sys::clock_get() + 5000);
+    (w.status == 0).then(|| rt::pid::pushed(conn)).flatten()
+}
+
+/// SGN9: from `EXEC_PREPARE` the server keeps a PID's signals and pushes none; the commit gives them, with one pushed and not acknowledged and
+/// one the old image had taken, to the new program's connection, once. The server then ends the old process, stopped here as it may be, and the
+/// PID is the new one's.
+fn a_signal_between_prepare_and_commit_is_delivered_once() -> Outcome {
+    use proto::pid::disposition as d;
+    let (hup, usr1, usr2) = (1u64, 1u64 << 9, 1u64 << 11);
+    let pids = PidRig::start()?;
+    let sender = pids.child(pids.conn, 0, None)?;
+    let old = pids.child(sender.conn, 0, None)?;
+    rt::pid::sets(old.conn, usr1 | usr2, 0, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(sender.conn, old.pid, 12), Ok(d::KEPT), "sent");
+    ensure!(
+        matches!(
+            pid_next_push(old.conn),
+            Some(rt::pid::Push::Signal { sig: 12, .. })
+        ),
+        "pushed, and not acknowledged"
+    );
+    // (the koid that names the PID, which its parent goes on using)
+    let (first, ident) =
+        rt::pid::pidfd_named(sender.conn, old.pid).map_err(|e| pid_err(e, line!()))?;
+    sys::handle_close(first);
+    let fresh = rt::pid::exec_prepare(old.conn).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(pid_signal(sender.conn, old.pid, 10), Ok(d::KEPT), "kept");
+    ensure!(
+        rt::pid::pushed(old.conn).is_none(),
+        "the old connection was told after PREPARE"
+    );
+    // (a stop meanwhile suspends the old process, which then cannot end itself)
+    pid_signal(sender.conn, old.pid, 19).map_err(|e| pid_err(e, line!()))?;
+    let new = never_started()?;
+    let kept = ok(
+        sys::handle_duplicate(new, rt::abi::rights::Rights::SAME.0),
+        "duplicate",
+    )?
+    .a1 as u64;
+    // (the new program starts with them blocked, as an `exec` keeps the mask: their action would otherwise end it)
+    rt::pid::exec_commit(old.conn, new, hup | usr1 | usr2, hup, None)
+        .map_err(|e| pid_err(e, line!()))?;
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        match pid_next_push(fresh) {
+            Some(rt::pid::Push::Signal { sig, .. }) => got.push(sig),
+            _ => return Err(msg_at(line!())),
+        }
+    }
+    got.sort_unstable();
+    ensure!(got == [1, 10, 12], "the new program's connection has each");
+    wait_ended(old.process, 5000)?;
+    let now = rt::pid::pidfd(sender.conn, old.pid).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        sys::koids(now).a1,
+        sys::koids(kept).a1,
+        "the PID is the new process's"
+    );
+    ensure!(rt::pid::pushed(fresh).is_none(), "and has each once");
+    sys::process_kill(kept, 0);
+    // (and reaps it by that koid, whatever process it has now)
+    ensure!(
+        memd_until(5000, || {
+            rt::pid::reap(sender.conn, old.pid, ident);
+            Ok(rt::pid::info(sender.conn, 0, old.pid).is_err())
+        })?,
+        "the parent reaps the PID after the exec"
+    );
+    for h in [now, kept, fresh, old.conn, old.process] {
         sys::handle_close(h);
     }
     Ok(())
 }
 
-/// STR12: a `procd` of its own on the test's channels, for the tests of how `/proc` files are read: the root connection, the shell's control channel, and (with
-/// `fake_memd`) a channel the test answers as `memd`.
+/// SGN9: a caller that dies before the commit takes the program it started with it: its `HELLO`, held until then, fails.
+fn a_caller_killed_before_the_commit_leaves_no_process() -> Outcome {
+    let pids = PidRig::start()?;
+    let sender = pids.child(pids.conn, 0, None)?;
+    let old = pids.child(sender.conn, 0, None)?;
+    let fresh = rt::pid::exec_prepare(old.conn).map_err(|e| pid_err(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (_in_mine, in_theirs) = socket()?;
+    let (_out_mine, out_theirs) = socket()?;
+    let startup = startup_of_vecs(
+        vec![b"hello".to_vec()],
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::ProcessExec, 2)],
+    );
+    let bytes = startup.encode_inline().map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let p = image
+        .spawn_in(&bytes, &[in_theirs, out_theirs, fresh], root)
+        .map_err(|_| detail("spawn hello"))?;
+    sys::handle_close(root);
+    nap(20)?;
+    ensure_eq!(
+        sys::object_signals(p).a1 as u32 & signals::TERMINATED,
+        0,
+        "the program waits for the commit"
+    );
+    sys::process_kill(old.process, 0);
+    sys::handle_close(old.conn);
+    wait_ended(p, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        i64::from(rt::startup::EXIT_NO_STARTUP),
+        "the program ended for want of the commit"
+    );
+    sys::handle_close(p);
+    sys::handle_close(old.process);
+    Ok(())
+}
+
+/// SGN6: the scope a starter made is nested in its own: it sees and signals into it.
+fn a_starter_sees_and_signals_into_the_scope_it_made() -> Outcome {
+    let pids = PidRig::start()?;
+    let starter = pids.child(pids.conn, 0, None)?;
+    let confined = pids.child(starter.conn, proto::pid::reserve::NEW_SCOPE, None)?;
+    let own = pids.child(confined.conn, 0, None)?;
+    for target in [confined.pid, own.pid] {
+        ensure_eq!(
+            pid_signal(starter.conn, target, 28),
+            Ok(proto::pid::disposition::DEFAULT),
+            "into the scope"
+        );
+    }
+    let inner = rt::pid::scope_of(starter.conn, 0, own.pid).map_err(|e| pid_err(e, line!()))?;
+    let outer = rt::pid::scope_of(starter.conn, 0, starter.pid).map_err(|e| pid_err(e, line!()))?;
+    ensure!(inner != outer, "it is a scope of its own");
+    Ok(())
+}
+
+/// SGN6: what a shell starts in its default confined namespace (no `confine` block) is in the shell's scope. The shell is a real one, the job
+/// the process the server has as its child.
+fn a_job_in_the_default_confined_namespace_is_in_the_shells_scope() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let _jobs = (KillOnDrop(sj), KillOnDrop(rig.programs));
+    let (tty, tty_theirs) = socket()?;
+    let mut shell = rig.shell_pid()?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, shell.take_conn()],
+            sj,
+        )
+        .map(track)
+        .map_err(|_| detail("spawn sh"))?;
+    let shell_pid = shell.pid;
+    rig.bind(shell, p)?;
+    // (the shell reads its whole input before it runs it; the program spins, so it is there to be looked at)
+    let script = b"spin\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
+    // the job is the process whose parent is the shell
+    let child_of_shell = || -> Result<Option<u32>, Detail> {
+        let mut page = [0u32; proto::pid::PAGE_PIDS];
+        let (n, _) = rt::pid::page(rig.pids.conn, 0, shell_pid, &mut page)
+            .map_err(|e| pid_err(e, line!()))?;
+        Ok(page[..n]
+            .iter()
+            .copied()
+            .find(|&pid| rt::pid::info(rig.pids.conn, 0, pid).is_ok_and(|i| i.ppid == shell_pid)))
+    };
+    let mut job_pid = None;
+    ensure!(
+        memd_until(60_000, || {
+            job_pid = child_of_shell()?;
+            Ok(job_pid.is_some())
+        })?,
+        "the shell's job is registered with the shell as its parent"
+    );
+    let job_pid = job_pid.unwrap_or(0);
+    let scope_of = |pid| rt::pid::scope_of(rig.pids.conn, 0, pid).map_err(|e| pid_err(e, line!()));
+    ensure_eq!(scope_of(job_pid)?, scope_of(shell_pid)?, "one scope");
+    Ok(())
+}
+
+/// SGN9: through a real shell and its launcher, whose job execs: the program takes the job's place (the launcher starts it in the job's own
+/// job), and the shell's next command waits for it, not for the process that exec'd: a job that execs twice, a program whose forked children
+/// exec (and one of them again, in the same job), and a chain.
+fn a_shell_job_that_execs_is_waited_for_to_its_end() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let _jobs = (KillOnDrop(sj), KillOnDrop(rig.programs));
+    let (tty, tty_theirs) = socket()?;
+    let mut shell = rig.shell_pid()?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, shell.take_conn()],
+            sj,
+        )
+        .map(track)
+        .map_err(|_| detail("spawn sh"))?;
+    rig.bind(shell, p)?;
+    let script = b"ctest exec job\necho after\nctest exec twice\nctest exec chain\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(
+        sys::socket_shutdown(tty, abi::socket_shutdown_how::WRITE).status,
+        0,
+        "the end of the input"
+    );
+    // (bounded: what the shell has said so far is in the failure)
+    let mut said = Vec::new();
+    let mut buf = [0u8; 256];
+    let until = sys::clock_get() + 120_000;
+    loop {
+        let r = sys::socket_read(tty, buf.as_mut_ptr(), buf.len());
+        match st(r) {
+            Some(S::Ok) => said.extend_from_slice(&buf[..r.a1]),
+            Some(S::ShouldWait)
+                if sys::object_wait(tty, sig::READABLE | sig::PEER_CLOSED, until).status == 0 => {}
+            _ => break,
+        }
+    }
+    let said = String::from_utf8_lossy(&said);
+    let at = |line: &str| said.find(line);
+    let ok = matches!(
+        (at("job: the new program ran to its end"), at("after")),
+        (Some(job), Some(after)) if job < after
+    ) && at("chain: 100 execs, one pid: 1").is_some()
+        && at("chain: the parent waits once: 1").is_some();
+    if !ok {
+        // (the end of it: a failure's line is short)
+        let tail = &said[said.find("after").unwrap_or(0)..];
+        return Err(detail(&format!("the shell said ...{tail:?}")));
+    }
+    Ok(())
+}
+
+/// SGN6 (OD441): 32 scopes nest, a 33rd is refused and leaves nothing.
+fn a_new_scope_past_depth_32_is_refused() -> Outcome {
+    let pids = PidRig::start()?;
+    let mut chain = Vec::new();
+    let mut at = pids.conn;
+    for depth in 1..=32 {
+        let next = pids.child(at, proto::pid::reserve::NEW_SCOPE, None)?;
+        let h = rt::pid::hello(next.conn).map_err(|e| pid_err(e, line!()))?;
+        ensure_eq!(h.depth, depth, "the depth");
+        at = next.conn;
+        chain.push(next);
+    }
+    let before = rt::pid::summary(pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!(
+        rt::pid::reserve(at, proto::pid::reserve::NEW_SCOPE).map(|r| r.pid),
+        Err(proto::pid::status::TOO_DEEP),
+        "a 33rd"
+    );
+    ensure_eq!(
+        rt::pid::summary(pids.conn, 0).map_err(|e| pid_err(e, line!()))?,
+        before,
+        "nothing registered"
+    );
+    ensure!(
+        rt::pid::reserve(at, 0).is_ok(),
+        "a process in the 32nd scope is still made"
+    );
+    let deepest = chain.last().map_or(0, |r| r.pid);
+    ensure!(
+        pid_signal(chain[0].conn, deepest, 0).is_ok(),
+        "the first scope sees the last"
+    );
+    Ok(())
+}
+
+/// SGN6: `/proc/<pid>/environ` and `cmdline` are shown to any reader whose view holds the process; to one in a scope that does not, there is no
+/// such process.
+fn proc_environ_is_shown_to_a_reader_whose_scope_sees_the_process_and_refused_out_of_it() -> Outcome
+{
+    let mut rig = start_procd(false)?;
+    let pids = &rig.pids;
+    let shown = pids.child(pids.conn, 0, None)?;
+    // (its strings: one argument, one environment string)
+    let process = never_started()?;
+    let mut r = rt::pid::reserve(shown.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let block = b"\x01\0\0\0p\x08\0\0\0SECRET=1";
+    let v = ok(sys::vmo_create_bytes(block.len() as u64, 0, 0), "vmo")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write(v, 0, block.as_ptr(), block.len()).status,
+        0,
+        "write"
+    );
+    let strings = rt::pid::Strings {
+        vmo: v,
+        argc: 1,
+        envc: 1,
+        len: block.len() as u64,
+    };
+    rt::pid::bind(shown.conn, r.take_token(), process, Some(strings))
+        .map_err(|e| pid_err(e, line!()))?;
+    let target = Registered {
+        pid: r.pid,
+        conn: r.take_conn(),
+        process,
+    };
+    let outside = pids.child(shown.conn, proto::pid::reserve::NEW_SCOPE, None)?;
+    let environ = format!("{}/environ", target.pid).into_bytes();
+    ensure_eq!(
+        procd_text(&mut rig.root, &environ)?,
+        b"SECRET=1\0".to_vec(),
+        "a reader whose scope sees it, which holds no handle on it"
+    );
+    // a connection tagged as the confined process
+    let mut confined = rig
+        .root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(rt::pid::tag(confined.ch, outside.pid), 0, "the tag");
+    for file in ["environ", "cmdline", "status"] {
+        let path = format!("{}/{file}", target.pid).into_bytes();
+        match confined.open(&path, 0, prt::READ) {
+            Err(e) if e == proto::file::status::NOT_FOUND => {}
+            Err(e) => return Err(msg_e(e, line!())),
+            Ok(_) => return Err(detail(&format!("{file} is shown out of its scope"))),
+        }
+    }
+    let own = procd_text(&mut confined, b"self/status")?;
+    ensure!(
+        String::from_utf8_lossy(&own).contains(&format!("Pid:\t{}\n", outside.pid)),
+        "self is the tagged process"
+    );
+    confined.close();
+    Ok(())
+}
+
+/// A `ctest pids <case>` program (`libc/tests/c/pids.c`), started as a launcher starts one: registered with a `pidd` of the test's own, `/proc`
+/// a `procd`'s that reads it. It must end 0.
+fn pids_program(case: &[u8]) -> Outcome {
+    let mut rig = start_procd(false)?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let _guard = KillOnDrop(j);
+    let mut reserved = rt::pid::reserve(rig.pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let pid = reserved.pid;
+    let fsroot = rig
+        .root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let number = format!("{pid}");
+    let args: [&[u8]; 4] = [b"ctest", b"pids", case, number.as_bytes()];
+    let s = Startup::with(
+        &args,
+        &[],
+        &[(b"/proc", 0)],
+        &[(Role::Process, 1), (Role::Stdout, 2)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let gate = rt::pid::Gate::new(rig.pids.conn, reserved.take_token(), None, fsroot.ch);
+    let p = image
+        .spawn_gated(
+            &bytes,
+            &[fsroot.ch, reserved.take_conn(), out_theirs],
+            j,
+            gate,
+        )
+        .map_err(|_| detail("spawn ctest"))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let said = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    ensure!(
+        code == 0,
+        "ctest pids {} exits 0: got {code}: {}",
+        String::from_utf8_lossy(case),
+        String::from_utf8_lossy(&said)
+    );
+    Ok(())
+}
+
+/// SGN6: a program's `getpid` is the PID its starter was given, a `fork` child's `getppid` is it, and the child's `getpid` what `fork` answered.
+fn a_pid_is_the_same_to_parent_child_and_shell() -> Outcome {
+    pids_program(b"same")
+}
+
+/// SGN6: a `fork` child's child is listed in `/proc` with its parent, and `/proc/self` is each process's own.
+fn a_forked_childs_child_is_listed_in_proc() -> Outcome {
+    pids_program(b"proc")
+}
+
+/// SGN6: the server knows a `fork` child starts with its parent's handler, so `kill` leaves it alive; one that set the default is ended.
+fn a_forked_child_with_its_parents_handler_survives_sigterm() -> Outcome {
+    pids_program(b"sigterm")
+}
+
+/// SGN6: `BIND` takes a process the binder holds with the right to end it, one that has no PID yet, and a token of a reservation.
+fn a_program_cannot_bind_a_process_it_does_not_hold() -> Outcome {
+    use proto::pid::status;
+    let pids = PidRig::start()?;
+    let other = pids.child(pids.conn, 0, None)?;
+    let asker = pids.child(pids.conn, 0, None)?;
+    let bind = |process: u64| -> Result<Result<u32, i32>, Detail> {
+        let mut r = rt::pid::reserve(asker.conn, 0).map_err(|e| pid_err(e, line!()))?;
+        Ok(rt::pid::bind(asker.conn, r.take_token(), process, None))
+    };
+    ensure_eq!(
+        bind(other.process)?,
+        Err(status::DENIED),
+        "a process that has a PID"
+    );
+    // (the message a client would write by hand, with a handle that only looks)
+    let target = never_started()?;
+    let weak = weaker(
+        target,
+        Rights::INSPECT.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+    )?;
+    let mut r = rt::pid::reserve(asker.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let req = proto::pid::Request::new(proto::pid::op::BIND).to_bytes();
+    let mut rep = [0u8; proto::pid::REPLY_BYTES];
+    let mut hs = [0u64; 1];
+    let call = |token: u64, process: u64, rep: &mut [u8], hs: &mut [u64]| {
+        rt::rpc::call(
+            asker.conn,
+            &req,
+            &[token, process],
+            rep,
+            hs,
+            sys::clock_get() + 5000,
+        )
+        .map_err(|_| msg_at(line!()))
+    };
+    let (n, _) = call(r.take_token(), weak, &mut rep, &mut hs)?;
+    ensure_eq!(
+        proto::pid::Reply::decode(&rep[..n]).map(|r| r.status),
+        Some(status::DENIED),
+        "a handle without the right to end it"
+    );
+    // a token that is no reservation's
+    let (a, b) = channel()?;
+    let (n, _) = call(a, dup_of(target)?, &mut rep, &mut hs)?;
+    ensure_eq!(
+        proto::pid::Reply::decode(&rep[..n]).map(|r| r.status),
+        Some(status::DENIED),
+        "a channel of the client's own"
+    );
+    sys::handle_close(b);
+    ensure!(bind(target)?.is_ok(), "the process it holds, once");
+    ensure_eq!(bind(target)?, Err(status::DENIED), "and not twice");
+    sys::process_kill(target, -1);
+    sys::handle_close(target);
+    Ok(())
+}
+
+fn dup_of(h: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::handle_duplicate(h, Rights::SAME.0), "dup")?.a1 as u64)
+}
+
+/// SGN6: a reservation whose token is closed unused goes.
+fn an_unused_reservation_goes() -> Outcome {
+    let pids = PidRig::start()?;
+    let parent = pids.child(pids.conn, 0, None)?;
+    let r = rt::pid::reserve(parent.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let pid = r.pid;
+    ensure!(pid_signal(parent.conn, pid, 0).is_ok(), "it is there");
+    drop(r);
+    ensure!(pids.gone(pid)?, "and goes with its token");
+    Ok(())
+}
+
+/// SGN6: the asker dies after the launcher has its request: the program still has its PID, an orphan, which its own connection speaks for.
+fn an_asker_that_dies_midway_leaves_no_program_without_a_pid() -> Outcome {
+    let pids = PidRig::start()?;
+    let asker = pids.child(pids.conn, 0, None)?;
+    let asker_pid = asker.pid;
+    let mut r = rt::pid::reserve(asker.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let (token, conn, pid) = (r.take_token(), r.take_conn(), r.pid);
+    // the asker ends, and its connection with it
+    drop(asker);
+    ensure!(
+        memd_until(5000, || Ok(
+            rt::pid::hello(conn).is_ok_and(|h| h.ppid != asker_pid)
+        ))?,
+        "the reservation is another's child now"
+    );
+    // the launcher binds it all the same
+    let program = never_started()?;
+    ensure_eq!(
+        rt::pid::bind(pids.conn, token, program, None),
+        Ok(pid),
+        "the launcher's BIND"
+    );
+    let program = Registered {
+        pid,
+        conn,
+        process: program,
+    };
+    let h = rt::pid::hello(program.conn).map_err(|e| pid_err(e, line!()))?;
+    ensure_eq!((h.pid, h.ppid), (pid, 1), "an orphan, with its PID");
+    Ok(())
+}
+
+/// STR12: a `procd` of its own on the test's channels, for the tests of how `/proc` files are read: the root connection, the process server it
+/// reads (SGN6), and (with `fake_memd`) a channel the test answers as `memd`.
 struct ProcdRig {
     procs: KillProcsOnDrop,
     root: Fs,
-    ctl: u64,
+    pids: PidRig,
     memd: Option<u64>,
 }
 
 impl Drop for ProcdRig {
     fn drop(&mut self) {
-        for h in [self.root.ch, self.ctl].into_iter().chain(self.memd) {
+        for h in [self.root.ch].into_iter().chain(self.memd) {
             sys::handle_close(h);
         }
     }
 }
 
 fn start_procd(fake_memd: bool) -> Result<ProcdRig, Detail> {
+    let pids = PidRig::start()?;
     let (root_mine, root_theirs) = channel()?;
-    let (ctl_mine, ctl_theirs) = channel()?;
-    let mut roles = vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)];
-    let mut hs = vec![root_theirs, ctl_theirs];
+    let mut roles = vec![(Role::ServiceFs, 0), (Role::ServicePid, 1)];
+    let mut hs = vec![root_theirs, pids.viewer(1)?];
     let mut memd = None;
     if fake_memd {
         let (mine, theirs) = channel()?;
@@ -22054,32 +24691,9 @@ fn start_procd(fake_memd: bool) -> Result<ProcdRig, Detail> {
     Ok(ProcdRig {
         procs: KillProcsOnDrop(vec![pd]),
         root: Fs::new(root_mine),
-        ctl: ctl_mine,
+        pids,
         memd,
     })
-}
-
-/// The shell's announcement of program `pid` (named `sleep`), with a duplicate of `child`'s handle.
-fn announce_to_procd(ctl: u64, child: u64, pid: u32) -> Result<(), Detail> {
-    let h = weaker(
-        child,
-        Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
-    )?;
-    let mut msg = vec![b'A'];
-    msg.extend_from_slice(&pid.to_le_bytes());
-    msg.extend_from_slice(b"sleep");
-    ensure_eq!(
-        st(sys::channel_write(
-            ctl,
-            msg.as_ptr(),
-            msg.len(),
-            [h].as_ptr(),
-            1
-        )),
-        Some(S::Ok),
-        "an announcement"
-    );
-    Ok(())
 }
 
 /// One open of `name` under the root, read whole, and closed.
@@ -22103,8 +24717,8 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
     let before = procd_text(&mut rig.root, b"loadavg")?;
     ensure_eq!(
         before.as_slice(),
-        &b"0.00 0.00 0.00 0/0 0\n"[..],
-        "no program is known"
+        &b"0.00 0.00 0.00 1/1 1\n"[..],
+        "only PID 1 (the suite, the root of this server) is known"
     );
     let mut f = rig
         .root
@@ -22112,12 +24726,12 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let mut got = f.read(0, 1).map_err(|e| msg_e(e, line!()))?.to_vec();
     ensure_eq!(got.len(), 1, "the first byte");
-    announce_to_procd(rig.ctl, child, 7)?;
-    // (the announcement is read from the control channel with the next request, or by the port: a new open shows it)
-    ensure!(
-        memd_until(5000, || Ok(
-            procd_text(&mut rig.root, b"loadavg")? == b"0.00 0.00 0.00 1/1 7\n"
-        ))?,
+    let _program = rig
+        .pids
+        .register(rig.pids.conn, 0, Some(b"sleep"), dup_of(child)?)?;
+    ensure_eq!(
+        procd_text(&mut rig.root, b"loadavg")?,
+        b"0.00 0.00 0.00 2/2 2\n".to_vec(),
         "a new open of the file shows the program"
     );
     loop {
@@ -22157,7 +24771,7 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
     let mut g = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         g.read_all().map_err(|e| msg_e(e, line!()))?.to_vec(),
-        b"0.00 0.00 0.00 1/1 7\n".to_vec(),
+        b"0.00 0.00 0.00 2/2 2\n".to_vec(),
         "a clone is rendered when it is made"
     );
     g.close();
@@ -22488,145 +25102,6 @@ fn many_open_proc_files_meet_the_openers_account() -> Outcome {
     Ok(())
 }
 
-/// QDEF3: a foreground set of more than one message's handles (the shell sends the first `MAX_MSG_HANDLES` with `SetForeground` and the rest with
-/// `AddForeground`) is ended by Ctrl-C **whole**. Twenty spinning children: `SetForeground` carries 253 handles (duplicates of children 1 to 15,
-/// round robin) and `AddForeground` ten more (duplicates of children 16 to 20 only, so those five are named by `AddForeground` alone). A `0x03` on the
-/// serial line must end all twenty. (Mutation, by hand: `consoled` replaces the set on `AddForeground` instead of appending: children 1 to 15 then
-/// survive and the test fails.)
-fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
-    use proto::console as pc;
-    let bi = boot_image_vmo()?;
-    let spawn_named = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
-        let mut path = b"bin/".to_vec();
-        path.extend_from_slice(name);
-        let (off, len) = image_entry(bi, &path)?;
-        let image = rt::spawn::ImageRef {
-            vmo: bi,
-            offset: off,
-            len,
-        };
-        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        image.spawn(&bytes, hs).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
-            d
-        })
-    };
-    let mut procs = KillProcsOnDrop(Vec::new());
-    let (serial_ours, serial_theirs) = socket()?;
-    let (_tty_ours, tty_theirs) = socket()?;
-    let (ctl, ctl_theirs) = channel()?;
-    let (term, term_theirs) = channel()?;
-    let consoled = spawn_named(
-        b"consoled",
-        vec![
-            (Role::Serial, 0),
-            (Role::Tty, 1),
-            (Role::ServiceConsole, 2),
-            (Role::ServiceTerm, 3),
-        ],
-        &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
-    )?;
-    procs.0.push(consoled);
-    let mut children = Vec::new();
-    for _ in 0..20 {
-        let c = spawn_named(b"spin", vec![], &[])?;
-        procs.0.push(c);
-        children.push(c);
-    }
-    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
-    let mut txid = 9000u32;
-    let mut call = |what: pc::Control, of: &[u64]| -> Result<i32, Detail> {
-        txid += 1;
-        let mut hs = Vec::new();
-        for &i in of {
-            hs.push(weaker(children[i as usize], rights)?);
-        }
-        let req = pc::encode(txid, what).unwrap();
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl,
-                req.as_ptr(),
-                req.len(),
-                hs.as_ptr(),
-                hs.len()
-            )),
-            Some(S::Ok),
-            "a control message"
-        );
-        // (the channel also carries the console server's events, which are read past)
-        let until = sys::clock_get() + 5000;
-        for _ in 0..16 {
-            let w = sys::object_wait(ctl, sig::READABLE | sig::PEER_CLOSED, until);
-            ensure!(w.status == 0, "consoled answers within 5 s");
-            let mut buf = [0u8; 16];
-            let r = sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-            ensure!(r.status == 0, "a reply is read");
-            if let Some((t, status)) = pc::decode_reply(&buf[..r.a1]) {
-                if t == txid {
-                    return Ok(status);
-                }
-            }
-        }
-        ensure!(false, "no reply to request {txid} among 16 messages");
-        Ok(0)
-    };
-    // 253 handles: children 0 to 14, round robin
-    let first: Vec<u64> = (0..MAX_MSG_HANDLES as u64).map(|i| i % 15).collect();
-    ensure_eq!(
-        call(pc::Control::SetForeground, &first)?,
-        0,
-        "SetForeground carries a message's worth of handles (it was 16)"
-    );
-    // ten more, naming children 15 to 19 only
-    let more: Vec<u64> = (0..10u64).map(|i| 15 + i % 5).collect();
-    ensure_eq!(
-        call(pc::Control::AddForeground, &more)?,
-        0,
-        "AddForeground adds to the set"
-    );
-    // Ctrl-C on the serial line
-    ensure_eq!(
-        st(sys::socket_write(serial_ours, [0x03u8].as_ptr(), 1)),
-        Some(S::Ok),
-        "Ctrl-C is typed"
-    );
-    for (i, &c) in children.iter().enumerate() {
-        let r = wait_signal(
-            c,
-            sig::TERMINATED,
-            2000,
-            "a child of the foreground set ended",
-        );
-        ensure!(
-            r.is_ok(),
-            "child {} ({}) is ended by Ctrl-C",
-            i + 1,
-            if i < 15 {
-                "SetForeground"
-            } else {
-                "AddForeground only"
-            }
-        );
-    }
-    // with no foreground set an add is refused (BAD_STATE), not taken
-    ensure_eq!(
-        call(pc::Control::ClearForeground, &[])?,
-        0,
-        "the set is cleared"
-    );
-    ensure_eq!(
-        call(pc::Control::AddForeground, &[0])?,
-        S::BadState.code(),
-        "an add with no set is BAD_STATE"
-    );
-    for h in [serial_ours, ctl, term] {
-        sys::handle_close(h);
-    }
-    Ok(())
-}
-
 /// Start the boot image's program `name` with `roles` and `hs` (consoled and its foreground processes, in the NR15 tests).
 fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Result<u64, Detail> {
     let bi = boot_image_vmo()?;
@@ -22817,20 +25292,28 @@ fn consoled_loses_no_output_to_a_spent_quota() -> Outcome {
     Ok(())
 }
 
-/// NR15 (OD420): after a hangup the console server ends when the foreground processes have ended, on that event, and not after a grace of 500 ms: its
-/// owner is told (`Hangup`), the two spinning foreground processes are still there 800 ms later (the grace would have killed them at 500), the first one's
-/// end leaves the server running, the second one's ends it (exit 0) at once. A second server, hung up with a process that ignores the hangup, ends when its
-/// owner lets go of the control channel, and kills what is left then.
-fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
-    use proto::console as pc;
-    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
-    let mut procs = KillProcsOnDrop(Vec::new());
-    let start = |procs: &mut KillProcsOnDrop,
-                 n: usize|
-     -> Result<(u64, u64, u64, Vec<u64>), Detail> {
-        // (our ends stay open for the test's life: closing the terminal's would end the session)
-        let (_serial_ours, serial_theirs) = socket()?;
-        let (_tty_ours, tty_theirs) = socket()?;
+/// A session of the process server with a terminal of its own, a console server on that terminal, and the programs of its jobs (SGN10).
+struct Terminal {
+    pids: PidRig,
+    /// The session's leader: the shell's place (never started; the test speaks on its connection).
+    leader: Registered,
+    consoled: u64,
+    serial: u64,
+    _tty: u64,
+    ctl: u64,
+    term: u64,
+    _procs: KillProcsOnDrop,
+}
+
+impl Terminal {
+    fn start() -> Result<Terminal, Detail> {
+        let pids = PidRig::start()?;
+        let leader = pids.child(pids.conn, proto::pid::reserve::NEW_SESSION, None)?;
+        // (as a shell: it takes the terminal back from a job's group while it is in the background)
+        rt::pid::sets(leader.conn, 0, 1 << (22 - 1), 0).map_err(|e| pid_err(e, line!()))?;
+        let keys = rt::pid::terminal(pids.conn, leader.pid).map_err(|e| pid_err(e, line!()))?;
+        let (serial, serial_theirs) = socket()?;
+        let (tty, tty_theirs) = socket()?;
         let (ctl, ctl_theirs) = channel()?;
         let (term, term_theirs) = channel()?;
         let consoled = spawn_boot_program(
@@ -22840,116 +25323,414 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
                 (Role::Tty, 1),
                 (Role::ServiceConsole, 2),
                 (Role::ServiceTerm, 3),
+                (Role::Terminal, 4),
             ],
-            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs, keys],
         )?;
-        procs.0.push(consoled);
-        let mut kids = Vec::new();
+        Ok(Terminal {
+            pids,
+            leader,
+            consoled,
+            serial,
+            _tty: tty,
+            ctl,
+            term,
+            _procs: KillProcsOnDrop(vec![consoled]),
+        })
+    }
+
+    /// A job of `n` spinning programs in a group of its own, the first leading it.
+    fn job(&self, n: usize) -> Result<Vec<Registered>, Detail> {
+        let mut v: Vec<Registered> = Vec::new();
         for _ in 0..n {
-            let c = spawn_boot_program(b"spin", vec![], &[])?;
-            procs.0.push(c);
-            kids.push(c);
+            let process = spawn_boot_program(b"spin", vec![], &[])?;
+            let r = self.pids.register(self.leader.conn, 0, None, process)?;
+            let group = v.first().map_or(r.pid, |f| f.pid);
+            rt::pid::setpgid(r.conn, 0, group).map_err(|e| pid_err(e, line!()))?;
+            v.push(r);
         }
-        let req = pc::encode(7000, pc::Control::SetForeground).unwrap();
-        let hs: Vec<u64> = kids
-            .iter()
-            .map(|&k| weaker(k, rights))
-            .collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    fn foreground(&self, job: &[Registered]) -> Outcome {
+        rt::pid::tcsetpgrp(self.leader.conn, job[0].pid, false).map_err(|e| pid_err(e, line!()))?;
+        Ok(())
+    }
+
+    fn type_byte(&self, b: u8) -> Outcome {
+        ensure_eq!(
+            st(sys::socket_write(self.serial, &b, 1)),
+            Some(S::Ok),
+            "a key is typed"
+        );
+        Ok(())
+    }
+
+    /// The owner's news has `bit` within five seconds; it is taken.
+    fn told(&self, bit: u32) -> Outcome {
+        wait_signal(self.ctl, bit, 5000, "the owner is told")?;
+        ensure_eq!(
+            st(sys::object_signal(self.ctl, bit, 0)),
+            Some(S::Ok),
+            "taken"
+        );
+        Ok(())
+    }
+}
+
+fn ends_with(job: &[Registered], code: i64) -> Outcome {
+    for p in job {
+        wait_signal(
+            p.process,
+            sig::TERMINATED,
+            5000,
+            "a program of the job ended",
+        )?;
+        ensure_eq!(
+            sys::process_exit_code(p.process).a1 as i64,
+            code,
+            "ended by the terminal's signal"
+        );
+    }
+    Ok(())
+}
+
+fn alive(job: &[Registered]) -> bool {
+    job.iter()
+        .all(|p| sys::object_wait(p.process, sig::TERMINATED, 0).status != 0)
+}
+
+/// SGN10: the console server holds no process handle and needs none. Whatever handle a message brings it is closed, the retired foreground-set
+/// operations included; and its keys end the foreground group all the same, through the process server: INTR with SIGINT, the escape key with
+/// SIGKILL. A group behind it is not touched.
+fn consoled_holds_no_process_handle() -> Outcome {
+    use proto::console::owner;
+    let t = Terminal::start()?;
+    // (operations 1, 2, 8 and 9 were the foreground set; 3 and 4 take no handle)
+    for (i, op) in [1u8, 2, 8, 9, 3, 4].into_iter().enumerate() {
+        let (ours, theirs) = channel()?;
+        let msg = [i as u8 + 1, 0, 0, 0, op, 0, 0, 0];
         ensure_eq!(
             st(sys::channel_write(
-                ctl,
-                req.as_ptr(),
-                req.len(),
-                hs.as_ptr(),
-                hs.len()
+                t.ctl,
+                msg.as_ptr(),
+                msg.len(),
+                &theirs,
+                1
             )),
             Some(S::Ok),
-            "SetForeground"
+            "a control message with a handle"
         );
-        let w = sys::object_wait(ctl, sig::READABLE, sys::clock_get() + 5000);
-        ensure_eq!(w.status, 0, "consoled answers");
-        let mut buf = [0u8; 16];
-        ensure!(
-            sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
-                == 0,
-            "the answer is read"
+        wait_signal(t.ctl, sig::READABLE, 5000, "it is answered")?;
+        let mut b = [0u8; 16];
+        let r = sys::channel_read(t.ctl, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(
+            proto::console::decode_reply(&b[..r.a1]).map(|(_, st)| st),
+            Some(proto::file::status::BAD_REQUEST),
+            "a message with a handle is refused"
         );
-        Ok((consoled, ctl, term, kids))
+        wait_signal(ours, sig::PEER_CLOSED, 5000, "the handle is not kept")?;
+        sys::handle_close(ours);
+    }
+    let behind = t.job(1)?;
+    let job = t.job(3)?;
+    t.foreground(&job)?;
+    t.type_byte(0x03)?;
+    ends_with(&job, -2002)?;
+    t.told(owner::INTERRUPT)?;
+    ensure!(
+        alive(&behind),
+        "a group behind the foreground is not signalled"
+    );
+    let job = t.job(2)?;
+    t.foreground(&behind)?;
+    t.foreground(&job)?;
+    t.type_byte(0x1d)?;
+    ends_with(&job, -1)?;
+    t.told(owner::ESCAPE)?;
+    ensure!(alive(&behind), "nor by the escape key");
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+impl Terminal {
+    /// The C program `ctest signals <mode…>` as a child of the leader's, its terminal the console server's: it takes a group of its own and reads
+    /// (`reader`) or writes (`writer`).
+    fn program(&self, mode: &[&[u8]]) -> Result<Registered, Detail> {
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let mut r = rt::pid::reserve(self.leader.conn, 0).map_err(|e| pid_err(e, line!()))?;
+        let mut args: Vec<&[u8]> = vec![b"ctest", b"signals"];
+        args.extend_from_slice(mode);
+        let s = Startup::with(
+            &args,
+            &[b"STDIN=tty", b"STDOUT=tty"],
+            &[],
+            &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Process, 2)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let mut hs = [0u64; 3];
+        for h in &mut hs[..2] {
+            *h = ok(
+                sys::handle_duplicate(self._tty, Rights::SAME.0),
+                "dup the tty",
+            )?
+            .a1 as u64;
+        }
+        hs[2] = r.take_conn();
+        let process = image.spawn(&bytes, &hs).map(track).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+        rt::pid::bind(self.leader.conn, r.take_token(), process, None)
+            .map_err(|e| pid_err(e, line!()))?;
+        Ok(Registered {
+            pid: r.pid,
+            conn: 0,
+            process,
+        })
+    }
+
+    /// Wait until the console has sent `want` down the serial line.
+    fn hears(&self, said: &mut Vec<u8>, want: &[u8]) -> Outcome {
+        while !said.windows(want.len()).any(|w| w == want) {
+            wait_signal(self.serial, sig::READABLE, 5000, "the program speaks")?;
+            let mut b = [0u8; 256];
+            let r = ok(sys::socket_read(self.serial, b.as_mut_ptr(), 256), "read")?;
+            said.extend_from_slice(&b[..r.a1]);
+        }
+        Ok(())
+    }
+
+    fn type_line(&self, line: &[u8]) -> Outcome {
+        for &b in line {
+            self.type_byte(b)?;
+        }
+        Ok(())
+    }
+
+    /// A stopped reader is made the foreground and continued, reads the line that waited for it and ends well.
+    fn resume(&self, reader: &Registered) -> Outcome {
+        rt::pid::tcsetpgrp(self.leader.conn, reader.pid, false).map_err(|e| pid_err(e, line!()))?;
+        rt::pid::signal(self.leader.conn, reader.pid, 18).map_err(|e| pid_err(e, line!()))?;
+        wait_signal(reader.process, sig::TERMINATED, 5000, "the reader ends")?;
+        ensure_eq!(
+            sys::process_exit_code(reader.process).a1 as i64,
+            0,
+            "it read the line"
+        );
+        Ok(())
+    }
+}
+
+/// SGN11 (POSIX job control): a program that reads the terminal from a background group is stopped by SIGTTIN; it takes none of the input,
+/// which is there for it when it is made the foreground and continued.
+fn a_background_reader_stops_with_sigttin() -> Outcome {
+    let t = Terminal::start()?;
+    let front = t.job(1)?;
+    t.foreground(&front)?;
+    let reader = t.program(&[b"reader"])?;
+    wait_signal(reader.process, sig::STOPPED, 5000, "the reader stopped")?;
+    t.type_line(b"x\r")?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"reading")?;
+    ensure!(
+        sys::object_wait(reader.process, sig::TERMINATED, 0).status != 0,
+        "a stopped reader reads nothing"
+    );
+    t.resume(&reader)?;
+    t.hears(&mut said, b"read x errno 0")?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN11: under `TOSTOP` a write from a background group is stopped by SIGTTOU before any of it goes out, and goes out when the group is made
+/// the foreground and continued.
+fn a_background_writer_stops_under_tostop() -> Outcome {
+    let t = Terminal::start()?;
+    let front = t.job(1)?;
+    t.foreground(&front)?;
+    rt::pid::tostop(t.leader.conn, true).map_err(|e| pid_err(e, line!()))?;
+    let writer = t.program(&[b"writer"])?;
+    wait_signal(writer.process, sig::STOPPED, 5000, "the writer stopped")?;
+    ensure!(
+        sys::object_wait(t.serial, sig::READABLE, sys::clock_get() + 200).status != 0,
+        "nothing of it was written"
+    );
+    t.resume(&writer)?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"written")?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN11: a reader that waits in the foreground and loses the terminal is woken by the change (no poll) and stops with SIGTTIN; what is typed
+/// after goes to the new foreground, not to it, and it reads when it has the terminal back.
+fn a_reader_that_loses_the_terminal_stops() -> Outcome {
+    let t = Terminal::start()?;
+    let front = t.job(1)?;
+    let reader = t.program(&[b"reader", b"held"])?;
+    wait_signal(
+        reader.process,
+        sig::STOPPED,
+        5000,
+        "the reader stopped itself",
+    )?;
+    rt::pid::tcsetpgrp(t.leader.conn, reader.pid, false).map_err(|e| pid_err(e, line!()))?;
+    rt::pid::signal(t.leader.conn, reader.pid, 18).map_err(|e| pid_err(e, line!()))?;
+    wait_signal(reader.process, sig::RESUMED, 5000, "the reader goes on")?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"reading")?;
+    // (time for it to reach its wait; one that had not yet would be stopped at its first ask, and the test would hold all the same)
+    nap(200)?;
+    t.foreground(&front)?;
+    wait_signal(reader.process, sig::STOPPED, 5000, "the reader stopped")?;
+    t.type_line(b"x\r")?;
+    ensure!(
+        sys::object_wait(reader.process, sig::TERMINATED, 0).status != 0,
+        "a stopped reader reads nothing"
+    );
+    t.resume(&reader)?;
+    t.hears(&mut said, b"read x errno 0")?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN11: an interactive shell with nothing to do waits for events and makes no system call: the CPU time of its process does not move in ten
+/// seconds (a system call, a poll or a timer's wake would move it).
+fn an_idle_shell_makes_no_system_call_for_ten_seconds() -> Outcome {
+    let t = Terminal::start()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
     };
-    let hangup = |term: u64| -> Outcome {
-        let m = pc::term::encode(7001, pc::term::OP_HANGUP).unwrap();
+    let mut r = rt::pid::reserve(t.leader.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::ServiceConsole, 3),
+            (Role::Process, 4),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let tty = ok(sys::handle_duplicate(t._tty, Rights::SAME.0), "dup the tty")?.a1 as u64;
+    let (launch, launch_theirs) = channel()?;
+    let ctl = ok(sys::handle_duplicate(t.ctl, Rights::SAME.0), "dup ctl")?.a1 as u64;
+    let shell = image
+        .spawn(&bytes, &[tty, root.ch, launch_theirs, ctl, r.take_conn()])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    let _kill = KillProcsOnDrop(vec![shell]);
+    rt::pid::bind(t.leader.conn, r.take_token(), shell, None).map_err(|e| pid_err(e, line!()))?;
+    let mut said = Vec::new();
+    t.hears(&mut said, b"$ ")?;
+    // (what the start still has to hear: the console's answers, the terminal's size)
+    nap(1_000)?;
+    let cpu0 = ok(sys::process_cpu_ns(shell), "the shell's CPU time")?.a1 as u64;
+    nap(10_000)?;
+    let cpu1 = ok(sys::process_cpu_ns(shell), "the shell's CPU time")?.a1 as u64;
+    ensure_eq!(
+        cpu1 - cpu0,
+        0,
+        "the idle shell ran (ns of CPU in ten seconds)"
+    );
+    ensure!(
+        sys::object_wait(shell, sig::TERMINATED, 0).status != 0,
+        "and it is still there"
+    );
+    for h in [t.serial, t.term, launch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// SGN10: a hang-up (the backend's, or the serial line closing) is SIGHUP to the foreground group and the session's leader, and the owner is told;
+/// the console server ends when the owner lets go of the control channel, not before and on no timer.
+fn a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner() -> Outcome {
+    use proto::console as pc;
+    for by_serial_line in [false, true] {
+        let t = Terminal::start()?;
+        let behind = t.job(1)?;
+        let job = t.job(2)?;
+        t.foreground(&job)?;
+        if by_serial_line {
+            // (the line's end closing: a terminal with no backend provider would end here, this one only detaches)
+            let m = pc::term::encode(7001, pc::term::OP_DETACH).unwrap();
+            ensure_eq!(
+                st(sys::channel_write(
+                    t.term,
+                    m.as_ptr(),
+                    m.len(),
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "a detach"
+            );
+            nap(200)?;
+            ensure!(alive(&job), "a detach is no hang-up");
+        }
+        let m = pc::term::encode(7002, pc::term::OP_HANGUP).unwrap();
         ensure_eq!(
             st(sys::channel_write(
-                term,
+                t.term,
                 m.as_ptr(),
                 m.len(),
                 core::ptr::null(),
                 0
             )),
             Some(S::Ok),
-            "the hangup"
+            "the hang-up"
         );
-        Ok(())
-    };
-    // the foreground ends on its own
-    let (consoled, ctl, term, kids) = start(&mut procs, 2)?;
-    hangup(term)?;
-    nap(800)?;
-    for &k in &kids {
+        ends_with(&job, -2001)?;
+        t.told(pc::owner::HANGUP)?;
         ensure!(
-            sys::object_wait(k, sig::TERMINATED, 0).status != 0,
-            "a foreground process is not ended by a timer of the server"
+            alive(&behind),
+            "a group behind the foreground is not hung up"
         );
-    }
-    ensure!(
-        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
-        "the server waits for the foreground processes"
-    );
-    sys::process_kill(kids[0], -1);
-    wait_signal(kids[0], sig::TERMINATED, 2000, "the first process ended")?;
-    nap(200)?;
-    ensure!(
-        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
-        "one foreground process is still running"
-    );
-    sys::process_kill(kids[1], -1);
-    wait_signal(
-        consoled,
-        sig::TERMINATED,
-        3000,
-        "the server ended with the last",
-    )?;
-    ensure_eq!(
-        sys::process_exit_code(consoled).a1 as i64,
-        0,
-        "it ends cleanly"
-    );
-    for &h in &kids {
-        procs.done(h);
-        sys::handle_close(h);
-    }
-    procs.done(consoled);
-    for h in [consoled, ctl, term] {
-        sys::handle_close(h);
-    }
-    // the owner lets go: what is left is killed and the server ends
-    let (consoled, ctl, term, kids) = start(&mut procs, 1)?;
-    hangup(term)?;
-    nap(300)?;
-    ensure!(
-        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
-        "the server waits for its owner and the process"
-    );
-    sys::handle_close(ctl);
-    wait_signal(consoled, sig::TERMINATED, 3000, "the server ended")?;
-    wait_signal(kids[0], sig::TERMINATED, 3000, "what was left was killed")?;
-    for &h in &kids {
-        procs.done(h);
-        sys::handle_close(h);
-    }
-    procs.done(consoled);
-    for h in [consoled, term] {
-        sys::handle_close(h);
+        nap(800)?;
+        ensure!(
+            sys::object_wait(t.consoled, sig::TERMINATED, 0).status != 0,
+            "the server waits for its owner"
+        );
+        sys::handle_close(t.ctl);
+        wait_signal(t.consoled, sig::TERMINATED, 3000, "the server ended")?;
+        ensure_eq!(
+            sys::process_exit_code(t.consoled).a1 as i64,
+            0,
+            "it ends cleanly"
+        );
+        for h in [t.serial, t.term] {
+            sys::handle_close(h);
+        }
     }
     Ok(())
 }
@@ -24637,6 +27418,14 @@ ex1_handler:                    # a "signal handler": counts a hit, returns to t
     la   t4, EX1_HITS
     amoadd.w zero, t5, (t4)
     jr   t6
+    .globl ex1_touch
+    .balign 4
+ex1_touch:                      # loads one byte of a pager's page (the fault the pager finishes) and ends with it as its exit code
+    li   t0, 0x7e03000
+    lbu  a0, 0(t0)
+    la   t1, EX1_EXIT
+    ld   t1, 0(t1)
+    jr   t1
     .globl ex1_spin_f1
     .balign 4
 ex1_spin_f1:                    # spins until f1 holds 0x1234567, then ends with exit code 66
@@ -24655,6 +27444,7 @@ extern "C" {
     fn ex1_spin_a1();
     fn ex1_exit_55();
     fn ex1_handler();
+    fn ex1_touch();
     fn ex1_spin_f1();
 }
 
@@ -24766,6 +27556,398 @@ fn thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written() -> 
         77,
         "its exit code says it saw the value"
     );
+    Ok(())
+}
+
+// ---- SGN1: a stop at the return to user code (`thread_suspend` with AT_USER), and `thread_self` ----
+
+const AT_USER: u64 = rt::abi::suspend_flags::AT_USER;
+const STOP_SIGS: u32 = sig::SUSPENDED | sig::STOPPED_AT_USER;
+
+/// Ask for a stop at user code and end an interruptible wait so that it is reached: the first half of a signal's delivery.
+fn ask_to_stop_at_user(t: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "thread_suspend AT_USER"
+    );
+    ensure_eq!(st(sys::thread_interrupt(t)), Some(S::Ok), "interrupt");
+    Ok(())
+}
+
+/// The second half: wait until the thread is stopped at its return, send it to the handler (which comes back to where it was, `t6`), and resume it.
+fn inject_handler(t: u64) -> Outcome {
+    ensure_eq!(
+        sys::object_wait(t, sig::STOPPED_AT_USER, sys::clock_get() + 500).status,
+        0,
+        "it stopped at its return to user code"
+    );
+    let mut g = ex1_read(t)?;
+    g[30] = g[31];
+    g[31] = ex1_handler as *const () as usize as u64;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "point the pc at the handler");
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    Ok(())
+}
+
+/// `intr_worker`'s wait `kind`, blocked: its handle.
+fn blocked_intr_worker(kind: usize) -> Result<u64, Detail> {
+    intr_reset();
+    let t = new_thread(intr_worker, kind)?;
+    while INTR_STARTED.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    INTR_GO.store(1, Ordering::SeqCst);
+    started_and_blocked(t)?;
+    Ok(t)
+}
+
+fn a_blocked_thread_runs_an_injected_handler() -> Outcome {
+    EX1_HITS.store(0, Ordering::SeqCst);
+    let mut hits = 0;
+    let (ca, cb) = channel()?;
+    let port = port()?;
+    let ev = event()?;
+    // (the wait, its handle, what it answers, whether the server reads the request first)
+    let cases: [(&str, usize, u64, u32, bool); 5] = [
+        ("futex_wait", 2, 0, INTERRUPTED, false),
+        ("port_wait", 1, port, INTERRUPTED, false),
+        ("object_wait", 0, ev, INTERRUPTED, false),
+        ("channel_call, not read", 3, ca, NOT_DELIVERED, false),
+        ("channel_call, read", 3, ca, INTERRUPTED, true),
+    ];
+    for (what, kind, h, answer, read) in cases {
+        INTR_H.store(h, Ordering::SeqCst);
+        let t = blocked_intr_worker(kind)?;
+        if read {
+            let mut buf = [0u8; 64];
+            let r = sys::channel_read(cb, buf.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
+            ensure_eq!(st(r), Some(S::Ok), "the server reads the request");
+        }
+        ask_to_stop_at_user(t)?;
+        inject_handler(t)?;
+        wait_signal(t, sig::TERMINATED, 1000, what)?;
+        hits += 1;
+        ensure_eq!(
+            EX1_HITS.load(Ordering::SeqCst),
+            hits,
+            "the handler ran once"
+        );
+        ensure_eq!(INTR_R1.load(Ordering::SeqCst), answer, "the call's answer");
+        sys::handle_close(t);
+    }
+    // a page fault: the stop is asked while the thread waits for the pager, the fault finishes, then it stops
+    const TOUCH_MAP: u64 = 0x7e0_0000;
+    let me_p = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(me_p, v, TOUCH_MAP, 0, 4 * 4096, PF_R | MW)),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let (t, _) = ex1_spawn(ex1_touch, 0)?;
+    let (_, off, len, _) = pager_request(ch)?;
+    ask_to_stop_at_user(t)?;
+    ensure_eq!(
+        st(sys::object_wait(t, STOP_SIGS, sys::clock_get() + 10)),
+        Some(S::TimedOut),
+        "still waiting for its page"
+    );
+    let src = pager_source(off, len);
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, off, len, src, 0)),
+        Some(S::Ok),
+        "supply the page"
+    );
+    sys::handle_close(src);
+    inject_handler(t)?;
+    wait_signal(t, sig::TERMINATED, 1000, "the faulting thread")?;
+    ensure_eq!(EX1_HITS.load(Ordering::SeqCst), hits + 1, "the handler ran");
+    ensure_eq!(sys::thread_exit_code(t).a1, 4, "and the load was done");
+    ensure_eq!(
+        st(sys::process_unmap(me_p, TOUCH_MAP)),
+        Some(S::Ok),
+        "unmap"
+    );
+    for h in [t, v, pager, ch, ca, cb, port, ev] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+fn stopped_at_user_rises_only_at_the_return() -> Outcome {
+    let ev = event()?;
+    INTR_H.store(ev, Ordering::SeqCst);
+    let t = blocked_intr_worker(0)?;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, 2)),
+        Some(S::InvalidArgs),
+        "an undefined flag"
+    );
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::BadState),
+        "nothing to resume"
+    );
+    // a plain suspend of a thread in a call: SUSPENDED only, and no register write
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    wait_signal(t, sig::SUSPENDED, 500, "stopped in its call")?;
+    ensure_eq!(
+        ex1_signals(t) & STOP_SIGS,
+        sig::SUSPENDED,
+        "not at its return"
+    );
+    ensure_eq!(
+        ex1_write(t, &[0; 32]),
+        Some(S::BadState),
+        "no write in a call"
+    );
+    ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+    // AT_USER: nothing rises while the call lasts
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "suspend AT_USER"
+    );
+    ensure_eq!(
+        st(sys::object_wait(t, STOP_SIGS, sys::clock_get() + 20)),
+        Some(S::TimedOut),
+        "nothing rises while it waits"
+    );
+    ensure_eq!(
+        st(sys::object_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "end its wait"
+    );
+    wait_signal(t, sig::STOPPED_AT_USER, 500, "stopped at its return")?;
+    ensure_eq!(ex1_signals(t) & STOP_SIGS, STOP_SIGS, "both are up");
+    ensure_eq!(
+        INTR_R1.load(Ordering::SeqCst),
+        u32::MAX,
+        "no user code has run"
+    );
+    let g = ex1_read(t)?;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "a write at the return");
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    wait_signal(t, sig::TERMINATED, 500, "it ends")?;
+    ensure_eq!(INTR_R1.load(Ordering::SeqCst), 0, "the wait's own answer");
+    sys::handle_close(t);
+    // a thread running user code stops at once
+    let (u, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(u, AT_USER)),
+        Some(S::Ok),
+        "suspend a spinner"
+    );
+    wait_signal(u, sig::STOPPED_AT_USER, 500, "it stops")?;
+    let mut g = ex1_read(u)?;
+    g[31] = ex1_exit_55 as *const () as usize as u64;
+    ensure_eq!(ex1_write(u, &g), Some(S::Ok), "redirect");
+    ensure_eq!(
+        st(sys::thread_resume_flags(u, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    wait_signal(u, sig::TERMINATED, 500, "it ends")?;
+    ensure_eq!(sys::thread_exit_code(u).a1, 55, "at the new pc");
+    sys::handle_close(u);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+fn job_control_and_a_signal_stop_do_not_undo_each_other() -> Outcome {
+    // stopped in a call by job control, then a signal's stop, then job control resumes: the thread reaches its return and stops there
+    let ev = event()?;
+    INTR_H.store(ev, Ordering::SeqCst);
+    let t = blocked_intr_worker(0)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "job control");
+    wait_signal(t, sig::SUSPENDED, 500, "stopped in its call")?;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "the signal's stop"
+    );
+    ensure_eq!(
+        st(sys::object_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "its event"
+    );
+    ensure_eq!(
+        st(sys::object_wait(
+            t,
+            sig::STOPPED_AT_USER,
+            sys::clock_get() + 10
+        )),
+        Some(S::TimedOut),
+        "job control still holds it in the call"
+    );
+    ensure_eq!(
+        st(sys::thread_resume(t)),
+        Some(S::Ok),
+        "job control resumes"
+    );
+    wait_signal(t, sig::STOPPED_AT_USER, 500, "it reached its return")?;
+    ensure_eq!(
+        st(sys::thread_resume(t)),
+        Some(S::BadState),
+        "the plain count is 0"
+    );
+    ensure_eq!(INTR_R1.load(Ordering::SeqCst), u32::MAX, "still stopped");
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "the signal is done"
+    );
+    wait_signal(t, sig::TERMINATED, 500, "it ends")?;
+    sys::handle_close(t);
+    // both on a running thread: resuming the signal's leaves job control's
+    let (u, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(u)), Some(S::Ok), "job control");
+    ensure_eq!(
+        st(sys::thread_suspend_flags(u, AT_USER)),
+        Some(S::Ok),
+        "the signal's stop"
+    );
+    wait_signal(u, sig::STOPPED_AT_USER, 500, "stopped")?;
+    ensure_eq!(
+        st(sys::thread_resume_flags(u, AT_USER)),
+        Some(S::Ok),
+        "the signal is done"
+    );
+    ex1_pause(2)?;
+    ensure_eq!(
+        ex1_signals(u) & STOP_SIGS,
+        STOP_SIGS,
+        "job control holds it"
+    );
+    let mut g = ex1_read(u)?;
+    g[10] = EX1_MAGIC;
+    ensure_eq!(ex1_write(u, &g), Some(S::Ok), "set a1");
+    ensure_eq!(
+        st(sys::thread_resume(u)),
+        Some(S::Ok),
+        "job control resumes"
+    );
+    wait_signal(u, sig::TERMINATED, 500, "it ends")?;
+    ensure_eq!(sys::thread_exit_code(u).a1, 77, "it ran on");
+    sys::handle_close(u);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+fn an_at_user_stop_pending_on_a_sleeper_costs_it_no_cpu() -> Outcome {
+    let ev = event()?;
+    INTR_H.store(ev, Ordering::SeqCst);
+    let t = blocked_intr_worker(0)?;
+    let before = sys::thread_cpu_ns(t).a1;
+    ensure_eq!(
+        st(sys::thread_suspend_flags(t, AT_USER)),
+        Some(S::Ok),
+        "suspend AT_USER"
+    );
+    nap_ticks(30);
+    ensure_eq!(
+        sys::thread_cpu_ns(t).a1,
+        before,
+        "the sleeper did not run for a stop it takes at its return"
+    );
+    ensure_eq!(
+        st(sys::object_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "end its wait"
+    );
+    wait_signal(t, sig::STOPPED_AT_USER, 500, "it stops")?;
+    ensure_eq!(
+        st(sys::thread_resume_flags(t, AT_USER)),
+        Some(S::Ok),
+        "resume"
+    );
+    wait_signal(t, sig::TERMINATED, 500, "it ends")?;
+    sys::handle_close(t);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+/// What the threads of `a_thread_gets_a_handle_to_itself` got (`thread_self`'s `a1`, 0 before), and the word that lets them end.
+static SELF_H: AtomicU64 = AtomicU64::new(0);
+static SELF_GO: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn self_worker(_: usize) -> ! {
+    let r = sys::thread_self();
+    SELF_H.store(
+        if r.status == 0 { r.a1 as u64 } else { u64::MAX },
+        Ordering::SeqCst,
+    );
+    while SELF_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    sys::thread_exit(9)
+}
+
+fn a_thread_gets_a_handle_to_itself() -> Outcome {
+    // this process's first thread has no thread object until it asks
+    let first = ok(sys::thread_self(), "thread_self of the first thread")?.a1 as u64;
+    let again = ok(sys::thread_self(), "and again")?.a1 as u64;
+    ensure!(first != again, "a handle of its own each time");
+    ensure_eq!(ex1_signals(first) & STOP_SIGS, 0, "running");
+    let dup = ok(
+        sys::handle_duplicate(first, Rights::SAME.0),
+        "it may be duplicated",
+    )?
+    .a1 as u64;
+    // one object per thread: a suspend through its own handle shows on its creator's
+    for detached in [false, true] {
+        SELF_H.store(0, Ordering::SeqCst);
+        SELF_GO.store(0, Ordering::SeqCst);
+        let creator = if detached {
+            let rec = rt::SpawnArgs {
+                entry: self_worker as *const () as usize as u64,
+                flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::DETACHED,
+                sp: own_stack()?,
+                ..rt::SpawnArgs::default()
+            };
+            ok(sys::thread_spawn(me()?, &rec), "spawn a detached thread")?;
+            0
+        } else {
+            new_thread(self_worker, 0)?
+        };
+        ensure!(
+            ex1_until(500, || SELF_H.load(Ordering::SeqCst) != 0),
+            "the thread asked"
+        );
+        let h = SELF_H.load(Ordering::SeqCst);
+        ensure!(h != u64::MAX, "thread_self succeeded");
+        ensure_eq!(st(sys::thread_suspend(h)), Some(S::Ok), "MANAGE");
+        wait_signal(h, sig::SUSPENDED, 500, "WAIT")?;
+        if creator != 0 {
+            ensure_eq!(
+                ex1_signals(creator) & sig::SUSPENDED,
+                sig::SUSPENDED,
+                "the same object as the creator's handle"
+            );
+        }
+        ensure_eq!(st(sys::thread_resume(h)), Some(S::Ok), "resume");
+        SELF_GO.store(1, Ordering::SeqCst);
+        wait_signal(h, sig::TERMINATED, 500, "it ends")?;
+        ensure_eq!(sys::thread_exit_code(h).a1, 9, "INSPECT");
+        sys::handle_close(h);
+        if creator != 0 {
+            sys::handle_close(creator);
+        }
+    }
+    for h in [first, again, dup] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -32568,6 +35750,75 @@ fn a_signal_that_woke_waiters_is_theirs_though_cleared() -> Outcome {
     Ok(())
 }
 
+static ROOM_WAITING: AtomicU32 = AtomicU32::new(0);
+static ROOM_OK: AtomicU32 = AtomicU32::new(0);
+
+/// Waits for the timer `arg` to fire and records a wait that ended with its signal.
+extern "C" fn room_waiter(arg: usize) -> ! {
+    ROOM_WAITING.fetch_add(1, Ordering::SeqCst);
+    let r = sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 60_000);
+    if r.status == 0 && r.a1 as u32 & sig::SIGNALED != 0 {
+        ROOM_OK.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// WN1: a wake that finds no room in an answer goes on the answer's chain. A timer's expiry collects its wakes into the hart's interrupt answer, whose
+/// room is fixed (32 threads) however many wait, so 64 waiters on one timer put at least half of them on the chain, and all are woken. A waiter whose
+/// wake was lost would still return OK at its deadline (the match wrote its word), so the threads are joined well before that deadline.
+fn wakes_past_an_answers_room_all_arrive() -> Outcome {
+    const WAITERS: u32 = 64;
+    let mine = ok(sys::thread_sched(0), "the THREAD topic")?.a1 as u32 & 0xff;
+    ensure!(
+        mine > 1,
+        "the suite runs above the lowest priority (it runs at {mine})"
+    );
+    ROOM_WAITING.store(0, Ordering::SeqCst);
+    ROOM_OK.store(0, Ordering::SeqCst);
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let mut threads = Vec::new();
+    for _ in 0..WAITERS {
+        let rec = rt::SpawnArgs {
+            entry: room_waiter as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: own_stack()?,
+            arg: t,
+            priority: mine - 1,
+            ..rt::SpawnArgs::default()
+        };
+        threads.push(ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64);
+    }
+    let until = sys::clock_get() + 5_000;
+    while ROOM_WAITING.load(Ordering::SeqCst) < WAITERS && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    nap_ticks(5); // they block
+                  // (nanoseconds, and in the future: a timer armed in the past is raised by this call, whose own answer has room for every thread)
+    ok(
+        sys::timer_set(t, sys::clock_ns() + 20_000_000, 0, 0),
+        "timer_set",
+    )?;
+    // (one deadline for all of them, far short of the waiters' own)
+    let until = sys::clock_get() + 10_000;
+    let mut ended = 0;
+    for &th in &threads {
+        let r = sys::object_wait(th, sig::TERMINATED, until);
+        if st(r) == Some(S::Ok) {
+            ended += 1;
+        }
+        sys::handle_close(th);
+    }
+    let _ = sys::timer_take(t);
+    sys::handle_close(t);
+    ensure_eq!(ended, WAITERS, "every waiter ended");
+    ensure!(
+        ROOM_OK.load(Ordering::SeqCst) == WAITERS,
+        "{} of {WAITERS} waiters were woken by the timer's signal",
+        ROOM_OK.load(Ordering::SeqCst)
+    );
+    Ok(())
+}
+
 const REPLY_CALLERS: usize = 16;
 static CALL_END: AtomicU64 = AtomicU64::new(0);
 static CALL_REPLIED: [AtomicU32; REPLY_CALLERS] = [const { AtomicU32::new(0) }; REPLY_CALLERS];
@@ -32698,51 +35949,87 @@ fn a_reply_wakes_only_its_caller() -> Outcome {
 /// runs the path), so a wake adds no section; the answer of the section is taken at its end, in the section itself.
 fn waking_a_waiter_takes_no_object_section_of_its_own() -> Outcome {
     let ev = event()?;
-    ANOTHER_STATUS.store(99, Ordering::SeqCst);
-    let mut least: [Option<(LockTakes, LockTakes)>; 2] = [None, None];
+    let mine = ok(sys::thread_sched(0), "the THREAD topic")?.a1 as u32 & 0xff;
+    ensure!(mine > 1, "the suite runs above the lowest priority");
+    // The count is the hart's, so the woken waiter must not run inside the bracket (T413: at one hart its thread end is three takes of `OBJ`). It is
+    // made below this thread's priority. Under the round-robin class priority orders nothing: there the bracket is made at the start of a fresh
+    // slice, and is short.
+    let rr = sys::debug_stat(127) == 1;
+    let mut signal = || {
+        ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
+        ok(sys::object_signal(ev, 1 << 24, 0), "clear")?;
+        Ok(())
+    };
+    // After the signal, where priority holds the waiter off: more than a time slice on the hart (25 ms, the slice is 10), so that a waiter that
+    // could take the hart would do so in every attempt, and not only on a slow host.
+    let mut hold = || {
+        let from = sys::clock_ns();
+        while !rr && sys::clock_ns() < from + 25_000_000 {
+            core::hint::spin_loop();
+        }
+    };
+    let mut counted = || -> Result<Option<(u64, u64)>, Detail> {
+        if rr {
+            nap(1)?;
+        }
+        LockTakes::bracket_one(LockTakes::OBJ, &mut signal, &mut hold)
+    };
+    let mut least: [Option<(u64, u64)>; 2] = [None, None];
     for _ in 0..8 {
         // a signal and a clear that wake nobody
-        let none = LockTakes::bracket(&mut || {
-            ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
-            ok(sys::object_signal(ev, 1 << 24, 0), "clear")?;
-            Ok(())
-        })?;
+        let none = counted()?;
         // the same with a waiter asleep on it (it is woken by the signal and ends)
         ANOTHER_STATUS.store(99, Ordering::SeqCst);
-        let t = new_thread(waiter_through_one_handle, ev as usize)?;
-        nap_ticks(3);
-        let one = LockTakes::bracket(&mut || {
-            ok(sys::object_signal(ev, 0, 1 << 24), "signal")?;
-            ok(sys::object_signal(ev, 1 << 24, 0), "clear")?;
-            Ok(())
-        })?;
+        let rec = rt::SpawnArgs {
+            entry: waiter_through_one_handle as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: own_stack()?,
+            arg: ev,
+            priority: mine - 1,
+            ..rt::SpawnArgs::default()
+        };
+        let t = ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64;
+        // (asleep on this object before the signal; a nap lets it run, which a yield does not)
+        let until = sys::clock_get() + 5_000;
+        while sys::debug_stat2(441, ev) != 1 {
+            ensure!(
+                sys::clock_get() < until,
+                "the waiter is asleep on the event"
+            );
+            nap_ticks(1);
+        }
+        let one = counted()?;
         nap_ticks(2);
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
         sys::handle_close(t);
+        ensure_eq!(
+            ANOTHER_STATUS.load(Ordering::SeqCst),
+            0,
+            "the signal woke the waiter"
+        );
         for (slot, got) in least.iter_mut().zip([none, one]) {
             let Some((own, raw)) = got else { continue };
             *slot = Some(match *slot {
-                Some((o, r)) => (o.least(&own), r.least(&raw)),
+                Some((o, r)) => (o.min(own), r.min(raw)),
                 None => (own, raw),
             });
         }
-        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::OBJ));
+        let net = |k: usize| least[k].map(|(o, r)| r.saturating_sub(o));
         if net(0).is_some() && net(0) == net(1) {
             break;
         }
     }
-    let [Some(none), Some(one)] = least.map(|l| l.map(|(o, r)| LockTakes::net(&r, &o))) else {
+    let [Some(none), Some(one)] = least.map(|l| l.map(|(o, r)| r.saturating_sub(o))) else {
         return Err(detail("no attempt stayed on one hart"));
     };
-    let line = alloc::format!(
-        "wob2: object_signal pair: {} OBJ takes with no waiter, {} with one",
-        none.takes(LockTakes::OBJ),
-        one.takes(LockTakes::OBJ)
-    );
+    // (the signal itself is counted: nothing against nothing would prove nothing)
+    ensure!(none > 0, "no take of OBJ counted for a signal");
+    let line =
+        alloc::format!("wob2: object_signal pair: {none} OBJ takes with no waiter, {one} with one");
     sys::debug_write(line.as_bytes());
     ensure_eq!(
-        one.takes(LockTakes::OBJ),
-        none.takes(LockTakes::OBJ),
+        one,
+        none,
         "OBJ takes of a signal that wakes a waiter and of one that wakes nobody"
     );
     sys::handle_close(ev);
@@ -34190,7 +37477,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 16, 1)),
+        st(sys::port_bind(p, e, 1 << 17, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -34263,6 +37550,70 @@ fn port_argument_checks() -> Outcome {
     );
     ensure_eq!(st(sys::port_unbind(p, 1)), Some(S::Ok), "unbind");
     // (there is no fixed binding limit any more: `port_oneshot_rearm_and_many_bindings`)
+    Ok(())
+}
+
+/// WN4: `port_wait_many` delivers from the stack: with the heap refusing every allocation of this thread (a `fault-alloc` kernel; without one the same
+/// calls run unarmed), a poll of twenty packets delivers all of them, in three rounds, on the hot path and on the full one. An interrupt pending on the
+/// thread is what sends the call to the full path (a hot call never begins with one).
+fn port_wait_takes_packets_with_the_heap_refusing() -> Outcome {
+    use rt::PortPacket;
+    let refusing = sweep_stat(203, 0) != 0;
+    let (p, empty) = (port()?, port()?);
+    let me = ok(sys::thread_self(), "thread_self")?.a1 as u64;
+    let mut buf = [PortPacket::default(); 64];
+    for full in [false, true] {
+        let path = if full { "full" } else { "hot" };
+        for key in 0..20 {
+            ok(sys::port_queue(p, key, [key; 4]), "port_queue")?;
+        }
+        if full {
+            ok(sys::thread_interrupt(me), "interrupt this thread")?;
+        }
+        let fallbacks = sweep_stat(339, 0);
+        let mut r = sys::port_wait_many(empty, &mut buf, 0);
+        ensure_eq!(
+            st(r),
+            Some(S::TimedOut),
+            "nothing on the empty port ({path})"
+        );
+        let _ = sys::port_wait_many(empty, &mut buf, 0);
+        if refusing {
+            sweep_stat(208, 1);
+        }
+        r = sys::port_wait_many(p, &mut buf, 0);
+        let allocated = if refusing {
+            sweep_stat(201, 0);
+            sweep_stat(202, 0)
+        } else {
+            0
+        };
+        // (the hot path allocates nothing at all: not its copy either, so it does not leave for the full path for want of memory)
+        ensure!(
+            full || allocated == 0,
+            "the hot poll allocated {allocated} times"
+        );
+        ensure_eq!((r.status, r.a1), (0, 20), "twenty packets ({path})");
+        for (i, rec) in buf.iter().take(20).enumerate() {
+            ensure_eq!(
+                (rec.key, rec.payload),
+                (i as u64, [i as u64; 4]),
+                "record {i} ({path})"
+            );
+        }
+        if full {
+            ensure!(sweep_stat(339, 0) > fallbacks, "no call left the hot path");
+            // (the interrupt, still pending, ends the next wait)
+            let r = sys::port_wait_many(empty, &mut buf, sys::clock_get() + 1_000);
+            ensure_eq!(st(r), Some(S::Interrupted), "the pending interrupt");
+        }
+    }
+    if refusing {
+        println!("suite: port polls ran with the heap refusing");
+    }
+    sys::handle_close(me);
+    sys::handle_close(p);
+    sys::handle_close(empty);
     Ok(())
 }
 
@@ -38560,14 +41911,32 @@ fn start_launcher_with_jobs_limited(
 }
 
 /// A launcher in a job of its own, with two client connections, to read **its own ledger** (AVR4): the launcher's process, our end of its first and second
-/// connections, the boot image VMO, the job the programs' jobs are made under, and the job the launcher itself runs in.
+/// connections, the boot image VMO, the job the programs' jobs are made under, the job the launcher itself runs in, and the process server it
+/// binds programs with (SGN6).
 struct LauncherRig {
+    pids: PidRig,
     lp: u64,
     ch: u64,
     ch2: u64,
     bi: u64,
     programs: u64,
     own: u64,
+}
+
+impl LauncherRig {
+    /// A shell's registration (SGN6), as `sessiond` makes it: the PID, the connection that is the shell's `Role::Process` (to be taken into its
+    /// startup) and the token [`LauncherRig::bind`] takes.
+    fn shell_pid(&self) -> Result<rt::pid::Reservation, Detail> {
+        rt::pid::reserve(self.pids.conn, proto::pid::reserve::NEW_SESSION)
+            .map_err(|e| pid_err(e, line!()))
+    }
+
+    /// The started shell is the process of its registration.
+    fn bind(&self, mut r: rt::pid::Reservation, shell: u64) -> Result<(), Detail> {
+        rt::pid::bind(self.pids.conn, r.take_token(), shell, None)
+            .map_err(|e| pid_err(e, line!()))?;
+        Ok(())
+    }
 }
 
 fn start_launcher_rig() -> Result<LauncherRig, Detail> {
@@ -38589,6 +41958,8 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
         "dup the programs' job",
     )?
     .a1 as u64;
+    let pids = PidRig::start()?;
+    let binder = rt::pid::binder(pids.conn).map_err(|e| pid_err(e, line!()))?;
     let s = Startup::with(
         &[b"launcher"],
         &[],
@@ -38597,12 +41968,13 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             (Role::ServiceLaunch, 0),
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
+            (Role::ServicePid, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let lp = image
-        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2], own)
+        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2, binder], own)
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -38610,6 +41982,7 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             d
         })?;
     Ok(LauncherRig {
+        pids,
         lp,
         ch: mine,
         ch2: mine2,
@@ -39353,6 +42726,7 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
+    let mut registered = rig.shell_pid()?;
     let s = Startup::with(
         &[b"sh"],
         &[],
@@ -39362,19 +42736,25 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
             (Role::TmpDir, 3),
+            (Role::Process, 4),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let root_ch = root.ch;
     let shell = image
-        .spawn_in(&bytes, &[tty_theirs, root_ch, rig.ch, tmp.ch], sj)
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root_ch, rig.ch, tmp.ch, registered.take_conn()],
+            sj,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
             d
         })?;
+    rig.bind(registered, shell)?;
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
         0,
@@ -39418,7 +42798,7 @@ fn count_of(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
-/// SKT6 (OD442 (9)): a program started with a new scope (today: a `confine` block, until `NEW_SCOPE`, SGN6) has a `/run` of its own. It binds the name the session's `/run` already
+/// SKT6 (OD442 (9)): a program started with a new scope (a `confine` block, whose programs are reserved with `NEW_SCOPE`, SGN6) has a `/run` of its own. It binds the name the session's `/run` already
 /// holds, and what it binds is not in the session's `/run`.
 fn a_program_in_a_new_scope_has_a_run_of_its_own() -> Outcome {
     let (said, in_run) = shell_script_output(
@@ -39622,6 +43002,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"netinfo".to_vec(),
             b"netsup".to_vec(),
             b"nproc".to_vec(),
+            b"pidd".to_vec(),
             b"ping".to_vec(),
             b"probe".to_vec(),
             b"procd".to_vec(),
@@ -40487,7 +43868,7 @@ extern "C" fn worker_toy_clock(arg: usize) -> ! {
             break;
         }
         TOY_REQS.fetch_add(1, Ordering::SeqCst);
-        let Ok(txid) = proto::clock::decode_request(&buf[..r.a1]) else {
+        let Ok((txid, _)) = proto::clock::decode_request(&buf[..r.a1]) else {
             break;
         };
         let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED).unwrap();
@@ -41821,15 +45202,13 @@ fn devd_and_procd_out_of_memory() -> Outcome {
     for name in [&b"devd"[..], b"procd"] {
         let j = server_job()?;
         let (mine, theirs) = channel()?;
-        // (procd has a control channel, on which nothing is said)
-        let (ctl, ctl_theirs) = channel()?;
+        // (procd reads a process server, of the test's own)
+        let pids = PidRig::start()?;
         let mut hs = vec![theirs];
         let mut roles = vec![(Role::ServiceFs, 0)];
         if name == b"procd" {
-            hs.push(ctl_theirs);
-            roles.push((Role::ServiceProc, 1));
-        } else {
-            sys::handle_close(ctl_theirs);
+            hs.push(pids.viewer(1)?);
+            roles.push((Role::ServicePid, 1));
         }
         let s = Startup::with(&[name], &[], &[], &roles).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -41843,7 +45222,6 @@ fn devd_and_procd_out_of_memory() -> Outcome {
         kill_process_and_wait(p, -1);
         sys::handle_close(p);
         root.close();
-        sys::handle_close(ctl);
         sys::handle_close(j);
     }
     Ok(())
@@ -42483,114 +45861,6 @@ fn authd_out_of_memory() -> Outcome {
     Ok(())
 }
 
-/// `consoled`: a foreground set it cannot remember is NO_MEMORY, the terminal goes on, and a set is taken again. (Its rings are reserved at startup,
-/// so lines and output pass with no memory at all.)
-fn consoled_out_of_memory() -> Outcome {
-    use proto::console as pc;
-    let j = server_job()?;
-    let (serial, serial_theirs) = socket()?;
-    let (tty, tty_theirs) = socket()?;
-    let (ctl, ctl_theirs) = channel()?;
-    let s = Startup::with(
-        &[b"consoled"],
-        &[],
-        &[],
-        &[(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
-    )
-    .unwrap();
-    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = spawn_in_job(
-        b"consoled",
-        &bytes,
-        &[serial_theirs, tty_theirs, ctl_theirs],
-        j,
-    )?;
-    let mut procs = KillProcsOnDrop(vec![p]);
-    let ev = event()?;
-    let ask = |txid: u32, c: pc::Control, handles: usize| -> Result<i32, Detail> {
-        let mut hs = Vec::new();
-        for _ in 0..handles {
-            hs.push(ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64);
-        }
-        let req = pc::encode(txid, c).map_err(|_| msg_at(line!()))?;
-        ensure_eq!(
-            st(sys::channel_write(
-                ctl,
-                req.as_ptr(),
-                req.len(),
-                hs.as_ptr(),
-                hs.len()
-            )),
-            Some(S::Ok),
-            "a control request"
-        );
-        ensure_eq!(
-            st(sys::object_wait(
-                ctl,
-                sig::READABLE,
-                sys::clock_get() + 5000
-            )),
-            Some(S::Ok),
-            "consoled answers"
-        );
-        let mut b = [0u8; 16];
-        let r = sys::channel_read(ctl, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
-        let (t, status) = pc::decode_reply(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?;
-        ensure_eq!(t, txid, "the reply answers the request");
-        Ok(status)
-    };
-    let line = |typed: &[u8], want: &[u8]| -> Outcome {
-        ensure_eq!(
-            sys::socket_write(serial, typed.as_ptr(), typed.len()).status,
-            0,
-            "type a line"
-        );
-        let mut got = Vec::new();
-        let until = sys::clock_get() + 5000;
-        while got.len() < want.len() {
-            ensure!(sys::clock_get() < until, "the line arrives");
-            let mut b = [0u8; 64];
-            let r = sys::socket_read(tty, b.as_mut_ptr(), b.len());
-            if r.status == 0 {
-                got.extend_from_slice(&b[..r.a1]);
-            } else {
-                nap(5)?;
-            }
-        }
-        ensure_eq!(got, want.to_vec(), "the line");
-        Ok(())
-    };
-    ensure_eq!(
-        ask(1, pc::Control::SetForeground, 1)?,
-        0,
-        "a foreground set"
-    );
-    line(b"one\r", b"one\n")?;
-    cap_pages(j, 0)?;
-    let mut n = 0u32;
-    let last = loop {
-        ensure!(n < 2_000, "consoled never ran out of memory");
-        let st = ask(2 + n, pc::Control::AddForeground, MAX_MSG_HANDLES)?;
-        if st != 0 {
-            break st;
-        }
-        n += 1;
-    };
-    ensure_eq!(last, S::NoMemory.code(), "consoled: a refusal for memory");
-    line(b"two\r", b"two\n")?;
-    ensure_eq!(ask(5000, pc::Control::ClearForeground, 0)?, 0, "cleared");
-    ensure_eq!(ask(5001, pc::Control::SetForeground, 4)?, 0, "a set again");
-    uncap_pages(j)?;
-    println!("consoled: refused after {n} messages of handles, then served again");
-    procs.done(p);
-    kill_process_and_wait(p, -1);
-    sys::handle_close(p);
-    for h in [serial, tty, ctl, ev, j] {
-        sys::handle_close(h);
-    }
-    Ok(())
-}
-
 /// `bin/hello` with a second note segment of 1 MiB of empty notes (in place of its `PT_GNU_STACK` header): a program the loader must hold a megabyte of
 /// to read, so starting it needs that much of the launcher's heap. Returns the VMO that holds it and its length.
 fn program_with_long_notes() -> Result<(u64, u64), Detail> {
@@ -42715,7 +45985,7 @@ type Case = (&'static str, fn() -> Outcome);
 /// and serves again; none ends.
 fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
     // (each daemon is tried whatever the others did: one run says everything that is wrong)
-    let cases: [Case; 10] = [
+    let cases: [Case; 9] = [
         ("registryd", registryd_out_of_memory),
         ("devd and procd", devd_and_procd_out_of_memory),
         ("devmgr", devmgr_out_of_memory),
@@ -42723,7 +45993,6 @@ fn request_daemons_out_of_memory_refuse_and_live() -> Outcome {
         ("clockd and rngd", clockd_and_rngd_out_of_memory),
         ("memd", memd_out_of_memory),
         ("authd", authd_out_of_memory),
-        ("consoled", consoled_out_of_memory),
         ("launcher", launcher_out_of_memory),
         ("blkd", blkd_out_of_memory),
     ];
@@ -44227,6 +47496,7 @@ fn two_shells_append_to_one_log() -> Outcome {
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
         let (tty, tty_theirs) = socket()?;
+        let mut registered = rig.shell_pid()?;
         let s = Startup::with(
             &[b"sh"],
             &[],
@@ -44236,14 +47506,19 @@ fn two_shells_append_to_one_log() -> Outcome {
                 (Role::ServiceFs, 1),
                 (Role::ServiceLaunch, 2),
                 (Role::TmpDir, 3),
+                (Role::Process, 4),
             ],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let shell = image
-            .spawn(&bytes, &[tty_theirs, fs.ch, launch, tmp.ch])
+            .spawn(
+                &bytes,
+                &[tty_theirs, fs.ch, launch, tmp.ch, registered.take_conn()],
+            )
             .map(track)
             .map_err(|_| msg_at(line!()))?;
+        rig.bind(registered, shell)?;
         let mut script = Vec::new();
         for i in 0..20 {
             script.extend_from_slice(
@@ -53786,8 +57061,8 @@ fn a_fast_writer_waits_for_the_disk_and_finishes() -> Outcome {
     rig.finish()
 }
 
-/// STR10: a store through a mapping to a file on a full disk is refused for **space** (the grant fails with NO_SPACE) and ends the process with a PAGER exception (the exit a bus error is, until SGN3
-/// makes it a signal: STR24's C test looks at the same exit). The page was written before the disk filled, so what is refused is the leave to dirty it.
+/// STR10: a store through a mapping to a file on a full disk is refused for **space** (the grant fails with NO_SPACE) and ends a process that catches nothing with a PAGER exception (the exit a bus
+/// error is: SGN3); a C program that catches SIGBUS hears it (`ctest faults diskcaught`). The page was written before the disk filled, so what is refused is the leave to dirty it.
 fn a_mapped_store_on_a_full_disk_is_sigbus() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdsigbus")? else {
         return Ok(());
@@ -53829,6 +57104,25 @@ fn a_mapped_store_on_a_full_disk_is_sigbus() -> Outcome {
         "with a PAGER exception"
     );
     m.end();
+    // SGN3: a C program's store is SIGBUS, which its handler hears (BUS_ADRERR at the address) and which ends one that has none
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    ensure_eq!(
+        ctest_on_root(&mut root, b"", image, b"faults", b"diskcaught")?,
+        0,
+        "ctest faults diskcaught: the handler heard the SIGBUS"
+    );
+    // (`SIGNALED_BASE - SIGBUS`: the C library's way of saying a signal ended the program)
+    ensure_eq!(
+        ctest_on_root(&mut root, b"", image, b"faults", b"diskuncaught")?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "ctest faults diskuncaught: no handler, so the PAGER exit, which is SIGBUS to a waiter"
+    );
     small.close();
     fill.close();
     root.close();
@@ -55071,6 +58365,17 @@ const RTC_BASE_NS: u64 = 1_907_755_200 * 1_000_000_000;
 
 /// A registry, a connection that can publish, and a clock service on `devmgr_ch`: (the view of `clock`, the processes).
 fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), Detail> {
+    start_clockd_with(bi, job_h, devmgr_ch, None, prt::READ)
+}
+
+/// [`start_clockd`], with the clock page and the step event the service keeps, and a view with `rights` (`WRITE`: it may set the clock).
+fn start_clockd_with(
+    bi: u64,
+    job_h: u64,
+    devmgr_ch: u64,
+    clock: Option<(u64, u64)>,
+    rights: u32,
+) -> Result<(Fs, Vec<u64>), Detail> {
     let (off, len) = image_entry(bi, b"bin/registryd")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
@@ -55094,25 +58399,371 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
         offset: off,
         len,
     };
-    let s = Startup::with(
-        &[b"clockd"],
-        &[],
-        &[],
-        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-    )
-    .unwrap();
+    let mut roles = vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)];
+    let mut give = vec![devmgr_ch, publish.ch];
+    if let Some((page, step)) = clock {
+        roles.push((Role::Clock, 2));
+        roles.push((Role::ClockStep, 3));
+        for h in [page, step] {
+            give.push(ok(sys::handle_duplicate(h, Rights::SAME.0), "duplicate")?.a1 as u64);
+        }
+    }
+    let s = Startup::with(&[b"clockd"], &[], &[], &roles).unwrap();
     let clockd = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
-            &[devmgr_ch, publish.ch],
+            &give,
             job_h,
         )
         .map_err(|_| msg_at(line!()))?;
     let view = root
-        .view(&[b"clock"], prt::READ)
+        .view(&[b"clock"], rights)
         .map_err(|e| msg_e(e, line!()))?;
     root.close();
     Ok((view, vec![reg, clockd]))
+}
+
+/// SGN5: `ctest timers <case>` with a clock of its own: a device manager, a clock service that reads the RTC and keeps the clock page, and
+/// the program with the read-only page, the step event and `/svc/clock` (which it may set the clock through only if `may_set`).
+fn timers_with_a_clock(case: &[u8], may_set: bool) -> Result<(i64, Vec<u8>), Detail> {
+    ctest_with_a_clock(&[b"ctest", b"timers", case], may_set, 60_000)
+}
+
+/// [`timers_with_a_clock`], for any `ctest` command, with `/` (read-only) and `.` (`/tmp`) too and `ms` to end in.
+fn ctest_with_a_clock(args: &[&[u8]], may_set: bool, ms: u64) -> Result<(i64, Vec<u8>), Detail> {
+    ctests_with_clocks(&[(args, 0)], may_set, ms)?
+        .pop()
+        .ok_or_else(|| msg_at(line!()))
+}
+
+/// Several `ctest` commands at once, each `(arguments, clock)`: a clock is a page, a step event and a clock service of its own, numbered from 0,
+/// all with one device manager. What each ended with and printed, in order; a `pts` command runs under a process server shared by them.
+fn ctests_with_clocks(
+    programs: &[(&[&[u8]], usize)],
+    may_set: bool,
+    ms: u64,
+) -> Result<Vec<(i64, Vec<u8>)>, Detail> {
+    use rt::clock::Clock;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let (dm_mine, dm_theirs) = channel()?;
+    let mut procs = vec![spawn_devmgr(res, bi, dm_theirs, mj, mj)?];
+    let rights = if may_set {
+        prt::READ | proto::file::rights::WRITE
+    } else {
+        prt::READ
+    };
+    let mut clocks = Vec::new();
+    for _ in 0..=programs.iter().map(|p| p.1).max().unwrap_or(0) {
+        // (a connection to the device manager for this clock service: it is every one's first client's)
+        let (cd_mine, cd_theirs) = channel()?;
+        let req = proto::devmgr::encode_connect(1).map_err(|_| msg_at(line!()))?;
+        ok(
+            sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1),
+            "connect",
+        )?;
+        ok(
+            sys::object_wait(dm_mine, sig::READABLE, sys::clock_get() + 8000),
+            "the connection",
+        )?;
+        let mut reply = [0u8; 16];
+        ok(
+            sys::channel_read(dm_mine, reply.as_mut_ptr(), 16, core::ptr::null_mut(), 0),
+            "the reply",
+        )?;
+        let page = vmo(1)?;
+        let step = ok(sys::event_create(), "event_create")?.a1 as u64;
+        let (mut view, started) = start_clockd_with(bi, mj, cd_mine, Some((page, step)), rights)?;
+        procs.extend(started);
+        // (the clock service has read the RTC and written the page once it answers)
+        let mut probe = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
+        let mut c = Clock::connect(&mut probe).map_err(|_| msg_at(line!()))?;
+        c.now(sys::clock_get() + 8000)
+            .map_err(|_| msg_at(line!()))?;
+        drop(c);
+        clocks.push((view, page, step));
+    }
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (fsd, mut fsroot, _bi) = start_memfsd()?;
+    procs.push(fsd);
+    // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7. `timers stepexec` execs as a program
+    // of a session does: it has a process server and a spawn channel, and what is started for it is given the clock as a launcher gives it)
+    let execs = programs.first().and_then(|p| p.0.get(2)) == Some(&&b"stepexec"[..]);
+    let pids = match programs.first().and_then(|p| p.0.get(1)) {
+        Some(&b"pts") => Some(PidRig::start()?),
+        _ if execs => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut spawns = None;
+    // (a job of its own for them, so that what an `exec` leaves behind can be counted)
+    let pj = if execs {
+        job(mj, u64::MAX, u64::MAX, u64::MAX)?
+    } else {
+        mj
+    };
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    let mut running = Vec::new();
+    for (i, &(args, clock)) in programs.iter().enumerate() {
+        let (ref mut view, page, step) = clocks[clock];
+        let view = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
+        let page_view = ok(
+            sys::handle_duplicate(
+                page,
+                Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+            ),
+            "the read-only view",
+        )?
+        .a1 as u64;
+        let step_view = ok(
+            sys::handle_duplicate(
+                step,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            ),
+            "the event",
+        )?
+        .a1 as u64;
+        let (out_mine, out_theirs) = socket()?;
+        let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let dot = fsroot
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut reservation = match &pids {
+            Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+            None => None,
+        };
+        let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
+        let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
+        if execs {
+            let (mine, theirs) = channel()?;
+            roles.push((Role::ServiceSpawn, give.len() as u32));
+            give.push(theirs);
+            spawns = Some((mine, page, step));
+        }
+        if let Some(r) = reservation.as_mut() {
+            roles.push((Role::Process, give.len() as u32));
+            give.push(r.take_conn());
+        }
+        let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
+        let p = image
+            .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, pj)
+            .map_err(|_| msg_at(line!()))?;
+        if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+            rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+        }
+        ok(
+            sys::port_bind(port, out_mine, sig::READABLE | sig::PEER_CLOSED, i as u64),
+            "port_bind",
+        )?;
+        running.push((p, out_mine, Vec::new(), String::new()));
+    }
+    // (the programs `stepexec` starts are served first: what they print is little, and the socket holds it)
+    if let Some((mine, page, step)) = spawns {
+        let clock = [
+            (
+                Role::Clock,
+                page,
+                Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+            ),
+            (
+                Role::ClockStep,
+                step,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            ),
+        ];
+        let served = serve_spawns(mine, image, pj, pids.as_ref().map(|r| r.conn), &clock);
+        sys::handle_close(mine);
+        served?;
+    }
+    // (what they print is read as they run: a socket holds less than a group's transcript; programs all silent for `ms` are stuck, and what
+    // they had said is printed)
+    let mut open = running.len();
+    let mut buf = [0u8; 512];
+    while open > 0 {
+        let w = sys::port_wait(port, sys::clock_get() + ms);
+        if w.status != 0 {
+            for r in &running {
+                sys::process_kill(r.0, 0);
+            }
+            return Err(detail("the program stopped talking"));
+        }
+        let (_, out, printed, said) = &mut running[w.a1];
+        loop {
+            let r = sys::socket_read(*out, buf.as_mut_ptr(), buf.len());
+            match st(r) {
+                Some(S::Ok) => {
+                    printed.extend_from_slice(&buf[..r.a1]);
+                    // (said as it comes: a long quiet run is not the boot's harness's stall, and a stuck one shows where)
+                    *said += &String::from_utf8_lossy(&buf[..r.a1]);
+                    while let Some(at) = said.find('\n') {
+                        println!("{}", &said[..at]);
+                        said.drain(..=at);
+                    }
+                }
+                Some(S::ShouldWait) => break,
+                Some(S::PeerClosed) => {
+                    // (closing the handle ends its binding)
+                    sys::handle_close(*out);
+                    open -= 1;
+                    break;
+                }
+                other => ensure!(false, "read: {other:?}"),
+            }
+        }
+    }
+    let mut done = Vec::new();
+    for (p, _, printed, _) in running {
+        wait_ended(p, ms)?;
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        ensure!(
+            code != 99,
+            "{}",
+            // (the Open POSIX cases exit 99 for want of their sources as well as of a compiler)
+            if programs.first().and_then(|p| p.0.get(1)) == Some(&&b"pts"[..]) {
+                pts_stub()
+            } else {
+                "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+            }
+        );
+        done.push((code, printed));
+    }
+    drop(pids);
+    if execs {
+        sys::handle_close(pj);
+    }
+    for h in procs {
+        sys::process_kill(h, 0);
+        wait_ended(h, 20_000)?;
+    }
+    sys::handle_close(port);
+    sys::handle_close(dm_mine);
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    Ok(done)
+}
+
+/// SGN5: the Open POSIX Test Suite's timer and clock cases (`pts.timers.list`), each in a forked child, with a clock of its own to set: every
+/// one passes, by its own verdict.
+fn open_posix_timer_and_clock_cases_pass() -> Outcome {
+    // (four parts at once, `libc/tests/c/pts.c`; those that set the clock have a clock to each part that does)
+    let runs = ctests_with_clocks(
+        &[
+            (&[b"ctest", b"pts", b"timers", b"wide"], 0),
+            (&[b"ctest", b"pts", b"timers", b"gettime"], 0),
+            (&[b"ctest", b"pts", b"timers", b"set-a"], 1),
+            (&[b"ctest", b"pts", b"timers", b"set-b"], 2),
+        ],
+        true,
+        120_000,
+    )?;
+    let (mut passed, mut failed) = (0, false);
+    for (code, out) in runs {
+        ensure_eq!(code, 0, "ctest pts timers");
+        let got = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
+        for line in got.lines() {
+            let verdict = line.contains(": exit ") || line.contains(": ended ");
+            failed |= verdict && !line.ends_with(": exit 0");
+            passed += usize::from(verdict);
+        }
+    }
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, 94, "every case ran");
+    Ok(())
+}
+
+fn timers_check(got: (i64, Vec<u8>), code: i64, want: &str) -> Outcome {
+    if got.0 != code || got.1 != want.as_bytes() {
+        print_lines(&got.1);
+    }
+    ensure_eq!(got.0, code, "ctest timers");
+    ensure!(got.1 == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// SGN5: `alarm` ends a loop that makes no call (the default action, and a handler); the interval timers, `timer_create` in each way of
+/// being told; `fork` copies no timer and `exec` keeps the time left on `alarm`.
+fn alarm_stops_a_loop() -> Outcome {
+    let out = ctest_case_out(
+        &[b"ctest", b"timers", b"alarmloop"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    // (-2000 - SIGALRM: the default action)
+    timers_check(out, -2014, "")?;
+    let out = ctest_case_out(&[b"ctest", b"timers", b"alarm"], u64::MAX, None, true, true)?;
+    timers_check(
+        out,
+        0,
+        "alarm: a loop with no call heard it\n\
+         setitimer: it repeats\n\
+         setitimer: ITIMER_PROF counts processor time\n\
+         timer_create: one signal for many expirations, the rest counted\n\
+         sigwait 0\n\
+         sigwait 1\n\
+         sigwait 2\n\
+         timer_create: sigwait takes it\n\
+         timer_create: a CPU-time clock runs with the processor\n\
+         timer_create: SIGEV_THREAD runs the function\n\
+         timer_create: SIGEV_NONE counts down\n\
+         timer_create: a thread's end fires nothing\n\
+         signalfd: a timer's signal and its value\n",
+    )?;
+    let out = ctest_case_out(&[b"ctest", b"timers", b"exec"], u64::MAX, None, true, true)?;
+    timers_check(
+        out,
+        0,
+        "fork: the child has no alarm\nexec: the program has the time left\n",
+    )
+}
+
+/// SGN5: a step of the wall clock wakes what sleeps until an absolute time, forwards and back.
+fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
+    timers_check(
+        timers_with_a_clock(b"step", true)?,
+        0,
+        "a step forwards wakes clock_nanosleep\n\
+         a step forwards wakes sem_timedwait\n\
+         a step forwards wakes pthread_cond_timedwait\n\
+         a step forwards wakes timerfd\n\
+         a step backwards holds an absolute sleeper\n\
+         a step forwards fires a realtime timer\n\
+         a step cancels a timerfd that asked\n",
+    )?;
+    // a timerfd that lives through an `exec` is still turned at a step
+    timers_check(
+        timers_with_a_clock(b"stepexec", true)?,
+        0,
+        "a step after exec fires the inherited realtime timerfd\n\
+         a step after exec cancels the inherited timerfd that asked\n",
+    )
+}
+
+/// SGN5: `clock_gettime(CLOCK_REALTIME)`, `gettimeofday` and `time` read the clock page.
+fn the_wall_clock_costs_no_system_call() -> Outcome {
+    timers_check(
+        timers_with_a_clock(b"nocall", false)?,
+        0,
+        "the wall clock costs no system call: year 2030\n",
+    )
+}
+
+/// SGN5: the date is the host's (the harness's RTC), and a program whose view of `/svc/clock` is read-only may not set it.
+fn date_prints_the_hosts_day() -> Outcome {
+    timers_check(
+        timers_with_a_clock(b"date", false)?,
+        0,
+        "2030-06-15\nand it may not be set\n",
+    )
 }
 
 fn clock_service_reports_the_rtc() -> Outcome {
@@ -55497,7 +59148,15 @@ fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
     let s = ok(sys::socket_create(), "socket_create")?;
     let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
     let dup = |h: u64| ok(sys::handle_duplicate(h, Rights::SAME.0), "dup").map(|r| r.a1 as u64);
-    let hs = [dup(bi)?, theirs, dup(sessions)?, dup(res)?];
+    let pids = PidRig::start()?;
+    let mut registered = rt::pid::reserve(pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let hs = [
+        dup(bi)?,
+        theirs,
+        dup(sessions)?,
+        dup(res)?,
+        registered.take_conn(),
+    ];
     let (off, len) = image_entry(bi, b"bin/sessiond")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
@@ -55513,6 +59172,7 @@ fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
             (Role::Serial, 1),
             (Role::Job, 2),
             (Role::Resource, 3),
+            (Role::Process, 4),
         ],
     )
     .unwrap();
@@ -55523,6 +59183,7 @@ fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
             own,
         )
         .map_err(|_| msg_at(line!()))?;
+    rt::pid::bind(pids.conn, registered.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
     let mut seen = Vec::new();
     let refused: &[u8] = b"press Enter to try again";
     let prompt: &[u8] = b"$ ";
@@ -63272,6 +66933,67 @@ extern "C" fn rt_hog(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// The latency probe's load (T284, OD469): it spins and stamps its hart (`debug_stat` 451), so that a hart the host did not run is
+/// shown to have been stopped. It makes no other call.
+extern "C" fn rt_hog_stamping(_: usize) -> ! {
+    while RT_STOP.load(Ordering::Relaxed) == 0 {
+        for _ in 0..1000 {
+            core::hint::spin_loop();
+        }
+        stamp_hart(0);
+    }
+    // (it leaves the hart with no interrupt: a stamp left behind would read the idle time up to the next one as a stop)
+    stamp_hart(1);
+    sys::thread_exit(0)
+}
+
+/// `debug_stat` 451: the calling thread is running on its hart now (`end` 1: it takes its stamp back); the hart plus one (0: the
+/// call stamped nothing).
+fn stamp_hart(end: usize) -> u64 {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [rt::debug::handle() as usize, 451, end, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
+    }
+}
+
+/// `debug_stat` 452: hold hart `hart` for `ns` nanoseconds in an interrupt handler; `ns` 0 puts the delay's length back. 0: this kernel plants nothing.
+fn plant_delay(hart: usize, ns: usize) -> u64 {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [rt::debug::handle() as usize, 452, hart, ns, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
+    }
+}
+
+/// The control's planted kernel delay: hart `RT_PROBE_HART - 1` (the probe is pinned there) held for 10 ms with interrupts off,
+/// every 14 ms. One hart alone, running kernel code: nothing the pause detector may excuse.
+extern "C" fn rt_planter(_: usize) -> ! {
+    let gate = sys::event_create().a1 as u64;
+    loop {
+        sys::object_wait(gate, 1 << 24, sys::clock_get() + 14);
+        if RT_STOP.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+        let h = RT_PROBE_HART.load(Ordering::SeqCst);
+        if h != 0 {
+            plant_delay(h as usize - 1, 10_000_000);
+        }
+    }
+    plant_delay(0, 0);
+    sys::handle_close(gate);
+    sys::thread_exit(0)
+}
+static RT_PROBE_HART: AtomicU64 = AtomicU64::new(0);
+
 /// T284: windows of the probe taken again because a pause of the host covered them, the worst such pause (as `debug_stat` 216 packs
 /// it), and the pause that covered the third window in a row when the probe gave up (0: it did not).
 static RT_RETAKEN: AtomicU64 = AtomicU64::new(0);
@@ -63368,6 +67090,9 @@ fn pause_line(test: &str, hart: u64, late_us: u64) {
 
 extern "C" fn rt_probe(_: usize) -> ! {
     sys::thread_set_sched(0, RT_PROBE_PRIO.load(Ordering::SeqCst) as u8, 0);
+    // (which hart it is on, and no stamp of its own stays: it blocks)
+    RT_PROBE_HART.store(stamp_hart(0), Ordering::SeqCst);
+    stamp_hart(1);
     let gate = sys::event_create().a1 as u64;
     let (mut worst, mut second) = (0u64, 0u64);
     let (mut kept, mut in_a_row, mut retaken, mut worst_pause) = (0, 0, 0u64, 0u64);
@@ -63407,6 +67132,14 @@ extern "C" fn rt_probe(_: usize) -> ! {
         }
         in_a_row = 0;
         kept += 1;
+        if late > bound && !control {
+            // (what the record of late interrupts does not show: the harts' time without their timers inside this window, stops
+            // shorter than the bound included)
+            println!(
+                "##RTLATE woke {late} us late; {} us of late timer interrupts in the window",
+                host_paused_us_since(start)
+            );
+        }
         if late > worst {
             second = worst;
             worst = late;
@@ -63440,7 +67173,7 @@ fn rt_pauses_said() -> alloc::string::String {
 }
 
 /// The probe's worst and second-worst lateness (microseconds) at `prio` with a hog on every hart.
-fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
+fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let harts = job_use(root_job()?, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
@@ -63455,14 +67188,23 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
     );
     let mut hogs = Vec::new();
     for _ in 0..harts {
-        hogs.push(new_thread(rt_hog, 0)?);
+        hogs.push(new_thread(rt_hog_stamping, 0)?);
     }
     nap_ticks(5); // the hogs are running, one per hart
+    RT_PROBE_HART.store(0, Ordering::SeqCst);
+    let planter = if plant {
+        let p = new_thread(rt_planter, 0)?;
+        // (the probe stays on the hart it is made on, so the planter knows which to hold)
+        sys::debug_stat(219);
+        Some(p)
+    } else {
+        None
+    };
     let probe = new_thread(rt_probe, 0)?;
     let w = sys::object_wait(probe, sig::TERMINATED, sys::clock_get() + 20_000);
     drop(watch);
     RT_STOP.store(1, Ordering::SeqCst);
-    for h in hogs {
+    for h in hogs.into_iter().chain(planter) {
         sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
         sys::handle_close(h);
     }
@@ -63482,7 +67224,7 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
 }
 
 fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not() -> Outcome {
-    let (rt, second) = worst_lateness_us(40)?;
+    let (rt, second) = worst_lateness_us(40, false)?;
     println!("##BENCH rt_user_latency_max_us {rt} us");
     // (QEMU on a loaded host delivers a timer interrupt up to a few ms late, and a pause of the host delays one wake: the bound is on the second-worst of
     // the 30 samples, which a scheduler that delays every wake still fails, and the worst only has to stay within a hundredth of a second: T219)
@@ -63492,13 +67234,41 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
         rt_pauses_said()
     );
     // the negative control: at the hogs' priority the wake waits for a slice to end
-    let (normal, _) = worst_lateness_us(10)?;
+    let (normal, _) = worst_lateness_us(10, false)?;
     ensure!(
         normal > RT_CONTROL_BOUND_US,
         "an equal-priority probe was only {normal} us late: the hogs are not loading the harts{}",
         rt_pauses_said()
     );
     Ok(())
+}
+
+/// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, fails the bound
+/// with no window excused. A try that a real pause of the host touched is made again, at most five times.
+fn the_real_time_latency_check_fails_when_the_kernel_is_late() -> Outcome {
+    // (with one hart the detector counts that hart alone as a pause, and there is no other to send the hold from; a kernel that
+    // plants nothing has no control)
+    if job_use(root_job()?, R::Processors)?.0 < 2 || plant_delay(0, 0) == 0 {
+        return Ok(());
+    }
+    let mut last = (0, 0);
+    let mut gave_up = 0;
+    for _ in 0..5 {
+        match worst_lateness_us(40, true) {
+            Ok((_, second)) => {
+                let retaken = RT_RETAKEN.load(Ordering::SeqCst);
+                if second > RT_BOUND_US && retaken == 0 {
+                    return Ok(());
+                }
+                last = (second, retaken);
+            }
+            Err(_) => gave_up += 1,
+        }
+    }
+    let (second, retaken) = last;
+    Err(detail(&alloc::format!(
+        "a hart held 10 ms in every 14 by the kernel never failed the latency bound with no window excused (last: second worst {second} us, {retaken} windows taken again; {gave_up} tries ended early)"
+    )))
 }
 
 // --- Timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) ---------------------------------------------------------
@@ -66436,30 +70206,39 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(pages)
 }
 
-/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (`hello`, standing for the
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
     ch: u64,
     image: rt::spawn::ImageRef,
     j: u64,
-    // (a `Signal` request is passed on there, as a shell passes one to its program; with none it is NOT_FOUND)
-    signals_to: Option<u64>,
+    // (the process server's starter connection, for a program that was given one: what it starts is bound there, as the launcher binds)
+    pidd: Option<u64>,
+    // (what a launcher gives every program it starts, the clock's two, each duplicated with these rights)
+    given: &[(Role, u64, u32)],
 ) -> Result<u32, Detail> {
     let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
     let mut served = 0;
+    // (SGN9: a program that took another's place has a spawn channel of its own, served beside the first)
+    let first = ch;
+    let mut channels = vec![ch];
     loop {
-        let w = sys::object_wait(
-            ch,
-            signals::READABLE | signals::PEER_CLOSED,
-            sys::clock_get() + 120_000_000_000,
-        );
-        ensure_eq!(w.status, 0, "a spawn request or the end of the program");
+        if channels.is_empty() {
+            return Ok(served);
+        }
+        let ch = ready_channel(&channels)?;
         let mut hs = [0u64; proto::spawn::MAX_HANDLES];
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
         match r.status() {
             Some(S::Ok) => {}
             Some(S::ShouldWait) => continue,
-            Some(S::PeerClosed) => return Ok(served),
+            Some(S::PeerClosed) => {
+                channels.retain(|&c| c != ch);
+                if ch != first {
+                    sys::handle_close(ch);
+                }
+                continue;
+            }
             s => {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn channel: {s:?}"));
@@ -66486,29 +70265,6 @@ fn serve_spawns(
                 block = b;
                 head.with_strings(&block).map_err(|_| msg_at(line!()))?
             }
-            // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
-            Ok(proto::spawn::Message::Signal { txid, sig, .. }) => {
-                let status = match signals_to {
-                    None => proto::file::status::NOT_FOUND,
-                    Some(to) => {
-                        let b = [sig as u8];
-                        ensure_eq!(
-                            sys::channel_write(to, b.as_ptr(), 1, core::ptr::null(), 0).status,
-                            0,
-                            "the signal passed on"
-                        );
-                        0
-                    }
-                };
-                let m = proto::spawn::encode_reply(txid, status, 0).unwrap();
-                // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
-                ensure_eq!(
-                    rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
-                    0,
-                    "the signal reply"
-                );
-                continue;
-            }
             _ => return Err(msg_at(line!())),
         };
         let nhs = req.handle_count();
@@ -66518,10 +70274,76 @@ fn serve_spawns(
             "three streams and the bundle"
         );
         let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
-        let next = proto::spawn::HANDLES as u32;
-        // (the bundle of descriptors follows the three, then the strings: passed on unread, DSC2)
+        let mut next = proto::spawn::HANDLES;
+        // (the bundle of descriptors follows the three, then the registration's two, then the strings: passed on unread, DSC2)
         if req.bundle {
-            roles.push((Role::Descriptors, next));
+            roles.push((Role::Descriptors, next as u32));
+            next += 1;
+        }
+        let mut give: Vec<u64> = hs[..nhs].to_vec();
+        // (SGN9: an `exec`: the program is started on the connection that came with the request, with a spawn channel of its own, and is not
+        // bound: the caller commits it)
+        if req.exec {
+            // (nothing is left of the programs before it: the first, one that forked, the new one and one that is just ending. The
+            // children case has its children alive across its `exec`: up to nine more)
+            let (processes, _) = job_use(j, R::Processes)?;
+            let most = match req.args.clone().nth(2) {
+                Some(a) if a == b"kids" => 13,
+                _ => 4,
+            };
+            ensure!(processes <= most, "processes left behind by exec");
+        }
+        // (a program that is bound and whose asker is then told it did not start, as when a shell's reply is lost for want of memory:
+        // the asker's C library ends it)
+        if req.prog == b"lost" {
+            let (Some(token), Some(conn)) = (req.pid.then(|| give.remove(next + 1)), pidd) else {
+                return Err(msg_at(line!()));
+            };
+            let p = ok(sys::process_create_in(j), "process_create_in")?.a1 as u64;
+            rt::pid::bind(conn, token, p, None).map_err(|e| pid_err(e, line!()))?;
+            for h in give {
+                sys::handle_close(h);
+            }
+            let m =
+                proto::spawn::encode_reply(req.txid, proto::file::status::UNAVAILABLE, 0).unwrap();
+            ensure_eq!(
+                rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
+                0,
+                "the refusal"
+            );
+            let ended = sys::object_wait(p, rt::abi::signals::TERMINATED, sys::clock_get() + 5000);
+            sys::handle_close(p);
+            ensure_eq!(ended.status, 0, "a program whose start failed is ended");
+            continue;
+        }
+        if req.prog == b"nosuch" {
+            for h in give {
+                sys::handle_close(h);
+            }
+            let status = proto::file::status::NOT_FOUND;
+            let m = proto::spawn::encode_reply(req.txid, status, 0).unwrap();
+            ensure_eq!(
+                rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
+                0,
+                "the refusal"
+            );
+            continue;
+        }
+        if req.exec {
+            roles.push((Role::ProcessExec, next as u32));
+            let (mine, theirs) = channel()?;
+            channels.push(mine);
+            roles.push((Role::ServiceSpawn, give.len() as u32));
+            give.push(theirs);
+        }
+        let mut token = None;
+        if req.pid {
+            token = Some(give.remove(next + 1));
+            roles.push((Role::Process, next as u32));
+        }
+        for &(role, h, rights) in given {
+            roles.push((role, give.len() as u32));
+            give.push(ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64);
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -66530,26 +70352,73 @@ fn serve_spawns(
             roles,
         );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
-        let (bytes, give) =
-            rt::startup::pack(&s, fv64(&hs[..nhs]), j).map_err(|_| msg_at(line!()))?;
-        let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        let (bytes, give) = rt::startup::pack(&s, fv64(&give), j).map_err(|_| msg_at(line!()))?;
+        // (SGN9: `hello`, a Rust program, is what a C program starts in its own place)
+        let mut started = image;
+        if req.exec && req.prog == b"hello" {
+            let bi = boot_image_vmo()?;
+            let (offset, len) = image_entry(bi, b"bin/hello")?;
+            started = rt::spawn::ImageRef {
+                vmo: bi,
+                offset,
+                len,
+            };
+        }
+        let p = started.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
             d
         })?;
+        let registered = match (token, pidd) {
+            (Some(token), Some(conn)) => {
+                Some(rt::pid::bind(conn, token, p, None).map_err(|e| pid_err(e, line!()))?)
+            }
+            (Some(token), None) => {
+                sys::handle_close(token);
+                None
+            }
+            _ => None,
+        };
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
         let pid = match req.args.clone().nth(2) {
+            _ if req.exec => 0,
             Some(a) if a == b"exitsame" => 77,
-            _ => sys::koids(p).a1 as u32,
+            _ => registered.unwrap_or(sys::koids(p).a1 as u32),
         };
         let m = proto::spawn::encode_reply(req.txid, 0, pid).unwrap();
-        ensure_eq!(
-            rt::service::answer(ch, r.a3 as u64, &m, &[p]).status,
-            0,
-            "the spawn reply"
-        );
+        // (a start in flight at its caller's `exec`: the program that asked has ended, and the one started is bound and runs, as with a
+        // shell's launcher)
+        let st = rt::service::answer(ch, r.a3 as u64, &m, &[p]).status;
+        // (an asker that has ended is one of two answers, by how far its end had got (`channel_reply`, SYSCALLS.md): CALLER_GONE, and the
+        // kernel closed the handle, or PEER_CLOSED, once its handles were closed, and the handle is still this server's)
+        if st == S::PeerClosed.code() {
+            sys::handle_close(p);
+        } else if st != S::CallerGone.code() {
+            ensure_eq!(st, 0, "the spawn reply");
+        }
         served += 1;
     }
+}
+
+/// The first of `channels` with a request, or closed.
+fn ready_channel(channels: &[u64]) -> Result<u64, Detail> {
+    let mask = signals::READABLE | signals::PEER_CLOSED;
+    let deadline = sys::clock_get() + 120_000_000_000;
+    if let [one] = channels {
+        let w = sys::object_wait(*one, mask, deadline);
+        ensure_eq!(w.status, 0, "a spawn request or the end of the program");
+        return Ok(*one);
+    }
+    let p = port()?;
+    let waited = (|| {
+        for (i, &c) in channels.iter().enumerate() {
+            ok(sys::port_bind(p, c, mask, i as u64), "port_bind")?;
+        }
+        let w = ok(sys::port_wait(p, deadline), "a spawn request")?;
+        channels.get(w.a1).copied().ok_or_else(|| msg_at(line!()))
+    })();
+    sys::handle_close(p);
+    waited
 }
 
 /// LSC5 (OD280, OD377): `ctest children` (`libc/tests/c/children.c`): 200 `posix_spawn` children bound once to the C library's signal port,
@@ -66567,11 +70436,11 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "two children with one pid: 1\nkill goes to the one still running: 1\nboth are waited for: exited 1, killed 1\nthen ECHILD: 1\n",
         2,
     )?;
-    // no object left for the signal port: a wait that needs it is refused, and a child that cannot be watched is not started
+    // no object left for a port: a wait that needs one is refused, and a child that cannot be started is refused
     children_run(
         &[b"ctest", b"children", b"nomem"],
         100,
-        "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
+        "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be started is refused, and is no child: 1\nit starts once its descriptors fit, and is waited for: 1\n",
         1,
     )
 }
@@ -66986,6 +70855,7 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
     let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
+    let mut registered = rig.shell_pid()?;
     let s = Startup::with(
         &[b"sh"],
         &[],
@@ -66994,18 +70864,24 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
-        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, registered.take_conn()],
+            sj,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
             d
         })?;
+    rig.bind(registered, shell)?;
     // (the script, and the end of the input: the shell runs it then)
     let script = b"echo ready\nhello shellpager hold wait\n";
     ensure_eq!(
@@ -67153,6 +71029,7 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
     let sj = stream_proto::ipc_job(rj, 256 * 1024)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
+    let mut registered = rig.shell_pid()?;
     let s = Startup::with(
         &[b"sh"],
         &[],
@@ -67161,18 +71038,24 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
+            (Role::Process, 3),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
-        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .spawn_in(
+            &bytes,
+            &[tty_theirs, root.ch, rig.ch, registered.take_conn()],
+            sj,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
             d
         })?;
+    rig.bind(registered, shell)?;
     let script = b"spin tick | each @ l do print got $l end\n";
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
@@ -67508,7 +71391,13 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
-    started_run(args, objects, want, starts, b"bin/hello")
+    // (`spin`, the smallest program there is: what `ctest children` starts two hundred of)
+    let kid: &[u8] = if args.get(1) == Some(&&b"children"[..]) {
+        b"bin/spin"
+    } else {
+        b"bin/hello"
+    };
+    started_run(args, objects, want, starts, kid)
 }
 
 /// [`children_run`] with the image the program's starts get.
@@ -67551,16 +71440,26 @@ fn started_run_in(
     let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    // (the signal channel a shell gives its programs; only `fdkinds`' children have something sent on it)
-    let (sig_mine, sig_theirs) = channel()?;
     let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
     let mut give = vec![out_theirs, spawn_theirs];
-    let fdkinds = args.get(1) == Some(&&b"fdkinds"[..]);
-    if fdkinds || args.last() == Some(&&b"nomem"[..]) {
-        roles.push((Role::SignalChannel, 2));
-        give.push(sig_theirs);
+    // (the tests whose programs signal what they did not start, or are waited for by events, are given a PID by a process server of the
+    // test's own; the others run as a program no one registered)
+    let registered = args.get(1) == Some(&&b"fdkinds"[..])
+        || args.get(1) == Some(&&b"groups"[..])
+        || args.get(1) == Some(&&b"children"[..]) && args.get(2) != Some(&&b"samepid"[..])
+        || args.get(3) == Some(&&b"registered"[..]);
+    let pids = if registered {
+        Some(PidRig::start()?)
     } else {
-        sys::handle_close(sig_theirs);
+        None
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, 2));
+        give.push(r.take_conn());
     }
     let s = startup_of_vecs(
         args.iter().map(|a| a.to_vec()).collect(),
@@ -67579,19 +71478,24 @@ fn started_run_in(
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
             d
         })?;
+        if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+            rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+        }
         // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine));
+        let spawned = serve_spawns(spawn_mine, kid, kids, pids.as_ref().map(|r| r.conn), &[]);
         sys::handle_close(spawn_mine);
         let spawned = spawned?;
         let got = read_to_end(out_mine)?;
         wait_ended(p, 30_000_000_000)?;
-        sys::handle_close(sig_mine);
         let code = sys::process_exit_code(p).a1 as i64;
         sys::handle_close(p);
         sys::handle_close(out_mine);
         Ok((spawned, got, code))
     };
-    let (spawned, got, code) = match run() {
+    let ran = run();
+    // (the server ends first: it holds a handle on each process, which the jobs' counts are read after)
+    drop(pids);
+    let (spawned, got, code) = match ran {
         Ok(r) => r,
         Err(e) => {
             sys::job_kill(j, -1);
@@ -67601,7 +71505,6 @@ fn started_run_in(
                 sys::handle_close(p);
             }
             sys::handle_close(out_mine);
-            sys::handle_close(sig_mine);
             let _ = job_settled_within(j, R::Processes, 0, 30_000);
             let _ = job_settled_within(kids, R::Processes, 0, 30_000);
             sys::handle_close(j);
@@ -67625,12 +71528,29 @@ fn started_run_in(
         l.extend_from_slice(&line[..line.len().min(200)]);
         sys::debug_write(&l);
     }
-    ensure!(
-        got == want.as_bytes(),
-        "ctest printed something other than the host (the c| lines)"
-    );
+    if got != want.as_bytes() {
+        // (the failure names the first line that differs, so the step that failed is in the FAIL line itself)
+        let mut theirs = want.as_bytes().split(|&b| b == b'\n');
+        let mut ours = got.split(|&b| b == b'\n');
+        for n in 1.. {
+            let (w, g) = (theirs.next(), ours.next());
+            if w == g && w.is_some() {
+                continue;
+            }
+            fn text(l: Option<&[u8]>) -> &str {
+                let l = l.unwrap_or(b"(no line)");
+                core::str::from_utf8(&l[..l.len().min(70)]).unwrap_or("(not text)")
+            }
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("line {n} is '{}', want '{}'", text(g), text(w)),
+            );
+            return Err(d);
+        }
+    }
     ensure_eq!(spawned, starts, "the programs ctest started");
-    ensure_eq!(code, 0, "ctest children exits 0");
+    ensure_eq!(code, 0, "the program's exit code");
     Ok(())
 }
 
@@ -67669,6 +71589,278 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
         code,
         0,
         "ctest memlimit exits 0 (1: no block, 2: never refused, 3: not ENOMEM, 4: a block lost its contents, 5/6: calloc/realloc, 7: no room again; -1001: a fault)"
+    );
+    Ok(())
+}
+
+// ---- DL5: ELF thread-local storage ----
+
+#[thread_local]
+static TL_VALUE: core::cell::Cell<u64> = core::cell::Cell::new(0x5eed);
+#[thread_local]
+static TL_ZERO: core::cell::Cell<[u8; 300]> = core::cell::Cell::new([0; 300]);
+#[repr(align(64))]
+struct TlAligned(core::cell::Cell<u64>);
+#[thread_local]
+static TL_ALIGNED: TlAligned = TlAligned(core::cell::Cell::new(7));
+
+/// Words the TLS tests' threads meet on: a count that only goes up.
+static TL_ARRIVED: AtomicU32 = AtomicU32::new(0);
+static TL_GO: AtomicU32 = AtomicU32::new(0);
+static TL_MODULE: AtomicU64 = AtomicU64::new(0);
+static TL_BAD: AtomicU64 = AtomicU64::new(0);
+static TL_ADDR: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Sleep until `word` reaches `at_least` (30 s: a lost wake fails instead of hanging).
+fn tl_wait(word: &AtomicU32, at_least: u32) {
+    let until = sys::clock_get() + 30_000;
+    loop {
+        let v = word.load(Ordering::SeqCst);
+        if v >= at_least {
+            return;
+        }
+        if sys::clock_get() >= until {
+            TL_BAD.fetch_or(1 << 63, Ordering::SeqCst);
+            return;
+        }
+        sys::futex_wait(word.as_ptr(), v, until);
+    }
+}
+
+fn tl_arrive(word: &AtomicU32) {
+    word.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wake(word.as_ptr(), u32::MAX);
+}
+
+/// The bits of what is wrong with the calling thread's fresh thread-local variables.
+fn tl_fresh() -> u64 {
+    let at = core::hint::black_box(core::ptr::addr_of!(TL_ALIGNED) as usize);
+    u64::from(TL_VALUE.get() != 0x5eed)
+        | u64::from(TL_ZERO.get() != [0; 300]) << 1
+        | u64::from(TL_ALIGNED.0.get() != 7) << 2
+        | u64::from(at % 64 != 0) << 3
+}
+
+extern "C" fn tl_worker(k: usize) {
+    let mut bad = tl_fresh() | u64::from(rt::start_arg() != k) << 4;
+    TL_ADDR[k].store(core::ptr::addr_of!(TL_VALUE) as u64, Ordering::SeqCst);
+    TL_VALUE.set(100 + k as u64);
+    TL_ZERO.set([k as u8 + 1; 300]);
+    TL_ALIGNED.0.set(1000 + k as u64);
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_ARRIVED, 8);
+    bad |= u64::from(TL_VALUE.get() != 100 + k as u64) << 5
+        | u64::from(TL_ZERO.get() != [k as u8 + 1; 300]) << 6
+        | u64::from(TL_ALIGNED.0.get() != 1000 + k as u64) << 7;
+    TL_BAD.fetch_or(bad, Ordering::SeqCst);
+}
+
+fn tl_join(h: u64) -> Outcome {
+    let w = sys::object_wait(h, signals::TERMINATED, sys::clock_get() + 30_000);
+    ensure_eq!(w.status, 0, "a thread ended");
+    sys::handle_close(h);
+    Ok(())
+}
+
+/// (more than an entry thread puts on its stack, so the suite's main thread has its block from the heap)
+#[thread_local]
+static TL_BIG: [core::cell::Cell<u8>; 80 * 1024] = [const { core::cell::Cell::new(0) }; 80 * 1024];
+
+/// DL5: a thread that entered at the program's entry leaves the list of threads when it ends, so its stack can be used again (mode 175 of the child).
+fn an_entry_threads_tls_block_leaves_the_list_with_it() -> Outcome {
+    let (p, mine) = launch(175)?;
+    wait_ended(p, 500)?;
+    let r = sys::process_exit_code(p);
+    ensure_eq!((r.status, r.a1 as i64), (0, 0), "the child");
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    Ok(())
+}
+
+/// DL5: static TLS too large for the main thread's stack is in a block of the heap's, and every thread has its own.
+fn large_static_tls_is_per_thread() -> Outcome {
+    let last = TL_BIG.len() - 1;
+    ensure_eq!(TL_BIG[last].get(), 0, "zero at the start");
+    TL_BIG[last].set(7);
+    TL_BAD.store(0, Ordering::SeqCst);
+    tl_join(rt::tls::spawn(tl_big_worker, 0).map_err(|_| msg_at(line!()))?)?;
+    ensure_eq!(TL_BAD.load(Ordering::SeqCst), 0, "the thread's copy");
+    ensure_eq!(TL_BIG[last].get(), 7, "this thread's copy");
+    Ok(())
+}
+
+extern "C" fn tl_big_worker(_: usize) {
+    let last = TL_BIG.len() - 1;
+    TL_BAD.fetch_or(u64::from(TL_BIG[last].get() != 0), Ordering::SeqCst);
+    TL_BIG[last].set(9);
+}
+
+/// DL5: each of 8 threads of a Rust program sees its own `#[thread_local]` variables (initialised ones, zero ones and one aligned to 64), and the spawner's
+/// are not touched.
+fn a_rust_thread_local_is_per_thread() -> Outcome {
+    TL_BAD.store(0, Ordering::SeqCst);
+    TL_ARRIVED.store(0, Ordering::SeqCst);
+    ensure_eq!(tl_fresh(), 0, "the main thread's initial values");
+    TL_VALUE.set(1);
+    let mut hs = [0u64; 8];
+    for (k, h) in hs.iter_mut().enumerate() {
+        *h = rt::tls::spawn(tl_worker, k).map_err(|_| msg_at(line!()))?;
+    }
+    for h in hs {
+        tl_join(h)?;
+    }
+    ensure_eq!(TL_BAD.load(Ordering::SeqCst), 0, "a thread saw another's");
+    ensure_eq!(TL_VALUE.get(), 1, "the main thread's value is its own");
+    let mine = core::ptr::addr_of!(TL_VALUE) as u64;
+    for (k, a) in TL_ADDR.iter().enumerate() {
+        let a = a.load(Ordering::SeqCst);
+        ensure!(
+            a != mine && TL_ADDR[..k].iter().all(|b| b.load(Ordering::SeqCst) != a),
+            "two threads share a variable"
+        );
+    }
+    TL_VALUE.set(0x5eed);
+    Ok(())
+}
+
+/// The image of the modules the tests add.
+static TL_IMAGE: [u8; 8] = *b"dl5image";
+
+/// The calling thread's block of the module `id`, through `__tls_get_addr`.
+fn tl_block(id: u64) -> *mut u8 {
+    // (the offset a `DTPREL` word holds for the block's first byte)
+    let index = rt::tls::TlsIndex {
+        module: id as usize,
+        offset: 0usize.wrapping_sub(0x800),
+    };
+    // SAFETY: the module was added before this thread learned its id.
+    unsafe { rt::tls::__tls_get_addr(&index) }
+}
+
+/// The calling thread's fresh block of the 64-byte module `id`, aligned to 64: its image, then zero.
+fn tl_fresh_block(id: u64) -> bool {
+    let p = tl_block(id);
+    // SAFETY: the block is 64 bytes of this thread's.
+    let b = unsafe { core::slice::from_raw_parts(p, 64) };
+    (p as usize) % 64 == 0 && b[..8] == TL_IMAGE && b[8..].iter().all(|&x| x == 0)
+}
+
+extern "C" fn tl_dynamic_worker(k: usize) {
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_GO, 1);
+    let id = TL_MODULE.load(Ordering::SeqCst);
+    let mut bad = u64::from(!tl_fresh_block(id)) | u64::from(TL_VALUE.get() != 0x5eed) << 1;
+    let p = tl_block(id);
+    // SAFETY: this thread's own block.
+    unsafe { p.add(32).write_volatile(k as u8 + 1) };
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_ARRIVED, 8);
+    // SAFETY: as above.
+    bad |= u64::from(unsafe { p.add(32).read_volatile() } != k as u8 + 1) << 2;
+    TL_BAD.fetch_or(bad, Ordering::SeqCst);
+}
+
+extern "C" fn tl_late_worker(_: usize) {
+    let id = TL_MODULE.load(Ordering::SeqCst);
+    TL_BAD.fetch_or(u64::from(!tl_fresh_block(id)) << 3, Ordering::SeqCst);
+}
+
+/// DL5: a module's TLS added while threads run (what `dlopen` does, DL7) is in every thread, each with its own copy, and in a thread made afterwards.
+fn a_tls_module_added_later_reaches_every_thread() -> Outcome {
+    TL_BAD.store(0, Ordering::SeqCst);
+    TL_ARRIVED.store(0, Ordering::SeqCst);
+    TL_GO.store(0, Ordering::SeqCst);
+    let mut hs = [0u64; 4];
+    for (k, h) in hs.iter_mut().enumerate() {
+        *h = rt::tls::spawn(tl_dynamic_worker, k).map_err(|_| msg_at(line!()))?;
+    }
+    tl_wait(&TL_ARRIVED, 4);
+    let id = rt::tls::add_module(&TL_IMAGE, 64, 64, 0x40).map_err(|_| msg_at(line!()))? as u64;
+    TL_MODULE.store(id, Ordering::SeqCst);
+    tl_arrive(&TL_GO);
+    for h in hs {
+        tl_join(h)?;
+    }
+    ensure!(tl_fresh_block(id), "the adding thread's own block");
+    tl_join(rt::tls::spawn(tl_late_worker, 0).map_err(|_| msg_at(line!()))?)?;
+    ensure_eq!(
+        TL_BAD.load(Ordering::SeqCst),
+        0,
+        "a thread's block of the module"
+    );
+    Ok(())
+}
+
+extern "C" fn tl_waiting_worker(_: usize) {
+    tl_arrive(&TL_ARRIVED);
+    tl_wait(&TL_GO, 1);
+    let id = TL_MODULE.load(Ordering::SeqCst);
+    TL_BAD.fetch_or(
+        u64::from(!tl_fresh_block(id - 1)) | u64::from(!tl_fresh_block(id)) << 1,
+        Ordering::SeqCst,
+    );
+}
+
+/// DL5 (OD441 (3)): a module whose threads' blocks the heap refuses is not added: no thread gets any of it, the next module takes the id, and every
+/// thread lives on.
+fn a_tls_module_under_a_refused_allocation_is_not_installed() -> Outcome {
+    TL_BAD.store(0, Ordering::SeqCst);
+    TL_ARRIVED.store(0, Ordering::SeqCst);
+    TL_GO.store(0, Ordering::SeqCst);
+    let add = |memsz| rt::tls::add_module(&TL_IMAGE, memsz, 64, 0x40);
+    let first = add(64).map_err(|_| msg_at(line!()))?;
+    let mut hs = [0u64; 3];
+    for (k, h) in hs.iter_mut().enumerate() {
+        *h = rt::tls::spawn(tl_waiting_worker, k).map_err(|_| msg_at(line!()))?;
+    }
+    tl_wait(&TL_ARRIVED, 3);
+    // (a tebibyte a thread: more than the machine can commit)
+    ensure_eq!(add(1 << 40), Err(S::NoMemory), "refused");
+    let next = add(64).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(next, first + 1, "the refused module took no id");
+    TL_MODULE.store(next as u64, Ordering::SeqCst);
+    tl_arrive(&TL_GO);
+    for h in hs {
+        tl_join(h)?;
+    }
+    ensure_eq!(TL_BAD.load(Ordering::SeqCst), 0, "a thread's blocks");
+    Ok(())
+}
+
+/// DL5: a C program's `_Thread_local` variables (the local-exec and general-dynamic models) and `errno` are each of 8 threads' own; its transcript is a
+/// host's (`tls.expected`, `scripts/posix_tests.py --tls-c`).
+fn a_c_programs_thread_locals_are_per_thread() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/tls.expected");
+    children_run(&[b"ctest", b"tls"], u64::MAX, WANT, 0)
+}
+
+/// DL5: `pthread_create` whose thread block the heap refuses, in a job with no pages left, is EAGAIN; the threads there are live on, and with the memory
+/// back a thread is made. The program is `ctest tls nomem`.
+fn pthread_create_under_a_refused_tls_allocation_fails_with_eagain() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
+    let s = Startup::with(&[b"ctest", b"tls", b"nomem"], &[], &[], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure_eq!(
+        code,
+        0,
+        "ctest tls nomem exits 0 (3: not EAGAIN, 4: the older thread, 5/6: no thread again; -1001: a fault; 99: no C compiler)"
     );
     Ok(())
 }
@@ -68034,6 +72226,45 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
     )
 }
 
+/// `ctest <topic> <case> /tmp` in a job of its own, `/tmp` the directory `dir` of the volume `root` is a connection to (`""`: its root); the exit code.
+fn ctest_on_root(
+    root: &mut Fs,
+    dir: &[u8],
+    image: rt::spawn::ImageRef,
+    topic: &[u8],
+    case: &[u8],
+) -> Result<i64, Detail> {
+    let rootj = root_job()?;
+    let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
+    sys::handle_close(rootj);
+    let j = j?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut hs = [slash.ch, 0, 0];
+    for h in &mut hs[1..] {
+        *h = if dir.is_empty() {
+            root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?.ch
+        } else {
+            root.open(dir, pfl::DIRECTORY, RW_DIR)
+                .map_err(|e| msg_e(e, line!()))?
+                .ch
+        };
+    }
+    let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
+    let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &hs, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 120_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Processes, 0)?;
+    sys::handle_close(j);
+    Ok(code)
+}
+
 /// `ctest <topic> <case> /tmp` for each case, in a job of its own each, with `/tmp` a directory of an `fsd` volume of the disk rig (a machine with no disk has no
 /// rig: the test is then not run). Each case must exit 0.
 fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
@@ -68050,32 +72281,7 @@ fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
         len,
     };
     for &case in cases {
-        let rootj = root_job()?;
-        let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
-        sys::handle_close(rootj);
-        let j = j?;
-        let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-        let dot = root
-            .open(b"t", pfl::DIRECTORY, RW_DIR)
-            .map_err(|e| msg_e(e, line!()))?;
-        let tmp = root
-            .open(b"t", pfl::DIRECTORY, RW_DIR)
-            .map_err(|e| msg_e(e, line!()))?;
-        let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
-        let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = image
-            .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-                d
-            })?;
-        wait_ended(p, 120_000)?;
-        let code = sys::process_exit_code(p).a1 as i64;
-        sys::handle_close(p);
-        job_settled(j, R::Processes, 0)?;
-        sys::handle_close(j);
+        let code = ctest_on_root(&mut root, b"t", image, topic, case)?;
         if code != 0 {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(
@@ -68093,6 +72299,309 @@ fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
     sys::process_kill(fsd, 0);
     rig.fsd_gone(fsd, fj)?;
     rig.finish()
+}
+
+/// SGN2: one case of `libc/tests/c/sigrestart.c`, a signal at an exact point of a blocking call. The program prints the check that failed.
+fn sigrestart_case(case: &[u8]) -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"sigrestart", case, b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    if code != 0 {
+        println!("{}", String::from_utf8_lossy(&out));
+    }
+    ensure_eq!(code, 0, "ctest sigrestart");
+    Ok(())
+}
+
+/// SGN2 (OD454): `MakeRoom` interrupted before and after the server read it, with and without `SA_RESTART`: the handler runs while the server has
+/// not answered, the request is made once and nothing is `EINTR`. Then a real write over `fsd`'s budget under a stream of signals: every byte once.
+fn a_handler_runs_while_its_write_waits_for_room() -> Outcome {
+    sigrestart_case(b"room")?;
+    let Some(mut rig) = DiskRig::start("sigroom")? else {
+        return Ok(());
+    };
+    // (a budget of 64 pages, a limit of 128: the file is more than twice that, so MAKE_ROOM is asked many times, and the signalled write's requests asked again promise nothing twice on the 6 MiB volume)
+    let (fsd, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
+    root.mkdir(b"t").map_err(|e| msg_e(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rootj = root_job()?;
+    let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
+    sys::handle_close(rootj);
+    let j = j?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = root
+        .open(b"t", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = root
+        .open(b"t", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let args: [&[u8]; 4] = [b"ctest", b"sigrestart", b"room", b"/tmp"];
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        &args,
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 3)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch, out_theirs], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 120_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    if code != 0 {
+        println!("{}", String::from_utf8_lossy(&read_to_end(out_mine)?));
+    }
+    sys::handle_close(out_mine);
+    ensure_eq!(code, 0, "ctest sigrestart room on fsd");
+    sys::handle_close(p);
+    job_settled(j, R::Processes, 0)?;
+    sys::handle_close(j);
+    root.close();
+    sys::process_kill(fsd, 0);
+    rig.fsd_gone(fsd, fj)?;
+    rig.finish()
+}
+
+/// SGN2: a file write interrupted before the server read it is sent again, or is `EINTR` and not sent; after, it is resumed. Never twice.
+fn an_interrupted_file_write_is_never_sent_twice() -> Outcome {
+    sigrestart_case(b"writeonce")
+}
+
+/// SGN2: four file calls kept by one thread, each from a handler over the one before; the fifth signal waits, and none is lost.
+fn four_nested_file_calls_in_handlers_lose_none() -> Outcome {
+    sigrestart_case(b"nested")
+}
+
+/// SGN2: handlers that leave a blocked `read`, and a kept call, by `longjmp`, ten times each, and signals are still heard.
+fn ten_siglongjmps_out_of_a_blocked_read_still_hear_signals() -> Outcome {
+    sigrestart_case(b"jumps")
+}
+
+/// SGN2: a signal between the stack's read of an `Accept` and its answer.
+fn an_interrupt_between_netds_read_and_its_answer_loses_no_connection() -> Outcome {
+    sigrestart_case(b"accept")
+}
+
+/// SGN2: a handler that allocates is never run inside the allocator.
+fn a_handler_may_allocate_while_the_heap_is_busy() -> Outcome {
+    sigrestart_case(b"heap")
+}
+
+/// SGN2: every blocking call with and without `SA_RESTART`, the host's own run of the same file being the oracle (`eintr.expected`).
+fn a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/eintr.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"eintr", b"/tmp"], u64::MAX, None, true, true)?;
+    if code != 0 || out != WANT.as_bytes() {
+        println!("{}", String::from_utf8_lossy(&out));
+    }
+    ensure_eq!(code, 0, "ctest eintr");
+    ensure!(out == WANT.as_bytes(), "the host's transcript");
+    Ok(())
+}
+
+/// SGN4: one case of `libc/tests/c/sigasync.c`, which prints exactly `want`.
+fn sigasync_case(case: &[u8], want: &str) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"sigasync", case], u64::MAX, None, true, true)?;
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest sigasync");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// SGN8: one case of `libc/tests/c/sigrt.c`, which prints exactly `want`.
+fn sigrt_case(case: &[u8], want: &str) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"sigrt", case], u64::MAX, None, true, true)?;
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest sigrt");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// SGN8: `sigqueue`, `pthread_sigqueue` and real-time signals as on Linux (`sigrt.expected`): order, values, senders, a `signalfd`,
+/// timers, and what is queued carried across `exec`.
+fn a_c_programs_queued_signals_are_as_the_hosts() -> Outcome {
+    sigrt_case(b"run", include_str!("../../../libc/tests/c/sigrt.expected"))
+}
+
+/// SGN8: ten thousand queued signals, sent faster than they are taken, arrive once each, in order.
+fn ten_thousand_queued_signals_arrive_in_order() -> Outcome {
+    sigrt_case(
+        b"many",
+        "ten thousand: 10000 of 10000 in order\nten thousand: left -1 errno 1\n",
+    )
+}
+
+/// SGN4: `pthread_kill` of a thread that never enters the library runs the handler on it.
+fn a_spinning_thread_runs_a_handler() -> Outcome {
+    sigasync_case(
+        b"spin",
+        "a spinning thread runs a handler: on it 1, once 1\n",
+    )
+}
+
+/// SGN4: two threads send a third 200 signals each while it goes in and out of the library, and each runs its handler.
+fn two_threads_signalling_a_third_lose_nothing() -> Outcome {
+    sigasync_case(
+        b"two",
+        "two threads signalling a third lose nothing: 200 200\n",
+    )
+}
+
+/// SGN4: a signal sent between a thread's look for signals and its sleep (a hook widens the gap) ends the sleep: `pause`, `read`, `sigsuspend`; and one
+/// sent after the last look of a delivery, before the library is left, is delivered to a thread that then calls nothing; so is one left pending at a `longjmp`, a callback, a
+/// `fork` child, a `vfork` parent's return or a `setrlimit`; and an expired timer's is pending before the signal thread has heard of it.
+fn a_signal_between_the_check_and_the_sleep_is_not_lost() -> Outcome {
+    sigasync_case(
+        b"gap",
+        "sent between the check and the sleep, wait 0: -1 EINTR 1, ran 1\n\
+         sent between the check and the sleep, wait 1: -1 EINTR 1, ran 1\n\
+         sent between the check and the sleep, wait 2: -1 EINTR 1, ran 1\n\
+         sent as the library was left: ran 1\n\
+         left pending: after a jump ran 1, in a callback ran 1\n\
+         a timer that is due: sigpending 1, ran 1, overran 1, sigtimedwait 1\n\
+         and: to a poll of a signalfd 1, to an epoll_wait 1, an ignored one is discarded 1\n\
+         beside a ready pipe: with a caught one 1, with a blocked one of this thread 1\n\
+         also: a fork child ran 1, a vfork parent ran 1, setrlimit ran 1, fork from an atfork handler 1\n",
+    )?;
+    // (and while a wait asks the process server again, after a refusal: a program that has a server, so that there is a call to make)
+    children_run(
+        &[b"ctest", b"sigasync", b"askgap", b"registered"],
+        u64::MAX,
+        "sent as a refused ask was made again, poll: -1 EINTR 1, ran 1, at once 1\n\
+         and a blocked one, poll of a signalfd: 1, at once 1\n\
+         and a blocked one, read of a signalfd: 1, at once 1\n\
+         and a cancellation: cancelled 1, at once 1\n",
+        0,
+    )
+}
+
+/// SGN4: a sleeping `read` and a contended `pthread_mutex_lock` take no lock of the list of the process's waiters.
+fn a_sleeping_read_and_a_contended_mutex_take_no_sleep_list() -> Outcome {
+    sigasync_case(b"count", "a sleeping read and a contended lock slept: 1\n")?;
+    // (a `sigwait` whose signal thread is refused hears a `kill` of its own process)
+    sigasync_case(
+        b"deaf",
+        "a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
+         a sigwait with no signal thread heard a kill of its own process, before it slept: 1\n\
+         a second sigwait with no signal thread stays asleep: 1\n\
+         a sigwait with no signal thread heard a kill of its own process, asleep: 1\n\
+         a sigwait heard the last thread's kill as it ended: 1\n\
+         a poll of a signalfd with no signal thread heard a kill of its own process: 1\n\
+         no handler is caught with the signal thread refused: 1\n",
+    )
+}
+
+/// SGN4: `pthread_kill`, `tgkill`, process signals, `sigsuspend`, `ppoll`, `pselect`, `alarm` and `signalfd` as on Linux (`sigasync.expected`).
+fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
+    sigasync_case(
+        b"run",
+        include_str!("../../../libc/tests/c/sigasync.expected"),
+    )?;
+    // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
+    ensure_eq!(
+        c_stdio_exit(b"handlers")?,
+        1,
+        "a stream under handlers and an asynchronous cancellation"
+    );
+    Ok(())
+}
+
+/// SGN4 (T56): cancellation at blocking calls, deferred and asynchronous: the cleanup handlers and key destructors run, as on Linux
+/// (`cancel.expected`).
+fn a_cancelled_thread_runs_its_cleanups() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/cancel.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"cancel"], u64::MAX, None, true, true)?;
+    if code != 0 || out != WANT.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest cancel");
+    ensure!(out == WANT.as_bytes(), "the host's transcript");
+    Ok(())
+}
+
+/// What a `ctest faults` case printed, a line at a time (one `println!` holds 512 bytes).
+fn print_lines(out: &[u8]) {
+    for line in String::from_utf8_lossy(out).lines() {
+        println!("{line}");
+    }
+}
+
+/// SGN3: one case of `libc/tests/c/faults.c`, which exits `want`.
+fn faults_case(case: &[u8], want: i64) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"faults", case], u64::MAX, None, true, true)?;
+    print_lines(&out);
+    ensure_eq!(code, want, "ctest faults");
+    Ok(())
+}
+
+/// SGN3: the C program's fault handlers, the alternate stack and `siglongjmp` as on the host that wrote `faults.expected`.
+fn a_c_programs_fault_handlers_are_as_the_hosts() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/faults.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"faults", b"run"], u64::MAX, None, true, true)?;
+    if code != 0 || out != WANT.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest faults run");
+    ensure!(out == WANT.as_bytes(), "the host's transcript");
+    Ok(())
+}
+
+/// SGN3: a thread whose alternate stack's pager never answers is stopped in its own page fault, with its signal half delivered: another thread's faults are still delivered (the signal thread never touches a target's stack, OD454).
+fn a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread() -> Outcome {
+    faults_case(b"silent", 0)
+}
+
+/// SGN3: a fault's handler changes what `ucontext` says and the thread goes on with that; floating-point and vector registers come back whatever the handler did to them; SIGILL and SIGTRAP. Prints what one delivery costs.
+fn fp_and_vector_registers_survive_a_handler() -> Outcome {
+    faults_case(b"regs", 0)
+}
+
+/// SGN3: while one thread is in its handler another runs, and faults and returns many times.
+fn a_fault_in_one_thread_leaves_the_others_running() -> Outcome {
+    faults_case(b"threads", 0)
+}
+
+/// SGN3: `fork` of a program with a signal thread works, and the child's faults are delivered by a signal thread of its own.
+fn fork_works_with_a_signal_thread() -> Outcome {
+    faults_case(b"fork", 0)
+}
+
+/// SGN3: `fork` inside a fault's handler: parent and child both return from the handler.
+fn a_fork_inside_a_handler_returns_in_both() -> Outcome {
+    faults_case(b"forkinside", 0)
+}
+
+/// SGN3: a signal pending while a handler returns is delivered right after the state is back, before the program's next instruction.
+fn a_second_signal_during_the_return_is_handled() -> Outcome {
+    faults_case(b"second", 0)
+}
+
+/// SGN3: no thread until a handler, `sigwait`, `sigaltstack` or a timer asks for one.
+fn a_program_that_catches_nothing_has_no_signal_thread() -> Outcome {
+    faults_case(b"nothing", 0)
+}
+
+/// SGN3: the signal thread's own fault ends the process at once, as an illegal instruction's.
+fn a_fault_in_the_signal_thread_ends_the_process() -> Outcome {
+    faults_case(b"crash", -1002)?;
+    // (with the action table's lock held: the watchdog takes no lock that is held)
+    faults_case(b"crashlocked", -1002)
 }
 
 /// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
@@ -68220,7 +72729,7 @@ fn ctest_case_bundle(
     let mut give = vec![slash.ch, dot.ch, tmp.ch];
     // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
     let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
-    if args.get(1) == Some(&b"unix".as_slice()) {
+    if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
         let run = fsroot
             .open(b"run", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
@@ -68249,6 +72758,20 @@ fn ctest_case_bundle(
         roles.push((Role::Descriptors, give.len() as u32));
         give.push(b);
     }
+    // (who is at the other end of a socket is the process server's to say: SGN7)
+    let pids = match (args.get(1), args.get(2)) {
+        (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
+        | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    if let Some(r) = reservation.as_mut() {
+        roles.push((Role::Process, give.len() as u32));
+        give.push(r.take_conn());
+    }
     let s = Startup::with(args, &[], &names, &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
@@ -68256,6 +72779,9 @@ fn ctest_case_bundle(
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
     if !spawns {
         sys::handle_close(spawn_theirs);
     }
@@ -68264,7 +72790,7 @@ fn ctest_case_bundle(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, None)?;
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &[])?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
@@ -68316,6 +72842,12 @@ fn ctest_case_bundle(
             wait_ended(p, 20_000)?;
         }
     }
+    // (a child the program abandoned is ended while the process server still holds its handle on it)
+    if args.get(2) == Some(&&b"abandoned"[..]) {
+        job_settled(j, R::Processes, 0)?;
+    }
+    // (the process server ends first: it holds a handle on each process, which the job's counts are read after)
+    drop(pids);
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -68462,7 +72994,7 @@ fn a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor() -> Out
 /// waits for a byte; the parent's read of the pipe ends (it hangs while the waiting child holds a copy, and the program's own 20-second bound ends the test), so does the far
 /// end of a socketpair the child held and did not close, the program ends 0 when told, a `vfork` child's `exec` lets go of nothing of its parent's, and a standard stream
 /// marked close-on-exec is not passed to a started program (the pipe's reader hears the end at once). The exit status names the step that failed (3: the 20-second bound; 10 to 19: the
-/// `fork` case, 40 to 49 the same after a `vfork`; 60 and up: the standard stream).
+/// `fork` case, 40 to 49 the same after a `vfork`; 71 to 75: the signal mask after a `vfork` child's `_exit`; 80 to 86: the standard stream).
 fn a_reader_sees_the_end_when_an_exec_ed_writer_exits() -> Outcome {
     let code = ctest_case_with(
         &[b"ctest", b"cloexec", b"exec", b"/tmp"],
@@ -68504,10 +73036,22 @@ fn an_epoll_set_hears_a_child_end_through_its_pidfd() -> Outcome {
 }
 
 /// DSC5: a pidfd crosses the bundle (`ctest pidfd spawn`): the started program holds its parent's pidfd of a child that is not its own, sees it not ready while the child waits and ready when the
-/// child has ended, signals it with signal 0, and gets `ECHILD` from `waitid(P_PIDFD)`; the parent's own `waitid` still finds the child and reaps it afterwards.
+/// child has ended, signals it (signal 0, `SIGSTOP`, `SIGCONT`), and gets `ECHILD` from `waitid(P_PIDFD)`; the parent's own `waitid` still finds the child and reaps it afterwards.
+/// Here no program has a process server, so the signals act through the handle the pidfd holds.
 fn a_pidfd_passed_to_a_started_program_works_there() -> Outcome {
     started_run(
         &[b"ctest", b"pidfd", b"spawn"],
+        u64::MAX,
+        "",
+        1,
+        b"bin/ctest",
+    )
+}
+
+/// SGN7: [`a_pidfd_passed_to_a_started_program_works_there`] with a process server, as programs run in a session: the signals of the started program, whose child it is not, go through `pidd`.
+fn a_pidfd_passed_to_a_registered_program_signals_through_the_process_server() -> Outcome {
+    started_run(
+        &[b"ctest", b"pidfd", b"spawn", b"registered"],
         u64::MAX,
         "",
         1,
@@ -71172,6 +75716,15 @@ fn two_sqlite_writers_keep_the_database_whole() -> Outcome {
         &[b"sqlite3", b"/tmp/w.db", b"create table t(w int, n int);"],
     )?;
     let (code, out) = finish_in_scratch_fs(p0, o0, i_p0, 120_000)?;
+    ensure!(
+        code != 99 || cfg!(have_sqlite),
+        "{}",
+        if cfg!(have_c) {
+            "sqlite3 is a stub: the build did not have the SQLite sources (make suite-sources, then build again)"
+        } else {
+            "sqlite3 is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        }
+    );
     if code != 0 || !out.is_empty() {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
@@ -71500,8 +76053,8 @@ fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
     Ok(())
 }
 
-/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `kill` of a pid that is no child goes to the shell, which here answers
-/// after 31 s (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and `kill` then succeeds.
+/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `posix_spawn` asks the shell, which here answers
+/// after 31 s that there is no such program (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and its `posix_spawn` then says ENOENT.
 fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -71513,19 +76066,29 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
+    // (a start passes the three standard streams)
+    let (mine, stream) = socket()?;
+    let (errs_mine, errs) = socket()?;
     let s = Startup::with(
         &[b"ctest", b"fork", b"shellwait"],
         &[],
         &[],
-        &[(Role::ServiceSpawn, 0)],
+        &[
+            (Role::ServiceSpawn, 0),
+            (Role::Stdin, 1),
+            (Role::Stdout, 2),
+            (Role::Stderr, 3),
+        ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn_in(&bytes, &[theirs, stream, mine, errs], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     let r = (|| -> Outcome {
         let w = sys::object_wait(
             shell,
@@ -71534,13 +76097,23 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
         );
         ensure_eq!(w.status, 0, "the program's request");
         let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
-        let rd = sys::channel_read(shell, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        let mut hs = [0u64; proto::spawn::MAX_HANDLES];
+        let rd = sys::channel_read(
+            shell,
+            buf.as_mut_ptr(),
+            buf.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+        );
         ensure_eq!(rd.status, 0, "the request is read");
-        let Ok(proto::spawn::Message::Signal { txid, .. }) =
-            proto::spawn::decode_message(&buf[..rd.a1])
+        for &h in &hs[..rd.a2] {
+            sys::handle_close(h);
+        }
+        let Ok(proto::spawn::Message::Spawn(req)) = proto::spawn::decode_message(&buf[..rd.a1])
         else {
             return Err(msg_at(line!()));
         };
+        let txid = req.txid;
         // (past the 30 s the library used to wait: the program is still there, waiting)
         nap(31_000)?;
         let alive = sys::object_signals(p).a1 as u32 & signals::TERMINATED == 0;
@@ -71548,7 +76121,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
             alive,
             "the program gave up its call before the shell answered"
         );
-        let m = proto::spawn::encode_reply(txid, 0, 0).unwrap();
+        let m = proto::spawn::encode_reply(txid, proto::file::status::NOT_FOUND, 0).unwrap();
         ensure_eq!(
             rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
             0,
@@ -71558,7 +76131,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
         ensure_eq!(
             sys::process_exit_code(p).a1 as i64,
             0,
-            "kill succeeded: the call was answered"
+            "posix_spawn was answered: ENOENT"
         );
         Ok(())
     })();
@@ -71567,6 +76140,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     }
     sys::handle_close(p);
     sys::handle_close(shell);
+    sys::handle_close(errs_mine);
     let _ = job_settled_within(j, R::Processes, 0, 30_000);
     sys::handle_close(j);
     sys::handle_close(root);
@@ -71588,7 +76162,16 @@ fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome 
 /// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
 /// memory is given back the fork works.
 fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
-    let code = ctest_fork_case(b"limit", 2048)?;
+    // (the child's copy of the image is charged whole, its code included, so the room beyond the program's own pages grows with the image)
+    let bi = boot_image_vmo()?;
+    let (offset, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let pages = image_footprint(image)?;
+    let code = ctest_fork_case(b"limit", pages + 1024)?;
     ensure_eq!(
         code,
         0,
@@ -71597,11 +76180,36 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
     Ok(())
 }
 
-/// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
-/// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
-/// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
-/// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
-fn open_posix_fork_cases_match_the_host() -> Outcome {
+/// SV2: a `fork` that is refused after its child was bound to the process server ends the child, which the server's handle would keep for good: `ctest fork
+/// abandoned` in a job filled, each try with two pages less in it, so that forks are refused at one step after another.
+fn a_refused_fork_ends_the_child_the_process_server_holds() -> Outcome {
+    // (room for a child's copy of the image and then some, as `ctest fork limit`)
+    let bi = boot_image_vmo()?;
+    let (offset, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let code = ctest_fork_case(b"abandoned", image_footprint(image)? + 1024)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork abandoned exits 0 (2: munmap, 3: that child, 4: not ENOMEM or EAGAIN, 5: a child to wait for, 6: no fork ever worked, 8: a refused fork's child still holds the pipe, 9: too few refusals)"
+    );
+    Ok(())
+}
+
+/// SV2: a `posix_spawn` that fails after the program was bound to the process server leaves no program: the C library ends it by the PID it
+/// reserved (`ctest fork lostspawn`; the test is the shell, which binds a process and answers that the start failed).
+fn a_failed_spawn_ends_the_program_the_process_server_holds() -> Outcome {
+    let code = ctest_case_with(&[b"ctest", b"fork", b"lostspawn"], u64::MAX, None, true)?;
+    ensure_eq!(code, 0, "ctest fork lostspawn exits 0 (1: it started)");
+    Ok(())
+}
+
+/// `ctest pts GROUP` in a job with no limits: what it printed.
+fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -71617,43 +76225,102 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
+    // (`/tmp` of its own as well: a case's named semaphore or shared memory object is a file there)
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
+    argv.extend_from_slice(group);
     let s = Startup::with(
-        &[b"ctest", b"pts", b"fork"],
+        &argv,
         &[],
-        &[(b"/", 1), (b".", 2)],
+        &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
         &[(Role::Stdout, 0)],
     )
     .unwrap();
+    // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
+    let pids = match group.first() {
+        Some(&b"signals") => Some(PidRig::start()?),
+        _ => None,
+    };
+    let mut reservation = match &pids {
+        Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
+        None => None,
+    };
+    let mut give = vec![out_theirs, slash.ch, dot.ch, tmp.ch];
+    let s = match reservation.as_mut() {
+        Some(r) => {
+            give.push(r.take_conn());
+            Startup::with(
+                &argv,
+                &[],
+                &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
+                &[(Role::Stdout, 0), (Role::Process, 4)],
+            )
+            .unwrap()
+        }
+        None => s,
+    };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image
-        .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    if let (Some(rig), Some(r)) = (&pids, reservation.as_mut()) {
+        rt::pid::bind(rig.conn, r.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    }
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
+    // (the groups that run cases side by side say as each starts and ends: said on the console as it comes, so that a case that hangs the
+    // run is named by the log; the cases' own output stays out of it)
+    let named = group.first() == Some(&b"signals".as_slice());
+    let mut said = 0;
     loop {
         match rt::io::read(out_mine, &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+        while let Some(end) = got[said..].iter().position(|&b| b == b'\n') {
+            let line = &got[said..said + end + 1];
+            if named && line.ends_with(b": start\n") || named && line.ends_with(b": exit 0\n") {
+                let _ = sys::debug_write(line);
+            }
+            said += end + 1;
         }
     }
     wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
+    drop(pids);
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
-    // (the sources are fetched by `make fetch-third-party`; without them `ctest pts` says so and exits 99, which is no pass)
-    ensure_eq!(
-        code,
-        0,
-        "ctest pts fork exits 0 (99: the stub or the sources are not fetched)"
-    );
+    // (without a compiler or the fetched sources `ctest pts` exits 99, which is no pass)
+    ensure!(code != 99, "{}", pts_stub());
+    ensure_eq!(code, 0, "ctest pts exits 0");
+    Ok(got)
+}
+
+/// Why `ctest pts` exited 99: which of the two things it is built from the build did not have.
+fn pts_stub() -> &'static str {
+    if !cfg!(have_c) {
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    } else if !cfg!(have_pts) {
+        "ctest pts has no cases: the build did not have the Open POSIX sources (make suite-sources, then build again)"
+    } else {
+        "ctest pts exits 99 though it was built with the compiler and the sources"
+    }
+}
+
+/// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
+/// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
+/// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
+/// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
+fn open_posix_fork_cases_match_the_host() -> Outcome {
+    let got = run_pts(&[b"fork"])?;
     let want = include_str!("../../../libc/tests/c/pts.fork.expected");
     let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
     for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
@@ -71672,6 +76339,36 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         "the transcript has the host's number of lines"
     );
     Ok(())
+}
+
+/// SGN4, SGN8, SGN12: the Open POSIX Test Suite's signal cases (`pts.signals.list`), each in a forked child: every one passes, by its own
+/// verdict. They run in two halves (every other case), each a test of its own in its own boot (TESTING.md, Budgets); `ran` is the number of
+/// cases of the half, so that a case lost from the list or the build fails.
+fn open_posix_signal_cases(half: &[u8], ran: usize) -> Outcome {
+    let got = run_pts(&[b"signals", half, b"2"])?;
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    let (mut passed, mut failed) = (0, false);
+    for line in got.lines() {
+        let verdict = line.contains(": exit ") || line.contains(": ended ");
+        failed |= verdict && !line.ends_with(": exit 0");
+        passed += usize::from(verdict);
+    }
+    if failed || passed != ran {
+        for line in got.lines() {
+            println!("{line}");
+        }
+    }
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, ran, "every case ran");
+    Ok(())
+}
+
+fn open_posix_signal_cases_pass() -> Outcome {
+    open_posix_signal_cases(b"0", 307)
+}
+
+fn open_posix_signal_cases_pass_second_half() -> Outcome {
+    open_posix_signal_cases(b"1", 307)
 }
 
 /// Where `split_stack_probe` found its stack: (base, bytes), and 1 when it split it.
@@ -73995,8 +78692,7 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     };
     // (written now: no page of these is touched for the first time while the frames are out)
     let mut threads = vec![0u64; MOST];
-    // (VMOs of 32 MiB, enough for the machine's RAM and a few more: the 4 GiB kernel-only boot runs this test too)
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut vmos = commit_drain_array();
     let (mut nt, mut nv) = (0usize, 0usize);
     let mut refused: Option<(usize, Option<S>)> = None;
     let mut started = None;
@@ -74132,6 +78828,14 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     ended
 }
 
+/// The array a test drains the commit into: **a place for a VMO of every page of the machine**, which no drain can outrun, since each VMO takes at least a page
+/// of the ledger. It may not be sized from what the ledger holds when the drain starts: memory comes back while a drain runs (the idle harts trim the kernel
+/// stacks of threads that ended, so after a test with thousands of threads more than a thousand pages return during the drain), and the last stage then fills
+/// every place without a refusal. Written here (not zeroes), so that no page of it is touched for the first time while the frames are out.
+fn commit_drain_array() -> Vec<u64> {
+    vec![u64::MAX; sys::debug_stat(102) as usize + 64]
+}
+
 /// The commit drained: VMOs of 32 MiB, then of a megabyte, then of a page, made in job `j` until the machine's commit ledger has no page left to promise
 /// (`threads_until_the_commit_runs_out_get_no_memory`'s step 2). `vmos` is made before the drain (no page of the suite's own is touched for the first time
 /// while the frames are out); the count made, or the odd status that ended it.
@@ -74190,7 +78894,7 @@ fn futex_wait_never_answers_no_memory() -> Outcome {
         r.store(0, Ordering::SeqCst);
     }
     let mut ts = Vec::new();
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut vmos = commit_drain_array();
     let mut nv = 0usize;
     let mut asleep = 0u64;
     let mut early = 0usize;
@@ -74300,7 +79004,7 @@ fn a_mutex_under_memory_pressure_sleeps() -> Outcome {
     NM_GATE.store(gate, Ordering::SeqCst);
     NM_PARKED.store(0, Ordering::SeqCst);
     let mut ts = Vec::new();
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut vmos = commit_drain_array();
     let mut nv = 0usize;
     let mut asleep = 0u64;
     let mut drained: Result<usize, Option<S>> = Ok(0);
@@ -74406,8 +79110,8 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let reserve = rt::abi::vmo_flags::RESERVE;
     // (written now: no page of these is touched for the first time while the commit is full)
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256 + 64) as usize];
-    let mut sizes = vec![0u64; vmos.len()];
+    let mut vmos = commit_drain_array();
+    let mut sizes = vec![u64::MAX; vmos.len()];
     // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
     let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
     let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
@@ -74849,6 +79553,271 @@ fn two_thousand_threads_live() -> Outcome {
 extern "C" fn spawn_wait_event_forever(arg: u64, _tid: u64) -> ! {
     while sys::object_wait(arg, 1 << 24, sys::clock_get() + SLOW_MS).status != 0 {}
     sys::thread_exit(0)
+}
+
+static PARKED_HANDLE: AtomicU64 = AtomicU64::new(0);
+static PARKED_FROM: AtomicU64 = AtomicU64::new(0);
+static PARKED_STATUS: AtomicU64 = AtomicU64::new(0);
+
+/// A `channel_write` from a page of its own pager, with no section for this thread's calls from the wait on (`debug_stat` 450, a `fault-alloc` kernel).
+extern "C" fn remade_writer(_arg: usize) -> ! {
+    sweep_stat(450, 0);
+    let r = sys::channel_write(
+        PARKED_HANDLE.load(Ordering::SeqCst),
+        PARKED_FROM.load(Ordering::SeqCst) as *const u8,
+        16,
+        core::ptr::null(),
+        0,
+    );
+    PARKED_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The same for `socket_readv`, a call that makes nothing, its argument record in the page.
+extern "C" fn remade_reader(_arg: usize) -> ! {
+    sweep_stat(450, 0);
+    let r = sys::socket_readv(
+        PARKED_HANDLE.load(Ordering::SeqCst),
+        PARKED_FROM.load(Ordering::SeqCst) as *const u64,
+        32,
+    );
+    PARKED_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The write made again and what it sent (apart from the calls that set the test up).
+fn remade_verdict(refusing: bool, wrote: u64, sent: Option<S>) -> Outcome {
+    if refusing {
+        ensure_eq!(
+            wrote,
+            u64::from(S::NoMemory as i32 as u32),
+            "the write made again"
+        );
+        ensure_eq!(sent, Some(S::ShouldWait), "nothing was sent");
+        println!("suite: a call that waited was refused its section");
+    } else {
+        ensure_eq!(wrote, 0, "the write made again");
+        ensure_eq!(sent, Some(S::Ok), "the message");
+    }
+    Ok(())
+}
+
+/// A call that waits for a page gives its hart's section back and takes one again to be made again. Refused then, it has had no effect and answers
+/// NO_MEMORY (a `fault-alloc` kernel; on any other the call just goes through), and a call that makes nothing is never refused: it stays on its thread's
+/// own section (`need_restart`, OD474).
+fn a_call_that_waited_for_a_page_is_refused_only_with_nothing_done() -> Outcome {
+    let me = me()?;
+    let refusing = sweep_stat(203, 0) != 0;
+    let p = sys::pager_create();
+    ensure_eq!(p.status, 0, "pager_create");
+    let (pager, requests) = (p.a1 as u64, p.a2 as u64);
+    let pv = sys::pager_create_vmo(pager, 78, 2 * 4096, 0);
+    ensure_eq!(pv.status, 0, "pager_create_vmo");
+    let pv = pv.a1 as u64;
+    ok(
+        sys::process_map(me, pv, PF_FAULT_MAP, 0, 2 * 4096, PF_R | PF_W | MW),
+        "map the pager's VMO",
+    )?;
+    let (a, b) = channel()?;
+    let s = sys::socket_create();
+    ensure_eq!(s.status, 0, "socket_create");
+    let (near, far) = (s.a1 as u64, s.a2 as u64);
+    ensure_eq!(
+        sys::socket_write(near, [7u8; 8].as_ptr(), 8).status,
+        0,
+        "socket_write"
+    );
+    // (what the second page holds: the read's record, over a buffer of this thread's)
+    let mut into = [0u8; 8];
+    let iov = [into.as_mut_ptr() as u64, 8u64];
+    let record = [rt::abi::socket_vec::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let source = vmo(1)?;
+    ok(
+        sys::vmo_write(source, 0, record.as_ptr().cast(), 32),
+        "fill the source",
+    )?;
+    // (the thread starts, gives its section back and asks for the page; it is supplied then, and the thread joined)
+    let run = |f: extern "C" fn(usize) -> !, handle: u64, page: u64| -> Result<u64, Detail> {
+        PARKED_HANDLE.store(handle, Ordering::SeqCst);
+        PARKED_FROM.store(PF_FAULT_MAP + page * 4096, Ordering::SeqCst);
+        PARKED_STATUS.store(u64::MAX, Ordering::SeqCst);
+        let t = new_thread(f, 0)?;
+        ok(
+            sys::object_wait(requests, sig::READABLE, sys::clock_get() + SLOW_MS),
+            "the page's request",
+        )?;
+        let mut request = [0u8; 40];
+        ok(
+            sys::channel_read(requests, request.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+            "read the request",
+        )?;
+        let supplied = sys::pager_supply(pager, pv, page * 4096, 4096, source, 0).status;
+        let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS).status;
+        sys::debug_stat(201);
+        sys::handle_close(t);
+        ensure_eq!(supplied, 0, "pager_supply");
+        ensure_eq!(ended, 0, "join");
+        Ok(PARKED_STATUS.load(Ordering::SeqCst))
+    };
+    let wrote = run(remade_writer, a, 0)?;
+    let mut got = [0u8; 16];
+    let sent = st(sys::channel_read(
+        b,
+        got.as_mut_ptr(),
+        16,
+        core::ptr::null_mut(),
+        0,
+    ));
+    // (the source's page went to the first: the second wants its own)
+    ok(
+        sys::vmo_write(source, 0, record.as_ptr().cast(), 32),
+        "fill the source again",
+    )?;
+    let read = run(remade_reader, far, 1)?;
+    ok(
+        sys::process_unmap(me, PF_FAULT_MAP),
+        "unmap the pager's pages",
+    )?;
+    for h in [a, b, near, far, source, pv, requests, pager] {
+        sys::handle_close(h);
+    }
+    remade_verdict(refusing, wrote, sent)?;
+    ensure_eq!(read, 0, "a call that makes nothing is not refused");
+    ensure_eq!(into, [7u8; 8], "the bytes read");
+    Ok(())
+}
+
+static BLOCKED_PAGER_CH: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_PAGER_FROM: AtomicU64 = AtomicU64::new(0);
+/// The writers whose write ended with the pager's failure: each was asleep on the page when it came.
+static BLOCKED_PAGER_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// A `channel_write` of 16 bytes from a page its own pager never supplies: the thread waits in the call until the pager fails the page.
+extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
+    let from = BLOCKED_PAGER_FROM.load(Ordering::SeqCst) as *const u8;
+    let r = sys::channel_write(
+        BLOCKED_PAGER_CH.load(Ordering::SeqCst),
+        from,
+        16,
+        core::ptr::null(),
+        0,
+    );
+    if r.status as i32 == S::PeerClosed as i32 {
+        BLOCKED_PAGER_FAILED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
+/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 2,000 threads asleep on an
+/// event make such a section about 26 KiB; 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
+/// each.
+fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
+    const SLEEPERS: u64 = 2000;
+    const BLOCKED: u64 = 128;
+    const STACK: u64 = 4 * 4096;
+    const ALL: u64 = SLEEPERS + 2 * BLOCKED;
+    let me = me()?;
+    let v = vmo(ALL * STACK / 4096)?;
+    let base = ok(
+        sys::process_map_anywhere(me, v, 0, ALL * STACK, PF_R | PF_W),
+        "map the threads' stacks",
+    )?
+    .a1 as u64;
+    let ev = event()?;
+    let p = sys::pager_create();
+    ensure_eq!(p.status, 0, "pager_create");
+    let (pager, requests) = (p.a1 as u64, p.a2 as u64);
+    let pv = sys::pager_create_vmo(pager, 77, 4096, 0);
+    ensure_eq!(pv.status, 0, "pager_create_vmo");
+    let pv = pv.a1 as u64;
+    ok(
+        sys::process_map(me, pv, PF_FAULT_MAP, 0, 4096, PF_R | PF_W | MW),
+        "map the pager's VMO",
+    )?;
+    let (a, b) = channel()?;
+    BLOCKED_PAGER_CH.store(a, Ordering::SeqCst);
+    BLOCKED_PAGER_FROM.store(PF_FAULT_MAP, Ordering::SeqCst);
+    BLOCKED_PAGER_FAILED.store(0, Ordering::SeqCst);
+    let mut ts: Vec<u64> = Vec::new();
+    ts.try_reserve(ALL as usize).map_err(|_| msg_at(line!()))?;
+    let spawn = |ts: &mut Vec<u64>, count: u64, entry: u64| {
+        for _ in 0..count {
+            let i = ts.len() as u64;
+            let rec = rt::SpawnArgs {
+                entry,
+                arg: ev,
+                flags: rt::abi::spawn::CALLER_STACK,
+                sp: base + (i + 1) * STACK,
+                ..rt::SpawnArgs::default()
+            };
+            let r = sys::thread_spawn(me, &rec);
+            if r.status != 0 {
+                return;
+            }
+            ts.push(r.a1 as u64);
+        }
+    };
+    let waiter = spawn_wait_event_forever as *const () as usize as u64;
+    let writer = blocked_on_own_pager as *const () as usize as u64;
+    // (the frames the heap holds once every thread spawned has run to its sleep)
+    let settled = || -> Result<u64, Detail> {
+        let mut last = sys::debug_stat(239);
+        for _ in 0..200 {
+            nap(20)?;
+            let now = sys::debug_stat(239);
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        Ok(last)
+    };
+    spawn(&mut ts, SLEEPERS, waiter);
+    let before = settled()?;
+    spawn(&mut ts, BLOCKED, waiter);
+    let waiting = settled()?;
+    spawn(&mut ts, BLOCKED, writer);
+    let blocked = settled()?;
+    let made = ts.len() as u64;
+    // (released whatever came out: the threads run on this process's stacks)
+    let _ = sys::object_signal(ev, 0, 1 << 24);
+    let failed = sys::pager_fail(pager, pv, 0, 4096, S::PeerClosed as i32);
+    for &t in &ts {
+        ok(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS),
+            "join",
+        )?;
+        sys::handle_close(t);
+    }
+    ok(
+        sys::process_unmap(me, PF_FAULT_MAP),
+        "unmap the pager's page",
+    )?;
+    ok(sys::process_unmap(me, base), "unmap the stacks")?;
+    for h in [a, b, ev, pv, requests, pager, v] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(made, ALL, "threads spawned");
+    ensure_eq!(failed.status, 0, "pager_fail");
+    ensure_eq!(
+        BLOCKED_PAGER_FAILED.load(Ordering::SeqCst),
+        BLOCKED,
+        "writers that were asleep on the page"
+    );
+    let (sleeping, asleep_on_pager) = (
+        waiting.saturating_sub(before),
+        blocked.saturating_sub(waiting),
+    );
+    println!(
+        "suite: frames for {BLOCKED} more threads asleep in a wait {sleeping}, asleep on their pager {asleep_on_pager}"
+    );
+    ensure_eq!(
+        asleep_on_pager <= sleeping + 2 * BLOCKED,
+        true,
+        "a thread asleep on its pager holds more than two frames over a thread asleep in a wait"
+    );
+    Ok(())
 }
 
 /// OD289, OD293 (as-scale-2, ASF2; KERNEL-V1-SPEC 2.5 as amended on 2026-12-04): the kernel-stack window is sized at boot to hold a slot for every user
@@ -75857,6 +80826,28 @@ fn counted(name: &str, n: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Res
     Ok(count_line(name, instret() - t0, n))
 }
 
+/// 64 KiB written into a VMO and read back: what the kernel's copies of a program's bytes cost (a program's start copies its image so).
+fn count_vmo_copy(n: u64) -> Result<u64, Detail> {
+    const BYTES: usize = 64 * 1024;
+    let h = ok(sys::vmo_create(16), "vmo_create")?.a1 as u64;
+    let mut buf = vec![7u8; BYTES];
+    let per = counted("vmo_write_read_64k", n, || {
+        ensure_eq!(
+            sys::vmo_write(h, 0, buf.as_ptr(), BYTES).status,
+            0,
+            "vmo_write"
+        );
+        ensure_eq!(
+            sys::vmo_read(h, 0, buf.as_mut_ptr(), BYTES).status,
+            0,
+            "vmo_read"
+        );
+        Ok(())
+    })?;
+    sys::handle_close(h);
+    Ok(per)
+}
+
 fn count_channel_call(n: u64) -> Result<u64, Detail> {
     let (mine, theirs) = channel()?;
     let server = new_thread(bench_call_server, theirs as usize)?;
@@ -75952,7 +80943,42 @@ fn instruction_counts_report() -> Outcome {
         Ok(())
     })?;
     count_channel_call(n)?;
+    count_c_stdio()?;
+    count_vmo_copy(n)?;
     Ok(())
+}
+
+/// What the C library's `getc_unlocked` and `putc_unlocked` cost a byte that the buffer has or has room for: `ctest stdiocost` measures itself
+/// (libc/tests/c/stdiocost.c) and exits with the figure.
+fn count_c_stdio() -> Outcome {
+    for (name, what) in [("c_stdio_getc", &b"getc"[..]), ("c_stdio_putc", b"putc")] {
+        let per = c_stdio_exit(what)?;
+        ensure!(per > 0, "ctest stdiocost failed: exit {per}");
+        count_line(name, per as u64, 1);
+    }
+    Ok(())
+}
+
+/// The exit code of `ctest stdiocost WHAT`, run with no service.
+fn c_stdio_exit(what: &[u8]) -> Result<i64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let j = job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
+    let s = Startup::with(&[b"ctest", b"stdiocost", what], &[], &[], &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&bytes, &[], j)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(code)
 }
 
 // --- The cost of an operation does not grow with what the system holds (T192 part 2, OD155 (3)) --------------------------
@@ -76030,6 +81056,28 @@ fn scaling_row(
     exact: bool,
     bad: &mut Vec<String>,
 ) -> Result<(), Detail> {
+    // (an operation on a count may not grow by more than a quarter, and by more than a few instructions for each object added: a tree's depth
+    // and the cache of a longer table stay under both, a scan or a list walk (10 instructions or more an element, a third of the cost or more
+    // at these sizes) does not; a figure that is already per object (a kill's cost per thread) may not double)
+    let grew = |x: u64, y: u64| {
+        if per_object {
+            y > 2 * x + 300
+        } else {
+            y > x + x / 4 && y - x > MAX_GROWTH_PER_OBJECT * (big - small) + 300
+        }
+    };
+    scaling_judged(name, (small, big), row, grew, exact, bad)
+}
+
+/// `scaling_row` with the row's own judgement of what growth is (`grew`, of the figure at `small` and at `big`).
+fn scaling_judged(
+    name: &str,
+    (small, big): (u64, u64),
+    row: fn(u64) -> Result<Figures, Detail>,
+    grew: impl Fn(u64, u64) -> bool,
+    exact: bool,
+    bad: &mut Vec<String>,
+) -> Result<(), Detail> {
     let a = row(small)?;
     let b = row(big)?;
     ensure_eq!(
@@ -76040,15 +81088,7 @@ fn scaling_row(
     for (&(op, x), &(_, y)) in a.iter().zip(b.iter()) {
         println!("##BENCH scale_{name}_{op}_{small} {x} instr");
         println!("##BENCH scale_{name}_{op}_{big} {y} instr");
-        // (an operation on a count may not grow by more than a quarter, and by more than a few instructions for each object added: a tree's depth
-        // and the cache of a longer table stay under both, a scan or a list walk (10 instructions or more an element, a third of the cost or more
-        // at these sizes) does not; a figure that is already per object (a kill's cost per thread) may not double)
-        let grew = if per_object {
-            y > 2 * x + 300
-        } else {
-            y > x + x / 4 && y - x > MAX_GROWTH_PER_OBJECT * (big - small) + 300
-        };
-        if exact && grew {
+        if exact && grew(x, y) {
             bad.push(format!(
                 "{name}/{op}: {x} instructions at n = {small}, {y} at n = {big} ({}.{} times)",
                 y / x.max(1),
@@ -76489,16 +81529,86 @@ fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
     scale_futex(n, true)
 }
 
-/// The instructions of the kill and the end of one process started in mode `arg`: the child says `r` on its channel when it is about to sleep (`ready`),
-/// or is given a moment to start.
-fn kill_and_end_once(arg: u64, ready: bool) -> Result<u64, Detail> {
-    let (p, m) = launch(arg)?;
-    let r = (|| -> Result<u64, Detail> {
-        if ready {
-            let up = sys::object_wait(m, sig::READABLE, sys::clock_get() + SLOW_MS);
-            ensure_eq!(up.status, 0, "the victim says it is about to sleep");
+/// The sleepers of its own that the victim of `scale_futex_sleepers_elsewhere` has (the figure is its end's instructions over these).
+const OWN_SLEEPERS: u64 = 64;
+/// How many times the end is measured where the counter is exact (the median is taken), and where it is not (the row is not judged there).
+const OWN_SLEEPER_ENDS: (usize, usize) = (81, 3);
+/// Ends that warm the paths before the measured ones.
+const OWN_SLEEPER_WARM: usize = 2;
+
+/// Wait until `want` more threads sleep on futexes than `before` did (`debug_stat` 412).
+fn wait_asleep(before: u64, want: u64, what: &str) -> Outcome {
+    let until = sys::clock_get() + SLOW_MS;
+    loop {
+        let asleep = sys::debug_stat(412).saturating_sub(before);
+        if asleep >= want {
+            return Ok(());
         }
-        nap(4)?; // (it enters its sleep)
+        ensure!(
+            sys::clock_get() < until,
+            "{what}: {asleep} of {want} threads fell asleep"
+        );
+        nap(1)?;
+    }
+}
+
+/// The threads of the helper process of `scale_futex_sleepers_elsewhere`, at both sizes: the big size, set by the row's caller, which alone decides
+/// whether the counter is exact.
+static FUTEX_ELSEWHERE_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// Wait until the hart has nothing to run: a nap costs next to nothing. Only where the counter is exact (one hart): elsewhere it says nothing about the
+/// other harts, and the row is not judged.
+fn wait_idle() -> Outcome {
+    let until = sys::clock_get() + SLOW_MS;
+    loop {
+        let i0 = instret();
+        nap(5)?;
+        let ran = instret() - i0;
+        if ran < 200_000 {
+            return Ok(());
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the machine does not go idle: {ran} instructions in a nap"
+        );
+    }
+}
+
+/// Spawn threads into `process` (a child in mode 16, started), thread `i` in mode `arg(i)`.
+fn spawn_into(
+    process: u64,
+    threads: u64,
+    arg: impl Fn(u64) -> u64,
+    handles: &mut Vec<u64>,
+) -> Outcome {
+    nap(2)?;
+    let entry = child_entry(process)?;
+    for i in 0..threads {
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: arg(i),
+            stack_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let r = sys::thread_spawn(process, &rec);
+        ensure!(
+            r.status == 0,
+            "thread_spawn in a child: status {} after {i} threads",
+            r.status
+        );
+        handles.push(r.a1 as u64);
+    }
+    Ok(())
+}
+
+/// The instructions of the kill and the end of one process with `OWN_SLEEPERS` threads of its own, each asleep on a private futex word of its own.
+fn end_with_sleepers_once() -> Result<u64, Detail> {
+    let (p, m) = launch(16)?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<u64, Detail> {
+        let before = sys::debug_stat(412);
+        spawn_into(p, OWN_SLEEPERS, |_| 152, &mut ts)?;
+        wait_asleep(before, OWN_SLEEPERS, "the victim's sleepers")?;
         let i0 = instret();
         ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
         wait_ended(p, 60_000)?;
@@ -76508,65 +81618,59 @@ fn kill_and_end_once(arg: u64, ready: bool) -> Result<u64, Detail> {
         sys::process_kill(p, 9);
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
     }
+    for t in ts {
+        sys::handle_close(t);
+    }
     sys::handle_close(p);
     sys::handle_close(m);
     r
 }
 
-/// Pairs of ends measured for `own_sleeper_adds`, after `OWN_SLEEPER_WARM` that warm the paths.
-const OWN_SLEEPER_PAIRS: usize = 21;
-const OWN_SLEEPER_WARM: usize = 2;
-
-/// What a victim's own futex sleeper adds to the end of a process: the **median** of `OWN_SLEEPER_PAIRS` differences, each the end of a victim with one
-/// sleeper of its own (mode 151) less the end of one without (mode 16) measured right after it. One end varies by a few thousand instructions from run to
-/// run even under `-icount` (what lands in its window: the amortised work of the teardown, a tick), as much as the figure itself; the least of six of
-/// each, subtracted, was decided by one unlucky draw and failed the 2x check now and then with nothing grown (red counts of gate runs 47867517144 and
-/// 47917062471). The pairs alternate, so a drift over the row cancels, and the median of their differences moves by a fraction of that. Returns the
-/// median and the least and the most difference (the spread, printed).
-fn own_sleeper_adds() -> Result<(u64, i64, i64), Detail> {
-    let mut d: Vec<i64> = Vec::with_capacity(OWN_SLEEPER_PAIRS);
-    for i in 0..OWN_SLEEPER_WARM + OWN_SLEEPER_PAIRS {
-        let with = kill_and_end_once(151, true)?;
-        let without = kill_and_end_once(16, false)?;
-        if i >= OWN_SLEEPER_WARM {
-            d.push(with as i64 - without as i64);
-        }
-    }
-    d.sort_unstable();
-    let median = d[d.len() / 2].max(0) as u64;
-    Ok((median, d[0], d[d.len() - 1]))
-}
-
-/// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process that sleeps on a futex costs the same whatever the other processes' sleepers are. `n`
-/// threads of a helper process each sleep on a private word of their own (`crash` mode 152), so the helper has sleepers in every bucket. The end of any process costs more with more threads in the system (the
-/// reclaim sweep of its teardown looks at every object, a thread's among them), so the figure is what the victim's own sleeper adds: the end of a victim with
-/// one sleeper of its own (mode 151) less the end of one without (mode 16), the median of pairs (`own_sleeper_adds`). A teardown that looked in every bucket, or through every sleeper, for the
-/// victim's would add to it with the helper's.
+/// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process costs the same for each of its futex sleepers whatever the other processes' sleepers
+/// are. A victim with `OWN_SLEEPERS` sleepers is killed, and the figure is the instructions of its end over that number (the median of several ends).
+/// A helper process holds the same number of threads at both sizes (`total`): `n` of them asleep on a private word of their own each (`crash` mode 152,
+/// spread over every bucket) and the rest parked in `object_wait` (mode 16). So the sizes differ in the futex sleepers and in nothing else: not in the
+/// threads of the system, whose number every lookup of a thread by id grows with (T344). A leave that looked through every sleeper adds to each
+/// of the victim's; a walk of one bucket's keys made once more for each does too.
+///
+/// (T344: the row used to be the difference of the ends of two victims with one thread each, one asleep on a futex and one in `object_wait`: near zero,
+/// inside the thousands of instructions by which ASLR moves one end, and judged by a ratio to itself.)
 fn scale_futex_sleepers_elsewhere(n: u64) -> Result<Figures, Detail> {
+    let total = FUTEX_ELSEWHERE_THREADS.load(Ordering::Relaxed);
+    let exact = total > 128;
+    ensure!(n <= total, "{n} sleepers among {total} threads");
+    let ends = if exact {
+        OWN_SLEEPER_ENDS.0
+    } else {
+        OWN_SLEEPER_ENDS.1
+    };
     let (h, hm) = launch(16)?;
     let mut ts = Vec::new();
     let r = (|| -> Result<Figures, Detail> {
-        nap(2)?;
-        let entry = child_entry(h)?;
-        let rec = rt::SpawnArgs {
-            entry,
-            arg: 152,
-            stack_bytes: 16 * 1024,
-            ..Default::default()
-        };
-        for i in 0..n {
-            let r = sys::thread_spawn(h, &rec);
-            ensure!(
-                r.status == 0,
-                "thread_spawn in the helper: status {} after {i} threads",
-                r.status
-            );
-            ts.push(r.a1 as u64);
+        let before = sys::debug_stat(412);
+        spawn_into(h, total, |i| if i < n { 152 } else { 16 }, &mut ts)?;
+        wait_asleep(before, n, "the helper's sleepers")?;
+        // (the parked ones start and wait: a thread still on its way there would be counted in the first ends)
+        nap(20)?;
+        if exact {
+            wait_idle()?;
         }
-        nap(20)?; // (the sleepers start and sleep)
-        let (adds, least, most) = own_sleeper_adds()?;
-        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: a sleeper of its own adds {adds} to the end of a process (the median of {OWN_SLEEPER_PAIRS} pairs; from {least} to {most})");
-        Ok(vec![("own_sleeper_adds", adds)])
+        let mut d: Vec<u64> = Vec::with_capacity(ends);
+        for i in 0..OWN_SLEEPER_WARM + ends {
+            let e = end_with_sleepers_once()?;
+            if i >= OWN_SLEEPER_WARM {
+                d.push(e / OWN_SLEEPERS);
+            }
+        }
+        // (a helper whose threads had ended would be an empty system at both sizes)
+        ensure!(
+            sys::object_signals(h).a1 as u32 & sig::TERMINATED == 0,
+            "the helper lives through the measurement"
+        );
+        d.sort_unstable();
+        let per = d[d.len() / 2];
+        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: the end of a process with {OWN_SLEEPERS} sleepers costs {per} instructions for each (the median of {ends} ends; from {} to {})", d[0], d[d.len() - 1]);
+        Ok(vec![("per_own_sleeper", per)])
     })();
     sys::process_kill(h, 9);
     sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
@@ -77561,12 +82665,16 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     // only where the counter is exact: elsewhere they run at 128, enough to check what they do and cheap enough for the 4 GiB shard's budget)
     let elsewhere_big = if exact { 1024 } else { 128 };
     // (KSC3: the end of a process with a sleeper, and of a thread that owns a PI futex with a waiter, find their own sleepers and keys by index)
-    // (the figures are what a futex or a lock adds to a baseline that grows with the number of threads, by the depth of the tables: they may not double)
-    scaling_row(
+    // (the figure of the first row is the whole end of a process for each of its sleepers, over a system with as many threads at both sizes: it may
+    // grow by 160 instructions and no more. The figures of the others are what a lock adds to a baseline that grows with the number of threads, by
+    // the depth of the tables: they may not double)
+    FUTEX_ELSEWHERE_THREADS.store(elsewhere_big, Ordering::Relaxed);
+    scaling_judged(
         "futex_sleepers_elsewhere",
         (16, elsewhere_big),
         scale_futex_sleepers_elsewhere,
-        true,
+        // (160 for each of the 64 sleepers is 10,240 instructions on the whole end: a walk of more than that made once for each end is seen)
+        |x, y| y > x + 160,
         exact,
         &mut bad,
     )?;
@@ -77695,6 +82803,8 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
 /// this list and fails a boot whose log has one of them after a test that consumes the machine (the swap tests and `the_object_cap_is_reached_without_a_kernel_panic`: `MACHINE_CONSUMERS` of the harness, `fresh_machine_problems`).
 /// A test added here needs no other change; a test that a test of this list needs first (an image) is not one of them.
 const FRESH_MACHINE: &[&str] = &[
+    // (200 live children: the room is what the machine has at the start, less the process server's)
+    "a_c_program_waits_for_200_children_by_events",
     "a_large_vmo_maps_with_no_level_zero_tables",
     "a_jobs_large_page_limit_refuses_one_more",
     "vmo_create_takes_windows_in_slices",
@@ -77933,6 +83043,8 @@ pub fn app_main() -> i32 {
             reply_and_wait_write_errors_come_before_the_wait,
         ),
         ("reply_and_wait_write_limits", reply_and_wait_write_limits),
+        ("a_threads_first_wait_admits_nothing", a_threads_first_wait_admits_nothing),
+        ("a_kept_call_is_kept_with_the_heap_refusing", a_kept_call_is_kept_with_the_heap_refusing),
         (
             "a_failed_copy_of_a_reply_puts_it_back_with_its_handles",
             a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
@@ -78155,6 +83267,10 @@ pub fn app_main() -> i32 {
         (
             "a_signal_that_woke_waiters_is_theirs_though_cleared",
             a_signal_that_woke_waiters_is_theirs_though_cleared,
+        ),
+        (
+            "wakes_past_an_answers_room_all_arrive",
+            wakes_past_an_answers_room_all_arrive,
         ),
         (
             "a_reply_wakes_only_its_caller",
@@ -78567,6 +83683,58 @@ pub fn app_main() -> i32 {
             a_port_with_no_limit_wakes_one_per_item,
         ),
         ("a_port_limit_keeps_n_running", a_port_limit_keeps_n_running),
+        (
+            "port_wait_takes_packets_with_the_heap_refusing",
+            port_wait_takes_packets_with_the_heap_refusing,
+        ),
+        (
+            "a_wait_is_never_refused_for_memory",
+            a_wait_is_never_refused_for_memory,
+        ),
+        (
+            "a_call_never_waits_for_memory_after_its_reply_came",
+            a_call_never_waits_for_memory_after_its_reply_came,
+        ),
+        (
+            "a_woken_wait_makes_no_allocation",
+            a_woken_wait_makes_no_allocation,
+        ),
+        (
+            "a_hart_keeps_its_spare_while_a_thread_sleeps",
+            a_hart_keeps_its_spare_while_a_thread_sleeps,
+        ),
+        (
+            "calls_that_make_nothing_are_never_refused",
+            calls_that_make_nothing_are_never_refused,
+        ),
+        (
+            "a_binding_ends_with_a_handle_sent_by_reply_wait",
+            a_binding_ends_with_a_handle_sent_by_reply_wait,
+        ),
+        (
+            "a_binding_ends_with_a_handle_sent_by_channel_call",
+            a_binding_ends_with_a_handle_sent_by_channel_call,
+        ),
+        (
+            "a_stopped_thread_can_be_resumed_with_the_heap_refusing",
+            a_stopped_thread_can_be_resumed_with_the_heap_refusing,
+        ),
+        (
+            "a_supervisor_loop_survives_a_refusing_heap",
+            a_supervisor_loop_survives_a_refusing_heap,
+        ),
+        (
+            "a_signal_is_delivered_with_the_heap_refusing",
+            a_signal_is_delivered_with_the_heap_refusing,
+        ),
+        (
+            "a_caught_fault_with_the_signal_thread_refused_ends_the_process",
+            a_caught_fault_with_the_signal_thread_refused_ends_the_process,
+        ),
+        (
+            "an_interrupted_call_is_restarted_with_the_heap_refusing",
+            an_interrupted_call_is_restarted_with_the_heap_refusing,
+        ),
         (
             "port_wait_many_takes_a_batch_in_order",
             port_wait_many_takes_a_batch_in_order,
@@ -79035,6 +84203,10 @@ pub fn app_main() -> i32 {
             a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not,
         ),
         (
+            "the_real_time_latency_check_fails_when_the_kernel_is_late",
+            the_real_time_latency_check_fails_when_the_kernel_is_late,
+        ),
+        (
             "a_launcher_started_program_may_fork_and_its_children_end_with_it",
             a_launcher_started_program_may_fork_and_its_children_end_with_it,
         ),
@@ -79351,6 +84523,10 @@ pub fn app_main() -> i32 {
             a_pidfd_passed_to_a_started_program_works_there,
         ),
         (
+            "a_pidfd_passed_to_a_registered_program_signals_through_the_process_server",
+            a_pidfd_passed_to_a_registered_program_signals_through_the_process_server,
+        ),
+        (
             "a_c_program_uses_memfd_and_its_seals_as_linux_does",
             a_c_program_uses_memfd_and_its_seals_as_linux_does,
         ),
@@ -79571,12 +84747,105 @@ pub fn app_main() -> i32 {
             a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing,
         ),
         (
+            "a_failed_spawn_ends_the_program_the_process_server_holds",
+            a_failed_spawn_ends_the_program_the_process_server_holds,
+        ),
+        (
+            "a_fork_child_never_started_ends_with_its_parent",
+            a_fork_child_never_started_ends_with_its_parent,
+        ),
+        (
+            "a_refused_fork_ends_the_child_the_process_server_holds",
+            a_refused_fork_ends_the_child_the_process_server_holds,
+        ),
+        (
             "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
             a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails,
         ),
         (
             "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault",
             a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
+        ),
+        (
+            "an_entry_threads_tls_block_leaves_the_list_with_it",
+            an_entry_threads_tls_block_leaves_the_list_with_it,
+        ),
+        (
+            "large_static_tls_is_per_thread",
+            large_static_tls_is_per_thread,
+        ),
+        (
+            "a_rust_thread_local_is_per_thread",
+            a_rust_thread_local_is_per_thread,
+        ),
+        (
+            "a_tls_module_added_later_reaches_every_thread",
+            a_tls_module_added_later_reaches_every_thread,
+        ),
+        (
+            "a_tls_module_under_a_refused_allocation_is_not_installed",
+            a_tls_module_under_a_refused_allocation_is_not_installed,
+        ),
+        (
+            "a_c_programs_thread_locals_are_per_thread",
+            a_c_programs_thread_locals_are_per_thread,
+        ),
+        (
+            "a_handler_runs_while_its_write_waits_for_room",
+            a_handler_runs_while_its_write_waits_for_room,
+        ),
+        (
+            "an_interrupted_file_write_is_never_sent_twice",
+            an_interrupted_file_write_is_never_sent_twice,
+        ),
+        (
+            "four_nested_file_calls_in_handlers_lose_none",
+            four_nested_file_calls_in_handlers_lose_none,
+        ),
+        (
+            "ten_siglongjmps_out_of_a_blocked_read_still_hear_signals",
+            ten_siglongjmps_out_of_a_blocked_read_still_hear_signals,
+        ),
+        (
+            "an_interrupt_between_netds_read_and_its_answer_loses_no_connection",
+            an_interrupt_between_netds_read_and_its_answer_loses_no_connection,
+        ),
+        (
+            "a_handler_may_allocate_while_the_heap_is_busy",
+            a_handler_may_allocate_while_the_heap_is_busy,
+        ),
+        (
+            "a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler",
+            a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler,
+        ),
+        ("a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread", a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread),
+        ("fp_and_vector_registers_survive_a_handler", fp_and_vector_registers_survive_a_handler),
+        ("a_fault_in_one_thread_leaves_the_others_running", a_fault_in_one_thread_leaves_the_others_running),
+        ("fork_works_with_a_signal_thread", fork_works_with_a_signal_thread),
+        ("a_fork_inside_a_handler_returns_in_both", a_fork_inside_a_handler_returns_in_both),
+        ("a_second_signal_during_the_return_is_handled", a_second_signal_during_the_return_is_handled),
+        ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
+        ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
+        ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
+        ("open_posix_timer_and_clock_cases_pass", open_posix_timer_and_clock_cases_pass),
+        ("alarm_stops_a_loop", alarm_stops_a_loop),
+        ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
+        ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
+        ("date_prints_the_hosts_day", date_prints_the_hosts_day),
+        ("a_spinning_thread_runs_a_handler", a_spinning_thread_runs_a_handler),
+        ("two_threads_signalling_a_third_lose_nothing", two_threads_signalling_a_third_lose_nothing),
+        ("a_signal_between_the_check_and_the_sleep_is_not_lost", a_signal_between_the_check_and_the_sleep_is_not_lost),
+        ("a_sleeping_read_and_a_contended_mutex_take_no_sleep_list", a_sleeping_read_and_a_contended_mutex_take_no_sleep_list),
+        ("a_c_programs_asynchronous_signals_are_as_the_hosts", a_c_programs_asynchronous_signals_are_as_the_hosts),
+        ("a_cancelled_thread_runs_its_cleanups", a_cancelled_thread_runs_its_cleanups),
+        ("open_posix_signal_cases_pass", open_posix_signal_cases_pass),
+        (
+            "open_posix_signal_cases_pass_second_half",
+            open_posix_signal_cases_pass_second_half,
+        ),
+        (
+            "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
+            pthread_create_under_a_refused_tls_allocation_fails_with_eagain,
         ),
         ("a_c_program_names_its_threads", a_c_program_names_its_threads),
         (
@@ -79716,8 +84985,177 @@ pub fn app_main() -> i32 {
             proc_meminfo_shows_commit_cache_and_swap,
         ),
         (
-            "procd_lists_more_than_256_programs",
-            procd_lists_more_than_256_programs,
+            "a_program_can_signal_what_it_started",
+            a_program_can_signal_what_it_started,
+        ),
+        (
+            "tcsetpgrp_refuses_a_group_of_another_session",
+            tcsetpgrp_refuses_a_group_of_another_session,
+        ),
+        (
+            "a_confined_program_sees_only_its_own",
+            a_confined_program_sees_only_its_own,
+        ),
+        (
+            "a_starter_sees_and_signals_into_the_scope_it_made",
+            a_starter_sees_and_signals_into_the_scope_it_made,
+        ),
+        (
+            "kill_of_a_group_reaches_every_member",
+            kill_of_a_group_reaches_every_member,
+        ),
+        (
+            "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
+            a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set,
+        ),
+        (
+            "a_push_refused_for_room_is_asked_for",
+            a_push_refused_for_room_is_asked_for,
+        ),
+        (
+            "a_c_programs_queued_signals_are_as_the_hosts",
+            a_c_programs_queued_signals_are_as_the_hosts,
+        ),
+        (
+            "ten_thousand_queued_signals_arrive_in_order",
+            ten_thousand_queued_signals_arrive_in_order,
+        ),
+        (
+            "a_sender_at_its_limit_gets_eagain_and_the_target_is_unhurt",
+            a_sender_at_its_limit_gets_eagain_and_the_target_is_unhurt,
+        ),
+        (
+            "a_listen_needs_a_life_of_its_own",
+            a_listen_needs_a_life_of_its_own,
+        ),
+        (
+            "others_are_served_between_the_turns_of_a_groups_signal",
+            others_are_served_between_the_turns_of_a_groups_signal,
+        ),
+        (
+            "an_orphan_is_reaped",
+            an_orphan_is_reaped,
+        ),
+        (
+            "a_program_out_of_scope_cannot_be_signalled",
+            a_program_out_of_scope_cannot_be_signalled,
+        ),
+        (
+            "process_groups_sessions_and_waits_as_the_host",
+            process_groups_sessions_and_waits_as_the_host,
+        ),
+        (
+            "two_threads_in_waitpid_get_one_child_each",
+            two_threads_in_waitpid_get_one_child_each,
+        ),
+        (
+            "exec_keeps_the_pid_the_parent_and_the_group",
+            exec_keeps_the_pid_the_parent_and_the_group,
+        ),
+        (
+            "a_failed_exec_changes_nothing",
+            a_failed_exec_changes_nothing,
+        ),
+        (
+            "a_vfork_child_that_execs_leaves_its_parent_running",
+            a_vfork_child_that_execs_leaves_its_parent_running,
+        ),
+        (
+            "two_forked_children_exec_and_one_again",
+            two_forked_children_exec_and_one_again,
+        ),
+        (
+            "two_threads_that_exec_make_one_program",
+            two_threads_that_exec_make_one_program,
+        ),
+        (
+            "a_child_a_signal_ends_in_fork_was_made",
+            a_child_a_signal_ends_in_fork_was_made,
+        ),
+        ("alarm_is_the_pids_over_an_exec", alarm_is_the_pids_over_an_exec),
+        (
+            "a_handler_that_waits_does_not_stop_a_start_or_an_exec",
+            a_handler_that_waits_does_not_stop_a_start_or_an_exec,
+        ),
+        (
+            "a_listener_is_named_after_an_exec",
+            a_listener_is_named_after_an_exec,
+        ),
+        (
+            "an_execs_program_waits_for_the_children_from_before",
+            an_execs_program_waits_for_the_children_from_before,
+        ),
+        (
+            "a_pidfd_follows_its_pid_over_an_exec",
+            a_pidfd_follows_its_pid_over_an_exec,
+        ),
+        (
+            "a_signal_between_prepare_and_commit_is_delivered_once",
+            a_signal_between_prepare_and_commit_is_delivered_once,
+        ),
+        (
+            "a_c_program_execs_a_rust_one",
+            a_c_program_execs_a_rust_one,
+        ),
+        (
+            "fcntl_locks_survive_exec",
+            fcntl_locks_survive_exec,
+        ),
+        (
+            "a_caller_killed_before_the_commit_leaves_no_process",
+            a_caller_killed_before_the_commit_leaves_no_process,
+        ),
+        (
+            "a_signal_sent_during_exec_reaches_the_new_program",
+            a_signal_sent_during_exec_reaches_the_new_program,
+        ),
+        (
+            "a_chain_of_100_execs_holds_one_process",
+            a_chain_of_100_execs_holds_one_process,
+        ),
+        (
+            "a_shell_job_that_execs_is_waited_for_to_its_end",
+            a_shell_job_that_execs_is_waited_for_to_its_end,
+        ),
+        (
+            "a_job_in_the_default_confined_namespace_is_in_the_shells_scope",
+            a_job_in_the_default_confined_namespace_is_in_the_shells_scope,
+        ),
+        (
+            "a_new_scope_past_depth_32_is_refused",
+            a_new_scope_past_depth_32_is_refused,
+        ),
+        (
+            "proc_environ_is_shown_to_a_reader_whose_scope_sees_the_process_and_refused_out_of_it",
+            proc_environ_is_shown_to_a_reader_whose_scope_sees_the_process_and_refused_out_of_it,
+        ),
+        (
+            "a_pid_is_the_same_to_parent_child_and_shell",
+            a_pid_is_the_same_to_parent_child_and_shell,
+        ),
+        (
+            "a_forked_childs_child_is_listed_in_proc",
+            a_forked_childs_child_is_listed_in_proc,
+        ),
+        (
+            "a_program_cannot_bind_a_process_it_does_not_hold",
+            a_program_cannot_bind_a_process_it_does_not_hold,
+        ),
+        (
+            "an_unused_reservation_goes",
+            an_unused_reservation_goes,
+        ),
+        (
+            "an_asker_that_dies_midway_leaves_no_program_without_a_pid",
+            an_asker_that_dies_midway_leaves_no_program_without_a_pid,
+        ),
+        (
+            "a_forked_child_with_its_parents_handler_survives_sigterm",
+            a_forked_child_with_its_parents_handler_survives_sigterm,
+        ),
+        (
+            "procd_lists_more_than_a_page_of_programs",
+            procd_lists_more_than_a_page_of_programs,
         ),
         (
             "a_proc_file_read_a_byte_at_a_time_is_one_rendering",
@@ -79736,8 +85174,8 @@ pub fn app_main() -> i32 {
             a_parked_meminfo_open_survives_its_client_and_memd,
         ),
         (
-            "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
-            a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c,
+            "consoled_holds_no_process_handle",
+            consoled_holds_no_process_handle,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -79762,6 +85200,26 @@ pub fn app_main() -> i32 {
         (
             "thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written",
             thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written,
+        ),
+        (
+            "a_blocked_thread_runs_an_injected_handler",
+            a_blocked_thread_runs_an_injected_handler,
+        ),
+        (
+            "stopped_at_user_rises_only_at_the_return",
+            stopped_at_user_rises_only_at_the_return,
+        ),
+        (
+            "job_control_and_a_signal_stop_do_not_undo_each_other",
+            job_control_and_a_signal_stop_do_not_undo_each_other,
+        ),
+        (
+            "an_at_user_stop_pending_on_a_sleeper_costs_it_no_cpu",
+            an_at_user_stop_pending_on_a_sleeper_costs_it_no_cpu,
+        ),
+        (
+            "a_thread_gets_a_handle_to_itself",
+            a_thread_gets_a_handle_to_itself,
         ),
         (
             "a_stopped_thread_can_be_sent_to_a_handler_and_back",
@@ -80281,8 +85739,24 @@ pub fn app_main() -> i32 {
             consoled_loses_no_output_to_a_spent_quota,
         ),
         (
-            "a_hangup_ends_the_console_when_the_foreground_has_ended",
-            a_hangup_ends_the_console_when_the_foreground_has_ended,
+            "a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner",
+            a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner,
+        ),
+        (
+            "an_idle_shell_makes_no_system_call_for_ten_seconds",
+            an_idle_shell_makes_no_system_call_for_ten_seconds,
+        ),
+        (
+            "a_background_reader_stops_with_sigttin",
+            a_background_reader_stops_with_sigttin,
+        ),
+        (
+            "a_background_writer_stops_under_tostop",
+            a_background_writer_stops_under_tostop,
+        ),
+        (
+            "a_reader_that_loses_the_terminal_stops",
+            a_reader_that_loses_the_terminal_stops,
         ),
         (
             "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
@@ -80524,6 +85998,14 @@ pub fn app_main() -> i32 {
             thread_spawn_stacks_are_bounded_by_the_commit_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
+        (
+            "a_call_that_waited_for_a_page_is_refused_only_with_nothing_done",
+            a_call_that_waited_for_a_page_is_refused_only_with_nothing_done,
+        ),
+        (
+            "a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads",
+            a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads,
+        ),
         (
             "more_threads_than_the_old_stack_window_held",
             more_threads_than_the_old_stack_window_held,
@@ -81426,7 +86908,10 @@ pub fn app_main() -> i32 {
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
     // (the second round, 2026-12-27: twelve of them, the swap tests and the heavier of the rest, went to shard `i`)
-    const SHARD_D: [&str; 17] = [
+    const SHARD_D: [&str; 19] = [
+        // (SGN's signal tests, moved from shard a on 2026-12-30: smoke a was cancelled at its 10 minutes on the signals gate, run 52770927033)
+        "a_refused_fork_ends_the_child_the_process_server_holds",
+        "a_thousand_signals_to_a_stopped_program_are_not_lost_as_a_set",
         "a_c_program_passes_linux_sized_arguments",
         "fenced_writers_wake_at_the_walks_end_on_four_harts",
         "channel_call_takes_two_sections",
@@ -81448,7 +86933,9 @@ pub fn app_main() -> i32 {
     ];
     // Shard `f` (9) was 86 mid-sized tests (about a third stay; the rest are shard `m`) of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 27] = [
+    const SHARD_F: [&str; 29] = [
+        "open_posix_timer_and_clock_cases_pass",
+        "open_posix_signal_cases_pass_second_half",
         "a_net_request_lends_its_priority_to_the_stack",
         "servers_a_test_leaves_do_not_use_up_the_cells",
         "two_shells_append_to_one_log",
@@ -81543,7 +87030,9 @@ pub fn app_main() -> i32 {
     ];
     // Shard `h` (11) is half of what shard `c` ran (the same gate: `kernel (smoke c)` was cut at its 10 minutes in two of its last three runs; 305 s of guest time in 32 tests, 13 of them
     // here, by the runner's time). `a_fork_with_100000_handles_works` stays in `c`: it failed in `h`. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_H: [&str; 14] = [
+    const SHARD_H: [&str; 15] = [
+        // (SGN9's chain of execs, moved from shard a on 2026-12-30: run 52770927033)
+        "a_chain_of_100_execs_holds_one_process",
         // (from shard f: smoke f took 561 of its 600 s on the sockets epic's gate, run 52423673952, this test 83 s of its 134 s of guest time; smoke h took 285 s)
         "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
         "launcher_gives_each_program_its_own_account_on_fsd",
@@ -81582,7 +87071,12 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 343] = [
+    const SHARD_J: [&str; 348] = [
+        // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
+        "fsd_out_of_memory_refuses_and_lives",
+        // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
+        "a_shell_job_that_execs_is_waited_for_to_its_end",
+        "ten_thousand_queued_signals_arrive_in_order",
         "handle_calls_take_no_memory_lock",
         "object_calls_take_no_global_lock",
         "object_create_and_close_take_no_global_lock",
@@ -81730,6 +87224,7 @@ pub fn app_main() -> i32 {
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
+        "the_real_time_latency_check_fails_when_the_kernel_is_late",
         "a_program_lowered_to_one_process_gets_eagain_from_fork",
         "a_c_programs_mmap_is_enomem_at_its_jobs_limit",
         "job_limits_stop_a_process_bomb_and_usage_comes_back",
@@ -81765,6 +87260,7 @@ pub fn app_main() -> i32 {
         "a_c_program_uses_pidfd_and_waitid_as_linux_does",
         "an_epoll_set_hears_a_child_end_through_its_pidfd",
         "a_pidfd_passed_to_a_started_program_works_there",
+        "a_pidfd_passed_to_a_registered_program_signals_through_the_process_server",
         "a_c_program_uses_memfd_and_its_seals_as_linux_does",
         "a_nonblocking_pipe_write_is_all_or_eagain",
         "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record",
@@ -81792,12 +87288,12 @@ pub fn app_main() -> i32 {
         "memd_connection_classes_are_enforced",
         "a_cached_read_of_a_file_is_one_stream_readv",
         "a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding",
-        "procd_lists_more_than_256_programs",
+        "procd_lists_more_than_a_page_of_programs",
         "a_proc_file_read_a_byte_at_a_time_is_one_rendering",
         "stat_of_proc_renders_nothing",
         "many_open_proc_files_meet_the_openers_account",
         "a_parked_meminfo_open_survives_its_client_and_memd",
-        "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
+        "consoled_holds_no_process_handle",
         "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction",
         "a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit",
         "next_reaches_the_job_channel_and_closing_the_handle_is_next",
@@ -81947,7 +87443,14 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 61] = [
+    const SHARD_M: [&str; 98] = [
+        "a_spinning_thread_runs_a_handler",
+        "two_threads_signalling_a_third_lose_nothing",
+        "a_signal_between_the_check_and_the_sleep_is_not_lost",
+        "a_sleeping_read_and_a_contended_mutex_take_no_sleep_list",
+        "a_c_programs_asynchronous_signals_are_as_the_hosts",
+        "a_cancelled_thread_runs_its_cleanups",
+        "open_posix_signal_cases_pass",
         "killed_fence_sleeper_leaves_the_family_list",
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
@@ -81984,7 +87487,11 @@ pub fn app_main() -> i32 {
         "a_kill_storm_on_a_channel_loses_no_message",
         "consoled_holds_a_stalled_clients_lines_until_it_reads",
         "consoled_loses_no_output_to_a_spent_quota",
-        "a_hangup_ends_the_console_when_the_foreground_has_ended",
+        "a_hangup_signals_the_foreground_and_the_console_waits_for_its_owner",
+        "an_idle_shell_makes_no_system_call_for_ten_seconds",
+        "a_background_reader_stops_with_sigttin",
+        "a_reader_that_loses_the_terminal_stops",
+        "a_background_writer_stops_under_tostop",
         "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
         "a_net_call_with_no_deadline_waits_for_the_stack",
         "thousands_of_threads_come_and_go",
@@ -81994,7 +87501,6 @@ pub fn app_main() -> i32 {
         "a_read_only_open_cannot_write",
         "fsd_cache_stays_within_its_limit",
         "fsd_cache_is_bounded_by_its_job",
-        "fsd_out_of_memory_refuses_and_lives",
         "a_write_larger_than_the_dirty_budget_is_written_whole",
         "a_fast_writer_waits_for_the_disk_and_finishes",
         "two_writers_over_the_limit_both_finish",
@@ -82009,6 +87515,33 @@ pub fn app_main() -> i32 {
         "a_cut_file_never_shows_old_blocks",
         "killing_fsd_fails_the_mapped_reader_with_a_pager_fault",
         "read_requests_are_bounded_by_quota_alone",
+        "an_entry_threads_tls_block_leaves_the_list_with_it",
+        "large_static_tls_is_per_thread",
+        "a_rust_thread_local_is_per_thread",
+        "a_tls_module_added_later_reaches_every_thread",
+        "a_tls_module_under_a_refused_allocation_is_not_installed",
+        "a_c_programs_thread_locals_are_per_thread",
+        "pthread_create_under_a_refused_tls_allocation_fails_with_eagain",
+        "a_handler_runs_while_its_write_waits_for_room",
+        "an_interrupted_file_write_is_never_sent_twice",
+        "four_nested_file_calls_in_handlers_lose_none",
+        "ten_siglongjmps_out_of_a_blocked_read_still_hear_signals",
+        "an_interrupt_between_netds_read_and_its_answer_loses_no_connection",
+        "a_handler_may_allocate_while_the_heap_is_busy",
+        "a_c_programs_blocking_calls_end_as_the_hosts_under_a_handler",
+        "a_signal_onto_a_stack_whose_pager_is_silent_stops_only_that_thread",
+        "fp_and_vector_registers_survive_a_handler",
+        "a_fault_in_one_thread_leaves_the_others_running",
+        "fork_works_with_a_signal_thread",
+        "a_fork_inside_a_handler_returns_in_both",
+        "a_second_signal_during_the_return_is_handled",
+        "a_program_that_catches_nothing_has_no_signal_thread",
+        "a_fault_in_the_signal_thread_ends_the_process",
+        "a_c_programs_fault_handlers_are_as_the_hosts",
+        "alarm_stops_a_loop",
+        "a_step_of_the_clock_wakes_an_absolute_sleeper_on_time",
+        "the_wall_clock_costs_no_system_call",
+        "date_prints_the_hosts_day",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
@@ -82077,8 +87610,8 @@ pub fn app_main() -> i32 {
         if !in_slice(name) {
             continue;
         }
-        // (one test alone, for a negative control: `scripts/netd_oom_boot.sh` builds with this set)
-        if option_env!("OS_SUITE_ONLY").is_some_and(|only| only != *name) {
+        // (one test, or a comma-separated few, alone: `scripts/netd_oom_boot.sh` and `make os-ktest-heap-refusal` build with this set)
+        if option_env!("OS_SUITE_ONLY").is_some_and(|only| !only.split(',').any(|o| o == *name)) {
             continue;
         }
         if (shard == 1
@@ -82803,10 +88336,12 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
         offset: 0,
         len: size,
     };
-    let mut a =
-        Some(Load::start(img, b"x", &[], ja).map_err(|e| ar_err(&format!("start A {e:?}"), 0))?);
-    let mut b =
-        Some(Load::start(img, b"x", &[], jb).map_err(|e| ar_err(&format!("start B {e:?}"), 0))?);
+    let mut a = Some(
+        Load::start(img, b"x", &[], ja, None).map_err(|e| ar_err(&format!("start A {e:?}"), 0))?,
+    );
+    let mut b = Some(
+        Load::start(img, b"x", &[], jb, None).map_err(|e| ar_err(&format!("start B {e:?}"), 0))?,
+    );
     ensure!(
         a.as_ref().is_some_and(|l| core.bind_load(l, AR_KEY_A)),
         "bind A"

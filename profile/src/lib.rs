@@ -14,11 +14,16 @@
 //!                 "untrusted": { "processes": 1 } },
 //!   "quota": { "memory_mib": 64, "processes": 32 },
 //!   "autologin": true,
-//!   "spawn": true }
+//!   "spawn": true,
+//!   "escape_key": "^]" }
 //! ```
 //!
 //! `spawn` (default true) says whether the session's programs may ask the shell to start programs (`posix_spawn`, `xargs`,
 //! `system`: the spawn grant, OD118); false denies it for the whole session.
+//!
+//! `escape_key` (default `"^]"`, Ctrl-]) is the terminal's escape key (OD436): typed, it kills the foreground job whatever mode the terminal is in,
+//! and no program can see it or change it. `"^X"` names another control key (a letter, or one of `@[\]^_`, but not NUL, backspace, tab, line
+//! feed, carriage return or escape, which typing and terminals use); `"none"` leaves the session without one.
 //!
 //! `home` names the directory of the boot image that is `/home` in the session (until home volumes exist), `programs` replaces
 //! `/etc/trusted`: a program listed gets a read-only root if `root` is true and the listed volumes at the listed paths. An entry may also
@@ -86,8 +91,36 @@ pub struct Profile {
     /// Limits for the programs of the session; `None` leaves them unbounded (the machine bounds them).
     pub quota: Option<Quota>,
     pub autologin: bool,
+    /// The terminal's escape key (OD436), a control code; `None`: the session has none.
+    pub escape_key: Option<u8>,
     /// May the session's programs ask the shell to start programs for them (the spawn grant, OD118)? On unless the profile says `false`.
     pub spawn: bool,
+}
+
+/// Ctrl-].
+pub const DEFAULT_ESCAPE_KEY: u8 = 0x1d;
+
+/// `"^X"` or `"none"`.
+fn escape_key(s: &str) -> Result<Option<u8>, ProfileError> {
+    let bad = ProfileError::Bad(
+        "escape_key",
+        "\"none\", or \"^X\" for a control key that typing and terminals do not use",
+    );
+    if s == "none" {
+        return Ok(None);
+    }
+    let &[b'^', c] = s.as_bytes() else {
+        return Err(bad);
+    };
+    let key = match c.to_ascii_uppercase() {
+        c @ b'@'..=b'_' => c & 0x1f,
+        _ => return Err(bad),
+    };
+    // (NUL, BS, TAB, LF, CR, ESC)
+    if matches!(key, 0 | 8 | 9 | 10 | 13 | 27) {
+        return Err(bad);
+    }
+    Ok(Some(key))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +248,7 @@ impl Profile {
                 "quota",
                 "autologin",
                 "spawn",
+                "escape_key",
             ],
         )?;
         let name = str_of(
@@ -390,7 +424,12 @@ impl Profile {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(ProfileError::Bad("spawn", "true or false")),
         };
+        let escape_key = match get(&m, "escape_key") {
+            None => Some(DEFAULT_ESCAPE_KEY),
+            Some(k) => escape_key(str_of("escape_key", k)?)?,
+        };
         Ok(Profile {
+            escape_key,
             name: owned(name)?,
             uid,
             gid,

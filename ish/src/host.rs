@@ -52,9 +52,9 @@ pub enum WaitOutcome {
     Interrupted,
 }
 
-/// What `wait` answers for a program the terminal stopped (Ctrl-Z): 128 + SIGTSTP. The host has put it in its job table (`jobs`,
+/// What `wait` answers for a program the terminal stopped (Ctrl-Z): no exit status (the host reports a program that ends with that number as one more). The host has put it in its job table (`jobs`,
 /// `fg` and `bg`); the shell neither waits for the rest of the pipeline nor reports a failure.
-pub const STOPPED_STATUS: i32 = 148;
+pub const STOPPED_STATUS: i32 = i32::MIN;
 
 /// One entry of the host's job table: a pipeline the terminal stopped, or that `bg` set running again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,11 +107,19 @@ pub trait Host {
         io: ProcIo,
     ) -> Result<Pid, HostError>;
     /// Wait for the program to end; its exit status.
+    /// The stages of an external pipeline are about to be spawned: of the foreground one (the terminal is theirs), or of a job
+    /// behind it. A host with job control puts them in a process group of their own.
+    fn pipeline(&mut self, _foreground: bool) {}
+    /// The shell's own code is (`on`) or is no longer consuming the output of the pipeline being run: while it is, the job cannot
+    /// be left stopped, since nothing would read it on.
+    fn consuming(&mut self, _on: bool) {}
+
     fn wait(&mut self, pid: Pid) -> i32;
     /// The status of a program that has ended (and forget it), `None` while it runs.
     fn try_wait(&mut self, pid: Pid) -> Option<i32>;
-    /// Wait for the first of the programs to end: its index in `pids` and its status (which is forgotten).
-    fn wait_any(&mut self, pids: &[Pid]) -> (usize, i32);
+    /// Wait for the first of the programs to end: its index in `pids` and its status (which is forgotten). `None`: an interrupt or a
+    /// hang-up ended the wait, and every program is as it was.
+    fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)>;
     /// Wait at most `ms` milliseconds; an interrupt ends the wait early.
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome;
 
@@ -146,12 +154,26 @@ pub trait Host {
     fn finished(&mut self) {}
     /// End a started program that is no longer wanted.
     fn kill(&mut self, _pid: Pid) {}
+    /// End a job behind the foreground (J6 to J8): its programs, and on a host with job control whatever else is in the group the
+    /// job was given when it started. Never the group of a program that joined another pipeline's.
+    fn kill_job(&mut self, pids: &[Pid]) {
+        for &p in pids {
+            self.kill(p);
+        }
+    }
     /// The `halt` builtin: ask the system to end the session.
     fn halt(&mut self) {}
 
     /// The job table: stopped jobs and jobs `bg` set running (oldest first). Done jobs are listed once and forgotten.
     fn job_list(&mut self) -> Vec<JobLine> {
         Vec::new()
+    }
+    /// The shell is about to prompt: say what has happened to jobs behind since it last did (a job that ended is said once and
+    /// forgotten).
+    fn notices(&mut self) {}
+    /// Forget job `id` (the newest if `None`): it is no longer listed or told of; its programs run on.
+    fn job_disown(&mut self, _id: Option<u32>) -> Result<(), String> {
+        Err(String::from("no job control here"))
     }
     /// Let job `id` (the newest if `None`) go on. For the foreground the host takes the terminal back for it and returns its
     /// stages: the shell waits for them. For the background it returns them too, and does not wait.

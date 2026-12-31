@@ -758,3 +758,151 @@ It changes the descriptor bundle's record of an AF_UNIX socket (S9-SPEC 9.4, as 
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 It changes the amendment of 2026-12-20 (second) and that of 2026-12-26 (second). The record of a connected AF_UNIX stream (role 3) carries **one** handle, its socket, where it carried two. The record's handle `R`, when bit 7 is set, is still the last. `fdbundle`'s `VERSION` is raised.
+
+## Amendment 2026-12-30: the rights of `ClockStep` (OD487) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("Yes", on the text below). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+**The clock roles (item 4 of the amendment of 2026-12-20 (fifth)).** `ClockStep` is given with WAIT, DUPLICATE and TRANSFER, not WAIT only: TRANSFER because the event arrives in the startup message, and DUPLICATE so that `fork` copies it. No program can raise it.
+
+## Amendment 2026-12-30 (second): `ClockStep` names the clock object (D41) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 3). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+The role `ClockStep` (item 4 of the amendment of 2026-12-20 (fifth), and the amendment of 2026-12-30) names the session's clock object (KERNEL-V1-SPEC, amendment of
+2026-12-30), whose signal is the step event. It is given with WAIT, DUPLICATE, TRANSFER and INSPECT: INSPECT is what arming a timer on it needs. No program is given SET,
+so no program can set the clock or raise the signal.
+
+## Amendment 2026-12-30 (third): the terminal's session and foreground group are kept by `pidd` (OD486, OD488) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 4). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes items 5 and 6 of the amendment of 2026-12-20 (fifth).
+
+1. The first bullet of item 5 becomes: "`pidd` keeps, for each terminal, its session and its foreground process group. `consoled` holds, for each terminal, one end of a channel to
+   `pidd` on which it writes no message. It raises one of five signals there: interrupt, quit, suspend, kill and hang-up. `pidd` sends the matching signal to the terminal's
+   foreground group, and for a hang-up to the session's leader too. Raising one is never refused, and one raised twice before `pidd` acts counts once, as a pending POSIX signal does."
+
+2. The fourth bullet, "through `pidd`, which checks that the group is in the terminal's session and tells `consoled`", becomes "through `pidd`, which checks that the group is
+   in the terminal's session".
+
+3. The fifth bullet becomes: "`pidd` writes the foreground group in a read-only page that each of the terminal's clients maps. `consoled` passes on to its clients that the page has changed."
+
+4. Item 5 gains: "`consoled` tells the shell of a key's signal before the group is sent it. A program of the pipeline that is started after the key was typed is sent the signal by the shell."
+
+5. In item 6, "a connection to `pidd` that may signal only its terminal's session" becomes "for each terminal, a channel to `pidd` on which it can only report a key or a hang-up", and
+   "consoled holds no process handle, and may signal only its terminal's session" becomes "consoled holds no process handle and names no process or group".
+
+## Amendment 2026-12-30 (fourth): what `ipchog` prints — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 5). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+In section S4.5b, "`ipchog` fills sockets and makes events until refused (`ipchog: queued 192 KiB`, then a count of events), twice with identical results" becomes: "in a session with a quota, `ipchog`
+queues messages, fills sockets and makes events until each is refused (`ipchog: queued N KiB in messages`, `ipchog: queued N KiB in sockets`, `ipchog: made N events`). A second run
+queues the same amount in messages, and the same in sockets and events together to within 32 KiB, an event counting as half a KiB".
+
+## Amendment 2026-12-30 (fifth): a program may write where it can see — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30** ("The other spec drafts are all approved.", on the drafts in `docs/records/spec-drafts-2026-12-30-signals.md`, draft 9, less one sentence of its item 2, "Inside `confine` the working directory has the rights of the grant that covers it, and is read-only if none does.": asked "Should I drop the working-directory sentence about `confine` from the spec text?", the owner answered "Yes, drop it"). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **The rule.** What a program may do at a place follows from what is mounted for it there, and with what rights. A place is mounted writable, the working directory included, unless the place is itself read-only (the boot image, the tree of `/dev`, `/proc`) or the program's starter
+   may not write there.
+
+2. **What is mounted by name keeps the rights it names.** A grant of `confine` and a volume in `/etc/trusted` are mounted as written, and the `/` that `/etc/trusted` gives stays read-only.
+
+3. **Sentences replaced.**
+   - Section 4, the row of `ls`, `cat`, `echo`: "`CWD` (fresh read-only connection)" becomes "`CWD` (fresh connection, with the rights of item 1)", and its last column, "READ+ENUMERATE", becomes "`CWD`: as item 1".
+   - Section 4, the row of `sh` gains: "a second root connection to memfs, all rights but PUBLISH, from which its programs' connections are made".
+   - Section 8: "a fresh read-only `CWD` connection (`"."`)" becomes "a fresh `CWD` connection (`"."`) with the rights of the amendment of 2026-12-30 (fifth)".
+   - Section 14: "read-only child `CWD`" leaves the list, and default 2, "A child's `CWD` is read-only.", becomes "A child may write in its `CWD` where its starter may and the place is not read-only."
+
+4. **Who pays.** What a program makes in its working directory is charged to its own account on the file server, as in its `/tmp`.
+
+## Amendment 2026-12-30 (sixth): one descriptor table for every program, handed over as the bundle — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30**: asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put to them (a write dropped, or refused with an error), the owner answered "Approve as written", on the drafts in `docs/records/spec-drafts-2026-12-30-streams.md` (draft 1). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-20 (second) and sections 4 and 5.
+
+1. **Every program has one descriptor table, and the bundle is the only way it is handed over.** A program's standard input, output and
+   error are descriptors 0, 1 and 2 of that table and nothing else, whatever language the program is written in. In item 1 of the
+   amendment of 2026-12-20 (second), "A C program that starts another" becomes "A program that starts another".
+
+2. **The spawn request carries the bundle and no stream handles.** "The request still carries the three standard-stream handles." becomes
+   "The request carries no standard-stream handles: descriptors 0 to 2 are records of the bundle." The bundle's place among the
+   request's handles is `proto::spawn`'s golden.
+
+3. **The stream roles are withdrawn.** The roles `STDIN`, `STDOUT` and `Stderr` leave the startup message; their numbers are not used
+   again. "The roles `STDIN`, `STDOUT` and `Stderr` stay, for programs without the C library." and "A record for descriptor 0, 1 or 2
+   wins over the stream roles." no longer hold. No environment string says what a standard stream is (S7-SPEC, amendment of 2026-12-30).
+
+4. **Who reads it.** "The C library reads the bundle before `main`" becomes "The program's runtime reads the bundle before the program's
+   own code runs". The rest of that item stands: to the end of the channel, the reader trusts nothing, a refused record never refuses
+   the program.
+
+5. **Section 4, the authority table.** The launcher's row reads "(per request) the image VMO, directory connections, a descriptor
+   bundle". The shell's row, "tty socket (as STDIN and STDOUT, duplicated)", reads "tty socket (its terminal, role `Tty`)". The row of
+   `ls`, `cat`, `echo`, "STDIN, STDOUT; `CWD` ...", reads "a descriptor bundle (descriptors 0 to 2, the working directory)", and its
+   rights column, "socket R or W only", reads "each description as the starter gave it".
+
+6. **Section 5, the roles.** In "Roles: `STDIN=1`, `STDOUT=2` (stderr is `STDOUT`), `SERVICE_FS=3`, ...", the first two and the
+   parenthesis are withdrawn (item 3).
+
+## Amendment 2026-12-30 (seventh): the shell writes a bundle for what it starts — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30**: asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put to them (a write dropped, or refused with an error), the owner answered "Approve as written", on the drafts in `docs/records/spec-drafts-2026-12-30-streams.md` (draft 2). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes section 8 and adds to the amendment of 2026-12-30 (sixth).
+
+1. **The shell writes a bundle for every program it starts itself.** It holds a record for each of descriptors 0, 1 and 2 and the
+   working-directory record:
+   - a pipe's end, as a pipe record, with the right to read or to write only;
+   - the terminal, as a pipe record marked as the terminal;
+   - **the open file of a redirection**, as a file record;
+   - `>[2=1]` as one description at two numbers.
+
+2. **A redirection hands the program the open file itself.** For `> f`, `>> f` and `< f` the shell opens the file and gives the program
+   the file's connection and its stream, with the right to write or to read. The program's reads and writes go to the file as they are
+   made. The shell is not between the program and the file, holds none of the data, and keeps no copy of the file open once the program
+   has started. `>>` is the stream's append mode, so each write is at the end. What the file's server refuses (no room, a quota) is the
+   program's own error at its own write.
+
+3. **A bundle the shell is asked to pass on stays unread.** "The shell neither reads nor opens the bundle. It passes it to the launcher
+   as the role `Descriptors`." stands for a program started through the spawn grant. The shell looks only inside bundles it wrote.
+
+4. **Section 8, sentences replaced.**
+   - "`STDIN` and `STDOUT` (sockets), a fresh read-only `CWD` connection (`"."`)" (as the amendment of 2026-12-30 (fifth) left it:
+     "a fresh `CWD` connection (`"."`) with the rights of the amendment of 2026-12-30 (fifth)") becomes "a descriptor bundle: descriptors
+     0, 1 and 2, and a working-directory record whose connection is fresh and has the rights of the amendment of 2026-12-30 (fifth)".
+   - "each stage gets `STDIN` and `STDOUT`: stage *i*'s `STDOUT` is one end of pair *i* (narrowed to write-only), stage *i+1*'s `STDIN`
+     the other (read-only); the first `STDIN` and last `STDOUT` are the tty socket (duplicated)" becomes "each stage's bundle has
+     descriptor 1 at one end of pair *i* (write only) and the next stage's descriptor 0 at the other (read only); the first stage's
+     descriptor 0 and the last stage's descriptors 1 and 2 are the terminal".
+   - "`rt` turns that into exit code `141` for the program" becomes "the program ends as a broken pipe ends a program on Linux (`SIGPIPE`,
+     or `EPIPE` where it is ignored), which the shell sees as status 141".
+
+## Amendment 2026-12-30 (eighth): a program never starts with descriptor 0, 1 or 2 empty — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-30**: asked "Do you approve the six redirection amendments as written?", with the dead end's two choices put to them (a write dropped, or refused with an error), the owner answered "Approve as written", on the drafts in `docs/records/spec-drafts-2026-12-30-streams.md` (draft 3). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. **The dead end.** When a program starts, each of descriptors 0, 1 and 2 that its bundle did not give it is a **dead end**. So is each
+   of them in a program started with no bundle. This holds for every start, the new program of an `exec` included, and whatever the
+   reason nothing was given: the starter had none, closed it, marked it close-on-exec, or its record was refused. (POSIX allows it: "If
+   file descriptor 0, 1, or 2 would otherwise be closed after a successful call to one of the exec family of functions, implementations
+   may open an unspecified file for the file descriptor in the new process image", and the same for `posix_spawn`.)
+
+2. **A dead end behaves as `/dev/null` does.** A read is the end of the file. A write is accepted and dropped. `fstat` says a character
+   device, `isatty` says no, `poll` says ready to read and to write, and `lseek` answers 0. `dup`, `dup2`, `fcntl(F_GETFD)` and `close`
+   work as on any descriptor.
+
+3. **It is nothing but a number taken.** A dead end holds no handle, no kernel object and no connection, and reaches no server, `/dev`
+   included. It gives the program no authority.
+
+4. **It is put there in one place**: by the program's runtime at start, after the bundle has been read and before the program's own
+   code runs. No starter does it and none can leave it out.
+
+5. **Only at start.** A running program that closes 0, 1 or 2 has that number free, and its next `open`, `dup` or `socket` takes the
+   lowest free number as always.
+
+6. **A dead end is not handed on.** A bundle has no record for one. The program started gets dead ends of its own by item 1, at 0, 1
+   and 2 only.

@@ -198,6 +198,17 @@ pub struct Notes {
     pub ooo_pruned: u64,
     /// Segments dropped for want of a range (the bound, and not nearer than the farthest).
     pub ooo_dropped: u64,
+    /// Challenge ACKs the reply limit allowed (as [`Stats::challenge_acks`]).
+    pub challenge_acks: u64,
+    pub retransmit_timeouts: u64,
+    pub fast_retransmits: u64,
+    pub partial_acks: u64,
+    pub persist_probes: u64,
+    pub delayed_acks: u64,
+    /// Resets from the peer that were acted on.
+    pub rst_received: u64,
+    /// Of window scale, SACK (permitted, or blocks) and timestamps, how many the peer's SYN or SYN-ACK offered.
+    pub options_seen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,7 +219,11 @@ pub struct Tuple {
     pub rport: u16,
 }
 
-/// A limiter shared by every connection: at most `max` things per second (challenge ACKs, resets).
+/// The limited replies one connection sends in a second (S9-SPEC 12): challenge ACKs, ACKs to unacceptable segments that carry no data
+/// or FIN, repeated SYN-ACKs, and resets answering a bad ACK in SYN-SENT or SYN-RECEIVED. No connection draws on another's.
+pub const REPLIES_PER_SEC: u32 = 10;
+
+/// At most `max` things per second: a connection's replies ([`REPLIES_PER_SEC`]), and the owner's resets for no connection.
 #[derive(Clone, Copy, Debug)]
 pub struct RateLimit {
     max: u32,
@@ -255,6 +270,8 @@ pub struct Stats {
     pub fast_retransmits: u64,
     pub partial_acks: u64,
     pub ooo_pruned: u64,
+    /// Resets for a bad ACK in the handshake that the connection's reply limit did not allow.
+    pub rst_limited: u64,
 }
 
 pub struct Conn {
@@ -301,7 +318,12 @@ pub struct Conn {
     /// RFC 6298 5.5: the segments after the first are sent again as the window allows, not one a timeout each).
     gbn_next: Option<u32>,
     probe_pending: bool,
-    rst_pending: Option<(u32, u32, bool)>,
+    /// The reset that ends the connection (`abort`): `SEQ`, sent once, after which the connection is Closed.
+    rst_pending: Option<u32>,
+    /// The sequence number of a reset owed in reply to a bad ACK (RFC 9293 3.10.7.3 and 3.10.7.4): it changes no state.
+    rst_reply: Option<u32>,
+    /// What is left of this second's limited replies.
+    replies: RateLimit,
     ack_now: bool,
     // ---- timers ----
     rto: Rto,
@@ -391,6 +413,8 @@ impl Conn {
             gbn_next: None,
             probe_pending: false,
             rst_pending: None,
+            rst_reply: None,
+            replies: RateLimit::new(REPLIES_PER_SEC),
             ack_now: false,
             rto: Rto::new(),
             rtx_deadline: None,
@@ -429,6 +453,9 @@ impl Conn {
     /// The peer's SYN (or SYN-ACK) options: its MSS, and its window scale, which is used only if we offered ours too.
     fn peer_syn_options(&mut self, o: &netwire::tcp::Options) {
         self.peer_mss = o.mss.filter(|&m| m > 0).unwrap_or(DEFAULT_PEER_MSS);
+        self.notes.options_seen += u64::from(o.window_scale.is_some())
+            + u64::from(o.sack_permitted_offered || o.sack_seen)
+            + u64::from(o.timestamps_offered);
         match (self.ws_offer, o.window_scale) {
             (Some(ours), Some(theirs)) => {
                 if theirs > MAX_WSCALE {
@@ -596,6 +623,7 @@ impl Conn {
     pub fn establishes_on(&self, s: &Tcp<'_>) -> bool {
         self.state == State::SynReceived
             && self.unbuffered
+            && self.rst_pending.is_none()
             && s.has(tcp::ACK)
             && !s.has(tcp::RST)
             && !s.has(tcp::SYN)
@@ -829,7 +857,7 @@ impl Conn {
                 self.state = State::Closed;
             }
             _ => {
-                self.rst_pending = Some((self.snd_nxt, 0, false));
+                self.rst_pending = Some(self.snd_nxt);
             }
         }
         self.rtx_deadline = None;
@@ -997,20 +1025,37 @@ impl Conn {
 
     // ---------------------------------------------------------------- segments arriving
 
-    fn challenge(&mut self, now: Instant, limiter: &mut RateLimit) {
-        if limiter.allow(now) {
+    fn challenge(&mut self, now: Instant) {
+        if self.replies.allow(now) {
             self.stats.challenge_acks += 1;
+            self.notes.challenge_acks += 1;
             self.ack_now = true;
         }
     }
 
-    pub fn on_segment(&mut self, s: &Tcp<'_>, now: Instant, challenge: &mut RateLimit) {
+    /// A reset answering a bad ACK in the handshake is owed, if the reply limit allows one (one already owed takes the newer number).
+    fn owe_rst_reply(&mut self, ack: u32, now: Instant) {
+        if self.rst_reply.is_none() && !self.replies.allow(now) {
+            self.stats.rst_limited += 1;
+            return;
+        }
+        self.rst_reply = Some(ack);
+    }
+
+    /// The reply limit as it stands: the record an owner keeps for this connection in TIME-WAIT goes on with it.
+    pub fn reply_limit(&self) -> RateLimit {
+        self.replies
+    }
+
+    pub fn on_segment(&mut self, s: &Tcp<'_>, now: Instant) {
         self.stats.segs_in += 1;
         self.autotune_rcv(now);
         match self.state {
             State::Closed => {}
+            // aborted, its reset not yet taken: it hears nothing more
+            _ if self.rst_pending.is_some() => {}
             State::SynSent => self.input_syn_sent(s, now),
-            _ => self.input_synchronised(s, now, challenge),
+            _ => self.input_synchronised(s, now),
         }
     }
 
@@ -1019,7 +1064,7 @@ impl Conn {
         if s.has(tcp::ACK) {
             if seq::le(s.ack, self.iss) || seq::gt(s.ack, self.snd_nxt) {
                 if !s.has(tcp::RST) {
-                    self.rst_pending = Some((s.ack, 0, false));
+                    self.owe_rst_reply(s.ack, now);
                 }
                 return;
             }
@@ -1028,6 +1073,7 @@ impl Conn {
         if s.has(tcp::RST) {
             if ack_ok {
                 self.stats.rst_received += 1;
+                self.notes.rst_received += 1;
                 self.fail(Reason::Refused);
             }
             return;
@@ -1077,13 +1123,13 @@ impl Conn {
         }
     }
 
-    fn input_synchronised(&mut self, s: &Tcp<'_>, now: Instant, challenge: &mut RateLimit) {
+    fn input_synchronised(&mut self, s: &Tcp<'_>, now: Instant) {
         if self.state == State::TimeWait {
             // nothing but a retransmitted FIN matters: acknowledge it and wait again. A pure ACK where one is expected is not
             // answered (two ends both in TIME-WAIT would answer each other for ever); a SYN, or one somewhere else, is, rate-limited.
             if !s.has(tcp::RST) {
                 if s.has(tcp::SYN) || (s.seg_len() == 0 && s.seq != self.rcv_nxt) {
-                    self.challenge(now, challenge);
+                    self.challenge(now);
                 } else if s.seg_len() > 0 {
                     self.ack_now = true;
                 }
@@ -1099,11 +1145,18 @@ impl Conn {
         // (a connection with no rings cannot be finished by a SYN-ACK either: only a segment `establishes_on` allows, after its owner admitted
         // the rings, does that; this one is taken for the peer's retransmission)
         if reopen && (!s.has(tcp::ACK) || self.unbuffered) {
-            self.synack_pending = true;
+            // (rate-limited: the SYN-ACK timer sends it again in any case)
+            self.synack_pending |= self.replies.allow(now);
             return;
         }
         if !reopen && !self.acceptable(s) {
-            if !s.has(tcp::RST) {
+            // (N17: rate-limited, except for data and FIN, as Linux's `tcp_oow_rate_limited`)
+            // (a SYN on a synchronised connection, or a second one in SYN-RECEIVED, is a challenge ACK wherever its number is, RFC 5961 section 4)
+            if s.has(tcp::SYN) && !s.has(tcp::RST) {
+                self.challenge(now);
+            } else if !s.has(tcp::RST)
+                && ((s.seg_len() > 0 && !s.has(tcp::SYN)) || self.replies.allow(now))
+            {
                 self.ack_now = true;
             }
             return;
@@ -1112,15 +1165,16 @@ impl Conn {
             // RFC 5961: act only on an exact match; anywhere else in the window is answered with a challenge ACK
             if s.seq == self.rcv_nxt {
                 self.stats.rst_received += 1;
+                self.notes.rst_received += 1;
                 self.fail(Reason::PeerReset);
             } else {
-                self.challenge(now, challenge);
+                self.challenge(now);
             }
             return;
         }
         if s.has(tcp::SYN) && !reopen {
             // a SYN on a synchronised connection: challenge ACK, drop
-            self.challenge(now, challenge);
+            self.challenge(now);
             return;
         }
         if !s.has(tcp::ACK) {
@@ -1139,13 +1193,13 @@ impl Conn {
                 self.rtx_count = 0;
                 self.established(now);
             } else {
-                self.rst_pending = Some((s.ack, 0, false));
+                self.owe_rst_reply(s.ack, now);
                 return;
             }
         } else {
             if seq::gt(s.ack, self.snd_nxt) {
                 // acknowledges data we never sent
-                self.challenge(now, challenge);
+                self.challenge(now);
                 return;
             }
             if seq::lt(s.ack, self.snd_una.wrapping_sub(self.max_wnd)) {
@@ -1286,6 +1340,7 @@ impl Conn {
             } else {
                 // a partial ACK: retransmit the next hole, deflate by what was acknowledged, add one segment back
                 self.stats.partial_acks += 1;
+                self.notes.partial_acks += 1;
                 self.cwnd = self
                     .cwnd
                     .saturating_sub(newly)
@@ -1326,6 +1381,7 @@ impl Conn {
             self.rtx_pending = true;
             self.timed = None;
             self.stats.fast_retransmits += 1;
+            self.notes.fast_retransmits += 1;
         }
     }
 
@@ -1416,6 +1472,16 @@ impl Conn {
 
     // ---------------------------------------------------------------- time
 
+    /// Is a reset in reply to a bad ACK waiting to be sent? The owner limits how many it lets out.
+    pub fn owes_rst_reply(&self) -> bool {
+        self.rst_reply.is_some()
+    }
+
+    /// Is the reset that ends the connection waiting to be sent (the next [`Conn::poll`] gives it)?
+    pub fn owes_reset(&self) -> bool {
+        self.rst_pending.is_some()
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
         [
             self.rtx_deadline,
@@ -1441,6 +1507,7 @@ impl Conn {
         if self.delack_deadline.is_some_and(|d| now >= d) {
             self.delack_deadline = None;
             self.stats.delayed_acks += 1;
+            self.notes.delayed_acks += 1;
             self.ack_now = true;
         }
         if self.rtx_deadline.is_some_and(|d| now >= d) {
@@ -1450,12 +1517,14 @@ impl Conn {
             self.persist_deadline = None;
             self.probe_pending = true;
             self.stats.persist_probes += 1;
+            self.notes.persist_probes += 1;
             self.persist_count += 1;
         }
     }
 
     fn retransmission_timeout(&mut self, now: Instant) {
         self.stats.retransmit_timeouts += 1;
+        self.notes.retransmit_timeouts += 1;
         match self.state {
             State::SynSent => {
                 if self.rtx_count >= SYN_RETRIES {
@@ -1556,6 +1625,21 @@ impl Conn {
         Some(n)
     }
 
+    /// A bare RST with sequence number `seq_no`.
+    fn build_rst(&mut self, seq_no: u32, out: &mut [u8]) -> Option<usize> {
+        let h = Header {
+            src_port: self.tuple.lport,
+            dst_port: self.tuple.rport,
+            seq: seq_no,
+            ack: 0,
+            flags: tcp::RST,
+            window: 0,
+        };
+        let n = tcp::write(out, self.tuple.local, self.tuple.remote, &h, &[], &[]).ok()?;
+        self.stats.segs_out += 1;
+        Some(n)
+    }
+
     /// The options of our SYN or SYN-ACK: the MSS, and the window scale if we offer it.
     fn syn_options(&self) -> ([u8; OPTIONS_MAX], usize) {
         let mut o = [0; OPTIONS_MAX];
@@ -1580,19 +1664,15 @@ impl Conn {
     /// header). Call until it returns `None`.
     pub fn poll(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         self.autotune_rcv(now);
-        if let Some((seq_no, ack, has_ack)) = self.rst_pending.take() {
-            let h = Header {
-                src_port: self.tuple.lport,
-                dst_port: self.tuple.rport,
-                seq: seq_no,
-                ack,
-                flags: tcp::RST | if has_ack { tcp::ACK } else { 0 },
-                window: 0,
-            };
-            let n = tcp::write(out, self.tuple.local, self.tuple.remote, &h, &[], &[]).ok()?;
+        if let Some(seq_no) = self.rst_pending.take() {
+            // (a reply still owed is moot: the connection is over)
+            self.rst_reply = None;
+            let n = self.build_rst(seq_no, out)?;
             self.state = State::Closed;
-            self.stats.segs_out += 1;
             return Some(n);
+        }
+        if let Some(seq_no) = self.rst_reply.take() {
+            return self.build_rst(seq_no, out);
         }
         if self.state == State::Closed {
             return None;

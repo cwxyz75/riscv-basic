@@ -10,11 +10,11 @@
 //! thread's own binding. A call reads them **at entry**, before anything in it can switch threads, and keeps them in [`Ctx`] for its whole length (a
 //! window of a long copy may switch the thread to another hart, whose published values are another thread's). They are valid for the call because the
 //! process outlives its running thread: a process is torn down only by its last thread on its way out (`teardown_take`), and this thread is in a call.
-//! The thread's observer record is cached in its own record (`thread::obs_rec`, set where the full path admits it, cleared where it retires).
+//! The thread's observer record is in its own record (`thread::obs_rec`: a user thread is made with one, WN2; cleared where it retires).
 //!
 //! **Fallbacks** (the call returns `false` with **nothing changed** and the trap takes the full path, which makes the call from the start): a return that
 //! is not quiet at entry (the attention word moved, a suspend or interrupt pending anywhere, a copy-on-write sync owed); a
-//! 32-bit argument too wide; a size over its limit; a thread not yet admitted to the observers (for a wait: the full path admits it once); a staging
+//! 32-bit argument too wide; a size over its limit; a staging
 //! failure (a bad pointer, a page a pager owes, no memory: the full path reports the error in the order SYSCALLS.md gives); a copy out that failed, or
 //! a read whose process was marked or whose thread was interrupted during its copy (the hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune,
 //! a creation the table, the job's quota or policy, the registry's room or its lists' room refuses, or one past the collector's trigger: the full path
@@ -228,6 +228,11 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     if ksys::wide_argument_error(n, &a).is_some() {
         return false;
     }
+    // (WN3, test kernels: the suite sends every hot call to the full path, `debug_stat` 444)
+    #[cfg(feature = "fault-alloc")]
+    if crate::heap::faultalloc::full_path() {
+        return false;
+    }
     // (T239: a hot call begins holding nothing: no lock of the order, no epoch section)
     debug_assert!(
         !klock::kdomain::pinned(),
@@ -311,7 +316,8 @@ fn wait_cold_end(
     wait: [u64; 6],
     growth: Option<&kcore::handle::Growth>,
 ) {
-    let r = match super::call::CallCx::new_patient() {
+    // (WN3: the wait runs on the thread's own section, which nothing can refuse; `new_patient` only should the thread have none)
+    let r = match super::call::CallCx::own_or_patient() {
         Ok(mut cx) => {
             let r = super::waits::reply_wait_wait(&mut cx, wait);
             super::call::call_end(cx);
@@ -406,11 +412,34 @@ fn take_answer(shared: &kcore::object::Shared<ipc::KObj>) -> Option<kcore::fbox:
         None => new_answer()?,
     };
     a.clear();
-    if a.fit(shared).is_err() {
+    take_room_back(&mut a);
+    if a.refit(shared).is_err() {
         give_answer(a);
         return None;
     }
     Some(a)
+}
+
+/// This hart's spare room into `a`, if `a` has none. Allocates nothing.
+fn take_room_back(a: &mut Answer) {
+    let cell = &crate::percpu::this().hot_room;
+    if let Some(r) = cell.take() {
+        if let Some(r) = a.put_room(r) {
+            drop(cell.put(r));
+        }
+    }
+}
+
+/// The answer's room to this hart for a sleep: a sleeper holds no buffer (the wake vector has a place for every thread, and a sleeper that
+/// kept it made the heap grow with the square of the threads). A second room on the hart is freed.
+fn give_room(a: &mut Answer) {
+    debug_assert!(
+        a.threads().is_empty() && !a.needs_full_after(),
+        "a call sleeps with its wakes or notes not acted on"
+    );
+    if let Some(r) = a.take_room() {
+        drop(crate::percpu::this().hot_room.put(r));
+    }
 }
 
 /// A hart's first answer (once per hart: kept after).
@@ -441,7 +470,7 @@ fn reply_of(r: Result<(Option<u64>, Option<u64>), HotError>) -> Out {
 }
 
 /// The wakes a call collected, made after its locks (W-SPEC amendment of 2026-12-04 item 2): the answer's threads (`sync`: a `channel_call` that
-/// blocks next places them on this hart, L24), the records flagged owed (a wake that found no room), then what the full path must finish (the
+/// blocks next places them on this hart, L24), the answer's chain (the wakes that found no room), then what the full path must finish (the
 /// bindings of moved handles whose objects have bindings, `Answer::gone`; references a failed copy could not give back, `Answer::release`), which it
 /// does here, with no `OBJ0`, before the call returns (rare).
 fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
@@ -453,9 +482,13 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
                 thread::wake_many_quiet(s);
             }
         }
-        if ans.owed() {
-            cx.shared.take_owed(&mut |t| thread::wake_many_quiet(&[t]));
-        }
+        ans.drain_wakes(cx.shared.recs(), &mut |t| {
+            if sync {
+                thread::wake_many_sync(&[t]);
+            } else {
+                thread::wake_many_quiet(&[t]);
+            }
+        });
     });
     if ans.needs_full_after() {
         finish_full(ans);
@@ -484,15 +517,13 @@ fn finish_without_cx(ans: &mut Answer, woken: bool) {
     reg.release_owed_later(ans, &mut dying);
     thread::dying_put(dying);
     // (the wakes the destructions collected, as a context's end makes them)
-    crate::heap::nofail(|| {
-        for s in ans.threads().slices() {
-            thread::wake_many(s);
-        }
-        // (a wake that found no room flagged its record owed: `deliver`'s clear would drop the flag)
-        if ans.owed() {
-            reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
-            ans.clear_owed();
-        }
+    crate::irq::off(|| {
+        crate::heap::nofail(|| {
+            for s in ans.threads().slices() {
+                thread::wake_many(s);
+            }
+            ans.drain_wakes(reg.shared().recs(), &mut |t| thread::wake_many(&[t]));
+        })
     });
 }
 
@@ -503,7 +534,15 @@ fn finish_without_cx(ans: &mut Answer, woken: bool) {
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    match super::call::CallCx::new_patient() {
+    // (the thread's own section when the heap has no other, WN5, if its room takes the removed handles' notes: a hot write leaves one for each
+    // handle it moved. Else wait for a section)
+    let fits = ans.gone().len() <= kcore::observe::OWN_NOTES;
+    let made = if fits {
+        super::call::CallCx::new().or_else(|_| super::call::CallCx::own_or_patient())
+    } else {
+        super::call::CallCx::new_patient()
+    };
+    match made {
         Ok(mut cx) => {
             // (the notes move to the call's own answer, which stays the registry's own kind: the hart's section is kept for the next call)
             let gone = ans.take_gone();
@@ -774,6 +813,8 @@ fn reply_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
 /// `channel_reply_wait`'s wait, its message sent. A frame of its own (KT13).
 #[inline(never)]
 fn reply_wait_then(cx: &mut Ctx, ans: &mut Answer, wait: [u64; 6]) -> Out {
+    #[cfg(feature = "fault-alloc")]
+    crate::heap::faultalloc::at_wait_half();
     match port_wait_hot(cx, ans, wait) {
         Out::Done(r) => {
             // (the thread the message woke was placed here for a hand-off: if this call did not block, the other harts are offered it, L24)
@@ -1433,12 +1474,15 @@ fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> 
 /// [`sleep_registered`]'s sleep alone: the registration is the caller's to end.
 fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
     cx.moved = true;
+    // (a woken wait makes nothing: what it wakes later goes on the answer's chain, and the room it gets back below is one a hart has spare)
+    give_room(ans);
     {
         let v = View::new(cx.shared, cx.timers, ans);
         let c: &Ctx = cx;
         // (the look takes no lock, IPF1: the thread prepared to block first, so whoever unlinks the record after the look finds it prepared)
         thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.listed_now(rec), deadline);
     }
+    take_room_back(ans);
 }
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
@@ -1487,15 +1531,21 @@ fn thread_named(cx: &Ctx, ans: &mut Answer, h: u64) -> Result<(Tid, u64), Status
     }
 }
 
-/// SUSPENDED raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's `ipc::thread_set_suspended`).
+/// SUSPENDED and STOPPED_AT_USER raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's
+/// `ipc::thread_set_stop`).
 #[inline(never)]
-fn set_suspended_hot(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId, on: bool) {
+fn set_stop_hot(
+    cx: &Ctx,
+    ans: &mut Answer,
+    obj: kcore::object::ObjId,
+    words: kcore::suspend::Words,
+) {
     // (made inside the target's `THREAD` hold: nothing that needs the full path may be in the answer, which a signal change adds none of)
     debug_assert!(!ans.needs_full_after(), "a full-path answer under THREAD");
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::thread_set_suspended(&mut v, obj, on);
+        hot::thread_set_stop(&mut v, obj, words);
     }
     deliver(cx, ans, false);
 }
@@ -1519,9 +1569,17 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(t) => t,
         Err(e) => return Out::Done(fail(e)),
     };
-    let r = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_hot(cx, ans, obj, on)
-    });
+    let at_user = match ksys::suspend_flags(a[1]) {
+        Ok(f) => f,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    let r = ksys::part_suspend(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_hot(cx, ans, obj, words),
+    );
     match r {
         Err(e) => Out::Done(fail(e)),
         Ok(parked) => {
@@ -1529,8 +1587,8 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             if let Some(sp) = super::proc_space(pid) {
                 crate::smp::raise_attention(sp.attention(), pid, true, || ());
             }
-            if !parked {
-                // (OLF4: the target raises SUSPENDED itself at its stop point; one blocked in a call is woken to reach it)
+            if !parked && !at_user {
+                // (OLF4: the target raises SUSPENDED itself at its stop point; one blocked in a call is woken to reach it. SGN1: not for `AT_USER`)
                 super::wake::wake_id(tid);
             }
             Out::Done(Ok((None, None)))
@@ -1546,9 +1604,17 @@ fn thread_resume_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(t) => t,
         Err(e) => return Out::Done(fail(e)),
     };
-    let r = ksys::part_resume(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_hot(cx, ans, obj, on)
-    });
+    let at_user = match ksys::suspend_flags(a[1]) {
+        Ok(f) => f,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    let r = ksys::part_resume(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_hot(cx, ans, obj, words),
+    );
     match r {
         Err(e) => Out::Done(fail(e)),
         Ok(kcore::suspend::Resumed::Still) => Out::Done(Ok((None, None))),
@@ -1618,7 +1684,10 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> 
     let rec = if deadline != 0 {
         match thread::obs_rec(thread::current()) {
             Some(r) => Some(r),
-            None => return Out::Fallback,
+            None => {
+                debug_assert!(false, "a user thread has a wait record");
+                return Out::Fallback;
+            }
         }
     } else {
         None
@@ -1738,21 +1807,17 @@ fn object_wait_loop(
     }
 }
 
-/// The records of a poll, written to `buf` (`rec` bytes each: the 48 the kernel knows, then zeros; or the first `rec` of them).
+/// One round of a poll's records written to `buf` (`ksys::write_records`), under the caller's space and the memory locks. A frame of its own (KT13).
 #[inline(never)]
-fn write_records(cx: &Ctx, buf: u64, items: &[ipc::PortItem], rec: usize) -> Result<(), Status> {
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes
-        .try_reserve_exact(items.len().saturating_mul(rec))
-        .map_err(|_| Status::NoMemory)?;
-    for item in items {
-        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
-        ksys::encode_record(&mut one, item);
-        let n = rec.min(one.len());
-        bytes.extend_from_slice(one.get(..n).unwrap_or(&one));
-        bytes.resize(bytes.len().saturating_add(rec.saturating_sub(n)), 0);
-    }
-    copy_out(cx, buf, &bytes)
+fn copy_records(cx: &Ctx, buf: u64, items: &[ipc::PortItem], rec: usize) -> Result<(), Status> {
+    let _as = cx.aspace.lock();
+    let mut mem = crate::vmofam::Session::local();
+    let r = ksys::write_records(items, rec, &mut |at, bytes| {
+        let to = buf.wrapping_add(at as u64);
+        kcore::usercopy::copy_to_user_in(cx.aspace.held_mut(), &mut mem, to, bytes)
+    });
+    drop(mem);
+    r
 }
 
 /// Is `len` bytes at `buf` writable (checked before a poll takes anything, as the full path does: INVALID_ARGS there)?
@@ -1764,39 +1829,54 @@ fn writable(cx: &Ctx, buf: u64, len: usize) -> bool {
     r.is_ok()
 }
 
-/// One poll of the port `h` names: the records taken under `PORTQ` in one pin, copied after it (put back on a failed copy, which the second value
-/// says).
+/// One poll of the port `h` names, in rounds (`hot::poll_rounds`): each round's records taken under `PORTQ` in one pin, copied after it (put back on a
+/// failed copy, which the second value says of the first round: a later round's failure ends the poll with the count delivered).
 #[inline(never)]
 fn poll_once(
     cx: &Ctx,
     ans: &mut Answer,
     (h, buf): (Handle, u64),
     (cap, rec_size, user_ok): (usize, usize, bool),
-    out: &mut Vec<ipc::PortItem>,
 ) -> (Result<usize, HotError>, bool) {
     let mut copy_failed = false;
+    let got = hot::poll_rounds(cap, |done, want, round| {
+        let to = (h, buf.wrapping_add(done.wrapping_mul(rec_size) as u64));
+        let shape = (want, rec_size, user_ok);
+        poll_round(cx, ans, to, shape, (round, &mut copy_failed))
+    });
+    (got, copy_failed)
+}
+
+/// One round of [`poll_once`] (a frame of its own: KT13).
+#[inline(never)]
+fn poll_round(
+    cx: &Ctx,
+    ans: &mut Answer,
+    (h, buf): (Handle, u64),
+    (cap, rec_size, user_ok): (usize, usize, bool),
+    (round, copy_failed): (&mut hot::PollRound, &mut bool),
+) -> Result<usize, HotError> {
     // (the section ends where the copy begins: no copy in a pin)
     let mut pin = Some(klock::kdomain::pin());
     let mut v = View::new(cx.shared, cx.timers, ans);
     let mut jobs = kmem::lazy_jobs();
-    let got = hot::port_poll(
+    hot::port_poll(
         &mut v,
         cx.ht,
         h,
         (cap, user_ok),
-        out,
+        round,
         &mut jobs as &mut dyn kcore::job::JobsAt,
         |items, _| {
             drop(pin.take());
-            let r = write_records(cx, buf, items, rec_size);
-            copy_failed = r.is_err();
+            let r = copy_records(cx, buf, items, rec_size);
+            *copy_failed = r.is_err();
             // (a new section for the commit or the put-back, which reach the port's slot again by its id)
             pin = Some(klock::kdomain::pin());
             r
         },
         ipc::as_ledger,
-    );
-    (got, copy_failed)
+    )
 }
 
 /// The port `h` names, when the caller may wait on it (IPF2: its concurrency limit and the caller's association are by the port's identity).
@@ -1828,17 +1908,16 @@ fn poll_admitted(
     (port, granted): (Option<kcore::object::ObjId>, bool),
     to: (Handle, u64),
     shape: (usize, usize, bool),
-    out: &mut Vec<ipc::PortItem>,
 ) -> (Result<usize, HotError>, bool) {
     let Some(port) = port else {
-        return poll_once(cx, ans, to, shape, out);
+        return poll_once(cx, ans, to, shape);
     };
     let admitted = {
         let _pin = klock::kdomain::pin();
         View::new(cx.shared, cx.timers, ans).port_admit(port, granted, thread::current_port_assoc())
     };
     let r = if admitted {
-        poll_once(cx, ans, to, shape, out)
+        poll_once(cx, ans, to, shape)
     } else {
         (Ok(0), false)
     };
@@ -1903,7 +1982,6 @@ fn port_wait_loop(
     (h, buf, cap, deadline, rec_size): (Handle, u64, usize, u64, usize),
 ) -> Out {
     let user_ok = rec_size >= abi::limits::PORT_PACKET_BYTES;
-    let mut out: Vec<ipc::PortItem> = Vec::new();
     leave_port(cx, ans, named);
     let port = Some(named);
     // (woken by the port: its rule reserved a unit and counts the caller among the woken until it polls)
@@ -1915,7 +1993,6 @@ fn port_wait_loop(
             (port, core::mem::take(&mut granted)),
             (h, buf),
             (cap, rec_size, user_ok),
-            &mut out,
         );
         deliver(cx, ans, false);
         match got {
@@ -1932,6 +2009,7 @@ fn port_wait_loop(
             return Out::Done(fail(Status::TimedOut));
         }
         let Some(rec) = thread::obs_rec(thread::current()) else {
+            debug_assert!(false, "a user thread has a wait record");
             return Out::Fallback;
         };
         match poller_sleep(cx, ans, (h, port), rec, deadline) {
@@ -2038,6 +2116,7 @@ fn channel_call_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         return Out::Fallback;
     }
     let Some(rec) = thread::obs_rec(thread::current()) else {
+        debug_assert!(false, "a user thread has a wait record");
         return Out::Fallback;
     };
     if !call_handle_ok(cx, r.call.ch) {
@@ -2192,6 +2271,11 @@ fn call_wait_reply(
         if registered && sleep_registered(cx, ans, rec, call.deadline) {
             return cold(call);
         }
+        // (a reply's take may need the room for its handles' notes: made if the hart had none spare. Refused, the full path's reply half takes the
+        // reply or keeps the call, WN6; no wait for memory)
+        if ans.refit(cx.shared).is_err() {
+            return cold(call);
+        }
         let mut fallback = false;
         let r = read_message(
             cx,
@@ -2236,21 +2320,22 @@ fn call_wait_reply(
 #[cold]
 #[inline(never)]
 fn call_cold(call: &ksys::Call) -> Reply {
-    let r = match super::call::CallCx::new_patient() {
-        Ok(mut cx) => {
-            let r = super::waits::call_reply(&mut cx, call);
-            // (the call is over, whichever way: its record leaves the caller's end, CALL2; or it is kept, parked, for a resume, CALL3)
-            super::waits::call_finish(&mut cx, call);
-            super::call::call_end(cx);
-            r
-        }
-        // (the caller's process is being killed while the heap has no room for the call's section: the call ends with the status; its record leaves the caller's
-        // end here, over the hart's own answer, as the hot path's end does (CALL2 review), and the slots its request held go with the table's teardown)
-        Err(e) => {
-            end_without_cx(call);
-            notify();
-            fail(e)
-        }
+    // (WN6: the wait runs on the thread's own section, which nothing can refuse; `waits::call_reply` leaves it for a full one only to take a reply,
+    // and keeps the call if there is none to be had)
+    let r = if let Some(mut cx) = super::call::CallCx::own() {
+        let r = super::waits::call_reply(&mut cx, call);
+        // (the call is over, whichever way: its record leaves the caller's end, CALL2; or it is kept, parked, for a resume, CALL3)
+        super::waits::call_finish(&mut cx, call);
+        super::call::call_end(cx);
+        r
+    } else {
+        // (not reached: a user thread is made with its section, and a hot call holds none. No memory is waited for: the call ends, its record
+        // leaving the caller's end over the hart's own answer, as the hot path's end does, and the slots its request held go with the table's
+        // teardown)
+        debug_assert!(false, "a user thread in a call has its own section");
+        end_without_cx(call);
+        notify();
+        fail(Status::BadState)
     };
     call_end(thread::current());
     r
@@ -2270,8 +2355,7 @@ fn end_without_cx(call: &ksys::Call) {
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(shared, timers, &mut ans);
-        // (IPK5: this is reached only for a caller that is being killed or torn down (`CallCx::new_patient` retries for any other), which takes back a request the
-        // server has not read, as with a context: with no table to put the handles back in (it goes with the process) they are released, and the slots held for
+        // (IPK5: as for a killed caller, which takes back a request the server has not read, as with a context: with no table to put the handles back in (it goes with the process) they are released, and the slots held for
         // them are the table's teardown's)
         ipc::call_interrupt(
             &mut v,

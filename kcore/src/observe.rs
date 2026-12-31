@@ -16,20 +16,22 @@
 //! keeps an answer of its own for its `&mut` paths (the cold ones, on the full path), and every `Registry` method here is a thin wrapper that makes a view
 //! over it: one implementation.
 //!
-//! **Room is prepaid (KT9).** A thread is *admitted* once (`obs_admit`, an R point, under `&mut Registry`): that makes its wait record and the room in the
-//! registry's answers for every thread admitted. A caller with an answer of its own makes its room **before it takes any lock** ([`Answer::fit`], from
+//! **Room is prepaid (KT9).** A thread is *admitted* once: a user thread is made with its wait record (`Shared::obs_take` and `obs_bind`, WN2), and
+//! `obs_admit` (an R point, under `&mut Registry`, for the kernel's own thread and the host) also makes room in the registry's answers for every thread
+//! admitted. A caller with an answer of its own makes its room **before it takes any lock** ([`Answer::fit`], from
 //! the counts `Shared` publishes). Registering, forgetting, notifying and removing allocate nothing, except that a `Call` registration on the registry's
 //! own path reserves its map entry under the lock (cold); on a view over a caller's answer it never allocates and answers [`Refused::Full`] when the map
 //! has no room made (the full path then makes it).
 //!
-//! **The room of a caller's answer, and the bound (OSP4 part 3, the engineer's choice).** A per-call answer is sized for the admitted threads and the
-//! live ports as they are when the caller fits it, before any lock. A wake that still finds no room (a thread admitted on another hart since, or a
-//! thread woken, re-registered and woken again within one call) is **never dropped**: its record is flagged *owed* under the lock that unlinked it
-//! (`RecArena::set_owed`), the answer says so ([`Answer::owed`]), and the caller, after its locks, takes the flagged records
-//! ([`crate::object::Shared::take_owed`]) and wakes their threads. That walk is O(records), and only for a call whose answer overflowed. A port named
-//! in an answer is a hint (the kernel wakes threads, not ports): one that finds no room is not named, which loses no wake. The handles a call removed
-//! from tables whose bindings must end (`gone`) are at most [`MAX_MSG_HANDLES`] per hot call (a write's moved handles, or a failed read's handles taken
-//! back), and that room is prepaid too.
+//! **The room of a caller's answer, and the bound.** A per-call answer is sized for the admitted threads and the live ports as they are when the caller
+//! fits it, before any lock. A wake that still finds no room (a thread admitted on another hart since, or a thread woken, re-registered and woken again
+//! within one call) is **never dropped**: its record goes on the answer's own **chain** ([`Answer::drain_wakes`]), linked through the record itself
+//! (`obsrec::Cell`), so it takes no memory and no lock. A record is on one chain at most (a flag claims it); a second match before the delivery adds
+//! nothing, and the thread is woken once, after both matches. The caller drains the chain after its locks, with the vector's wakes, reading each record's
+//! thread then: a record retired and admitted again meanwhile gets a spurious wake, which every waiter tolerates. A port named in an answer is a hint
+//! (the kernel wakes threads, not ports): one that finds no room is not named, which loses no wake. The handles a call removed from tables whose bindings
+//! must end (`gone`) are at most [`MAX_MSG_HANDLES`] per hot call (a write's moved handles, or a failed read's handles taken back), and that room is
+//! prepaid too.
 //!
 //! **Handle removal** (`View::handle_gone`) returns only the observers registered *through that handle*; a destroyed object returns all of its.
 //!
@@ -604,8 +606,6 @@ pub struct ObsCounters {
     threads: AtomicUsize,
     /// Live ports (the room a caller's answer makes for ports).
     ports: AtomicUsize,
-    /// Records flagged owed (a wake that found no room in a caller's answer, `Shared::take_owed`).
-    owed: AtomicUsize,
     /// The live ports the registry's own answer and every spare have room to name (OSP5): a port made with no `OBJ0` counts itself only below it
     /// ([`ObsCounters::port_made`]); the full path makes more room (`Registry::obs_port_made`).
     port_room: AtomicUsize,
@@ -624,29 +624,65 @@ impl<T: Object> Shared<T> {
         Some(self.recs.take_matched(rec)).filter(|&w| w != 0)
     }
 
-    /// Admit a thread (ORG2, K22, pair P14): a free record from the stack, its state made fresh for `thread`, the admitted count up. The whole of it is one
-    /// compare-and-swap on the stack's head and stores to a record nobody else holds: no lock, no map. `NoMem` when every record is in use (the kernel's
+    /// Admit a thread (ORG2, K22, pair P14): [`Shared::obs_take`] and [`Shared::obs_bind`] in one. `NoMem` when every record is in use (the kernel's
     /// table is sized at boot for the thread backstop and never grows; the host tests size theirs).
     pub fn obs_admit(&self, thread: Tid) -> Result<u32, NoMem> {
-        let rec = self.recs.pop_free().ok_or(NoMem)?;
-        self.recs.set(rec, Rec::fresh(thread));
-        self.recs.set_matched(rec, 0);
-        self.obs_counters().threads.fetch_add(1, Relaxed);
+        let rec = self.obs_take().ok_or(NoMem)?;
+        self.obs_bind(rec, thread);
         Ok(rec)
     }
 
-    /// Retire the thread of record `rec` (not registered: `ObjsCx::obs_retire_rec` forgets first): its owed flag goes with it (a wake of a thread that ended
-    /// is nothing), the record is fresh and free, the count down, and the index goes back on the stack. A record that is free already is left alone.
+    /// A free record, taken off the stack for a thread that has no id yet (WN2: a user thread is made with its record): one compare-and-swap on the
+    /// stack's head, no lock, no map. It names no thread until [`Shared::obs_bind`]. `None` when every record is in use.
+    pub fn obs_take(&self) -> Option<u32> {
+        self.recs.pop_free()
+    }
+
+    /// The record [`Shared::obs_take`] gave is `thread`'s: its state made fresh, the admitted count up. Stores to a record nobody else holds.
+    pub fn obs_bind(&self, rec: u32, thread: Tid) {
+        self.recs.set(rec, Rec::fresh(thread));
+        self.recs.set_matched(rec, 0);
+        self.obs_counters().threads.fetch_add(1, Relaxed);
+    }
+
+    /// [`Shared::obs_take`] under a guard that gives the record back if it is dropped before it is bound (a thread that was refused).
+    pub fn obs_hold(&self) -> Option<ObsHold<'_, T>> {
+        let rec = self.obs_take()?;
+        Some(ObsHold { shared: self, rec })
+    }
+
+    /// Retire the thread of record `rec` (not registered: `ObjsCx::obs_retire_rec` forgets first): the record is fresh and free, the count down, and the
+    /// index goes back on the stack. A record that is free already is left alone. One that is on an answer's chain stays on it (its flag and link are
+    /// not part of the record's state): the drain wakes whoever has the record then, or nobody.
     pub fn obs_retire(&self, rec: u32) {
         if self.recs.thread(rec).is_none_or(|t| t == u64::MAX) {
             return;
         }
-        if self.recs.take_owed(rec) {
-            self.obs_counters().take_owed_one();
-        }
         self.recs.set(rec, Rec::fresh(u64::MAX));
         sat_dec(&self.obs_counters().threads);
         self.recs.push_free(rec);
+    }
+}
+
+/// A wait record taken for a thread that is not yet made ([`Shared::obs_hold`]): dropped, it goes back on the free stack; [`ObsHold::keep`] hands
+/// the index to the thread's record, which binds it where the id is known ([`Shared::obs_bind`]) and retires it at the thread's end.
+pub struct ObsHold<'a, T: Object> {
+    shared: &'a Shared<T>,
+    rec: u32,
+}
+
+impl<T: Object> ObsHold<'_, T> {
+    /// The index, which is no longer given back.
+    pub fn keep(self) -> u32 {
+        let rec = self.rec;
+        core::mem::forget(self);
+        rec
+    }
+}
+
+impl<T: Object> Drop for ObsHold<'_, T> {
+    fn drop(&mut self) {
+        self.shared.recs.push_free(self.rec);
     }
 }
 
@@ -659,7 +695,6 @@ impl ObsCounters {
             lost: AtomicU32::new(self.lost.load(Relaxed)),
             threads: AtomicUsize::new(self.threads.load(Relaxed)),
             ports: AtomicUsize::new(self.ports.load(Relaxed)),
-            owed: AtomicUsize::new(self.owed.load(Relaxed)),
             port_room: AtomicUsize::new(self.port_room.load(Relaxed)),
         }
     }
@@ -677,15 +712,6 @@ impl ObsCounters {
     /// Threads admitted and live ports: the room a caller's answer makes ([`Answer::fit`]).
     pub fn room(&self) -> (usize, usize) {
         (self.threads.load(Relaxed), self.ports.load(Relaxed))
-    }
-
-    /// Records flagged owed and not yet taken.
-    pub fn owed(&self) -> usize {
-        self.owed.load(Relaxed)
-    }
-
-    pub(crate) fn take_owed_one(&self) {
-        sat_dec(&self.owed);
     }
 
     /// A port made with no `&mut Registry` (OSP5): the live ports go up by one if the registry's answers already have room to name one more
@@ -722,10 +748,12 @@ impl ObsCounters {
 pub struct Answer {
     pub(crate) notify: Notify,
     gone: ChunkVec<(ObjId, u64, u64)>,
-    /// The registry's own answer: a `Call` entry may be reserved under the lock, and a wake with no room is flagged owed, whoever's answer it is.
+    /// The registry's own answer: a `Call` entry may be reserved under the lock, and the wake vector grows by one before a wake goes on the chain.
     own: bool,
-    /// A wake found no room and its record was flagged owed (`Shared::take_owed`).
-    owed: bool,
+    /// The chain of the records whose wakes found no room in `notify.threads`, in arrival order, linked through the records (NIL: none). This answer's
+    /// own until [`Answer::drain_wakes`].
+    wake_head: u32,
+    wake_tail: u32,
     /// A removed handle's binding note found no room (a defect: the room is prepaid).
     gone_short: u32,
     /// A `channel_call`'s request to queue (CALL2): the calling thread and its number for the call, and the observer record that waits for the reply with the
@@ -746,6 +774,40 @@ pub struct Answer {
     /// The thread that makes this call's reads (CALL3): a read that takes a `channel_call` request records it in the call's record (`CallState::Read`), so that a
     /// resumed call lends its priority to it again. Set by the call's entry for a `channel_read`; 0 (the default) means no thread is known.
     reader: Tid,
+    /// Whether there is room for the notes a `channel_call`'s reply take can make (WN6).
+    room: ReplyRoom,
+    /// A reply's take was refused for that room (WN6): [`Answer::take_refused`] reads it.
+    refused: bool,
+}
+
+/// What an answer has for the notes of a reply's take (WN6): up to `MAX_MSG_HANDLES` removed handles and references.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyRoom {
+    /// The room is there, or is made as it is needed (a caller's own answer, a section fitted for its call).
+    Made,
+    /// The section gave its room back for a sleep ([`Section::idle`]) and has not been fitted since: only a reply with no handle is taken.
+    Given,
+    /// A thread's own section: room for four notes, so only a reply with no handle is taken on it (it needs none, WN8).
+    Own,
+}
+
+impl ReplyRoom {
+    /// Whether a reply with `handles` handles may be taken: a take can make a note and a reference for each, and no note may find no room.
+    pub(crate) fn takes(self, handles: usize) -> bool {
+        match self {
+            ReplyRoom::Made => true,
+            ReplyRoom::Given | ReplyRoom::Own => handles == 0,
+        }
+    }
+}
+
+/// An answer's buffers apart from it: what a call that sleeps over a caller's answer hands to whoever collects next on the hart
+/// ([`Answer::take_room`]). The wake vector has a place for every thread of the system, so a sleeper that kept it would make the heap
+/// grow with the square of the threads.
+pub struct Room {
+    notify: Notify,
+    gone: ChunkVec<(ObjId, u64, u64)>,
+    release: ChunkVec<ObjId>,
 }
 
 impl Default for Answer {
@@ -761,12 +823,15 @@ impl Answer {
             notify: Notify::default(),
             gone: ChunkVec::new(),
             own: false,
-            owed: false,
+            wake_head: NIL,
+            wake_tail: NIL,
             gone_short: 0,
             call: None,
             call_registered: false,
             call_id: 0,
             release: ChunkVec::new(),
+            room: ReplyRoom::Made,
+            refused: false,
             flush: 0,
             reader: 0,
         }
@@ -783,7 +848,7 @@ impl Answer {
     }
 
     /// An answer with a fixed room, made once and never fitted again: `threads` wakes, and `ports` ports named (the external-interrupt
-    /// path's, one per hart, made at boot: OSP5 item 4). A wake past the room flags its observer's record owed (`Shared::take_owed`), so none is lost
+    /// path's, one per hart, made at boot: OSP5 item 4). A wake past the room puts its observer's record on the answer's chain, so none is lost
     /// and nothing is allocated where an interrupt runs (X8). No room for removed handles or releases: a fire removes no handle.
     pub fn with_room(threads: usize, ports: usize) -> Result<Answer, NoMem> {
         let mut a = Answer::new();
@@ -811,6 +876,55 @@ impl Answer {
         Ok(())
     }
 
+    /// Has the answer any buffer?
+    fn has_room(&self) -> bool {
+        self.notify.threads.capacity() != 0
+            || self.notify.ports.capacity() != 0
+            || self.gone.capacity() != 0
+            || self.release.capacity() != 0
+    }
+
+    /// The answer's buffers, taken out for the call's sleep: the answer that is left holds no heap, and what it collects goes on the chain. `None`
+    /// when there is none, or there is something collected to act on. A reply with handles is not taken on what is left ([`ReplyRoom::Given`])
+    /// until a [`refit`](Self::refit). The ports named are a hint and are dropped. Allocates nothing.
+    pub fn take_room(&mut self) -> Option<Room> {
+        if !self.has_room()
+            || !self.notify.threads.is_empty()
+            || !self.gone.is_empty()
+            || !self.release.is_empty()
+        {
+            return None;
+        }
+        self.notify.ports.clear();
+        self.room = ReplyRoom::Given;
+        Some(Room {
+            notify: core::mem::take(&mut self.notify),
+            gone: core::mem::take(&mut self.gone),
+            release: core::mem::take(&mut self.release),
+        })
+    }
+
+    /// Buffers [`take_room`](Self::take_room) took, given to an answer that has none; one that has its own gives them back. Allocates nothing.
+    pub fn put_room(&mut self, r: Room) -> Option<Room> {
+        if self.has_room() {
+            return Some(r);
+        }
+        self.notify = r.notify;
+        self.gone = r.gone;
+        self.release = r.release;
+        None
+    }
+
+    /// [`fit`](Self::fit) for a caller's answer that may have given its room: it takes replies with handles again.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room.
+    pub fn refit<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
+        self.fit(shared)?;
+        self.room = ReplyRoom::Made;
+        Ok(())
+    }
+
     /// A pager to flush (its slot plus one), noted by the read that made room in its request channel.
     pub(crate) fn set_flush(&mut self, pager: u32) {
         self.flush = pager;
@@ -819,6 +933,27 @@ impl Answer {
     /// The pager to flush now (its slot plus one; 0: none), taken: the caller flushes it with no lock held.
     pub fn take_flush(&mut self) -> u32 {
         core::mem::take(&mut self.flush)
+    }
+
+    /// The room a reply's take finds here (WN6).
+    pub(crate) fn reply_room(&self) -> ReplyRoom {
+        self.room
+    }
+
+    /// A reply's take was refused for want of room (WN6).
+    pub(crate) fn note_refused(&mut self) {
+        self.refused = true;
+    }
+
+    /// Whether a reply's take was refused for want of room since [`Answer::clear_refused`] (WN6): the call is not to be kept for it yet, the kernel
+    /// makes the room once first.
+    pub fn take_refused(&self) -> bool {
+        self.refused
+    }
+
+    /// The refusal is acted on.
+    pub fn clear_refused(&mut self) {
+        self.refused = false;
     }
 
     /// The references the call could not give back, for the full path to release (`Registry::release`).
@@ -883,14 +1018,23 @@ impl Answer {
         self.gone.clear();
     }
 
-    /// A wake found no room: the caller takes the owed records after its locks (`Shared::take_owed`).
-    pub fn owed(&self) -> bool {
-        self.owed
-    }
-
-    /// The owed records have been taken (`Shared::take_owed`): the flag goes.
-    pub fn clear_owed(&mut self) {
-        self.owed = false;
+    /// The wakes that found no room in the vector: each chained record's thread is given to `f`, in arrival order, and the chain is empty afterwards.
+    /// Called after the caller's locks, after the vector's wakes. The record's thread is read here, not at the match, and its flag is cleared first, so
+    /// a match made from now on is chained anew. A record with no thread (retired since) wakes nobody.
+    ///
+    /// **A chain is its answer's alone**: a later match of one of its records, by any section, leaves the wake to this drain. So an answer with a
+    /// non-empty chain crosses no preemption point, window or sleep (a preempted owner would hold another thread's wake with nobody to inherit its
+    /// priority): a caller whose section runs with interrupts on turns them off from the collection to the end of the drain.
+    pub fn drain_wakes(&mut self, recs: &RecArena, f: &mut dyn FnMut(Tid)) {
+        let mut i = core::mem::replace(&mut self.wake_head, NIL);
+        self.wake_tail = NIL;
+        while i != NIL {
+            let next = recs.wake_unchain(i);
+            if let Some(t) = recs.thread(i).filter(|&t| t != u64::MAX) {
+                f(t);
+            }
+            i = next;
+        }
     }
 
     /// The threads named so far are forgotten (they were woken: what the answer collects next is the next wakes').
@@ -909,7 +1053,7 @@ impl Answer {
         if self.notify.is_empty() {
             self.notify = Notify::default();
         }
-        // (the room for removed-handle notes and references owed, which a section's call refits when it wakes (`Section::fit_call`): a sleeper holds only the section itself)
+        // (the room for removed-handle notes and references owed, which a section's call refits when it has a reply to take, WN6, `Section::fit_call`: a sleeper holds only the section itself)
         if self.gone.is_empty() {
             self.gone = ChunkVec::default();
         }
@@ -924,17 +1068,24 @@ impl Answer {
         self.notify.ports.clear();
         self.gone.clear();
         self.release.clear();
-        self.owed = false;
+        // (the chain is not reset: its records would stay claimed, and no later wake of theirs could be chained)
+        debug_assert!(
+            self.wake_head == NIL,
+            "an answer cleared with wakes on its chain"
+        );
     }
 
     /// Anything to act on?
     pub fn is_empty(&self) -> bool {
-        self.notify.is_empty() && self.gone.is_empty() && !self.owed && self.flush == 0
+        self.notify.is_empty() && self.gone.is_empty() && self.wake_head == NIL && self.flush == 0
     }
 }
 
 /// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (`TEARDOWN_HANDLES`, SCHED-SMP-SPEC X4).
 pub const SECTION_GONE: usize = 256;
+
+/// The notes [`Section::fit_notes`] makes room for: under one frame of them (a request of the reserve's is at most that).
+pub const RESERVE_NOTES: usize = 64;
 
 /// The answer of the full path's sections (ORG1, LA3 K22): their wakes, their removed-handle notes and the references they could not give back,
 /// collected in one answer and the emptied spares `take_notify` hands out in turn (so that a section that starts while another's answer is still being acted
@@ -949,7 +1100,12 @@ pub struct Section {
     /// KSC6, K25: a creation of this call was refused for want of room that garbage may hold (set where the refusal is made, read by the call's `room_decide`).
     pub(crate) short: bool,
     spares: ChunkVec<Notify>,
+    /// The section is a thread's own, made with the thread for its waits (WN2): a wait that can sleep runs on it (WN3).
+    own_of_thread: bool,
 }
+
+/// The room a thread's own section has for removed-handle notes and for references owed (`Section::new_own`, WN2).
+pub const OWN_NOTES: usize = 4;
 
 impl Section {
     /// A section answer with no room made (`ObjsCx::obs_enable` and `obs_admit` make it).
@@ -959,7 +1115,35 @@ impl Section {
             dying: crate::dying::Dying::new(),
             short: false,
             spares: ChunkVec::new(),
+            own_of_thread: false,
         }
+    }
+
+    /// A thread's own section (WN2), made in its box (KT13: a section is built on no caller's frame): room for [`OWN_NOTES`] removed-handle notes and
+    /// references owed, reserved once; none for thread ids or ports, and it makes none (`own` false, WN3: its answer allocates nothing, so every wake
+    /// it collects goes on its chain, [`Answer::drain_wakes`]). Its view may not allocate under a lock ([`View::may_grow`]).
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room for the box or the two rooms.
+    #[inline(never)]
+    pub fn new_own() -> Result<crate::fbox::FBox<Section>, NoMem> {
+        let mut s = crate::fbox::FBox::try_new_with(Section::new).map_err(|_| NoMem)?;
+        s.own_of_thread = true;
+        s.ans.own = false;
+        s.ans.room = ReplyRoom::Own;
+        s.ans.gone.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
+        s.ans.release.try_reserve(OWN_NOTES).map_err(|_| NoMem)?;
+        Ok(s)
+    }
+
+    /// Notes of removed handles and references owed that found no room in this section ([`Answer::gone_short`]).
+    pub fn gone_short(&self) -> u32 {
+        self.ans.gone_short()
+    }
+
+    /// Whether the section is a thread's own ([`Section::new_own`]).
+    pub fn own_of_thread(&self) -> bool {
+        self.own_of_thread
     }
 
     /// The answer and `want` spares made roomy for `t` threads and `p` ports. A frame of its own (KT13).
@@ -1018,17 +1202,53 @@ impl Section {
     /// notes of the biggest section. Allocates only to grow; `Err`: no memory (the call takes the legacy path).
     pub fn fit_call<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
         self.ans.fit(shared)?;
-        self.fit_gone()
+        self.fit_gone()?;
+        if !self.own_of_thread {
+            self.ans.room = ReplyRoom::Made;
+        }
+        Ok(())
     }
 
-    /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`).
+    /// Room for [`RESERVE_NOTES`] removed-handle notes and the references owed, in one frame or less: what a section that cannot be refused takes
+    /// from the reserve when [`fit_call`](Self::fit_call) is refused. A wake with no room goes on a chain; a note with none is lost, so who closes
+    /// handles in such a section closes no more than [`note_room`](Self::note_room) of them. Allocates only to grow.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room.
+    pub fn fit_notes(&mut self) -> Result<(), NoMem> {
+        self.ans
+            .gone
+            .try_reserve(RESERVE_NOTES.saturating_sub(self.ans.gone.len()))
+            .map_err(|_| NoMem)?;
+        self.ans
+            .release
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.ans.release.len()))
+            .map_err(|_| NoMem)
+    }
+
+    /// The removed-handle notes there is room for now.
+    pub fn note_room(&self) -> usize {
+        self.ans.gone.capacity().saturating_sub(self.ans.gone.len())
+    }
+
+    /// Whether the section gave its room back for a sleep and has not been fitted since (WN6).
+    pub fn room_given(&self) -> bool {
+        self.ans.room == ReplyRoom::Given
+    }
+
+    /// The call is about to sleep: its room for wakes goes back to the heap until it wakes (`Answer::shrink_room`). A thread's own section keeps what
+    /// it has (WN3): it is the thread's for its life, and a woken wait makes nothing.
     pub fn idle(&mut self) {
-        self.ans.shrink_room();
+        if !self.own_of_thread {
+            self.ans.shrink_room();
+            self.ans.room = ReplyRoom::Given;
+        }
     }
 
     /// Empty the section for the next call (its room stays): what a finished call leaves is none of the next call's.
     pub fn clear_call(&mut self) {
         self.ans.clear();
+        self.ans.refused = false;
         self.dying = crate::dying::Dying::new();
         self.short = false;
     }
@@ -3114,8 +3334,9 @@ impl Obs<'_> {
         }
     }
 
-    /// Record `rec`'s thread is to be woken: into the answer, or, with no room there, the record flagged owed (a caller's answer: the caller takes it
-    /// after its locks) or the wake counted lost (never: the record is flagged owed when the answer's room is short and cannot grow).
+    /// Record `rec`'s thread is to be woken: into the answer's vector, or, with no room there, the record onto the answer's chain (the caller drains it
+    /// after its locks, [`Answer::drain_wakes`]). The record is off its object's list, so the wake must not be dropped: a call's section is fitted at its
+    /// start and a thread admitted after it has no room there. Allocates nothing on the chain and takes no lock (legal in an interrupt, X8).
     fn collect(&mut self, rec: u32, thread: Tid) {
         let t = &mut self.ans.notify.threads;
         if t.len() < t.capacity() {
@@ -3123,13 +3344,12 @@ impl Obs<'_> {
         } else if self.ans.own && t.try_reserve(1).is_ok() {
             // (ORG4: an admission made in a call's own section made its room there, not here: the registry's own answer grows by one)
             t.try_push(thread).reserved();
-        } else {
-            // (no room, and none to be had: the record is flagged owed and the caller takes it after its locks, `Shared::take_owed`; the record is off its list, so
-            // the wake must not be dropped: a call's section is fitted at its start and a thread admitted after it has no room there)
-            if !self.recs.set_owed(rec) {
-                self.oc.owed.fetch_add(1, Relaxed);
+        } else if self.recs.wake_chain_claim(rec) {
+            match self.ans.wake_tail {
+                NIL => self.ans.wake_head = rec,
+                tail => self.recs.set_wake_next(tail, rec),
             }
-            self.ans.owed = true;
+            self.ans.wake_tail = rec;
         }
     }
 
@@ -3172,8 +3392,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         if self.sec.ans.release.is_empty() {
             return;
         }
-        let list = core::mem::take(&mut self.sec.ans.release);
-        for &o in list.iter() {
+        // (one at a time, so that the list keeps its room: a thread's own section cannot make it again, WN5)
+        while let Some(o) = self.sec.ans.pop_release() {
             self.release(o);
         }
     }
@@ -3213,8 +3433,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         Ok(())
     }
 
-    /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed): the index of its wait record, which the caller keeps (the kernel in the
-    /// thread's own record, `thread::set_obs_rec`: there is no map from a thread to its record, ORG2). The answers' room for it is made first, here, for the
+    /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed): the index of its wait record, which the caller keeps (the kernel's
+    /// own thread's wait keeps it for the wait; a user thread is made with its record, `Shared::obs_take`: there is no map from a thread to its record, ORG2). The answers' room for it is made first, here, for the
     /// section's answer (a converted call's is fitted from the counters at its start, `Answer::fit`); the record itself is [`Shared::obs_admit`]'s (one
     /// compare-and-swap on the free stack, no lock). `NoMem` when every record is in use (the table is sized for the thread backstop).
     pub fn obs_admit(&mut self, thread: Tid) -> Result<u32, NoMem> {
@@ -3268,17 +3488,26 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         self.obs_register_rec(rec, obj, kind, via)
     }
 
+    /// Whether the call is on a thread's own section ([`Section::new_own`]).
+    pub fn on_own_section(&self) -> bool {
+        self.sec.own_of_thread
+    }
+
     /// The call is about to sleep (a registered waiter): the room its section holds for wakes goes back (`Section::idle`), so that the threads asleep in calls hold none.
     pub fn obs_idle(&mut self) {
         self.sec.idle();
     }
 
-    /// The call is awake: the room for the wakes it may make is made again. `Err`: the heap has none now; the kernel's caller waits for the memory and tries again (no lock is
-    /// held across the sleep), so a removed-handle note the rest of the call makes always has its room (K22).
+    /// The call is awake: the room for the wakes and notes it may make is made again, once (WN6; no lock is held). `Err`: the heap has none now, and
+    /// a reply that needs the room is not taken ([`Answer::take_refused`]), so a removed-handle note the rest of the call makes always has its room (K22).
     ///
     /// # Errors
     /// `NoMem` when the heap has no room for the section's buffers.
     pub fn obs_awake(&mut self) -> Result<(), NoMem> {
+        // (a thread's own section gave nothing back, and is never fitted: WN3)
+        if self.sec.own_of_thread {
+            return Ok(());
+        }
         self.sec.fit_call(&self.reg.shared)
     }
 

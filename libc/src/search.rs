@@ -1,11 +1,11 @@
 //! `<search.h>` (`insque`, `remque`, `lsearch`, `lfind`, the `hsearch` table, the `tsearch` tree), `readv` and `writev`
 //! (`<sys/uio.h>`), and `nl_langinfo` (`<langinfo.h>`): the next batch of the gap list (`LIBC-GAPS.md`, phase 2).
 
+use crate::sync::Mutex;
 use crate::{errno, fd};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use rt::sync::Mutex;
 
 const ENOENT: c_int = 2;
 const ENOMEM: c_int = 12;
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn lfind(
 ) -> *mut c_void {
     for i in 0..*nelp {
         let e = (base as *const u8).add(i * width) as *const c_void;
-        if cmp(key, e) == 0 {
+        if crate::sig::callback(|| cmp(key, e)) == 0 {
             return e as *mut c_void;
         }
     }
@@ -116,6 +116,7 @@ fn hash(k: &[u8]) -> usize {
 
 #[no_mangle]
 pub extern "C" fn hcreate(nel: usize) -> c_int {
+    let _entry = crate::sig::enter();
     let mut g = HTAB.lock();
     if g.is_some() {
         return 1; // (glibc: a second hcreate leaves the table as it is)
@@ -144,12 +145,14 @@ pub extern "C" fn hcreate(nel: usize) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn hdestroy() {
+    let _entry = crate::sig::enter();
     *HTAB.lock() = None;
 }
 
 /// `hsearch(item, action)`: `ENTER` is 1, `FIND` is 0.
 #[no_mangle]
 pub unsafe extern "C" fn hsearch(item: Entry, action: c_int) -> *mut Entry {
+    let _entry = crate::sig::enter();
     let mut g = HTAB.lock();
     let Some(t) = g.as_mut() else {
         errno::set(ESRCH_NO_TABLE);
@@ -199,13 +202,14 @@ pub unsafe extern "C" fn tsearch(
     rootp: *mut *mut c_void,
     cmp: Cmp,
 ) -> *mut c_void {
+    let _entry = crate::sig::enter();
     if rootp.is_null() {
         return core::ptr::null_mut();
     }
     let mut link = rootp as *mut *mut Node;
     while !(*link).is_null() {
         let n = *link;
-        match cmp(key, (*n).key).cmp(&0) {
+        match crate::sig::callback(|| cmp(key, (*n).key)).cmp(&0) {
             Ordering::Equal => return n as *mut c_void,
             Ordering::Less => link = &mut (*n).left,
             Ordering::Greater => link = &mut (*n).right,
@@ -231,7 +235,7 @@ pub unsafe extern "C" fn tfind(
     }
     let mut n = *rootp as *mut Node;
     while !n.is_null() {
-        match cmp(key, (*n).key).cmp(&0) {
+        match crate::sig::callback(|| cmp(key, (*n).key)).cmp(&0) {
             Ordering::Equal => return n as *mut c_void,
             Ordering::Less => n = (*n).left,
             Ordering::Greater => n = (*n).right,
@@ -247,6 +251,7 @@ pub unsafe extern "C" fn tdelete(
     rootp: *mut *mut c_void,
     cmp: Cmp,
 ) -> *mut c_void {
+    let _entry = crate::sig::enter();
     if rootp.is_null() {
         return core::ptr::null_mut();
     }
@@ -254,7 +259,7 @@ pub unsafe extern "C" fn tdelete(
     let mut parent: *mut Node = core::ptr::null_mut();
     while !(*link).is_null() {
         let n = *link;
-        match cmp(key, (*n).key).cmp(&0) {
+        match crate::sig::callback(|| cmp(key, (*n).key)).cmp(&0) {
             Ordering::Less => {
                 parent = n;
                 link = &mut (*n).left;
@@ -323,12 +328,13 @@ unsafe fn destroy(n: *mut Node, free_node: unsafe extern "C" fn(*mut c_void)) {
     }
     destroy((*n).left, free_node);
     destroy((*n).right, free_node);
-    free_node((*n).key as *mut c_void);
+    crate::sig::callback(|| free_node((*n).key as *mut c_void));
     drop(alloc::boxed::Box::from_raw(n));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tdestroy(root: *mut c_void, free_node: unsafe extern "C" fn(*mut c_void)) {
+    let _entry = crate::sig::enter();
     destroy(root as *mut Node, free_node);
 }
 
@@ -351,6 +357,8 @@ unsafe fn iovs<'a>(iov: *const IoVec, n: c_int) -> &'a [[u64; 2]] {
 
 #[no_mangle]
 pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
         errno::set(EINVAL);
         return -1;
@@ -391,6 +399,8 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize
 
 #[no_mangle]
 pub unsafe extern "C" fn readv(fd: c_int, iov: *const IoVec, n: c_int) -> isize {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
         errno::set(EINVAL);
         return -1;

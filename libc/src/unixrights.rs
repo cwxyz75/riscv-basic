@@ -264,6 +264,9 @@ pub(crate) fn recv(
         match r {
             Ok(g) => {
                 done += g.n;
+                if !peek && (g.n != 0 || g.rights.is_some()) {
+                    crate::cancel::moved();
+                }
                 let go_on = waitall && streamrights::waitall_continues(done, total, &g, peek);
                 got.cut |= g.ctrunc;
                 if let Some((b, _)) = g.rights {
@@ -413,6 +416,9 @@ pub(crate) fn bundle_of(fds: &[c_int]) -> Result<(Bundle, Vec<Arc<fd::File>>), c
         appends: Vec::new(),
         entries,
         cwd: None,
+        keep: None,
+        alarm: None,
+        walls: alloc::vec::Vec::new(),
     };
     let h = crate::bundle::send(&mut p)?;
     Ok((Bundle(h), core::mem::take(&mut p.appends)))
@@ -426,6 +432,7 @@ pub(crate) unsafe fn sendmsg(
     name: *const c_void,
     namelen: u32,
     fds: &[c_int],
+    cred: bool,
 ) -> isize {
     let fail = |e: c_int| -> isize {
         errno::set(e);
@@ -463,7 +470,11 @@ pub(crate) unsafe fn sendmsg(
             Err(e) => fail(e),
         }
     } else {
-        crate::unix::send_msg_rights(&u, iov, flags, name, namelen, bundle)
+        let with = crate::unix::Ancillary {
+            rights: Some(bundle),
+            cred,
+        };
+        crate::unix::send_msg_ancillary(&u, iov, flags, name, namelen, with)
     };
     if r >= 0 {
         // (what was sent: a file with no stream of its own is written at its end by both sides from now on)

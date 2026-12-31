@@ -532,14 +532,14 @@ fn a_suspended_thread_is_made_with_its_object_stopped_and_a_register_image() {
         "a1 is the tid"
     );
     // a resume lowers it to 0: SUSPENDED falls and the parked thread is to be woken
-    let (tid, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();
+    let (tid, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle, 0).unwrap();
     assert_eq!((tid, wake), (77, true));
     assert_eq!(
         ipc::signals_of_object(&w.us.shared.reg, obj).unwrap() & signals::SUSPENDED,
         0
     );
     assert_eq!(
-        ksys::thread_resume(&mut w.us, 1, 5, s.handle),
+        ksys::thread_resume(&mut w.us, 1, 5, s.handle, 0),
         Err(Status::BadState),
         "not suspended any more"
     );
@@ -553,7 +553,7 @@ fn a_resume_before_a_suspended_thread_first_runs_is_not_lost() {
     let mut s = w.spawn(r).unwrap();
     // the spawner's half, and a resume at once (the fork-child sequence with no pause)
     ksys::thread_registered_by_spawner(&mut w.us, 77, &mut s);
-    let (tid, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();
+    let (tid, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle, 0).unwrap();
     assert_eq!((tid, wake), (77, true));
     // the thread's own registration, when it first runs: the image the spawner made says that the stopped state was registered, and a resume
     // has used it up, so the thread does not make it again (the kernel's `user_thread_main` tests this)
@@ -575,7 +575,7 @@ fn a_thread_asleep_in_the_park_at_the_return_counts_as_parked_not_blocked_in_a_c
     ksys::thread_registered_by_spawner(&mut w.us, 88, &mut s);
     // the thread is asleep in the park of a stopped process: a suspend finds it stopped there
     w.us.with_thread(88, |t| t.parked = true).unwrap();
-    ksys::thread_suspend(&mut w.us, 1, 5, s.handle).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle, 0).unwrap();
     assert!(
         ksys::thread_state_target(&w.us, 1, 5, s.handle, true).is_ok(),
         "its registers can be written: it is parked at the return to user mode"
@@ -583,7 +583,7 @@ fn a_thread_asleep_in_the_park_at_the_return_counts_as_parked_not_blocked_in_a_c
     // a thread that is blocked in a call and not parked there: nothing until it reaches its stop point, then a read, no write (OLF4: strict)
     let mut s2 = w.spawn(w.plain()).unwrap();
     ksys::thread_registered_by_spawner(&mut w.us, 89, &mut s2);
-    let (_, parked) = ksys::thread_suspend(&mut w.us, 1, 5, s2.handle).unwrap();
+    let (_, parked) = ksys::thread_suspend(&mut w.us, 1, 5, s2.handle, 0).unwrap();
     assert!(!parked);
     assert_eq!(
         ksys::thread_state_target(&w.us, 1, 5, s2.handle, false),
@@ -599,7 +599,7 @@ fn a_thread_asleep_in_the_park_at_the_return_counts_as_parked_not_blocked_in_a_c
         ksys::thread_state_target(&w.us, 1, 5, s2.handle, true),
         Err(Status::BadState)
     );
-    let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s2.handle).unwrap();
+    let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s2.handle, 0).unwrap();
     assert!(wake, "a thread stopped in its call is woken by the resume");
 }
 
@@ -614,15 +614,15 @@ fn a_suspend_that_finds_a_thread_still_asleep_in_the_park_raises_suspended() {
         w.us.with_thread(90, |t| t.suspend().is_some_and(|s| s.stopped()))
             .unwrap()
     };
-    ksys::thread_suspend(&mut w.us, 1, 5, s.handle).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle, 0).unwrap();
     assert!(
         stopped(&mut w),
         "parked at the return: stopped, SUSPENDED up"
     );
-    let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();
+    let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle, 0).unwrap();
     assert!(wake);
     // the thread has not run: it is still parked
-    ksys::thread_suspend(&mut w.us, 1, 5, s.handle).unwrap();
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle, 0).unwrap();
     assert!(
         stopped(&mut w),
         "suspended again while still in the park: SUSPENDED rises again"
@@ -1449,4 +1449,92 @@ fn a_refused_spawn_gives_its_thread_slot_back_exactly_once() {
     let mut s = w.spawn(plain).expect("room again");
     w.register(&mut s);
     assert_eq!(reserved(&w), before + 1, "a thread holds its unit");
+}
+
+/// SGN1: `thread_self` names the one object the thread has, a new handle each call with [`Rights::THREAD_SELF`], and is refused (QUOTA) with nothing made
+/// when the caller's table has no slot; `thread_suspend`'s flags word is checked, and the two counts are resumed each on its own.
+#[test]
+fn thread_self_names_the_one_object_and_the_two_counts_are_their_own() {
+    let mut w = world();
+    let mut s = w.spawn(w.plain()).unwrap();
+    ksys::thread_registered_by_spawner(&mut w.us, 91, &mut s);
+    assert_eq!(
+        ksys::thread_suspend(&mut w.us, 1, 5, s.handle, 2),
+        Err(Status::InvalidArgs)
+    );
+    ksys::thread_suspend(&mut w.us, 1, 5, s.handle, abi::suspend_flags::AT_USER).unwrap();
+    assert_eq!(
+        ksys::thread_resume(&mut w.us, 1, 5, s.handle, 0),
+        Err(Status::BadState),
+        "the plain count is 0"
+    );
+    ksys::thread_resume(&mut w.us, 1, 5, s.handle, abi::suspend_flags::AT_USER).unwrap();
+    let own = |w: &mut W| {
+        let p = w.us.shared.procs.get(&2).unwrap();
+        let parts = w.us.parts;
+        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+        ksys::thread_self(parts, objs, &p.handles, &mut w.jobs, (2, p.job), 91)
+    };
+    let a = own(&mut w).unwrap();
+    let b = own(&mut w).unwrap();
+    assert_ne!(a, b);
+    let mut fill = 0;
+    let p = w.us.shared.procs.get(&2).unwrap();
+    while p.handles.held_ref().room() > 0 {
+        p.handles
+            .held_mut()
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                abi::Handle(a),
+                abi::rights::Rights::THREAD_SELF,
+            )
+            .unwrap();
+        fill += 1;
+        assert!(fill <= 1 << 20, "the table has a limit");
+    }
+    assert_eq!(own(&mut w), Err(Status::Quota));
+}
+
+/// WN2: the order the kernel's spawner makes a thread in: the record is taken before the call, bound where the thread gets its id (before the thread is
+/// registered, so before it can run), and it names the thread with nothing registered and no word matched. This is the `kcore` half, the steps made by
+/// hand: that the kernel's spawner makes them is seen only on the machine (the suite's `a_threads_first_wait_admits_nothing`: a new thread has its
+/// record, bound to it, before its first blocking call).
+#[test]
+fn a_spawned_thread_has_its_wait_record_before_it_runs() {
+    let mut w = world();
+    let reg = w.us.shared.reg.shared().clone();
+    let free = reg.recs().free_len();
+    let admitted = reg.obs_counters().room().0;
+    let hold = reg.obs_hold().expect("a free record");
+    assert_eq!(reg.recs().free_len(), free - 1);
+    assert_eq!(reg.obs_counters().room().0, admitted, "not yet a thread's");
+    let mut s = w.spawn(w.plain()).unwrap();
+    let tid = 1000 + w.us.parts.count() as u64;
+    let rec = hold.keep();
+    reg.obs_bind(rec, tid);
+    w.register(&mut s);
+    assert_eq!(reg.recs().thread(rec), Some(tid));
+    assert_eq!(reg.obs_counters().room().0, admitted + 1);
+    assert_eq!(reg.obs_matched(rec), None);
+    assert!(w.us.shared.reg.obs_registration_of(rec).is_none());
+    reg.obs_retire(rec);
+    assert_eq!(reg.recs().free_len(), free);
+}
+
+/// WN2: a record held for a spawn that is then refused goes back when the hold is dropped (`kcore::observe::ObsHold`, what `PreparedThread` holds).
+#[test]
+fn a_refused_spawn_gives_its_wait_record_back() {
+    let mut w = world();
+    let reg = w.us.shared.reg.shared().clone();
+    let free = reg.recs().free_len();
+    let admitted = reg.obs_counters().room().0;
+    {
+        let _hold = reg.obs_hold().expect("a free record");
+        // (an entry that is not executable: refused after the record was taken)
+        let mut rec = w.plain();
+        rec[0] = CODE + 0x10_000;
+        assert!(w.spawn(rec).is_err());
+    }
+    assert_eq!(reg.recs().free_len(), free);
+    assert_eq!(reg.obs_counters().room().0, admitted);
 }

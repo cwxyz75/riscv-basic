@@ -24,6 +24,7 @@ Test PASSED
 pthread_rwlockattr_setpshared/1-1: exit 0
 Test PASSED
 pthread_rwlock_destroy/1-1: exit 0
+pthread_rwlock_destroy/3-1: exit 0
 main: create thread
 child: lock for reading
 child: get read lock
@@ -56,6 +57,17 @@ rd_thread: acquired read lock
 rd_thread: unlock read lock
 Test PASSED
 pthread_rwlock_rdlock/1-1: exit 0
+main: attempt write lock
+main: acquired write lock
+sig_thread: attemp read lock
+main: fire SIGUSR1 to sig_thread
+sig_handler: handled signal SIGUSR1
+sig_thread: correctly still blocking after signal handler returns
+main: unlock write lock
+sig_thread: acquired read lock
+sig_thread: unlock read lock
+Test PASSED
+pthread_rwlock_rdlock/4-1: exit 0
 Test PASSED
 pthread_rwlock_rdlock/5-1: exit 0
 main: attempt read lock
@@ -110,6 +122,15 @@ thread2: acquired read lock
 thread2: unlock read lock
 Test PASSED
 pthread_rwlock_timedrdlock/5-1: exit 0
+main: attempt write lock
+main: acquired write lock
+thread: attempt timed read lock, 5 seconds
+main: fire SIGUSR1 to thread
+sig_handler: signal is handled by sig_thread
+thread: timer correctly expired
+main: unlock write lock
+Test PASSED
+pthread_rwlock_timedrdlock/6-1: exit 0
 main: create thread0
 thread: attempt timed write lock, 3 secs
 thread: acquired write lock
@@ -171,6 +192,15 @@ thread2: acquired write lock
 thread2: unlock write lock
 Test PASSED
 pthread_rwlock_timedwrlock/5-1: exit 0
+main: attempt write lock
+main: acquired write lock
+thread: attempt timed write lock, 5 seconds
+main: fire SIGUSR1 to thread
+sig_handler: signal is handled by sig_thread
+thread: timer correctly expired
+main: unlock write lock
+Test PASSED
+pthread_rwlock_timedwrlock/6-1: exit 0
 main: attempt pthread_rwlock_tryrdlock
 main: acquired read lock
 main: create rd_thread1
@@ -238,8 +268,35 @@ thread: acquired write lock
 thread: unlock write lock
 Test PASSED
 pthread_rwlock_wrlock/1-1: exit 0
+main: attempt write lock
+sig_thread: attempt write lock
+main: fire SIGUSR1 to sig_thread
+sig_handler: handled signal SIGUSR1
+sig_thread: correctly still blocking after signal handler returns
+main: unlock write lock
+sig_thread: acquired write lock
+sig_thread: unlock write lock
+Test PASSED
+pthread_rwlock_wrlock/2-1: exit 0
+main: attempt write lock
+main: acquired write lock
+main: attempt write lock
+main: correctly got EDEADLK
+Test PASSED
+pthread_rwlock_wrlock/3-1: exit 0
+Test PASSED
+pthread_cond_broadcast/1-1: exit 0
+Test PASSED
+pthread_cond_broadcast/2-1: exit 0
+Test PASSED
+pthread_cond_broadcast/2-2: exit 0
+pthread_cond_broadcast/2-3: exit 0
+Test PASSED
+pthread_cond_broadcast/4-1: exit 0
+pthread_cond_broadcast/4-2: exit 0
 Test PASSED
 pthread_cond_destroy/1-1: exit 0
+pthread_cond_destroy/2-1: exit 0
 Test PASSED
 pthread_cond_destroy/3-1: exit 0
 Test PASSED
@@ -251,7 +308,15 @@ pthread_cond_init/3-1: exit 0
 Test PASSED
 pthread_cond_init/4-3: exit 0
 Test PASSED
+pthread_cond_signal/1-1: exit 0
+pthread_cond_signal/1-2: exit 0
+Test PASSED
+pthread_cond_signal/2-1: exit 0
+Test PASSED
 pthread_cond_signal/2-2: exit 0
+Test PASSED
+pthread_cond_signal/4-1: exit 0
+pthread_cond_signal/4-2: exit 0
 Test PASSED
 pthread_cond_timedwait/1-1: exit 0
 Test PASSED
@@ -260,10 +325,57 @@ Test PASSED
 pthread_cond_timedwait/2-2: exit 0
 Test PASSED
 pthread_cond_timedwait/2-3: exit 0
+pthread_cond_timedwait/2-4: exit 0
+[??:??:??]
+Test starting
+[??:??:??]
+ Process-shared primitive will be tested
+[??:??:??]
+ Alternative clock for cond will be tested
+pthread_cond_timedwait/2-5: exit 0
+[??:??:??]
+Test starting
+[??:??:??]
+ Process-shared primitive will be tested
+[??:??:??]
+ Alternative clock for cond will be tested
+pthread_cond_timedwait/2-6: exit 0
+pthread_cond_timedwait/2-7: exit 0
 Test PASSED
 pthread_cond_timedwait/3-1: exit 0
 Test PASSED
 pthread_cond_timedwait/4-1: exit 0
+[??:??:??]
+Test starting
+[??:??:??]
+System abilities:
+[??:??:??]
+ TPS : 200809
+[??:??:??]
+ CS  : 200809
+[??:??:??]
+ MON : 200809
+[??:??:??]
+ MF  : 200809
+[??:??:??]
+Test passed
+pthread_cond_timedwait/4-2: exit 0
+pthread_cond_timedwait/4-3: exit 0
+Test PASSED
+pthread_cond_wait/1-1: exit 0
+Test PASSED
+pthread_cond_wait/2-1: exit 0
+pthread_cond_wait/2-2: exit 0
+[??:??:??]
+Test starting
+[??:??:??]
+ Process-shared primitive will be tested
+[??:??:??]
+ Alternative clock for cond will be tested
+pthread_cond_wait/2-3: exit 0
+Test PASSED
+pthread_cond_wait/3-1: exit 0
+pthread_cond_wait/4-1: exit 0
 TEST PASSED
 sem_init/1-1: exit 0
 TEST PASSED
@@ -284,6 +396,7 @@ TEST PASSED
 sem_init/5-2: exit 0
 Test skipped
 sem_init/6-1: exit 0
+sem_init/7-1: exit 5
 TEST PASSED
 sem_open/1-1: exit 0
 TEST PASSED
@@ -319,6 +432,7 @@ TEST PASSED
 sem_unlink/1-1: exit 0
 TEST PASSED
 sem_unlink/2-1: exit 0
+sem_unlink/2-2: exit 0
 TEST PASSED
 sem_unlink/4-1: exit 0
 [??:??:??]
@@ -344,4 +458,4 @@ sem_unlink/7-1: exit 0
 [??:??:??]
 Test passed
 sem_unlink/9-1: exit 0
-pts: 77 of 77 passed
+pts: 108 of 109 passed

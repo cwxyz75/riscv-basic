@@ -42,6 +42,14 @@ fn name(b: &Body<'_>) -> String {
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
         Body::Cwd { path } => format!("cwd {}", String::from_utf8_lossy(path)),
+        Body::Kept { .. }
+        | Body::LockOwner { .. }
+        | Body::LockToken
+        | Body::Listening { .. }
+        | Body::TimerWall { .. } => {
+            format!("{b:?}")
+        }
+        Body::Alarm { value, period } => format!("alarm {value} {period}"),
     }
 }
 
@@ -214,6 +222,70 @@ fn registrations_read_back_as_written() {
         );
     }
     assert_eq!(back, regs);
+}
+
+#[test]
+fn the_alarm_left_reads_back_and_a_short_one_is_refused() {
+    let mut w = Writer::new();
+    w.alarm(5_000_000_000, 1_000_000).unwrap();
+    let msgs = w.finish().unwrap();
+    let mut got = Vec::new();
+    for m in &msgs {
+        Decoder::new().message(
+            &m.bytes,
+            &m.handles,
+            &mut |e| {
+                if let Body::Alarm { value, period } = e.body {
+                    got.push((value, period));
+                }
+                Ok(())
+            },
+            &mut |_| panic!("nothing to close"),
+        );
+    }
+    assert_eq!(got, [(5_000_000_000, 1_000_000)]);
+    // (a time left of 0 is no alarm: refused, not handed on)
+    let mut w = Writer::new();
+    w.alarm(0, 1_000_000).unwrap();
+    for m in &w.finish().unwrap() {
+        Decoder::new().message(
+            &m.bytes,
+            &m.handles,
+            &mut |_| panic!("a record with no time left"),
+            &mut |_| {},
+        );
+    }
+}
+
+#[test]
+fn a_wall_clock_timer_reads_back_as_written() {
+    let body = |cancel_on_set, cancelled| Body::TimerWall {
+        at: 7,
+        generation: 3,
+        offset: -5,
+        ppb: -400,
+        period: 1_000_000,
+        cancel_on_set,
+        cancelled,
+        next: u64::MAX - 1,
+    };
+    for (on_set, done) in [(false, false), (true, false), (true, true)] {
+        let mut w = Writer::new();
+        w.process(&body(on_set, done), &[]).unwrap();
+        let mut got = Vec::new();
+        for m in &w.finish().unwrap() {
+            Decoder::new().message(
+                &m.bytes,
+                &m.handles,
+                &mut |e| {
+                    got.push(format!("{:?}", e.body));
+                    Ok(())
+                },
+                &mut |_| panic!("nothing to close"),
+            );
+        }
+        assert_eq!(got, [format!("{:?}", body(on_set, done))]);
+    }
 }
 
 #[test]
@@ -844,6 +916,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
                 rcvbuf: 65536,
                 sndbuf: 4096,
                 reuse: true,
+                peer_pid: 7,
             },
         },
         &[10, 12],
@@ -887,7 +960,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
     assert_eq!(s.accepted.len(), 3);
     assert_eq!(
         s.accepted[0].2,
-        "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true } \u{1}\0/run/a \u{1}\0/run/b"
+        "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true, peer_pid: 7 } \u{1}\0/run/a \u{1}\0/run/b"
     );
     // (the event is the entry's own field, not one of its handles)
     assert_eq!(s.accepted[0].3, vec![10]);
@@ -972,4 +1045,51 @@ fn a_message_without_the_records_whose_handles_were_skipped() {
     assert!(without_skipped(&b[..10], &[1, 2, 3]).is_none());
     assert!(without_skipped(&b, &[1]).is_none());
     assert!(without_skipped(&[0u8; 8], &[]).is_none());
+}
+
+#[test]
+fn the_records_an_exec_keeps_go_round() {
+    let kept = [
+        (
+            Body::Kept {
+                blocked: 5,
+                ignored: 1 << 63,
+                umask: 0o27,
+            },
+            vec![],
+        ),
+        (
+            Body::LockOwner {
+                dev: 1,
+                ino: u64::MAX,
+                can: 3,
+                release: true,
+            },
+            vec![20],
+        ),
+        (Body::LockToken, vec![21]),
+        (Body::Listening { at: 5 }, vec![23]),
+    ];
+    let mut w = Writer::new();
+    for (body, hs) in &kept {
+        w.process(body, hs).unwrap();
+    }
+    let mut d = Decoder::new();
+    let mut got = Vec::new();
+    for m in w.finish().unwrap() {
+        d.message(
+            &m.bytes,
+            &m.handles,
+            &mut |e| {
+                got.push((format!("{:?}", e.body), e.handles.to_vec()));
+                Ok(())
+            },
+            &mut |h| panic!("handle {h} refused"),
+        );
+    }
+    let want: Vec<_> = kept
+        .iter()
+        .map(|(b, h)| (format!("{b:?}"), h.clone()))
+        .collect();
+    assert_eq!(got, want);
 }

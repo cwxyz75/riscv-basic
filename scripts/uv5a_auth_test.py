@@ -87,7 +87,11 @@ def login(s, name, password, what):
     s.lines_are([b"login: " + name], what)
     s.at(b"password: ", what)
     s.say(password + b"\n")
-    s.lines_are([b"password: "], what)  # (the password is not echoed)
+    # (the password is not echoed. The session manager logs a login on the kernel's console, which may get there before the terminal's
+    # server has written the end of the prompt's line: two writers, one serial line)
+    got = s.next_line(what)
+    if got not in (b"password: ", b"password: sessiond: login: " + name):
+        fail(s, f"{what}: expected the password prompt's line, got {got!r}")
 
 
 def refused_login(s, name, password, what):
@@ -145,6 +149,11 @@ def run_seed(elf, recovery):
         login(s, b"alice", b"alice-pass", "alice")
         s.shell_ready("alice's session")
         s.command(b"print $env.USER $env.UID", [b"alice 1001"], "a session for alice only")
+        # SGN10: alice's profile names its own escape key, Ctrl-X
+        s.command(b"spin", [b"spinning"], "a job to end with the profile's key")
+        time.sleep(0.5)
+        s.say(b"\x18")
+        s.lines_are([b"[exit -1]"], "the escape key the profile names ends it")
     else:
         s.at(b"login: ", "the login")
         s.say(b"!reset\n")

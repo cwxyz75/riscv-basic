@@ -6,6 +6,13 @@ use crate::{rd_u16, rd_u32, rd_u64, startup};
 use falloc::{FVec, NoMemory};
 
 pub const OP_SPAWN: u16 = 1;
+/// A `Spawn` whose element 1 is a **bind token** of the process server (SGN6): the launcher makes the program known to `pidd` with it before
+/// the program starts, and does not start a program it cannot bind. The startup message's handle indices count from element 2.
+pub const OP_SPAWN_BOUND: u16 = 2;
+/// A `Spawn` whose element 1 is a **job** (MANAGE and TRANSFER): the program is started in it and no job is made (SGN9: the new image of an
+/// `exec` starts in its caller's job). The handle comes back in the reply, moved: after the process on success, alone on a refusal.
+pub const OP_SPAWN_IN_JOB: u16 = 3;
+
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
 pub const MAX_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
 pub const HEADER: usize = 28;
@@ -46,6 +53,10 @@ pub struct Spawn<'a> {
     pub processes: u16,
     /// The encoded startup message for the child (`startup::Startup::encode`).
     pub startup: &'a [u8],
+    /// Element 1 of the handles is a bind token ([`OP_SPAWN_BOUND`]).
+    pub bound: bool,
+    /// Element 1 of the handles is a job ([`OP_SPAWN_IN_JOB`]); not with `bound`.
+    pub in_job: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +88,11 @@ impl Spawn<'_> {
         let mut e =
             Enc::new(out, HEADER + self.startup.len()).map_err(|_| LaunchError::NoMemory)?;
         e.u32(self.txid)
-            .u16(OP_SPAWN)
+            .u16(match (self.bound, self.in_job) {
+                (true, _) => OP_SPAWN_BOUND,
+                (_, true) => OP_SPAWN_IN_JOB,
+                _ => OP_SPAWN,
+            })
             .u16(self.processes)
             .u64(self.image_offset)
             .u64(self.image_len)
@@ -91,7 +106,10 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
     if b.len() < HEADER {
         return Err(LaunchError::TooShort);
     }
-    if rd_u16(b, 4) != Some(OP_SPAWN) {
+    if !matches!(
+        rd_u16(b, 4),
+        Some(OP_SPAWN) | Some(OP_SPAWN_BOUND) | Some(OP_SPAWN_IN_JOB)
+    ) {
         return Err(LaunchError::BadOp);
     }
     let image_offset = rd_u64(b, 8).ok_or(LaunchError::TooShort)?;
@@ -113,14 +131,17 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
         image_len,
         processes: rd_u16(b, 6).ok_or(LaunchError::TooShort)?,
         startup: &b[HEADER..],
+        bound: rd_u16(b, 4) == Some(OP_SPAWN_BOUND),
+        in_job: rd_u16(b, 4) == Some(OP_SPAWN_IN_JOB),
     })
 }
 
 /// The reply's version (AVR4, OD416, S4-SPEC amendment of 2026-12-16 item 2): 2 gives the asker the program's **job** beside its process. (Version 1, up to
 /// AVR3, was `txid:u32, status:i32` with the process handle alone, and has no version word: a reply of that shape is refused.)
-pub const REPLY_VERSION: u32 = 2;
-/// The length of a reply: `txid:u32, status:i32, version:u32`.
-pub const REPLY_LEN: usize = 12;
+pub const REPLY_VERSION: u32 = 3;
+/// The length of a reply: `txid:u32, status:i32, version:u32, pid:u32` (version 3, SGN6: the PID the program was bound with; 0 for a start
+/// with no bind token).
+pub const REPLY_LEN: usize = 16;
 /// The handles a reply carries: on success (status 0) the program's process, then the program's job duplicated with MANAGE and TRANSFER only (the asker names
 /// it as the payer of what it reads for that program, and closes it when the program is reaped); none for any other status.
 pub const REPLY_HANDLES: usize = 2;
@@ -134,7 +155,7 @@ pub fn reply_handles(status: i32) -> usize {
     }
 }
 
-/// The launcher's reply: `txid:u32, status:i32, version:u32` (and, on success, the process handle and the program's job in the handle array).
+/// The launcher's reply: `txid:u32, status:i32, version:u32, pid:u32` (and, on success, the process handle and the program's job in the handle array).
 pub fn encode_reply(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
     FVec::try_from_slice(&reply_bytes(txid, status))
 }
@@ -152,6 +173,18 @@ pub fn reply_bytes(txid: u32, status: i32) -> [u8; REPLY_LEN] {
     b[4..8].copy_from_slice(&status.to_le_bytes());
     b[8..12].copy_from_slice(&REPLY_VERSION.to_le_bytes());
     b
+}
+
+/// The bytes of a successful reply that names the program's PID.
+pub fn reply_pid_bytes(txid: u32, pid: u32) -> [u8; REPLY_LEN] {
+    let mut b = reply_bytes(txid, 0);
+    b[12..16].copy_from_slice(&pid.to_le_bytes());
+    b
+}
+
+/// The PID a reply names (0: none).
+pub fn reply_pid(b: &[u8]) -> u32 {
+    rd_u32(b, 12).unwrap_or(0)
 }
 
 /// A reply's transaction id and status; `None` for one of another length or version (an old launcher's reply is refused).

@@ -117,12 +117,11 @@ pub enum Role {
     /// A connection to the `/dev` server's root (UV2).
     DevDir = 35,
     /// A channel a volume server writes one byte to once it has mounted its volume and is ready to serve (`volmgr` publishes
-    /// the volume's names only then; a server that exits first closes it).
+    /// the volume's names only then; a server that exits first closes it). `clockd` is instead called on it: it answers after its first reading of the
+    /// clock device, and `sessiond` starts the shell only then.
     Ready = 36,
     /// The channel `authd` serves (UV5a): one request, one reply, in text.
     ServiceAuth = 37,
-    /// The channel the shell tells `procd` about its programs on (UV6): both ends hold this role.
-    ServiceProc = 38,
     /// A connection to `procd`'s root, the shell's `/proc` (UV6).
     ProcDir = 39,
     /// The channel a terminal backend provider uses to attach, detach and hang up (UV7): `proto::console::term`.
@@ -130,9 +129,6 @@ pub enum Role {
     /// The channel a program asks the shell on to start another program (UV8, OD118): `proto::spawn`. Present only when the
     /// starter granted it; a child's own grant is never wider than its parent's.
     ServiceSpawn = 41,
-    /// The channel a program receives signals on (S11, OD119): the shell writes one message per signal, the program's libc
-    /// reads it where the program waits. Present whenever the program has a spawn grant.
-    SignalChannel = 42,
     /// A debug resource (HD4): the authority to write to the kernel's console and read its counters. Given only to the programs that need it (the
     /// kernel sends one to `init` and the test harness's programs, AC1; no call makes one); a program without one cannot print through `debug_write` or
     /// forge a `##TEST` line.
@@ -171,6 +167,20 @@ pub enum Role {
     /// descriptions a C program passes to the program it starts (`fdbundle`). The shell and the launcher pass it on unread; the C library reads it to its end
     /// before `main`. Present only when the starter sent one.
     Descriptors = 64,
+    /// A process's own connection to the process server (SGN6, `proto::pid`): the server knows the process by it.
+    Process = 65,
+    /// A connection to the process server that is no process's: the launcher binds programs on it, `procd` reads through it.
+    ServicePid = 66,
+    /// SGN5: a read-only view of `clockd`'s clock page (`clockmodel::page`); `clockd`'s own, writable.
+    Clock = 67,
+    /// SGN5: the event `clockd` signals at each step of the clock (`proto::clock::STEP_SIGNAL`).
+    ClockStep = 68,
+    /// A `Process` connection of a program that an `exec` started (SGN9): `rt::startup` makes the `HELLO` on it, which is answered when
+    /// the exec is committed, before anything else is done with the program, and then knows it as [`Role::Process`].
+    ProcessExec = 69,
+    /// The console server's end of its terminal's channel to the process server (SGN10, `proto::pid::ttysig`): it may set the
+    /// signal bits there and nothing else.
+    Terminal = 70,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -236,11 +246,9 @@ impl Role {
             Role::DevDir => 35,
             Role::Ready => 36,
             Role::ServiceAuth => 37,
-            Role::ServiceProc => 38,
             Role::ProcDir => 39,
             Role::ServiceTerm => 40,
             Role::ServiceSpawn => 41,
-            Role::SignalChannel => 42,
             Role::Debug => 43,
             Role::DeviceIrqConfig => 44,
             Role::DeviceDomain => 53,
@@ -252,6 +260,12 @@ impl Role {
             Role::OwnJob => 59,
             Role::ServiceLaunchSecond => 60,
             Role::Descriptors => 64,
+            Role::Process => 65,
+            Role::ServicePid => 66,
+            Role::Clock => 67,
+            Role::ClockStep => 68,
+            Role::ProcessExec => 69,
+            Role::Terminal => 70,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -299,11 +313,9 @@ impl Role {
             35 => Role::DevDir,
             36 => Role::Ready,
             37 => Role::ServiceAuth,
-            38 => Role::ServiceProc,
             39 => Role::ProcDir,
             40 => Role::ServiceTerm,
             41 => Role::ServiceSpawn,
-            42 => Role::SignalChannel,
             43 => Role::Debug,
             44 => Role::DeviceIrqConfig,
             53 => Role::DeviceDomain,
@@ -315,6 +327,12 @@ impl Role {
             59 => Role::OwnJob,
             60 => Role::ServiceLaunchSecond,
             64 => Role::Descriptors,
+            65 => Role::Process,
+            66 => Role::ServicePid,
+            67 => Role::Clock,
+            68 => Role::ClockStep,
+            69 => Role::ProcessExec,
+            70 => Role::Terminal,
             _ => return None,
         })
     }
@@ -934,6 +952,44 @@ fn get_str<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], StartupError> {
     let bytes = b.get(start..end).ok_or(StartupError::Truncated)?;
     *at = end;
     Ok(bytes)
+}
+
+/// Why a role that a program must have could not be added ([`with_required_role`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleRefused {
+    NoMemory,
+    /// The message has no room for one more role and handle.
+    NoRoom,
+    /// `make` gave no handle.
+    NoHandle,
+}
+
+/// [`with_role_handle`] for a role the program must not start without (SGN5: the clock's): a refusal where that one gives the message back as it
+/// was. A message that does not decode (the program refuses it itself) and one that names the role already are still given back.
+pub fn with_required_role(
+    startup: &[u8],
+    handles: &[u64],
+    role: Role,
+    make: impl FnOnce() -> Option<u64>,
+) -> Result<(FVec<u8>, FVec<u64>), RoleRefused> {
+    let mut no_handle = false;
+    let (bytes, hs) = with_role_handle(startup, handles, role, || {
+        let h = make();
+        no_handle = h.is_none();
+        h
+    })
+    .map_err(|_| RoleRefused::NoMemory)?;
+    if hs.len() > handles.len() {
+        return Ok((bytes, hs));
+    }
+    if no_handle {
+        return Err(RoleRefused::NoHandle);
+    }
+    match Startup::decode_head(startup, handles.len()) {
+        Ok(h) if h.handle_of(role).is_none() => Err(RoleRefused::NoRoom),
+        Err(StartupError::NoMemory) => Err(RoleRefused::NoMemory),
+        _ => Ok((bytes, hs)),
+    }
 }
 
 /// A startup message and its handles with one more role added (HD4: the debug resource; moved here from `rt::spawn` so that the builder is host-tested under

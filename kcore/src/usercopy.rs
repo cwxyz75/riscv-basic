@@ -314,6 +314,38 @@ pub fn copy_from_user_append_in<M: PhysMem>(
     r
 }
 
+/// [`copy_from_user_in`] into room the caller already has (a buffer on its stack): nothing is allocated.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow; done < len in the loop, n <= len - done
+pub fn copy_from_user_into_in<M: PhysMem>(
+    aspace: &mut dyn SpaceAt,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    dst: &mut [u8],
+) -> Result<(), Status> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    check_range(va, dst.len())?;
+    mem.end(); // (AS before the memory locks, as `copy_from_user_in`)
+    let space = aspace.space();
+    let (len, mut done, mut r) = (dst.len(), 0, Ok(()));
+    while done < len {
+        let at = va + done as u64;
+        let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
+        match resolve(space, mem, at, Access::Read) {
+            Ok(pa) => mem.mm().mem.read_bytes(pa, &mut dst[done..done + n]),
+            Err(e) => {
+                r = Err(e);
+                break;
+            }
+        }
+        done += n;
+    }
+    mem.end();
+    aspace.let_go();
+    r
+}
+
 /// `copy_from_user`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
 fn copy_from_user_in_sec<M: PhysMem>(
@@ -455,23 +487,47 @@ fn copy_to_user_in_sec<M: PhysMem>(
         return Ok(());
     }
     check_range(va, data.len())?;
-    let mut pages: Vec<(u64, usize)> = Vec::new();
-    pages
-        .try_reserve(data.len() / PAGE_SIZE as usize + 2)
-        .map_err(|_| Status::NoMemory)?;
-    let mut done = 0;
-    while done < data.len() {
-        let at = va + done as u64;
-        let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(data.len() - done);
-        pages.push((resolve(aspace, mem, at, Access::Write)?, n));
-        done += n;
-    }
+    // (a copy of a page or less lies in two pages at most: listed on the stack, so it allocates nothing, WN4)
+    let mut few = [(0u64, 0usize); 2];
+    let mut many: Vec<(u64, usize)> = Vec::new();
+    let list: &mut [(u64, usize)] = if data.len() <= PAGE_SIZE as usize {
+        &mut few
+    } else {
+        let most = data.len() / PAGE_SIZE as usize + 2;
+        many.try_reserve(most).map_err(|_| Status::NoMemory)?;
+        many.resize(most, (0, 0));
+        &mut many
+    };
+    let pages = writable_pages(aspace, mem, va, data.len(), list)?;
     let mut at = 0;
-    for (pa, n) in pages {
+    for &(pa, n) in pages {
         mem.mm().mem.write_bytes(pa, &data[at..at + n]);
         at += n;
     }
     Ok(())
+}
+
+/// The frames of the `len` bytes at `va` (a checked range), each resolved for a write, listed into `list` (room for every page): the pieces listed.
+/// A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+// INVARIANT: check_range proved va + len does not overflow; the list has room for every page of the range
+#[inline(never)]
+fn writable_pages<'a, M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    len: usize,
+    list: &'a mut [(u64, usize)],
+) -> Result<&'a [(u64, usize)], Status> {
+    let (mut done, mut count) = (0, 0);
+    while done < len {
+        let at = va + done as u64;
+        let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
+        list[count] = (resolve(aspace, mem, at, Access::Write)?, n);
+        count += 1;
+        done += n;
+    }
+    Ok(&list[..count])
 }
 
 /// `copy_to_user_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's

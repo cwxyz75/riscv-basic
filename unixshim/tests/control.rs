@@ -31,10 +31,18 @@ fn control_messages_are_read_as_linux_reads_them() {
     assert_eq!(parse_control(&two), Ok(vec![1, 2, 9]));
     // another level is skipped, a socket-level message that is not rights is refused
     assert_eq!(parse_control(&cmsg(0, 1, &ints(&[1]))), Ok(vec![]));
+    // (credentials carry no descriptor; a `struct ucred` of the wrong size is refused: SGN7)
+    let creds = cmsg(SOL_SOCKET, SCM_CREDENTIALS, &ints(&[7, 8, 9]));
+    assert_eq!(parse_control(&creds), Ok(vec![]));
+    assert_eq!(control_creds(&creds), Some([7, 8, 9]));
     assert_eq!(
-        parse_control(&cmsg(SOL_SOCKET, SCM_CREDENTIALS, &[0; 12])),
+        parse_control(&cmsg(SOL_SOCKET, SCM_CREDENTIALS, &[0; 8])),
         Err(EINVAL)
     );
+    let mut out = [0u8; 40];
+    assert_eq!(write_creds(&mut out, [7, 8, 9]), (32, false));
+    assert_eq!(control_creds(&out[..32]), Some([7, 8, 9]));
+    assert_eq!(write_creds(&mut out[..27], [7, 8, 9]), (0, true));
     assert_eq!(parse_control(&cmsg(SOL_SOCKET, 77, &[])), Err(EINVAL));
     // a length that is short, long or odd
     let mut bad = cmsg(SOL_SOCKET, SCM_RIGHTS, &ints(&[1]));

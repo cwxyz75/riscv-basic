@@ -37,11 +37,11 @@ pub const JOB_SLOTS_MAX: u32 = crate::ledger::JOB_SLOTS_MAX;
 pub const UNLIMITED: u64 = u64::MAX;
 
 /// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, start
-/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`, which holds the thread's slot in the donation graph, TTB2, its futex node (NR10: the sleeper's place in the futex table, so that no futex call allocates), and the section a call of the thread sleeps in, ORG4: `kcore::observe::Section`, the one the thread holds while it waits, with its room for wakes given back, `Section::idle`), charged to the thread's job as `KernelBytes` for
+/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`, which holds the thread's slot in the donation graph, TTB2, its futex node (NR10: the sleeper's place in the futex table, so that no futex call allocates), the section of the call the thread sleeps in, ORG4, with its room for wakes given back, `Section::idle`, and, WN2, what is made with the thread: its own section, `kcore::observe::Section::new_own` with its two rooms of `OWN_NOTES` entries, and its set of kept calls, `kcore::parkedset::ParkedSet`), charged to the thread's job as `KernelBytes` for
 /// as long as the thread lives (T294). The heap is counted as the allocator charges it (`charged_bytes`), amortised over the tables' growth.
 /// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5852 each since TTB2) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
-pub const THREAD_RECORD_BYTES: u64 = 6720;
+pub const THREAD_RECORD_BYTES: u64 = 7296;
 /// What a thread's FP and vector register state costs (`fp::FP_STATE_BYTES` and `fp::vec_state_bytes(vlenb)`), charged with the thread when it is made and given back
 /// when it ends, so that a thread's first use of either unit never meets a limit (T388): a job at its limit refuses the thread (QUOTA) and does not kill a thread that
 /// is already running. The machine's vector register length is known only at boot: the kernel sets this once, before the first user thread (`set_thread_state_bytes`);
@@ -60,7 +60,7 @@ pub fn thread_state_bytes() -> u64 {
 /// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
 /// (its record in the thread table, the thread's slot in the donation graph (TTB2) and its boxed context). `kernel/src/thread.rs` asserts at compile time that the
 /// parts fit (`klock::ttab::node_bytes`, `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
-pub const KERNEL_THREAD_BYTES: u64 = 1600;
+pub const KERNEL_THREAD_BYTES: u64 = 2176;
 /// The same for one process record (the record, its handle table, its address space and the first chunk and spare of its map of regions),
 /// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it). 2048 to 2560 (VID1: a
 /// region holds a `VmoRef`, so the first chunk of the map of regions is bigger: the host test measured 3680 bytes held against 3224 charged), to 2688 (NR5, NR6: the
@@ -128,7 +128,8 @@ pub enum Resource {
     /// Kernel objects (channels, events, sockets, ports, VMOs, processes, threads, jobs) alive that
     /// were created by processes of this job.
     Objects,
-    /// Bytes queued in the channels, sockets and ports created by this job's processes.
+    /// Bytes of the messages and packets queued in this job's channel ends and ports, and the buffers of its asynchronous read requests. A socket's data is not here: its pages are its maker's
+    /// `KernelBytes` (OD429).
     IpcBytes,
     /// Kernel memory the job causes beyond pages it maps (MM5, KERNEL-V1-SPEC 4.7): kernel stacks and page tables (OD152, charged with
     /// `Jobs::charge_frames`, which also takes the machine's commit), object bodies, handle tables, register state and records, each at the

@@ -214,6 +214,10 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
         }
     };
     rt::sys::handle_close(mine);
+    // (a lock granted as the thread was cancelled is held: the call says so, and the request waits for the next point)
+    if r.is_ok() {
+        crate::cancel::moved();
+    }
     r
 }
 
@@ -523,6 +527,73 @@ pub(super) fn closing(e: &Entry) {
         COUNT.fetch_sub(1, Ordering::Release);
         all.swap_remove(i);
     }
+}
+
+/// The files of `closing` (the descriptors an `exec` closes) that this process has a lock owner for.
+pub(crate) fn released_by<'a>(
+    closing: impl Iterator<Item = &'a File>,
+) -> Result<Vec<(u64, u64)>, c_int> {
+    let mut all = Vec::new();
+    if COUNT.load(Ordering::Acquire) == 0 {
+        return Ok(all);
+    }
+    for f in closing {
+        if let Ok(Some(id)) = identity(f) {
+            all.try_reserve(1).map_err(|_| 12 as c_int)?;
+            all.push(id);
+        }
+    }
+    Ok(all)
+}
+
+/// What an `exec` passes of the locks (STR13: they are the process's, which the new program is): each owner's channel, marked if a descriptor
+/// of its file closes on the `exec`, and the token. `dup` makes the handle that goes.
+pub(crate) fn pass(
+    release: &[(u64, u64)],
+    dup: &mut dyn FnMut(u64) -> Result<u64, c_int>,
+    w: &mut fdbundle::Writer,
+) -> Result<(), c_int> {
+    for o in OWNERS.lock().iter() {
+        let body = fdbundle::Body::LockOwner {
+            dev: o.dev,
+            ino: o.ino,
+            can: o.can.load(Ordering::Acquire),
+            release: release.contains(&(o.dev, o.ino)),
+        };
+        w.process(&body, &[dup(o.ch)?]).map_err(|_| 12)?;
+    }
+    let token = TOKEN_H.load(Ordering::Acquire);
+    if token != 0 {
+        w.process(&fdbundle::Body::LockToken, &[dup(token)?])
+            .map_err(|_| 12)?;
+    }
+    Ok(())
+}
+
+/// An owner the `exec` that started this program passed; `ch` is this one's from here on.
+pub(crate) fn inherit_owner(dev: u64, ino: u64, can: u32, release: bool, ch: u64) {
+    let owner = Owner {
+        dev,
+        ino,
+        ch,
+        can: AtomicU32::new(can),
+    };
+    if release {
+        // (a descriptor of the file closed with the `exec`: POSIX releases the process's locks on it. The drop closes the channel)
+        let _ = conn(owner.ch).unlock(0, proto::file::lock::END);
+        return;
+    }
+    let mut all = OWNERS.lock();
+    if all.try_reserve(1).is_ok() {
+        all.push(Arc::new(owner));
+        COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// And the event of its token.
+pub(crate) fn inherit_token(h: u64) {
+    TOKEN_H.store(h, Ordering::Release);
+    TOKEN.store(rt::sys::koids(h).a1 as u64, Ordering::Release);
 }
 
 /// In a `fork` parent, as the snapshot is planned: the owners are held (the guard forgotten) until the child is started or the fork given up, so that the

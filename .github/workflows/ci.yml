@@ -74,6 +74,9 @@ jobs:
         run: make alloc-check
       - run: python3 scripts/work.py check
       - run: python3 scripts/check_docs.py --self-test
+      # Every test the CI jobs are to run is in a job, once: kcore's host test files in the two `host` jobs, and the suite's in the shards (the commit
+      # hook runs this too).
+      - run: python3 scripts/check_job_coverage.py
       - run: python3 -I scripts/alloc_check.py --self-test
       - run: python3 scripts/ci_changes.py --self-test
 
@@ -116,9 +119,13 @@ jobs:
         run: make lint-host
       # The feature gate builds the host tests and runs none (OD405); the epic gate runs kcore's here (about 2 minutes) and every other
       # crate's in `host-rest`, side by side (the one job outgrew its 7 minutes, 2026-12-01). A failed scan runs both steps (fail closed).
-      - name: Build the host tests without running them (the feature gate)
+      # In two halves (TESTING.md, "Budgets"): kcore's family here, every other crate's in `build (release)`. No debuginfo: nothing runs these
+      # binaries, and writing and linking it was a large part of the step.
+      - name: Build the host tests without running them, part 1 (the feature gate)
         if: ${{ needs.changes.outputs.smoke != 'true' }}
-        run: make compile-tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: make compile-tests-kcore
       - name: kcore's host tests, the library, the documentation and the files `a` to `o` (the epic gate; `p` to `z` are `host (kcore, part 2)`)
         if: ${{ needs.changes.result != 'success' || needs.changes.outputs.smoke == 'true' }}
         run: |
@@ -141,6 +148,8 @@ jobs:
       - name: Warnings are errors (OD405)
         run: sh scripts/ci_deny_warnings.sh
       - run: cargo test -p kcore --test '[p-z]*'
+      # (from `host (rest, 2)`, which was cancelled at its 10 minutes on a slow runner)
+      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
 
   # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets"). The epic gate only, like
   # every job that runs a test (OD405): the feature gate builds.
@@ -161,7 +170,7 @@ jobs:
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
-      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc
+      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc
       - name: falloc's release-build contract (an insert outside its reserve is an Err, not a panic; FA1)
         run: cargo test -p falloc --release --test insert_reserved
 
@@ -180,9 +189,8 @@ jobs:
         run: rustup toolchain install
       - name: Warnings are errors (OD405)
         run: sh scripts/ci_deny_warnings.sh
-      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
-      - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children, limits) are what this Linux host prints
-        run: python3 scripts/posix_tests.py --wait-self-test
+      # (doofs alone, about six minutes on a slow runner; the other crates are in `host (kcore, part 2)`: TESTING.md, Budgets)
+      - run: cargo test -p doofs -p doofs-tools
       - name: Check the demo pictures against the independent renderer
         run: python3 home/scripts/verify_demo_images.py
 
@@ -203,6 +211,8 @@ jobs:
         run: sh scripts/ci_deny_warnings.sh
       - name: Host negative controls from the models jobs (OF3's port and channel models, ODV4's fence look)
         run: make os-models-host-controls-rest
+      - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children, limits) are what this Linux host prints
+        run: python3 scripts/posix_tests.py --wait-self-test
 
   # The fence and handle-table loom and shuttle blocks of `models (loom, waits)` (which ran 540 s of its 600, run 50483247698).
   models-fence-hview:
@@ -716,7 +726,9 @@ jobs:
   build-release:
     name: build (release)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true') }}
+    # The feature gate builds half of the host tests here, so the job runs whenever `host` (the other half) does; the image is built only for a
+    # change that touches the OS track.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -736,6 +748,108 @@ jobs:
           packages: clang llvm
           qemu: 'false'
       - run: make os-release
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.os == 'true' }}
+      - name: Build the host tests without running them, part 2 (the feature gate)
+        if: ${{ needs.changes.outputs.smoke != 'true' }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: make compile-tests-rest
+
+  # Builds the images the boot jobs that `need` it boot (Makefile, `os-prebuild`). Those jobs run whether or not this one succeeded, and fail
+  # if it did not (`.github/actions/prebuilt-kernels`): a job skipped for a failed `needs` would count as a passed check.
+  kernel-build:
+    name: kernel (build)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-build
+      - uses: ./.github/actions/install-qemu
+        with:
+          packages: clang llvm
+          qemu: 'false'
+      - run: make os-prebuild
+      - name: Hand the images to the boot jobs, with the commit and their checksums
+        run: python3 scripts/prebuilt_kernels.py pack kernels.tar riscv64gc-unknown-none-elf/debug/kernel os-kbig/riscv64gc-unknown-none-elf/debug/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-debug
+          path: kernels.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Builds the images the boot jobs that `need` it boot (Makefile, `os-prebuild-release`). Those jobs run whether or not this one succeeded, and fail
+  # if it did not (`.github/actions/prebuilt-kernels`): a job skipped for a failed `needs` would count as a passed check.
+  kernel-build-release:
+    name: kernel (build, release)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-build-release
+      - uses: ./.github/actions/install-qemu
+        with:
+          packages: clang llvm
+          qemu: 'false'
+      - run: make os-prebuild-release
+      - name: Hand the images to the boot jobs, with the commit and their checksums
+        run: python3 scripts/prebuilt_kernels.py pack kernels.tar os-krelease/riscv64gc-unknown-none-elf/release/kernel os-krc/riscv64gc-unknown-none-elf/release/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-release
+          path: kernels.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Builds the images the boot jobs that `need` it boot (Makefile, `os-prebuild-abi`). Those jobs run whether or not this one succeeded, and fail
+  # if it did not (`.github/actions/prebuilt-kernels`): a job skipped for a failed `needs` would count as a passed check.
+  kernel-build-abi:
+    name: kernel (build, abi)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-build-abi
+      - uses: ./.github/actions/install-qemu
+        with:
+          packages: clang llvm
+          qemu: 'false'
+      - run: make os-prebuild-abi
+      - name: Hand the images to the boot jobs, with the commit and their checksums
+        run: python3 scripts/prebuilt_kernels.py pack kernels.tar os-shuffle/riscv64gc-unknown-none-elf/release/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-abi
+          path: kernels.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
 
   # The epic gate's boots (tier 1) from here on: each job needs `smoke`.
   # Tier 1: the suite boots eleven times on the default (AIA) machine at four harts, as eleven parallel jobs (OD121: shards `b` and `l` are the network tests, `c`, `d`, `f`, `g`, `h`, `i`, `j` and `m` the slowest of the rest
@@ -745,7 +859,7 @@ jobs:
   # (The fail-demo check, when the harness changed, is the separate jobs `harness (fail-demo)`, `, part 2` and `, part 3`.)
   kernel:
     name: kernel (smoke a)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -764,6 +878,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-a
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -775,7 +894,7 @@ jobs:
 
   kernel-net:
     name: kernel (smoke b)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -792,6 +911,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-b
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -803,7 +927,7 @@ jobs:
 
   kernel-c:
     name: kernel (smoke c)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -820,6 +944,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-c
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -831,7 +960,7 @@ jobs:
 
   kernel-d:
     name: kernel (smoke d)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -848,6 +977,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-d
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -859,63 +993,7 @@ jobs:
 
   kernel-f:
     name: kernel (smoke f)
-    needs: [changes, qemu]
-    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: smoke
-      - name: Install QEMU
-        uses: ./.github/actions/install-qemu
-      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
-        run: .github/actions/install-qemu/check-qemu.sh
-      - run: make os-boot-test-smoke-f
-      - name: The lock census of the boots (LA1; one file per job)
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: census-${{ github.job }}
-          path: census.txt
-          if-no-files-found: ignore
-
-  kernel-m:
-    name: kernel (smoke m)
-    needs: [changes, qemu]
-    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: smoke
-      - name: Install QEMU
-        uses: ./.github/actions/install-qemu
-      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
-        run: .github/actions/install-qemu/check-qemu.sh
-      - run: make os-boot-test-smoke-m
-      - name: The lock census of the boots (LA1; one file per job)
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: census-${{ github.job }}
-          path: census.txt
-          if-no-files-found: ignore
-
-  kernel-g:
-    name: kernel (smoke g)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -934,6 +1012,81 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
+      - run: make os-boot-test-smoke-f
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-m:
+    name: kernel (smoke m)
+    needs: [changes, qemu, kernel-build]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
+      - run: make os-boot-test-smoke-m
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-g:
+    name: kernel (smoke g)
+    needs: [changes, qemu, kernel-build]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-g
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -945,7 +1098,7 @@ jobs:
 
   kernel-h:
     name: kernel (smoke h)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -962,6 +1115,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-h
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -973,7 +1131,7 @@ jobs:
 
   kernel-i:
     name: kernel (smoke i)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -990,6 +1148,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-i
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1001,7 +1164,7 @@ jobs:
 
   kernel-j:
     name: kernel (smoke j)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1018,6 +1181,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-j
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1029,7 +1197,7 @@ jobs:
 
   kernel-l:
     name: kernel (smoke l)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1046,6 +1214,11 @@ jobs:
         uses: ./.github/actions/install-qemu
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-boot-test-smoke-l
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1088,7 +1261,7 @@ jobs:
   # kernel at four. The two-hart boot without the slow tests (`os-ktest-2`) is a step of `kernel (home computer)`.
   kernel-only:
     name: kernel (ktest)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1105,6 +1278,11 @@ jobs:
           key: ktest
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-small
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1116,7 +1294,7 @@ jobs:
 
   kernel-only-2:
     name: kernel (ktest, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1133,6 +1311,11 @@ jobs:
           key: ktest
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-small-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1144,7 +1327,7 @@ jobs:
 
   kernel-only-4:
     name: kernel (ktest 4 harts)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1161,6 +1344,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1172,7 +1360,7 @@ jobs:
 
   kernel-only-4-2:
     name: kernel (ktest 4 harts, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1189,6 +1377,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1200,7 +1393,7 @@ jobs:
 
   kernel-only-4-3:
     name: kernel (ktest 4 harts, part 3)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1217,6 +1410,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-3
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1228,7 +1426,7 @@ jobs:
 
   kernel-only-4-4:
     name: kernel (ktest 4 harts, part 4)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1245,6 +1443,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1256,7 +1459,7 @@ jobs:
 
   kernel-only-4-swap:
     name: kernel (ktest 4 harts, swap)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1273,6 +1476,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-swap
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1284,7 +1492,7 @@ jobs:
 
   kernel-only-4-swap-2:
     name: kernel (ktest 4 harts, swap, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1301,6 +1509,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-swap-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1312,7 +1525,7 @@ jobs:
 
   kernel-only-4-swap-3:
     name: kernel (ktest 4 harts, swap, part 3)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1329,6 +1542,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-swap-3
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1340,7 +1558,7 @@ jobs:
 
   kernel-only-4-swap-4:
     name: kernel (ktest 4 harts, swap, part 4)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1357,6 +1575,11 @@ jobs:
           key: ktest4
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-4-swap-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1368,7 +1591,7 @@ jobs:
 
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1385,6 +1608,11 @@ jobs:
           key: ktestbig
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-big
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1396,7 +1624,7 @@ jobs:
 
   kernel-only-big-threads:
     name: kernel (ktest 4 GiB, threads)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1413,6 +1641,11 @@ jobs:
           key: ktestbig
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-ktest-big-threads
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1444,6 +1677,8 @@ jobs:
       # (the SFU6 negative control, a step of `kernel (ktest release content)` and then of `kernel (ktest 4 GiB, threads)`: a job of its own since 2026-12-27, when the
       # threads job's two steps were 563 s of its 600 on the sockets epic's gate; TESTING.md, Budgets. It uses the 4 GiB boot's cache and target directory)
       - run: make os-ktest-window-neg
+      # (WN4: the suite's heap-refusal test of `port_wait_many`, a `fault-alloc` kernel at two and four harts)
+      - run: make os-ktest-heap-refusal
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -1454,7 +1689,7 @@ jobs:
 
   kernel-only-release:
     name: kernel (ktest release)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1471,6 +1706,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1482,7 +1722,7 @@ jobs:
 
   kernel-only-release-2:
     name: kernel (ktest release, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1499,6 +1739,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1510,7 +1755,7 @@ jobs:
 
   kernel-only-release-3:
     name: kernel (ktest release, part 3)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1527,6 +1772,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release-3
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1538,7 +1788,7 @@ jobs:
 
   kernel-only-release-4:
     name: kernel (ktest release, part 4)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1555,6 +1805,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1594,7 +1849,7 @@ jobs:
 
   kernel-only-release-content-2:
     name: kernel (ktest release content, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1611,6 +1866,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release-content-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1622,7 +1882,7 @@ jobs:
 
   kernel-only-release-content-3:
     name: kernel (ktest release content, part 3)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1639,6 +1899,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release-content-3
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1650,7 +1915,7 @@ jobs:
 
   kernel-only-release-content-4:
     name: kernel (ktest release content, part 4)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-release]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1667,6 +1932,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, release)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-release
+          result: ${{ needs.kernel-build-release.result }}
       - run: make os-ktest-release-content-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1679,7 +1949,7 @@ jobs:
   # AB8: the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED), in two parts. Its negative control, of the entry check, runs in `kernel (entry neg)`.
   kernel-only-abi:
     name: kernel (abi)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-abi]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1696,6 +1966,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, abi)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-abi
+          result: ${{ needs.kernel-build-abi.result }}
       - run: make os-ktest-shuffle
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1707,7 +1982,7 @@ jobs:
 
   kernel-only-abi-2:
     name: kernel (abi, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-abi]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1724,6 +1999,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, abi)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-abi
+          result: ${{ needs.kernel-build-abi.result }}
       - run: make os-ktest-shuffle-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1735,7 +2015,7 @@ jobs:
 
   kernel-only-abi-3:
     name: kernel (abi, part 3)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-abi]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1752,6 +2032,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, abi)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-abi
+          result: ${{ needs.kernel-build-abi.result }}
       - run: make os-ktest-shuffle-3
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1763,7 +2048,7 @@ jobs:
 
   kernel-only-abi-4:
     name: kernel (abi, part 4)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build-abi]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1780,6 +2065,11 @@ jobs:
           key: ktest-release
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build, abi)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-abi
+          result: ${{ needs.kernel-build-abi.result }}
       - run: make os-ktest-shuffle-4
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
@@ -1793,7 +2083,7 @@ jobs:
   # more than 25 % fails, T223; TEST-TOOLS.md).
   kernel-counts:
     name: kernel (counts)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1810,11 +2100,16 @@ jobs:
           key: counts
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-count
 
   kernel-counts-2:
     name: kernel (counts, part 2)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1831,6 +2126,11 @@ jobs:
           key: counts
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
+      - name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
       - run: make os-count-2
 
   # The release smoke: the release image boots to the shell and reports no test banners (its own job, in parallel with the boots).
@@ -1938,6 +2238,10 @@ jobs:
         run: |
           make os-shell-image
           python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 3
+      - name: Part 4 of the shell test, the spinning pipeline stopped, resumed and interrupted, at two and at four harts (SGN12)
+        run: |
+          OS_SMP=2 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
+          OS_SMP=4 python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 4
 
   # If the harness itself changed (scripts/os_boot_test.py or the Makefile), prove it still sees a failure: a kernel built with a
   # deliberate fault must fail the boot test. Its own job, so its minutes do not come out of the smoke job's budget.
@@ -2054,7 +2358,7 @@ jobs:
   # at its 10 minutes (TESTING.md, Budgets). The name stays: the rulesets name the jobs.
   home-kernel:
     name: kernel (home computer)
-    needs: [changes, qemu]
+    needs: [changes, qemu, kernel-build]
     if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -2077,7 +2381,14 @@ jobs:
       - if: ${{ needs.changes.result != 'success' || needs.changes.outputs.home == 'true' }}
         run: make home-boot-test
       # (it runs when the home computer's boot failed too, so that the job says how both went, but not when the set-up before it failed)
-      - if: ${{ !cancelled() && steps.qemu.conclusion == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true') }}
+      - id: kernels
+        if: ${{ !cancelled() && steps.qemu.conclusion == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true') }}
+        name: The kernels `kernel (build)` made (OS_PREBUILT)
+        uses: ./.github/actions/prebuilt-kernels
+        with:
+          name: kernels-debug
+          result: ${{ needs.kernel-build.result }}
+      - if: ${{ !cancelled() && steps.kernels.conclusion == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true') }}
         run: make os-ktest-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}

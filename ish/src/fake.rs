@@ -64,6 +64,8 @@ pub struct FakeHost {
     pub interrupt_in_wait: bool,
     /// Every program started, in order, with its arguments.
     pub log: Vec<Vec<String>>,
+    /// The programs of each pipeline that was made the foreground job ([`Host::started`]).
+    pub jobs_started: Vec<Vec<u32>>,
     confined: Vec<Vec<(String, String)>>,
     /// What the terminal will give, in order (then it is gone).
     pub term_in: VecDeque<TermIn>,
@@ -112,6 +114,7 @@ impl FakeHost {
             now_ms: 0,
             interrupt_in_wait: false,
             log: Vec::new(),
+            jobs_started: Vec::new(),
             confined: Vec::new(),
             term_in: VecDeque::new(),
             interrupt_after_polls: 0,
@@ -384,7 +387,7 @@ impl Host for FakeHost {
         }
     }
 
-    fn wait_any(&mut self, pids: &[Pid]) -> (usize, i32) {
+    fn wait_any(&mut self, pids: &[Pid]) -> Option<(usize, i32)> {
         let mut best: Option<(usize, u64)> = None;
         for (i, p) in pids.iter().enumerate() {
             let ends = self.statuses.get(&p.0).map_or(0, |&(_, e)| e);
@@ -394,7 +397,7 @@ impl Host for FakeHost {
         }
         let (i, _) = best.unwrap_or((0, 0));
         let st = self.wait(pids[i]);
-        (i, st)
+        Some((i, st))
     }
 
     fn wait_timeout(&mut self, pid: Pid, ms: u64) -> WaitOutcome {
@@ -403,11 +406,11 @@ impl Host for FakeHost {
         }
         match self.statuses.get(&pid.0) {
             None => WaitOutcome::Done(-1),
-            Some(&(_, ends)) if ends != u64::MAX && ends <= self.now_ms + ms => {
+            Some(&(_, ends)) if ends != u64::MAX && ends <= self.now_ms.saturating_add(ms) => {
                 WaitOutcome::Done(self.wait(pid))
             }
             Some(_) => {
-                self.now_ms += ms;
+                self.now_ms = self.now_ms.saturating_add(ms);
                 WaitOutcome::Timeout
             }
         }
@@ -569,6 +572,11 @@ impl Host for FakeHost {
 
     fn unconfine(&mut self) {
         self.confined.pop();
+    }
+
+    fn started(&mut self, pids: &[Pid]) -> bool {
+        self.jobs_started.push(pids.iter().map(|p| p.0).collect());
+        true
     }
 
     fn kill(&mut self, pid: Pid) {

@@ -50,11 +50,18 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
     let Some(p) = pending else {
         return;
     };
-    if !frame.is_from_user() {
-        return; // (a kernel frame: nothing was written for it)
-    }
+    let user = frame.is_from_user();
     if let Some(g) = p.general {
-        frame.set_general(&g);
+        if user {
+            frame.set_general(&g);
+        }
+        // (the box goes back for the next write, WN8)
+        if let Some(part) = thread::own_part() {
+            part.lock().regs_spare = Some(g);
+        }
+    }
+    if !user {
+        return; // (a kernel frame: nothing was written for it)
     }
     crate::fp::apply_written(thread::current(), frame, p.fp, p.vec);
 }
@@ -1194,6 +1201,8 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         // starts the counts from 0; 1 when done, 0 when the set (four threads) is full)
         347 => u64::from(crate::lockcheck::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
+        // (442, WN2: what the calling thread was made with)
+        442 => thread::wait_state(),
         // (441, the suite: the threads asleep on the object the handle `a[2]` names, `u64::MAX` for a handle that names none; the proof that a thread is asleep on THIS object)
         441 => ipc::debug_waiters_on(objs, &handles, Handle(a[2])).unwrap_or(u64::MAX),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
@@ -1403,12 +1412,40 @@ fn pause_stat(a: [u64; 6]) -> u64 {
         match a[1] {
             216 => match crate::pause::covering(a[2], now, a[3]) {
                 kcore::pause::Cover::Pause { hart, late_us } => {
+                    crate::pause::say(hart, late_us);
                     kcore::pause::encode(Some((hart, late_us)))
+                }
+                kcore::pause::Cover::OneHart { hart, late_us } => {
+                    crate::pause::say(hart, late_us);
+                    0
                 }
                 _ => 0,
             },
             217 => crate::pause::paused_in(a[2], now),
+            // (the full way of 451, `stamp_call` refused: it stamps nothing, and no earlier stamp may span what it does)
+            451 => {
+                crate::pause::unstamp();
+                0
+            }
+            452 => {
+                let h = a[2] as usize;
+                if !cfg!(feature = "test-knobs") || h >= crate::smp::started() {
+                    return 0;
+                }
+                if a[3] == 0 {
+                    crate::smp::LATE_PLANT_NS
+                        .store(crate::smp::LATE_PLANT_DEFAULT_NS, Ordering::SeqCst);
+                    return 1;
+                }
+                crate::smp::LATE_PLANT_NS.store(a[3].min(20_000_000), Ordering::SeqCst);
+                crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
+                1
+            }
             _ => {
+                crate::pause::STAMPER.store(
+                    crate::percpu::this().cur_pid.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
                 crate::pause::watch(a[2].min(60_000).saturating_mul(1_000_000));
                 0
             }
@@ -1444,7 +1481,9 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     // summed over the harts, counting samples at least 2 ms late (microseconds). 218 (the one selector with an effect, bounded: the
     // debug resource is the trusted suite's, HD4): for the next `a2` milliseconds (at most 60 s, so a test that dies with it on does
     // not leave it on for long; 0 stops it) every hart keeps a timer deadline at most 1 ms ahead.
-    if a[1] == 216 || a[1] == 217 || a[1] == 218 {
+    // 451 and 452 (T284, the same kernels): 451 stamps the calling thread's hart for the witness (OD469), or with `a2` 1 takes the
+    // hart's stamp back (a stamping thread that ends), and answers the hart plus one; 452 holds hart `a2` for `a3` nanoseconds (at most 20 ms) with interrupts off, the planted delay of the check's control.
+    if matches!(a[1], 216 | 217 | 218 | 451 | 452) {
         return pause_stat(a);
     }
     // 219 (T226, OD160; test kernels and the release-suite kernel, like 216 to 218; a release kernel answers 0 and does nothing): the next
@@ -1531,6 +1570,51 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         }
         201 => return Some(u64::from(crate::heap::faultalloc::disarm())),
         202 => return Some(crate::heap::faultalloc::count()),
+        // (WN3) 444: every hot call takes the full path (`a2` = 1) until 201 or 444 with 0; 445: the sections made since boot
+        444 => {
+            crate::heap::faultalloc::set_full_path(a[2] != 0);
+            return Some(0);
+        }
+        // (WN3) 446: every class-R allocation is refused from the calling thread's next `channel_reply_wait` wait half on
+        446 => {
+            crate::heap::faultalloc::arm_at_wait_half();
+            return Some(0);
+        }
+        // (WN5) 447: the calling thread's calls find no section for their context at entry (`a2` = 1), until 201 or 447 with 0 (`debug_stat` itself
+        // excepted); 448: the removed-handle notes and references its own section found no room for, since the thread began
+        447 => {
+            crate::heap::faultalloc::set_no_section(a[2] != 0);
+            return Some(0);
+        }
+        448 => {
+            // (the call is on that section itself, a hart with none to spare: no count, and not a zero)
+            let Some(own) = crate::thread::own_sec_take() else {
+                return Some(u64::MAX);
+            };
+            let short = own.gone_short();
+            crate::thread::own_sec_put(own);
+            return Some(u64::from(short));
+        }
+        // 450: the calling thread's calls find no section (447) from the next wait a call gives its hart's section back for
+        450 => {
+            crate::heap::faultalloc::arm_at_parked_wait();
+            return Some(0);
+        }
+        // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
+        449 => {
+            crate::heap::faultalloc::arm_at_call_wake();
+            return Some(0);
+        }
+        445 => {
+            return Some(
+                crate::heap::faultalloc::SECTIONS_MADE.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        }
+        // (WN2) 443: every class-R allocation is refused from the calling thread's next park of a call on
+        443 => {
+            crate::heap::faultalloc::arm_at_park();
+            return Some(0);
+        }
         // 205: run a whole reachability sweep now (a destruction that found no memory leaks its objects until one runs: KT9)
         205 => {
             // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;
@@ -1706,7 +1790,7 @@ fn futex_wait_enter(
 }
 
 /// The sleep of `futex_wait_quiet` and the leave that ends it: `None` when the thread is still on the futex it queued on (the deadline or an event ended
-/// the wait and nothing was reported: the full path does the call again); otherwise the call's status. A wake took it out: OK. A requeue had moved it to
+/// the wait and nothing was reported: the full path does the call again, unless the process was killed, when there is nothing to report to: T344); otherwise the call's status. A wake took it out: OK. A requeue had moved it to
 /// another futex and an event or the deadline ended the sleep: the call is not started again (that would put it back on the word it was moved from), it
 /// reports as the full path's sleep does (INTERRUPTED if an interrupt is pending for the thread, TIMED_OUT if the deadline has passed) and otherwise ends as a
 /// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
@@ -1728,7 +1812,9 @@ fn quiet_sleep(
         deadline,
     );
     match futex_table().leave_at(key, node) {
-        kcore::futex::Left::Home => None,
+        // (T344: a killed thread's call is not made again: the full path would queue it once more, a walk of the bucket's keys that grows with the other
+        // processes' sleepers, only for it to leave; the return to user mode sees the kill)
+        kcore::futex::Left::Home => super::lifecycle::killed_now().map(|_| Status::Ok),
         kcore::futex::Left::Gone => Some(Status::Ok),
         kcore::futex::Left::Moved => {
             // (rare: the thread's own interrupt flag, no lock, TTB3)
@@ -1754,7 +1840,8 @@ fn quiet_sleep(
 /// comes before them). The sleep holds nothing. It ends in the table (a wake took the thread out: the call succeeded) or with the thread still in
 /// it: the deadline, or the process's attention word moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
 /// gone was a wake after all; one that finds it on another futex, where a requeue sent it, reports as the full path does, or ends as a spurious wake: `quiet_sleep`) and
-/// otherwise **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
+/// otherwise **the call starts again on the full path**, which reports TIMED_OUT or INTERRUPTED as it always has. A thread whose process was killed does
+/// not start it again: it ends at the return.
 pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     let a = [
         frame.arg(10),
@@ -2357,7 +2444,9 @@ fn deliver_fault(f: &ksys::exception::Fault) -> bool {
         return false;
     };
     // (no section: the process is being torn down, or a thread killed while it waited for memory: the thread ends)
-    let Ok(mut cx) = super::call::CallCx::new_patient() else {
+    // (the thread's own section when the heap has none, WN5; a thread with none out to give waits for one)
+    let Ok(mut cx) = super::call::CallCx::new().or_else(|_| super::call::CallCx::own_or_patient())
+    else {
         return false;
     };
     let delivered = offer_fault(cx.sec(), pid, tid, f);
@@ -2393,6 +2482,15 @@ pub(super) fn status_ret(frame: &mut crate::trap::TrapFrame, s: Status) {
     frame.set_return(s.code() as i64 as u64, None, None);
 }
 
+/// After a call's body (WN5): what it woke on its thread's own section is woken before the preemption points and sleeps that may follow (the retries,
+/// a need). A frame of its own, outside the body's: what is above the body is as deep as a kernel stack gets (KT13).
+#[inline(never)]
+fn wake_own(cx: Option<&mut super::call::CallCx>) {
+    if let Some(cx) = cx {
+        cx.wake_before_waiting();
+    }
+}
+
 /// The call, then the retries a refusal for room or a walk's fence asks for (a frame of its own: KT13, the copies of the arguments the retries take).
 #[inline(never)]
 fn dispatch_and_retry(
@@ -2402,20 +2500,25 @@ fn dispatch_and_retry(
     mut cx: Option<&mut super::call::CallCx>,
 ) {
     dispatch_call(frame, n, a, cx.as_deref_mut());
+    wake_own(cx.as_deref_mut());
     // (OMM4, owner answer 1: a call refused for room while a drain is pending helps the drain to the goal its refusal set, then is made again once, before
     // the reclaim pass below)
     if help_after_refusal(frame, n, a) {
         crate::irq::window();
         dispatch_call(frame, n, a, cx.as_deref_mut());
+        wake_own(cx.as_deref_mut());
     }
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
     // refused for want of frames, again for each write that completes, until the commit is made or nothing more can be written out)
     let mut tries = 0u32;
-    while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+    while tries < super::calls::SWAP_RETRIES
+        && retry_after_reclaim(frame, n, &a, tries, cx.as_deref_mut())
+    {
         tries = tries.saturating_add(1);
         // (KW1: a preemption point between two tries, whatever the room-making in between waited for)
         crate::irq::window();
         dispatch_call(frame, n, a, cx.as_deref_mut());
+        wake_own(cx.as_deref_mut());
     }
     // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off was refused with nothing changed; the thread sleeps until that walk ends,
     // lending the walker its priority, and makes the call again, so the caller never sees it. NR1, MM9: so does a call that met a page of a pager's VMO that
@@ -2425,18 +2528,25 @@ fn dispatch_and_retry(
     // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
     // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing. It is in this loop, so that a call made again for room that then meets a need
     // is made again for that too)
+    // (by the number alone, with a zero array: the arguments' own address taken costs the trap handler's frame 48 bytes, KT13)
+    let makes_nothing = ksys::entry(n, &[0; 6]) == ksys::Entry::Nothing;
     loop {
-        if need_restart(frame) {
+        if need_restart(frame, makes_nothing, cx.as_deref_mut()) {
             dispatch_call(frame, n, a, cx.as_deref_mut());
+            wake_own(cx.as_deref_mut());
             // (a call made again goes through the reclaim retries again too)
             let mut tries = 0u32;
-            while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+            while tries < super::calls::SWAP_RETRIES
+                && retry_after_reclaim(frame, n, &a, tries, cx.as_deref_mut())
+            {
                 tries = tries.saturating_add(1);
                 crate::irq::window();
                 dispatch_call(frame, n, a, cx.as_deref_mut());
+                wake_own(cx.as_deref_mut());
             }
         } else if room_restart(frame, n, cx.as_deref_mut()) {
             dispatch_call(frame, n, a, cx.as_deref_mut());
+            wake_own(cx.as_deref_mut());
         } else {
             break;
         }
@@ -2444,13 +2554,66 @@ fn dispatch_and_retry(
 }
 
 /// The context of a call that runs with no `OBJ0` (ORG4), made into `cx`; the call is refused (a process that is being torn down, no memory for its section) with the
-/// status. A frame of its own (KT13).
+/// status. What may be refused for memory here is `ksys::entry`'s to say (WN3, WN5): a call that sleeps runs on its thread's own section, and a call that
+/// makes nothing runs there when the heap has no other. A frame of its own (KT13).
 #[inline(never)]
 fn begin_cx(n: usize, a: &[u64; 6], cx: &mut Option<super::call::CallCx>) -> Result<(), Status> {
+    // (negative control `fault-wait-on-hart-section`: a wait takes the hart's section as any call does, and is refused at its entry when there is none)
+    if ksys::entry(n, a) == ksys::Entry::Waits && !cfg!(feature = "fault-wait-on-hart-section") {
+        *cx = super::call::CallCx::own();
+        if cx.is_some() {
+            return Ok(());
+        }
+        debug_assert!(false, "a user thread in a wait has its own section");
+    }
     if free_of_obj0(n, a) || mem_route(n, a) {
-        *cx = Some(super::call::CallCx::new()?);
+        // (`debug_stat` 447, a `fault-alloc` kernel's test: the calling thread finds no section here)
+        #[cfg(feature = "fault-alloc")]
+        let made = if n != nr::DEBUG_STAT && crate::heap::faultalloc::no_section() {
+            Err(Status::NoMemory)
+        } else {
+            super::call::CallCx::new()
+        };
+        #[cfg(not(feature = "fault-alloc"))]
+        let made = super::call::CallCx::new();
+        match made {
+            Ok(made) => *cx = Some(made),
+            Err(refused) => refused_at_entry(n, a, refused, cx)?,
+        }
     }
     Ok(())
+}
+
+/// A call's context was refused at its entry: a call that makes nothing (`ksys::Entry::Nothing`, WN5) runs on its thread's own section, any other stays
+/// refused. A frame of its own (KT13).
+#[inline(never)]
+#[cold]
+fn refused_at_entry(
+    n: usize,
+    a: &[u64; 6],
+    refused: Status,
+    cx: &mut Option<super::call::CallCx>,
+) -> Result<(), Status> {
+    // (a `fault-alloc` kernel's `debug_stat` is the test's own control, the disarming among it: a hart with no spare must not refuse it)
+    let control = cfg!(feature = "fault-alloc") && n == nr::DEBUG_STAT;
+    // (negative control `fault-nothing-entry-refuses`: a call that makes nothing is refused for memory as any call is)
+    if refused != Status::NoMemory
+        || (!control
+            && (ksys::entry(n, a) != ksys::Entry::Nothing
+                || cfg!(feature = "fault-nothing-entry-refuses")))
+    {
+        return Err(refused);
+    }
+    *cx = super::call::CallCx::own();
+    debug_assert!(
+        cx.is_some(),
+        "a user thread in a call that makes nothing has its own section"
+    );
+    if cx.is_some() {
+        Ok(())
+    } else {
+        Err(refused)
+    }
 }
 
 /// The end of a call that ran with no `OBJ0`: the growth of the caller's table settled under its `HT` (MM5, A8), then `call_end`. A frame of its own (KT13).
@@ -2546,8 +2709,16 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
 /// the need names (a walk's end, the pager's supply or failure, a preemption point, the call's end) and say whether to make the call again. The pager's failure
 /// (PEER_CLOSED for a dead pager, the status the pager failed the page with) and an interrupt (INTERRUPTED, the flag taken) are the call's answer, with nothing of
 /// it done; a kill ends the thread. A frame of its own (KT13).
+///
+/// A wait for a page, a walk or a REPLACE is as long as a program makes it, so the call gives its hart's section back first (`CallCx::park`: what it
+/// collected is settled) and takes one again to be made again; refused it, the call, which has had no effect (NR1), answers NO_MEMORY. A call that
+/// makes nothing stays on its thread's own section and is never refused (WN5).
 #[inline(never)]
-fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
+fn need_restart(
+    frame: &mut crate::trap::TrapFrame,
+    makes_nothing: bool,
+    cx: Option<&mut super::call::CallCx>,
+) -> bool {
     if !crate::vmofam::need_pending() {
         return false;
     }
@@ -2563,6 +2734,33 @@ fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
         );
         return false;
     }
+    let sleeps = matches!(
+        need.kind(),
+        kcore::aspace::NeedKind::Page
+            | kcore::aspace::NeedKind::Fence
+            | kcore::aspace::NeedKind::SpaceOp { .. }
+    );
+    match cx {
+        Some(cx) if sleeps => {
+            let parked = cx.park();
+            let again = wait_need_of_refused(frame, need);
+            if again && !makes_nothing && cx.unpark(parked).is_err() {
+                status_ret(frame, Status::NoMemory);
+                return false;
+            }
+            again
+        }
+        _ => wait_need_of_refused(frame, need),
+    }
+}
+
+/// The wait [`need_restart`] makes for `need`: whether to make the call again (else its answer is in the frame, or the thread is ending).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn wait_need_of_refused(
+    frame: &mut crate::trap::TrapFrame,
+    need: kcore::aspace::PagerNeed,
+) -> bool {
     match need.kind() {
         // (NR7, NR9: a PI call's step found the word changing under every try: a preemption point, then the call again, until it settles; a kill ends the thread, an
         // interrupt answers INTERRUPTED and the deadline TIMED_OUT, each checked before the call is made again)
@@ -2640,13 +2838,16 @@ fn dispatch_call(
         // (OMM3: the memory calls keep their routes, `syscall_special` and `direct_call`, over the call's context)
         Some(cx) if mem_route(n, &a) => {
             if !syscall_special(frame, n, a, Some(&mut *cx)) {
-                match direct_call(n, a, Some(cx)) {
+                match direct_call(n, a, Some(&mut *cx)) {
                     Some(r) => reply(frame, r),
                     None => reply(frame, fail(Status::BadSyscall)),
                 }
             }
         }
-        Some(cx) => free_object_call(cx, frame, n, a),
+        Some(cx) => {
+            free_object_call(cx, frame, n, a);
+            // (a refusal that waits and makes the call again follows: `dispatch_and_retry`)
+        }
         None => {
             if !syscall_special(frame, n, a, None) {
                 match direct_call(n, a, None) {
@@ -2779,11 +2980,17 @@ fn help_after_refusal(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> 
 /// caller tries the call once more (`tries`: the retries so far; with swap attached and the refusal for want of frames, later ones wait for a write each).
 /// Nothing is held here. A frame of its own (KT13).
 #[inline(never)]
-fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tries: u32) -> bool {
+fn retry_after_reclaim(
+    frame: &crate::trap::TrapFrame,
+    n: usize,
+    a: &[u64; 6],
+    tries: u32,
+    cx: Option<&mut super::call::CallCx>,
+) -> bool {
     if frame.arg(10) as i64 != i64::from(Status::NoMemory.code()) {
         return false;
     }
-    let Some(pages) = commit_pages(n, a) else {
+    let Some(pages) = commit_pages(n, *a) else {
         return false;
     };
     // (what the machine lacks, as the pressure cell last saw it: the request less the memory available, and a little over it for the leaves of the page
@@ -2809,7 +3016,14 @@ fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tr
     if !kcore::swap::on() || crate::ledger::PRESSURE.room() < pages {
         return false;
     }
-    super::calls::swap_make_room(want, true)
+    // (the write is the swap pager's to complete: as long as it likes, so the call holds no section of its hart's through it. Refused one after, the
+    // call's own refusal for memory stands)
+    let Some(cx) = cx else {
+        return super::calls::swap_make_room(want, true);
+    };
+    let parked = cx.park();
+    let again = super::calls::swap_make_room(want, true);
+    again && cx.unpark(parked).is_ok()
 }
 
 /// The six argument registers of a system call.
@@ -2852,6 +3066,7 @@ fn syscall_special(
         nr::PROCESS_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
+        | nr::THREAD_SELF
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP
         | nr::PROCESS_PROTECT
@@ -3119,6 +3334,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         nr::PROCESS_CREATE
         | nr::PROCESS_START
         | nr::PROCESS_SELF
+        | nr::THREAD_SELF
         | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_SUSPEND
         | nr::PROCESS_RESUME
@@ -3199,13 +3415,17 @@ fn thread_named_free(cx: &mut super::call::CallCx, h: u64) -> Result<(Tid, u64),
     }
 }
 
-/// SUSPENDED raised or lowered on a thread's object (the target's own `THREAD` held by the caller of this closure's user), the wakes made at the call's end.
+/// SUSPENDED and STOPPED_AT_USER raised or lowered on a thread's object (the target's own `THREAD` held by the caller of this closure's user), the wakes made at the call's end.
 #[inline(never)]
-fn set_suspended_free(cx: &mut super::call::CallCx, obj: kcore::object::ObjId, on: bool) {
+fn set_stop_free(
+    cx: &mut super::call::CallCx,
+    obj: kcore::object::ObjId,
+    words: kcore::suspend::Words,
+) {
     let _pin = klock::kdomain::pin();
     let mut objs = cx.objs();
     let mut v = objs.view();
-    kcore::ipc::hot::thread_set_suspended(&mut v, obj, on);
+    kcore::ipc::hot::thread_set_stop(&mut v, obj, words);
 }
 
 /// `thread_suspend`, `thread_resume` and `thread_interrupt` with no `OBJ0` (ORG4; TTB3): the target's own `THREAD` for the count, the thread object's own lock for
@@ -3221,25 +3441,31 @@ fn thread_call_free(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
                 Err((Status::BadState, None, None))
             }
         }
-        nr::THREAD_SUSPEND => thread_suspend_free(cx, tid, pid),
-        _ => thread_resume_free(cx, tid, pid),
+        nr::THREAD_SUSPEND => thread_suspend_free(cx, tid, pid, a[1]),
+        _ => thread_resume_free(cx, tid, pid, a[1]),
     }
 }
 
 /// `thread_suspend` of `tid` (process `pid`) with no `OBJ0` (a frame of its own: KT13).
 #[inline(never)]
-fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply {
-    let parked = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_free(cx, obj, on)
-    })
+fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64, flags: u64) -> Reply {
+    let at_user = ksys::suspend_flags(flags).map_err(|e| (e, None, None))?;
+    let parked = ksys::part_suspend(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_free(cx, obj, words),
+    )
     .map_err(|e| (e, None, None))?;
     // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
     if let Some(sp) = super::proc_space(pid) {
         crate::smp::raise_attention(sp.attention(), pid, true, || ());
     }
-    if !parked {
+    if !parked && !at_user {
         // (OLF4: the target raises SUSPENDED itself at its stop point. One blocked in a call is woken to its wait's head; one that has not blocked yet
-        // sees the flag there, after it prepares, so the wake is not needed for it; one running user code is kicked above)
+        // sees the flag there, after it prepares, so the wake is not needed for it; one running user code is kicked above. SGN1: `AT_USER` wakes
+        // nobody, a sleeper parks when its call ends)
         super::wake::wake_id(tid);
     }
     Ok((None, None))
@@ -3247,10 +3473,15 @@ fn thread_suspend_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Repl
 
 /// `thread_resume` of `tid` (process `pid`) with no `OBJ0` (a frame of its own: KT13).
 #[inline(never)]
-fn thread_resume_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply {
-    let r = ksys::part_resume(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
-        set_suspended_free(cx, obj, on)
-    })
+fn thread_resume_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64, flags: u64) -> Reply {
+    let at_user = ksys::suspend_flags(flags).map_err(|e| (e, None, None))?;
+    let r = ksys::part_resume(
+        &thread::KERNEL_PARTS,
+        tid,
+        pid,
+        at_user,
+        &mut |obj, words| set_stop_free(cx, obj, words),
+    )
     .map_err(|e| (e, None, None))?;
     if let kcore::suspend::Resumed::Running { wake: true, .. } = r {
         super::wake::wake_id(tid);
@@ -3308,6 +3539,8 @@ pub(super) fn dispatch_free(
         let Some(d) = deferred else {
             break result;
         };
+        // (the claim's wakes, before the yield a chaos kernel makes here and the preemption points of the copy)
+        cx.wake_before_waiting();
         crate::chaos::point(crate::chaos::Point::CopyOut);
         if let Some(r) = finish_read_free(cx, d, lent) {
             break r;
@@ -3549,6 +3782,8 @@ pub(super) fn finish_read_free(
     d: ksys::Deferred,
     lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Option<Reply> {
+    // (the copy takes preemption points)
+    cx.wake_before_waiting();
     if let Err(e) = copy_deferred(&d) {
         ksys::deferred_abort(&mut cx.objs(), d);
         return Some(Err((e, None, None)));

@@ -14,7 +14,9 @@ pub mod mb;
 mod parse;
 mod printf;
 pub mod scan;
+pub mod sigrt;
 pub mod sigtab;
+pub mod sigwait;
 pub mod time;
 
 pub use parse::{strtod, strtol, strtoul, ParsedFloat, ParsedInt, ParsedUInt};

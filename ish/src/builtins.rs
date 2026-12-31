@@ -82,6 +82,7 @@ const NAMES: &[&str] = &[
     "jobs",
     "fg",
     "bg",
+    "disown",
 ];
 
 /// The builtin names, for completion.
@@ -395,7 +396,11 @@ impl<H: Host> Shell<H> {
         let mut chunk = [0u8; 4096];
         loop {
             match self.host.read(self.io.stdin, &mut chunk) {
-                Ok(0) => break,
+                // (a host ends the input for an interrupt as well)
+                Ok(0) => {
+                    self.poll_interrupt()?;
+                    break;
+                }
                 Ok(n) => {
                     if bytes.len() + n > self.cap {
                         return Err(error("input too large"));
@@ -842,14 +847,18 @@ impl<H: Host> Shell<H> {
                     .collect();
                 Ok(Val::list(rows))
             }
-            "fg" | "bg" => {
+            "fg" | "bg" | "disown" => {
                 arity(name, a, 0, 1)?;
                 let id = match a.first() {
                     None => None,
                     Some(Val::Num(Number::Int(i))) if *i > 0 && *i <= i64::from(u32::MAX) => Some(*i as u32),
                     Some(v) => return Err(error(&format!("{name} needs a job number, got {}", echo_line(v)))),
                 };
-                self.continue_job(id, name == "fg")
+                if name == "disown" {
+                    self.disown_job(id)
+                } else {
+                    self.continue_job(id, name == "fg")
+                }
             }
             "ns" => {
                 arity(name, a, 0, 0)?;

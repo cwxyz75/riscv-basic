@@ -770,7 +770,7 @@ fn file_framing_errors() {
         );
     }
     assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
-    assert_eq!(op::handles(41), None);
+    assert_eq!(op::handles(42), None);
     assert_eq!(file::op::handles(99), None);
 }
 
@@ -910,6 +910,8 @@ fn directory_entries_pack_and_unpack() {
 #[test]
 fn launch_golden_and_errors() {
     let sp = Spawn {
+        bound: false,
+        in_job: false,
         txid: 1,
         image_offset: 0x10,
         image_len: 0x100,
@@ -929,11 +931,17 @@ fn launch_golden_and_errors() {
         launch::decode_spawn(&want[..29]),
         Err(LaunchError::BadLength)
     );
+    // SGN9: op 3 is a program in the job the request carries
+    let mut in_job = want.clone();
+    in_job[4] = 3;
+    assert_eq!(launch::decode_spawn(&in_job).map(|s| s.in_job), Ok(true));
     let mut bad_op = want.clone();
-    bad_op[4] = 2;
+    bad_op[4] = 4;
     assert_eq!(launch::decode_spawn(&bad_op), Err(LaunchError::BadOp));
     // OD247: the two bytes that were reserved carry the program's process allowance (0: the default, 256)
     let with = Spawn {
+        bound: false,
+        in_job: false,
         processes: 16,
         ..sp.clone()
     };
@@ -949,6 +957,8 @@ fn launch_golden_and_errors() {
     huge[16..24].copy_from_slice(&(1u64 << 33).to_le_bytes());
     assert_eq!(launch::decode_spawn(&huge).unwrap().image_len, 1 << 33);
     let big_image = Spawn {
+        bound: false,
+        in_job: false,
         image_len: 1 << 33,
         ..with.clone()
     };
@@ -970,31 +980,31 @@ fn launch_golden_and_errors() {
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
     assert_eq!(launch::MAX_HANDLES, 253);
-    // AVR4: the reply, golden (txid 9, status -108, version 2), and what is refused
+    // AVR4: the reply, golden (txid 9, status -108, version 3), and what is refused
     assert_eq!(
         launch::encode_reply(9, -108).unwrap().to_vec(),
-        hex("09 00 00 00 94 ff ff ff 02 00 00 00")
+        hex("09 00 00 00 94 ff ff ff 03 00 00 00 00 00 00 00")
     );
     assert_eq!(
         launch::encode_reply(0x0102_0304, 0).unwrap().to_vec(),
-        hex("04 03 02 01 00 00 00 00 02 00 00 00")
+        hex("04 03 02 01 00 00 00 00 03 00 00 00 00 00 00 00")
     );
     assert_eq!(
-        launch::decode_reply(&hex("04 03 02 01 00 00 00 00 02 00 00 00")),
+        launch::decode_reply(&hex("04 03 02 01 00 00 00 00 03 00 00 00 00 00 00 00")),
         Some((0x0102_0304, 0))
     );
     // the old reply (`txid, status`, eight bytes) is refused, as is any other version or length
     assert_eq!(launch::decode_reply(&hex("09 00 00 00 94 ff ff ff")), None);
     assert_eq!(
-        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 01 00 00 00")),
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 02 00 00 00 00 00 00 00")),
         None
     );
     assert_eq!(
-        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 03 00 00 00")),
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 04 00 00 00 00 00 00 00")),
         None
     );
     assert_eq!(
-        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 02 00 00 00 00")),
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 03 00 00 00 00 00 00 00 00")),
         None
     );
     // success carries the process and the program's job; a refusal none
@@ -1006,39 +1016,24 @@ fn launch_golden_and_errors() {
 #[test]
 fn console_control_golden_and_errors() {
     assert_eq!(
-        console::encode(5, Control::SetForeground).unwrap(),
-        hex("05 00 00 00 01 00 00 00")
+        console::encode(5, Control::GetMode).unwrap(),
+        hex("05 00 00 00 04 00 00 00")
     );
+    let get = hex("05 00 00 00 04 00 00 00");
+    assert_eq!(console::decode(&get, 0), Ok((5, Control::GetMode)));
+    assert_eq!(console::decode(&get, 1), Err(ControlError::BadHandles));
+    assert_eq!(console::decode(&get[..7], 0), Err(ControlError::TooShort));
+    // the retired foreground-set operations (SGN10) and an unknown one
+    for op in [
+        "05 00 00 00 01 00 00 00",
+        "05 00 00 00 02 00 00 00",
+        "05 00 00 00 09 00 00 00",
+        "05 00 00 00 0a 00 00 00",
+    ] {
+        assert_eq!(console::decode(&hex(op), 0), Err(ControlError::BadOp));
+    }
     assert_eq!(
-        console::encode(5, Control::ClearForeground).unwrap(),
-        hex("05 00 00 00 02 00 00 00")
-    );
-    let set = hex("05 00 00 00 01 00 00 00");
-    let clear = hex("05 00 00 00 02 00 00 00");
-    assert_eq!(console::decode(&set, 1), Ok((5, Control::SetForeground)));
-    assert_eq!(console::decode(&set, 253), Ok((5, Control::SetForeground)));
-    assert_eq!(console::decode(&set, 0), Err(ControlError::BadHandles));
-    assert_eq!(console::decode(&set, 254), Err(ControlError::BadHandles));
-    assert_eq!(
-        console::decode(&clear, 0),
-        Ok((5, Control::ClearForeground))
-    );
-    assert_eq!(console::decode(&clear, 1), Err(ControlError::BadHandles));
-    assert_eq!(console::decode(&set[..7], 1), Err(ControlError::TooShort));
-    assert_eq!(
-        console::encode(5, Control::AddForeground).unwrap(),
-        hex("05 00 00 00 09 00 00 00")
-    );
-    assert_eq!(
-        console::decode(&hex("05 00 00 00 09 00 00 00"), 1),
-        Ok((5, Control::AddForeground))
-    );
-    assert_eq!(
-        console::decode(&hex("05 00 00 00 0a 00 00 00"), 1),
-        Err(ControlError::BadOp)
-    );
-    assert_eq!(
-        console::decode(&hex("05 00 00 00 01 00 01 00"), 1),
+        console::decode(&hex("05 00 00 00 04 00 01 00"), 0),
         Err(ControlError::BadOp)
     );
 }
@@ -1810,7 +1805,8 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         "MKSOCK carries the owner's handle (SKT6)"
     );
     assert_eq!(op::handles(40), Some(0), "CONNSOCK carries none");
-    assert_eq!(op::handles(41), None, "41 is not defined");
+    assert_eq!(op::handles(41), Some(0), "TAG carries none (SGN6)");
+    assert_eq!(op::handles(42), None, "42 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,
@@ -2307,7 +2303,23 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     // DSC2: the descriptor bundle (61 to 63, the standard streams' streams of STR9, are retired)
     assert_eq!(Role::from_u32(64), Some(Role::Descriptors));
     assert_eq!(Role::Descriptors.to_u32(), 64);
-    for retired in [61, 62, 63, 65] {
+    // SGN6: a process's connection to the process server, and a connection that is no process's
+    assert_eq!(Role::from_u32(65), Some(Role::Process));
+    assert_eq!(Role::from_u32(66), Some(Role::ServicePid));
+    assert_eq!(
+        (Role::Process.to_u32(), Role::ServicePid.to_u32()),
+        (65, 66)
+    );
+    // SGN5: the read-only clock page and the step event
+    assert_eq!(Role::from_u32(67), Some(Role::Clock));
+    assert_eq!(Role::from_u32(68), Some(Role::ClockStep));
+    assert_eq!((Role::Clock.to_u32(), Role::ClockStep.to_u32()), (67, 68));
+    // SGN9: the `Process` connection of a program an `exec` started
+    assert_eq!(Role::from_u32(69), Some(Role::ProcessExec));
+    assert_eq!(Role::ProcessExec.to_u32(), 69);
+    assert_eq!(Role::from_u32(70), Some(Role::Terminal));
+    assert_eq!(Role::Terminal.to_u32(), 70);
+    for retired in [61, 62, 63, 71] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

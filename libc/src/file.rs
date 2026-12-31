@@ -5,8 +5,8 @@
 
 use crate::errno;
 use crate::fd;
+use crate::sync::Mutex;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use rt::sync::Mutex;
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -209,6 +209,39 @@ impl File {
         r
     }
 
+    /// The next byte, if all that [`File::getc`] would do is take it from the buffer.
+    #[inline]
+    fn take_buffered(&mut self) -> Option<c_int> {
+        if self.ungot >= 0 || self.wlen != 0 || self.rpos >= self.rlen {
+            return None;
+        }
+        // SAFETY: `rpos < rlen <= cap`.
+        let c = unsafe { *self.buf.add(self.rpos) };
+        self.rpos += 1;
+        Some(c_int::from(c))
+    }
+
+    /// Put `c` in the buffer, if that is all [`File::put`] would do with it: the stream is writing already, the buffer is not filled by it, and
+    /// its buffering asks for no write. False: nothing was done.
+    #[inline]
+    fn put_buffered(&mut self, c: u8) -> bool {
+        let mode = self.mode();
+        // (`wlen != 0`: there is a buffer and the stream may be written; the rest is what `put` looks at before it copies)
+        if self.wlen == 0
+            || self.wlen + 1 >= self.cap
+            || self.ungot >= 0
+            || self.rlen > self.rpos
+            || mode == 2
+            || (mode == 1 && c == b'\n')
+        {
+            return false;
+        }
+        // SAFETY: `wlen + 1 < cap`.
+        unsafe { *self.buf.add(self.wlen) = c };
+        self.wlen += 1;
+        true
+    }
+
     /// The next byte, or EOF.
     fn getc(&mut self) -> c_int {
         if self.ungot >= 0 {
@@ -367,6 +400,7 @@ unsafe fn parse_mode(mode: *const c_char) -> Option<(c_int, u32)> {
 
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut File {
+    let _entry = crate::sig::enter();
     let Some((flags, fl)) = parse_mode(mode) else {
         errno::set(22);
         return core::ptr::null_mut();
@@ -381,6 +415,7 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
 /// `fdopen`: a stream on an open descriptor.
 #[no_mangle]
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
+    let _entry = crate::sig::enter();
     let Some((flags, fl)) = parse_mode(mode) else {
         errno::set(22);
         return core::ptr::null_mut();
@@ -435,6 +470,7 @@ pub unsafe extern "C" fn freopen(
     mode: *const c_char,
     f: *mut File,
 ) -> *mut File {
+    let _entry = crate::sig::enter();
     if path.is_null() {
         errno::set(22); // changing the mode of an open stream is not supported
         return core::ptr::null_mut();
@@ -462,6 +498,7 @@ pub unsafe extern "C" fn freopen(
 
 #[no_mangle]
 pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
+    let _entry = crate::sig::enter();
     let ok = (*f).flush();
     fd::close((*f).fd);
     if (*f).flags & F_HEAP != 0 {
@@ -489,6 +526,7 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fflush(f: *mut File) -> c_int {
+    let _entry = crate::sig::enter();
     if f.is_null() {
         flush_all();
         return 0;
@@ -502,6 +540,7 @@ pub unsafe extern "C" fn fflush(f: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fwrite(p: *const c_void, size: usize, n: usize, f: *mut File) -> usize {
+    let _entry = crate::sig::enter();
     let total = size.saturating_mul(n);
     if total == 0 {
         return 0;
@@ -515,6 +554,7 @@ pub unsafe extern "C" fn fwrite(p: *const c_void, size: usize, n: usize, f: *mut
 
 #[no_mangle]
 pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, n: usize, f: *mut File) -> usize {
+    let _entry = crate::sig::enter();
     let total = size.saturating_mul(n);
     if total == 0 {
         return 0;
@@ -530,19 +570,52 @@ pub unsafe extern "C" fn fread(p: *mut c_void, size: usize, n: usize, f: *mut Fi
     n
 }
 
+// The calls that move one byte: a byte the buffer has, or has room for, takes no lock and allocates nothing, so it is no entry (SGN2), only
+// [`crate::sig::unseen`]: a handler (which may use the same stream, flush it at `exit`, or leave by `siglongjmp`) finds it before or after the
+// byte. Anything else is an entry, and looks at the stream again.
+
+/// # Safety
+/// `f` is a live stream.
+#[inline]
+unsafe fn get_byte(f: *mut File) -> c_int {
+    // (a bad `f` faults here, in the program's call and not as a fault inside the library, which no handler is given)
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if let Some(c) = crate::sig::unseen(|| (*f).take_buffered()) {
+        return c;
+    }
+    let _entry = crate::sig::enter();
+    (*f).getc()
+}
+
+/// # Safety
+/// `f` is a live stream.
+#[inline]
+unsafe fn put_byte(c: c_int, f: *mut File) -> c_int {
+    core::ptr::read_volatile(core::ptr::addr_of!((*f).flags));
+    if crate::sig::unseen(|| (*f).put_buffered(c as u8)) {
+        return c & 0xff;
+    }
+    let _entry = crate::sig::enter();
+    if (*f).put(&[c as u8]) {
+        c & 0xff
+    } else {
+        EOF
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fgetc(f: *mut File) -> c_int {
-    (*f).getc()
+    get_byte(f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getc(f: *mut File) -> c_int {
-    (*f).getc()
+    get_byte(f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getchar() -> c_int {
-    (*std_stream(0)).getc()
+    get_byte(std_stream(0))
 }
 
 #[no_mangle]
@@ -557,6 +630,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, f: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgets(s: *mut c_char, n: c_int, f: *mut File) -> *mut c_char {
+    let _entry = crate::sig::enter();
     if n <= 0 {
         return core::ptr::null_mut();
     }
@@ -581,6 +655,7 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, n: c_int, f: *mut File) -> *mut c
 
 #[no_mangle]
 pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> c_int {
+    let _entry = crate::sig::enter();
     if (*f).put(core::ffi::CStr::from_ptr(s).to_bytes()) {
         0
     } else {
@@ -590,6 +665,7 @@ pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     let out = &mut *std_stream(1);
     if out.put(core::ffi::CStr::from_ptr(s).to_bytes()) && out.put(b"\n") {
         1
@@ -600,21 +676,17 @@ pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fputc(c: c_int, f: *mut File) -> c_int {
-    if (*f).put(&[c as u8]) {
-        c & 0xff
-    } else {
-        EOF
-    }
+    put_byte(c, f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn putc(c: c_int, f: *mut File) -> c_int {
-    fputc(c, f)
+    put_byte(c, f)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
-    fputc(c, std_stream(1))
+    put_byte(c, std_stream(1))
 }
 
 #[no_mangle]
@@ -639,6 +711,7 @@ pub unsafe extern "C" fn fileno(f: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fseek(f: *mut File, off: c_long, whence: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     let f = &mut *f;
     if !f.flush() {
         return -1;
@@ -662,6 +735,7 @@ pub unsafe extern "C" fn fseek(f: *mut File, off: c_long, whence: c_int) -> c_in
 
 #[no_mangle]
 pub unsafe extern "C" fn ftell(f: *mut File) -> c_long {
+    let _entry = crate::sig::enter();
     let f = &mut *f;
     let pos = fd::lseek(f.fd, 0, fd::SEEK_CUR);
     if pos < 0 {
@@ -672,6 +746,7 @@ pub unsafe extern "C" fn ftell(f: *mut File) -> c_long {
 
 #[no_mangle]
 pub unsafe extern "C" fn rewind(f: *mut File) {
+    let _entry = crate::sig::enter();
     fseek(f, 0, fd::SEEK_SET);
     clearerr(f);
 }
@@ -683,6 +758,7 @@ pub unsafe extern "C" fn setvbuf(
     mode: c_int,
     size: usize,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let f = &mut *f;
     if !f.flush() {
         return -1;
@@ -704,6 +780,7 @@ pub unsafe extern "C" fn setbuf(f: *mut File, buf: *mut c_char) {
 
 #[no_mangle]
 pub unsafe extern "C" fn tmpfile() -> *mut File {
+    let _entry = crate::sig::enter();
     let mut name = fd::scratch_name();
     name.push(0);
     let n = fd::open(
@@ -721,6 +798,7 @@ pub unsafe extern "C" fn tmpfile() -> *mut File {
 
 #[no_mangle]
 pub unsafe extern "C" fn tmpnam(buf: *mut c_char) -> *mut c_char {
+    let _entry = crate::sig::enter();
     static mut OWN: [u8; 64] = [0; 64];
     let mut name = fd::scratch_name();
     name.push(0);
@@ -736,11 +814,13 @@ pub unsafe extern "C" fn tmpnam(buf: *mut c_char) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
+    let _entry = crate::sig::enter();
     fd::unlink(path)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn perror(msg: *const c_char) {
+    let _entry = crate::sig::enter();
     let e = crate::errno::message(*crate::errno::__errno_location());
     if !msg.is_null() && *msg != 0 {
         write_stderr(core::ffi::CStr::from_ptr(msg).to_bytes());
@@ -752,6 +832,7 @@ pub unsafe extern "C" fn perror(msg: *const c_char) {
 
 #[no_mangle]
 pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const c_char, ap: *const u64) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(out) = crate::stdio::render(fmt, ap) else {
         return -1;
     };

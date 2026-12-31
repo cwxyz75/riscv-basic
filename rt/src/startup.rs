@@ -73,6 +73,22 @@ fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<FVec<u8>, St
     Ok(block)
 }
 
+/// The first act of a program an `exec` started (SGN9): `HELLO`, held by `pidd` until the exec is committed. One whose caller ends
+/// or gives the exec up before that ends here, having done nothing.
+fn greet_exec(startup: &mut Startup, handles: &[u64]) {
+    for r in startup.roles.iter_mut() {
+        if r.0 == Role::ProcessExec {
+            if !handles
+                .get(r.1 as usize)
+                .is_some_and(|&h| crate::pid::hello(h).is_ok())
+            {
+                sys::exit(EXIT_NO_STARTUP);
+            }
+            r.0 = Role::Process;
+        }
+    }
+}
+
 /// Block until the startup message arrives, read it, and validate it. Closes every handle
 /// that came with a message it refuses, so a bad parent cannot leak handles into us. A message whose strings are in a VMO is read in full and its handle
 /// closed (its slot in [`Env::handles`] is 0: the indices stay stable).
@@ -111,7 +127,8 @@ pub fn read() -> Result<Env, EnvError> {
                 }
             });
             return match decoded {
-                Ok(startup) => {
+                Ok(mut startup) => {
+                    greet_exec(&mut startup, &hs);
                     let env = Env {
                         startup,
                         handles: hs,

@@ -1,0 +1,28 @@
+keeps: the same pid, parent and group: 1
+keeps: the file-creation mask: 1
+keeps: a child from before is still waited for: 1
+keeps: the parent sees one end, the new program's: 1
+failed: ENOENT and E2BIG: 1
+failed: the pid, the handler and the descriptor are as before: 1
+failed: a signal from another still arrives: 1
+failed: the program ran on to its own end: 1
+vfork: the program started is a child: 1
+vfork: the parent runs on under its own pid: 1
+signal: the mask and the ignored signals are kept, caught ones are not, and what was pending or sent arrives: 1
+locks: the lock of a descriptor that crossed is still the process's: 1
+locks: that of a close-on-exec one is released: 1
+locks: and it goes with the process: 1
+chain: 100 execs, one pid: 1
+chain: the parent waits once: 1
+twice: two forked children exec, and the first again: 1
+threads: two that exec at once make one program: 1
+threads: one that execs while another starts and waits for programs: 1
+alarm: kept by a failed exec, and the new program's, once: 1
+handlers: programs are reaped by a handler while others start, and the exec after goes on: 1
+listener: its peers learn the same pid after two execs: 1
+children: an ended one and a vfork one that ended are waited for: 1
+children: a stop not yet waited for is reported: 1
+children: one that was waited for is not reported again: 1
+children: the running ones and those that ended meanwhile are waited for, each once: 1
+children: and there are no others: 1
+children: the new program ran to its own end: 1

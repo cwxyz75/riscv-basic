@@ -338,9 +338,9 @@ impl<H: Host> Shell<H> {
             if let Some(r) = prev_read {
                 self.host.close(r);
             }
-            for (pid, _) in &pids {
-                self.host.kill(*pid);
-            }
+            // (a job's own group goes with it, J6; a foreground stage has none recorded, so only the program is ended)
+            let started: Vec<_> = pids.iter().map(|(p, _)| *p).collect();
+            self.host.kill_job(&started);
             for (pid, _) in &pids {
                 self.host.wait(*pid);
             }
@@ -489,6 +489,7 @@ impl<H: Host> Shell<H> {
         let err_sink = self.io.stderr.clone();
         let last_out = self.sink_stream(&out_sink, &mut drains, &mut to_close)?;
         let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
+        self.host.pipeline(true);
         let started = self.start_ext(&ext, first_in, last_out, err);
         self.close_all(&to_close);
         if feed.is_some() {
@@ -544,6 +545,7 @@ impl<H: Host> Shell<H> {
             .map_err(|e| error(&format!("cannot make a pipe: {}", e.message())))?;
         let err_sink = self.io.stderr.clone();
         let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
+        self.host.pipeline(true);
         let started = self.start_ext(&ext, first_in, wr, err);
         self.host.close(wr);
         self.close_all(&to_close);
@@ -559,6 +561,13 @@ impl<H: Host> Shell<H> {
                 return Err(e);
             }
         };
+        // (as a pipeline of programs alone: the job is all there, and a key typed while it was being started reaches all of it)
+        if let Err(e) = self.begin_job(&pids) {
+            self.host.close(rd);
+            let rs: Vec<Stream> = drains.iter().map(|(s, _)| *s).collect();
+            self.close_all(&rs);
+            return Err(e);
+        }
         let src = LineSrc::Stream {
             s: rd,
             buf: Vec::new(),
@@ -566,7 +575,9 @@ impl<H: Host> Shell<H> {
             eof: false,
             lossy: false,
         };
+        self.host.consuming(true);
         let (res, stopped_early) = self.run_consumers_inner(src, consumers, mode);
+        self.host.consuming(false);
         self.host.close(rd);
         self.drain_all(drains);
         let waited = self.wait_all(&pids, stopped_early);

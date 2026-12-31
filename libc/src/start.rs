@@ -47,6 +47,10 @@ extern "C" fn call_main(arg: usize) -> c_int {
 /// Start the C program: the exit status of `main`, after the `atexit` handlers have run (the
 /// runtime's entry then exits with it).
 pub fn run_main() -> i32 {
+    // (first: the depth is in the thread's block, which this makes if the starter gave none)
+    crate::thread::init_main_thread();
+    // (the library's own start is an entry: it takes its locks)
+    let entry = crate::sig::enter();
     let env = match rt::startup::read() {
         Ok(e) => e,
         Err(_) => return rt::startup::EXIT_BAD_STARTUP,
@@ -61,16 +65,10 @@ pub fn run_main() -> i32 {
         env.var(b"STDOUT") == Some(&b"tty"[..]),
     );
     crate::spawn::init(env.handle(Role::ServiceSpawn).unwrap_or(0));
-    let num = |name: &[u8]| {
-        env.var(name)
-            .and_then(|v| core::str::from_utf8(v).ok())
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0)
-    };
-    crate::sig::init(
-        env.handle(Role::SignalChannel).unwrap_or(0),
-        num(b"PID"),
-        num(b"PPID"),
+    crate::sig::init();
+    crate::wallclock::init(
+        env.handle(Role::Clock).unwrap_or(0),
+        env.handle(Role::ClockStep).unwrap_or(0),
     );
     crate::socket::SVC.store(env.namespace(b"/svc").unwrap_or(0), Ordering::Relaxed);
     // the namespace table: every absolute prefix with its handle, and the cwd as a path (the `PWD` the parent set) plus handle
@@ -105,13 +103,25 @@ pub fn run_main() -> i32 {
     // the descriptors the starting program gave (DSC2): read to the end of the bundle before `main`. They replace the standard streams the startup
     // message named, which a C starter's bundle repeats: descriptor 0 to 2 is what the starter had there, closed if it had nothing. The working
     // directory the bundle names is the program's, not the startup message's `.`.
+    let mut timers = crate::bundle::Timers::default();
     if let Some(b) = env.handle(Role::Descriptors) {
         crate::fd::clear_std();
-        if crate::bundle::receive(b) {
+        let cwd;
+        (cwd, timers) = crate::bundle::receive(b);
+        if cwd {
             if let Some(old) = env.namespace(b".") {
                 rt::sys::handle_close(old);
             }
         }
+    }
+    // (after the bundle: what an `exec` kept, the mask and the ignored signals among it, is in place before the server hears of them and before
+    // anything it kept for this program is delivered)
+    crate::pids::init(env.handle(Role::Process).unwrap_or(0));
+    timers.start();
+    // (an `exec`'s program: its PID's children, before `main`)
+    if crate::spawn::children_owed() {
+        crate::reactor::list_children();
+        crate::reactor::drain();
     }
     if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {
         crate::fd::inherit_limits(v);
@@ -147,10 +157,11 @@ pub fn run_main() -> i32 {
             .collect();
         crate::compat::env_init(shown.iter().map(|s| leak_c_string(s)).collect())
     };
-    crate::thread::init_main_thread();
+    drop(entry);
     // main runs on the main stack the spawner made (8 MiB, grow-down: KLIM4)
     let code = call_main(&(env.startup.args.len() as c_int, argv) as *const _ as usize);
     crate::stdlib::run_atexit();
+    let _entry = crate::sig::enter();
     crate::file::flush_all();
     code
 }

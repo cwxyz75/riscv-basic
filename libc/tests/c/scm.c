@@ -2,8 +2,7 @@
  * bytes before the rights read short (a buffer that ends where the rights begin), the rights arriving with the byte they were sent with, `MSG_PEEK` leaving them pending, `FIONREAD`
  * and `poll` counting the message, `MSG_CMSG_CLOEXEC`, a control buffer too small (`MSG_CTRUNC`), datagrams and sequenced packets, a receive that does not ask for the rights (they are
  * closed), and rights never received (closed with the socket). The same program is built for a Linux host (STANDALONE, `scripts/posix_tests.py --scm-c`) and for the OS (`ctest scm run
- * [DIR]`): both print the lines of `scm.expected`. The checks that only the OS makes (what differs from Linux: an epoll set is refused, `SCM_CREDENTIALS` and `SO_PEERCRED` wait for
- * the process server, rights with no byte) are under `#ifndef STANDALONE` and print nothing unless they fail. `scm.expected` was written from the program and the man pages and is held to
+ * [DIR]`): both print the lines of `scm.expected`. The checks that only the OS makes (what differs from Linux: an epoll set is refused, rights with no byte) are under `#ifndef STANDALONE` and print nothing unless they fail. `scm.expected` was written from the program and the man pages and is held to
  * a Linux host by the epic gate's `--wait-self-test`. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -558,6 +557,97 @@ static void unwanted(void) {
     }
 }
 
+/* ---- who is at the other end (SGN7): the same on Linux and on the OS ---- */
+
+#if defined(__linux__) || !defined(STANDALONE)
+static int peer_is(int fd, pid_t who) {
+    struct ucred u = {-7, 7, 7};
+    socklen_t l = sizeof u;
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &l) == 0 && l == sizeof u && u.pid == who && u.uid == getuid() && u.gid == getgid();
+}
+
+/* one byte with `SCM_CREDENTIALS` naming `pid` */
+static ssize_t send_as(int fd, pid_t pid) {
+    struct iovec iov = {"c", 1};
+    char ctl[CMSG_SPACE(sizeof(struct ucred))];
+    struct msghdr m;
+    struct ucred u = {pid, getuid(), getgid()};
+    memset(&m, 0, sizeof m);
+    memset(ctl, 0, sizeof ctl);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_CREDENTIALS;
+    c->cmsg_len = CMSG_LEN(sizeof u);
+    memcpy(CMSG_DATA(c), &u, sizeof u);
+    return sendmsg(fd, &m, 0);
+}
+
+/* whether the next message carries the credentials of `who` */
+static int came_from(int fd, pid_t who) {
+    char b, ctl[CMSG_SPACE(sizeof(struct ucred))];
+    struct iovec iov = {&b, 1};
+    struct msghdr m;
+    struct ucred u;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    if (recvmsg(fd, &m, 0) != 1) return 0;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS) return 0;
+    memcpy(&u, CMSG_DATA(c), sizeof u);
+    return u.pid == who && u.uid == getuid() && u.gid == getgid();
+}
+
+static void credentials(void) {
+    int sv[2], one = 1;
+    char b;
+    for (int type = 0; type < 2; type++) {
+        pair(type ? SOCK_DGRAM : SOCK_STREAM, sv);
+        CHECKQ(peer_is(sv[0], getpid()) && peer_is(sv[1], getpid()), "a socketpair's peer is the caller");
+        CHECKQ(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) == 0, "SO_PASSCRED is set");
+        CHECKQ(send_as(sv[0], getpid()) == 1 && came_from(sv[1], getpid()), "SCM_CREDENTIALS says who sent");
+        CHECKQ(send_as(sv[0], 1) < 0 && errno == EPERM, "another's number is EPERM");
+        close(sv[0]);
+        close(sv[1]);
+    }
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "skt8-creds-%d", (int)getpid());
+    socklen_t al = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(a.sun_path + 1);
+    int l = socket(AF_UNIX, SOCK_STREAM, 0), go[2];
+    CHECKQ(l >= 0 && bind(l, (struct sockaddr *)&a, al) == 0 && listen(l, 1) == 0 && pipe(go) == 0, "a listener");
+    pid_t parent = getpid(), child = fork();
+    if (child == 0) {
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (connect(c, (struct sockaddr *)&a, al) != 0 || read(go[0], &b, 1) != 1) _exit(1);
+        _exit(peer_is(c, parent) ? 0 : 2);
+    }
+    int s = accept(l, NULL, NULL), st = -1;
+    CHECKQ(s >= 0 && peer_is(s, child), "an accepted socket's peer is the process that connected");
+    /* the other way round: the connector's peer is whoever listened, before the accept and after the listener is closed, whoever accepts */
+    int c = socket(AF_UNIX, SOCK_STREAM, 0), st2 = -1;
+    CHECKQ(c >= 0 && connect(c, (struct sockaddr *)&a, al) == 0 && peer_is(c, parent), "a connector's peer is the listener from connect on");
+    pid_t acceptor = fork();
+    if (acceptor == 0) _exit(accept(l, NULL, NULL) >= 0 ? 0 : 1);
+    CHECKQ(waitpid(acceptor, &st2, 0) == acceptor && st2 == 0 && peer_is(c, parent), "and still is when another process has accepted");
+    close(c);
+    CHECKQ(write(go[1], "g", 1) == 1 && waitpid(child, &st, 0) == child && st == 0, "the connecting socket's peer is the process that listened");
+    close(s);
+    close(l);
+    close(go[0]);
+    close(go[1]);
+}
+#else
+static void credentials(void) {}
+#endif
+
 /* ---- what only the OS says ---- */
 
 #ifndef STANDALONE
@@ -576,25 +666,6 @@ static void os_only(void) {
     /* a descriptor that is not open */
     int bad = 999;
     CHECKQ(send_fds(sv[0], &bad, 1, "B", 1, 0) < 0 && errno == EBADF, "a descriptor that is not open is EBADF");
-    /* credentials wait for the process server (SGN6) */
-    int one = 1;
-    socklen_t l = sizeof one;
-    CHECKQ(getsockopt(sv[1], SOL_SOCKET, SO_PEERCRED, &one, &l) < 0 && errno == ENOPROTOOPT, "SO_PEERCRED is ENOPROTOOPT until SGN6");
-    CHECKQ(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) < 0 && errno == ENOPROTOOPT, "SO_PASSCRED is ENOPROTOOPT until SGN6");
-    struct iovec iov = {"c", 1};
-    char ctl[CMSG_SPACE(sizeof(struct ucred))];
-    struct msghdr m;
-    memset(&m, 0, sizeof m);
-    memset(ctl, 0, sizeof ctl);
-    m.msg_iov = &iov;
-    m.msg_iovlen = 1;
-    m.msg_control = ctl;
-    m.msg_controllen = sizeof ctl;
-    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-    c->cmsg_level = SOL_SOCKET;
-    c->cmsg_type = SCM_CREDENTIALS;
-    c->cmsg_len = CMSG_LEN(sizeof(struct ucred));
-    CHECKQ(sendmsg(sv[0], &m, 0) < 0 && errno == EINVAL, "SCM_CREDENTIALS is EINVAL until SGN6");
     /* a full ring of rights records (64 for each end): a nonblocking send with rights is EAGAIN and sends nothing, the descriptor stays the sender's, and a send goes once one was received */
     int fl = fcntl(sv[0], F_GETFL);
     fcntl(sv[0], F_SETFL, fl | O_NONBLOCK);
@@ -833,6 +904,7 @@ int scm_test(int argc, char **argv) {
     peek_many();
     placement();
     unwanted();
+    credentials();
 #ifndef STANDALONE
     os_only();
 #endif

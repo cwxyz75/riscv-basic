@@ -210,6 +210,7 @@ impl<H: Host> Shell<H> {
             let last_out = self.sink_stream(&out_sink, &mut drains, &mut to_close)?;
             let err = self.sink_stream(&err_sink, &mut drains, &mut to_close)?;
             let stdin = self.io.stdin;
+            self.host.pipeline(false);
             let started = self.start_ext(&resolved, stdin, last_out, err);
             self.close_all(&to_close);
             let pids = match started {
@@ -356,8 +357,8 @@ impl<H: Host> Shell<H> {
                         WaitOutcome::Interrupted => return Err(self.interrupt_failure()),
                     },
                     None => loop {
-                        // slices, so an interrupt can end the wait
-                        match self.host.wait_timeout(main, 100) {
+                        // (no limit: an interrupt ends the wait)
+                        match self.host.wait_timeout(main, u64::MAX) {
                             WaitOutcome::Done(st) => {
                                 j.borrow_mut().statuses[idx] = Some(st);
                                 break;
@@ -425,7 +426,9 @@ impl<H: Host> Shell<H> {
                 which.push(i);
             }
         }
-        let (k, st) = self.host.wait_any(&pids);
+        let Some((k, st)) = self.host.wait_any(&pids) else {
+            return Err(self.interrupt_failure());
+        };
         let jref = &jobs[which[k]];
         {
             let mut s = jref.borrow_mut();
@@ -456,11 +459,17 @@ impl<H: Host> Shell<H> {
         Ok(Val::Null)
     }
 
+    /// `disown`: the shell forgets the job, and leaves it running when it ends.
+    pub(crate) fn disown_job(&mut self, id: Option<u32>) -> Res<Val> {
+        self.host
+            .job_disown(id)
+            .map_err(|m| error(&format!("disown: {m}")))?;
+        Ok(Val::Null)
+    }
+
     pub(crate) fn kill_job(&mut self, j: &Rc<RefCell<JobState>>) {
         let pids: Vec<Pid> = j.borrow().pids.iter().map(|(p, _)| *p).collect();
-        for p in pids {
-            self.host.kill(p);
-        }
+        self.host.kill_job(&pids);
     }
 
     /// When a script ends, for any reason, its unfinished jobs are killed unless detached (J8).

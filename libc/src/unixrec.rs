@@ -55,6 +55,8 @@ fn status_error(s: i32) -> Error {
 fn kernel_error(s: i32) -> Error {
     if s == Status::PeerClosed.code() {
         Error::Unavailable
+    } else if s == Status::Interrupted.code() || s == Status::NotDelivered.code() {
+        Error::Errno(4)
     } else if s == Status::NoMemory.code() {
         Error::Errno(12)
     } else {

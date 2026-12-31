@@ -603,7 +603,7 @@ impl Spawn {
         t.start = Some(start);
         if self.suspended {
             let mut s = Suspend::new();
-            let _ = s.suspend();
+            let _ = s.suspend(false);
             let _ = s.return_to_user();
             t.set_initial_suspend(s); // ([`UserPart::new`] sets `stop_owed` from it)
         }
@@ -1178,7 +1178,12 @@ fn spawn_start(
     let top = stack.map_or(args.caller_sp, |s| s.region + args.stack_len);
     let lib_base = target.libsys().base;
     if let (true, Some((_, o))) = (args.flags & sp::SUSPENDED != 0, made) {
-        ipc::thread_set_suspended(&mut us.objs(), o, true);
+        // (parked at the return to user mode, as `Spawn::take_part` records)
+        let words = kcore::suspend::Words {
+            suspended: true,
+            at_user: true,
+        };
+        ipc::thread_set_stop(&mut us.objs(), o, words);
     }
     fill_image(image, (args.entry, top, args.arg, args.tp, 0), lib_base);
 }
@@ -1737,36 +1742,47 @@ fn start_register(
 
 // ---- EX1: thread_suspend, thread_resume, thread state ----
 
-use kcore::suspend::{AtReturn, Resumed, Suspend};
+use kcore::suspend::{AtReturn, Resumed, Suspend, Words};
 
-/// `thread_suspend(thread)`: MANAGE; the thread's suspend count goes up. SUSPENDED rises here only for a thread that is parked already (OLF4:
-/// strict); any other raises it itself at its stop point. Returns the thread and whether it was parked: if not, the caller makes it reach its stop
-/// point (a reschedule interrupt for one running user code on another hart, a wake by id for one blocked in a call).
+/// `thread_suspend(thread, flags)`'s flags word (SGN1): true for the `AT_USER` count. INVALID_ARGS for an undefined bit.
+pub fn suspend_flags(flags: u64) -> Result<bool, Status> {
+    if flags & !abi::suspend_flags::ALL != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(flags & abi::suspend_flags::AT_USER != 0)
+}
+
+/// `thread_suspend(thread, flags)`: MANAGE; a count goes up ([`part_suspend`]). Returns the thread and whether it was parked: if not, the caller makes it
+/// reach its stop point (a reschedule interrupt for one running user code; a wake by id for one blocked in a call, but never for `AT_USER`, which a
+/// sleeper does not see until it returns).
 pub fn thread_suspend(
     us: &mut UserState,
     me: u64,
     current: kcore::sched::Tid,
     h: u64,
+    flags: u64,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
     let (tid, pid) =
         crate::thread_target(&us.reg, &us.procs, us.parts, me, current, h, Rights::MANAGE)?;
+    let at_user = suspend_flags(flags)?;
     let parts = us.parts;
     let objs = &mut us.objs();
-    let parked = part_suspend(parts, tid, pid, &mut |o, on| {
-        ipc::thread_set_suspended(objs, o, on)
+    let parked = part_suspend(parts, tid, pid, at_user, &mut |o, words| {
+        ipc::thread_set_stop(objs, o, words)
     })?;
     Ok((tid, parked))
 }
 
-/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock (so the kernel's lock-free call makes it too): the stop count goes up, and
-/// a **parked** target is stopped already, so `set(object, true)` raises SUSPENDED **inside the same hold** (`THREAD` before the thread's own `OBJ`:
-/// legal), and the word and the state change as one against a racing resume or the thread's own stop (INVARIANTS: SUSPENDED is up only while the thread
-/// is parked or stopped in `suspend_blocks`). A target that is not parked is not raised for: it raises the signal itself. Whether it was parked.
+/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock (so the kernel's lock-free call makes it too): the named stop count goes up,
+/// and a **parked** target is stopped already, so `set(object, words)` raises what is not up **inside the same hold** (`THREAD` before the thread's own
+/// `OBJ`: legal), and the words and the state change as one against a racing resume or the thread's own stop (INVARIANTS: SUSPENDED is up only while the
+/// thread is parked or stopped in `suspend_blocks`). A target that is not parked is not raised for: it raises its signals itself. Whether it was parked.
 pub fn part_suspend(
     dir: &dyn PartDir,
     tid: kcore::sched::Tid,
     pid: u64,
-    set: &mut dyn FnMut(ObjId, bool),
+    at_user: bool,
+    set: &mut dyn FnMut(ObjId, Words),
 ) -> Result<bool, Status> {
     let r = crate::part::with_thread(dir, tid, |t| {
         if t.part().pid() != pid {
@@ -1775,14 +1791,14 @@ pub fn part_suspend(
         let obj = t.obj.ok_or(Status::BadState)?;
         let parked = t.parked;
         let entry = t.suspend_entry();
-        if !entry.suspend() {
+        if !entry.suspend(at_user) {
             return Err(Status::NoMemory);
         }
         if parked {
             // asleep in the park at the return to user mode (a stopped process, or a thread that was resumed and has not run yet to leave it): it has
-            // stopped, and SUSPENDED rises now if it was not up
+            // stopped, and the signals rise now if they were not up
             if entry.return_to_user() == (AtReturn::Park { raise: true }) {
-                set(obj, true);
+                set(obj, entry.words());
             }
         }
         Ok(parked)
@@ -1790,20 +1806,22 @@ pub fn part_suspend(
     r.ok_or(Status::BadState)?
 }
 
-/// `thread_resume(thread)`: MANAGE; the count goes down; at 0 SUSPENDED falls. Returns the thread and whether a parked thread is to be woken.
-/// BAD_STATE when the thread is not suspended.
+/// `thread_resume(thread, flags)`: MANAGE; the named count goes down; a stop that ends drops its signals. Returns the thread and whether a stopped thread
+/// is to be woken. BAD_STATE when that count is 0.
 pub fn thread_resume(
     us: &mut UserState,
     me: u64,
     current: kcore::sched::Tid,
     h: u64,
+    flags: u64,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
     let (tid, pid) =
         crate::thread_target(&us.reg, &us.procs, us.parts, me, current, h, Rights::MANAGE)?;
+    let at_user = suspend_flags(flags)?;
     let parts = us.parts;
     let objs = &mut us.objs();
-    let r = part_resume(parts, tid, pid, &mut |o, on| {
-        ipc::thread_set_suspended(objs, o, on)
+    let r = part_resume(parts, tid, pid, at_user, &mut |o, words| {
+        ipc::thread_set_stop(objs, o, words)
     })?;
     match r {
         Resumed::Still => Ok((tid, false)),
@@ -1811,33 +1829,125 @@ pub fn thread_resume(
     }
 }
 
-/// `thread_resume`'s change of the target's own part, under its `THREAD` lock and nothing else: the count goes down, and the suspend state goes at 0. The
-/// what the resume came to; SUSPENDED falls through `set(object, false)` inside the same hold (as `part_suspend`), and the caller wakes a parked thread after.
+/// `thread_resume`'s change of the target's own part, under its `THREAD` lock and nothing else: the count goes down, and the suspend state goes when
+/// nothing holds the thread. What the resume came to; signals that fall do so through `set(object, words)` inside the same hold (as `part_suspend`), and
+/// the caller wakes a stopped thread after.
 pub fn part_resume(
     dir: &dyn PartDir,
     tid: kcore::sched::Tid,
     pid: u64,
-    set: &mut dyn FnMut(ObjId, bool),
+    at_user: bool,
+    set: &mut dyn FnMut(ObjId, Words),
 ) -> Result<Resumed, Status> {
     let r = crate::part::with_thread(dir, tid, |t| {
         if t.part().pid() != pid {
             return Err(Status::BadState);
         }
         let obj = t.obj.ok_or(Status::BadState)?;
-        let r = t
-            .suspend_mut()
-            .ok_or(Status::BadState)?
-            .resume()
-            .ok_or(Status::BadState)?;
+        let s = t.suspend_mut().ok_or(Status::BadState)?;
+        let r = s.resume(at_user).ok_or(Status::BadState)?;
+        let (words, active) = (s.words(), s.active());
         if let Resumed::Running { clear, .. } = r {
-            t.suspend_remove();
+            if !active {
+                t.suspend_remove();
+            }
             if clear {
-                set(obj, false);
+                set(obj, words);
             }
         }
         Ok(r)
     });
     r.ok_or(Status::BadState)?
+}
+
+/// `thread_self()` (SGN1): a handle to the calling thread `tid` with [`Rights::THREAD_SELF`], in its process `me`'s table (`handles`, whose `HT` the
+/// caller holds). The thread's object if it has a living one (a signal and every handle name the same one); else one made now and charged to the
+/// process's `job` (a process's first thread and a detached one have none).
+pub fn thread_self(
+    parts: &dyn PartDir,
+    objs: &mut ipc::Kobjs,
+    handles: &klock::htcell::HtCell,
+    jobs: &mut dyn JobsAt,
+    (me, job): (u64, JobId),
+    tid: kcore::sched::Tid,
+) -> Result<u64, Status> {
+    if handles.held_ref().room() < 1 {
+        return Err(Status::Quota);
+    }
+    if handles.held_mut().reserve(1).is_err() {
+        return Err(Status::NoMemory);
+    }
+    let have = crate::part::with_thread(parts, tid, |t| t.obj)
+        .ok_or(Status::BadState)?
+        .filter(|&o| objs.retain(o));
+    if let Some(o) = have {
+        return own_handle(objs, handles, o);
+    }
+    make_own(parts, objs, handles, jobs, (me, job), tid)
+}
+
+/// [`thread_self`] for a thread with no object: make it (a frame of its own: KT13).
+#[inline(never)]
+fn make_own(
+    parts: &dyn PartDir,
+    objs: &mut ipc::Kobjs,
+    handles: &klock::htcell::HtCell,
+    jobs: &mut dyn JobsAt,
+    (me, job): (u64, JobId),
+    tid: kcore::sched::Tid,
+) -> Result<u64, Status> {
+    let (h, o) = ipc::thread_object_create_in(
+        objs,
+        handles.held_mut(),
+        me,
+        &mut Quota::new(jobs, Payer::unpoliced(job)),
+    )?;
+    ipc::thread_set_tid(objs, o, tid);
+    // (another maker, an exception room's on another thread, may have given the thread its object since the look: one object per thread. The reference
+    // to theirs is taken in the same hold that finds it, `THREAD` before `OBJ`: its room may be given back the moment the lock is let go)
+    let winner = crate::part::with_thread(parts, tid, |t| {
+        if let Some(w) = t.obj.filter(|&w| objs.retain(w)) {
+            return Some(w);
+        }
+        t.obj = Some(o);
+        None
+    });
+    match winner {
+        Some(None) => match handles.held_mut().replace(objs, h, Rights::THREAD_SELF) {
+            Ok(h) => Ok(h.0),
+            Err(e) => {
+                let _ = handles.held_mut().close(objs, h);
+                Err(e)
+            }
+        },
+        Some(Some(w)) => {
+            let _ = handles.held_mut().close(objs, h);
+            if handles.held_mut().reserve(1).is_err() {
+                objs.release(w);
+                return Err(Status::NoMemory);
+            }
+            own_handle(objs, handles, w)
+        }
+        None => {
+            let _ = handles.held_mut().close(objs, h);
+            Err(Status::BadState)
+        }
+    }
+}
+
+/// A `thread_self` handle to the object `o`, whose reference the caller has taken (given back on failure).
+fn own_handle(
+    objs: &mut ipc::Kobjs,
+    handles: &klock::htcell::HtCell,
+    o: ObjId,
+) -> Result<u64, Status> {
+    match handles.held_mut().insert(objs, o, Rights::THREAD_SELF) {
+        Ok(h) => Ok(h.0),
+        Err(e) => {
+            objs.release(o);
+            Err(e)
+        }
+    }
 }
 
 /// The thread is at the head of a wait's loop with a stop pending: it stops there, and SUSPENDED rises (the host tests' side of `suspend_blocks`).
@@ -1847,8 +1957,9 @@ pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bo
     crate::part::with_thread(parts, tid, |t| {
         let raise = t.suspend_mut()?.blocks();
         if raise {
+            let words = t.suspend().map(|s| s.words()).unwrap_or_default();
             if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
-                ipc::thread_set_suspended(objs, obj, true);
+                ipc::thread_set_stop(objs, obj, words);
             }
         }
         Some(raise)
@@ -1857,7 +1968,7 @@ pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bo
     .unwrap_or(false)
 }
 
-/// Is the thread suspended (its count is above 0)?
+/// Is the thread suspended (a count is above 0, or it has an exception pending)?
 pub fn thread_is_suspended(us: &UserState, tid: kcore::sched::Tid) -> bool {
     us.with_suspend(tid, |s| s.active()).unwrap_or(false)
 }
@@ -1865,8 +1976,7 @@ pub fn thread_is_suspended(us: &UserState, tid: kcore::sched::Tid) -> bool {
 /// Is the thread suspended with SUSPENDED not up (a resume and a new suspend came before the woken thread ran)? A parked thread that finds this
 /// leaves its sleep and parks again, which raises the signal.
 pub fn thread_stop_pending(us: &UserState, tid: kcore::sched::Tid) -> bool {
-    us.with_suspend(tid, |s| s.active() && !s.stopped())
-        .unwrap_or(false)
+    us.with_suspend(tid, |s| s.park_pending()).unwrap_or(false)
 }
 
 /// A thread that was parked leaves the return to user mode (woken with a count of 0, or killed).
@@ -1953,8 +2063,8 @@ pub fn thread_registered_locked(
             let parts = us.parts;
             let objs = &mut us.objs();
             crate::part::with_thread(parts, tid, |t| {
-                if t.suspend().is_some_and(|s| s.active()) {
-                    ipc::thread_set_suspended(objs, o, true);
+                if let Some(s) = t.suspend().filter(|s| s.active()) {
+                    ipc::thread_set_stop(objs, o, s.words());
                 }
             });
         }

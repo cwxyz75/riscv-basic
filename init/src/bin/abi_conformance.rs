@@ -224,7 +224,14 @@ fn run(lib: &Lib, r: &mut Report) {
             continue;
         }
         let sym = symbol(name);
-        let st = lib.call(sym.as_str(), [0; 6]).status;
+        // (handle 0 names the caller to the thread calls, and by now it has a thread object, from `thread_self` earlier in this loop: `thread_suspend` of
+        // zeros would stop this program for ever, so it is given no handle that resolves)
+        let a0 = if name == "THREAD_SUSPEND" {
+            usize::MAX
+        } else {
+            0
+        };
+        let st = lib.call(sym.as_str(), [a0, 0, 0, 0, 0, 0]).status;
         let ok = defined(st) && st != Status::BadSyscall.code();
         r.expect(lib, ok, name);
     }
@@ -236,7 +243,7 @@ fn run(lib: &Lib, r: &mut Report) {
     );
     r.expect(
         lib,
-        lib.raw(abi::syscall::number(6)).status == Status::BadSyscall.code(),
+        lib.raw(abi::syscall::number(7)).status == Status::BadSyscall.code(),
         "an unassigned number is BAD_SYSCALL",
     );
     // the version

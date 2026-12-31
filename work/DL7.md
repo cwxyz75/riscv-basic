@@ -51,3 +51,7 @@ refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147, OD454]
   - `dlopen_of_a_tls_module_gives_every_existing_thread_its_block` (threads made before and after the `dlopen` each read their own initial value);
   - `dlclose_keeps_the_module_mapped`.
 - **Host:** the scope rules (GLOBAL, LOCAL, NEXT) on the resolver from DL1.
+
+**2026-12-29 (DL5).** The TLS half of `dlopen` is built: `rt::tls::add_module(image, memsz, align, vaddr)` gives every thread its block and DTV out of one allocation, or changes nothing
+(suite: `a_tls_module_added_later_reaches_every_thread`, `a_tls_module_under_a_refused_allocation_is_not_installed`). DL7 calls it, under its own loader lock, and owns the acceptance test
+DL5 names for `dlopen` itself: `dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing` (`dlerror` says out of memory; the module is absent from `dladdr`).

@@ -7,13 +7,15 @@ what is typed after the prompt, so a command shows up as `$ <command>` on one li
 with nothing typed yet is unterminated and joins the next thing printed (`$ ^C`).
 
 Usage: s4e_shell_test.py INTERACTIVE_KERNEL_ELF [--part N] [--break-expectation]
-Three parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the default runs all three one after the other).
+Four parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the default runs all four one after the other).
 `S4_TRACE=1` prints when each step began and how long it took.
 """
-# 100 spawns may take at most this many times the calibration step below. A healthy kernel measures 4.1 to 4.2 (locally); the old bound of
-# 8 s was 2.7 times the healthy 3 s, and 11 keeps that margin while the old 12.9 s regression (ratio about 18) still fails.
+# 100 spawns may take at most this many times the calibration step below. `main` measures 8.0 to 8.2 (2026-12-30, a quiet Mac, four harts); the bound was set
+# at 2.7 times the healthy time of an earlier kernel (ratio 4.1 to 4.2), and the old 12.9 s regression (ratio about 18) still fails it. The ratio does not see
+# what makes both halves slower alike (the C library's stdio did: its per-byte cost is `count_c_stdio_*` of `make os-count`).
 RATIO_BOUND = 11.0
 import os
+import queue
 import re
 import sys
 import time
@@ -29,6 +31,8 @@ TRACE = bool(os.environ.get("S4_TRACE"))
 def fail(session, msg):
     print(f"s4e shell test FAILED: {msg}")
     print(f"last lines: {[l[:80] for l in session.seen[-8:]]}")
+    # (a verdict that failed is further back than the last lines: the run is not to be repeated to learn which)
+    print(f"failed: {[l for l in session.seen if b' FAIL' in l or b'panic' in l]}")
     print(f"partial line: {getattr(session, 'partial', None)!r}")
     # what the machine said after the failing step (a service that died, a fault): without it a failure cannot be attributed
     time.sleep(4)
@@ -93,7 +97,7 @@ class Session(base.Session):
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
 LINES_HEAD2 = [b"one", b"two"]
-BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"]
+BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"]
 
 
 UUID = "6673642d73756974652d766f6c756d65"  # the volume etc/mounts calls `store`
@@ -207,6 +211,11 @@ def sec_basics(s):
     step(b"cat nope | cat\n", [b"$ cat nope | cat", b"cat: nope: not found", b"[exit 1]"],
          "a failing first stage is reported")
 
+    # SGN11: a program that leaves a writer of its redirected output behind: the shell does not wait for it, and what was written is there
+    left = b"ctest signals leaves-writer > /tmp/left.txt"
+    step(left + b"\n", [b"$ " + left], "a program that leaves a writer of its redirected output behind")
+    step(b"print (to-json (read-file /tmp/left.txt))\n", [b"$ print (to-json (read-file /tmp/left.txt))", b'"early\\n"'], "what it wrote is in the file")
+
     # cd and pwd are lexical
     step(b"cd sub\n", [b"$ cd sub"], "cd")
     step(b"pwd\n", [b"$ pwd", b"/home/sub"], "pwd after cd")
@@ -261,6 +270,23 @@ def sec_basics(s):
                            b"lrwxrwxrwx 6 lib -> ../lib", b"lrwxrwxrwx 8 share -> ../share"],
          "ls -l shows links and their targets")
     step(b"ls /tmp\n", [b"$ ls /tmp"], "the program's private /tmp is gone with it")
+    # D39: it lasts as long as anything the program started. `ctest chaintmp` ends at once and leaves a `fork` child, a spawned program and one that
+    # `exec`s; they use the directory 2, 3 and 4 seconds later. The shell looks for it at once, and again when they have all ended
+    # (`/tmp` of the shell's own holds the programs' directories; `ls` would be a program with its own)
+    # (`/tmp/j*/*`, which looks in each directory: a literal last part would name a file in every one of them, and the writer the step on
+    # redirected output leaves behind still has its own, empty one)
+    got = expect_re(s, b"ctest chaintmp; print /tmp/j*/*; busybox sleep 7\n",
+                    [b"$ ctest chaintmp; print /tmp/j*/*; busybox sleep 7", b"chaintmp: left three running", re.compile(rb'\["/tmp/j[0-9]+/first"\]'),
+                     b"chaintmp forked: /tmp is there", b"chaintmp spawned: /tmp is there", b"chaintmp execd: /tmp is there"],
+                    "a program's /tmp lasts while anything it started does")
+    gone = got[2].split(b'"')[1].rsplit(b"/", 1)[0]
+    expect_re(s, b"print /tmp/*\n", [b"$ print /tmp/*", re.compile(rb'(?!.*"' + gone + rb'").*"/tmp/left\.txt".*')], "and goes with the last")
+    # (D39) and so does what the shell serves it: what hush leaves running forks no more from a live program, and still starts programs, which have its
+    # /tmp too (`> /tmp/late` is the shell's own file: what the programs left behind write is in it)
+    cmd = "busybox hush -c 'busybox echo early; busybox echo late > /tmp/a; busybox sleep 1 && busybox cat /tmp/a &' > /tmp/late"
+    step(cmd.encode() + b"\n", [b"$ " + cmd.encode()], "a program leaves a shell running that starts programs")
+    step(b"busybox sleep 4; print (to-json (read-file /tmp/late))\n",
+         [b"$ busybox sleep 4; print (to-json (read-file /tmp/late))", b'"early\\nlate\\n"'], "it starts them after its parent ended")
     step(b"cat /mnt/store/kept\n", [b"$ cat /mnt/store/kept", b"kept across sessions"], "cat reads inside the volume")
     step(b"echo hi | cat /mnt/store/kept\n", [b"$ echo hi | cat /mnt/store/kept", b"kept across sessions"],
          "a pipeline with a volume path")
@@ -413,7 +439,7 @@ def sec_basics(s):
     # Ctrl-C
     step(b"spin\n", [b"$ spin", b"spinning"], "a running job")
     s.wait_for_prompt = False  # a job is running: there is no prompt until it is gone
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C kills the job")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C kills the job")
     s.wait_for_prompt = True
     step(b"echo after\n", [b"$ echo after", b"after"], "one prompt after the kill (no extra prompt)")
     step(b"\x03", [b"$ ^C"], "Ctrl-C at an idle prompt")
@@ -647,7 +673,7 @@ def sec_basics(s):
     step(b"fg\n", [b"$ fg", b"spin"], "fg again")
     s.wait_for_prompt = False
     time.sleep(0.5)
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends the foreground job")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C ends the foreground job")
     s.wait_for_prompt = True
     step(b"print (len (jobs))\n", [b"$ print (len (jobs))", b"0"], "the table is empty again")
     # a Ctrl-C typed together with the command, before the job is even registered, still ends it
@@ -664,15 +690,119 @@ def sec_basics(s):
     line = s.next_line("the early Ctrl-C report")
     if line == b"spinning":  # (printed between the echo and the report)
         line = s.next_line("the early Ctrl-C report")
-    if line != b"[exit -130]":
-        fail(s, f"early Ctrl-C: expected [exit -130], got {line!r}")
+    if line != b"[exit -2002]":
+        fail(s, f"early Ctrl-C: expected [exit -2002], got {line!r}")
     s.wait_for_prompt = True
     step(b"echo calm\n", [b"$ echo calm", b"calm"], "one prompt after an early Ctrl-C")
     step(b"spin | cat\n", [b"$ spin | cat", b"spinning"], "a running pipeline")
     s.wait_for_prompt = False
-    step(b"\x03", [b"^C", b"[exit -130]", b"[exit -130]"], "Ctrl-C kills every stage")
+    step(b"\x03", [b"^C", b"[exit -2002]", b"[exit -2002]"], "Ctrl-C kills every stage")
     s.wait_for_prompt = True
     step(b"echo again\n", [b"$ echo again", b"again"], "the shell after a pipeline kill")
+
+    # SGN10: a job is one process group, the terminal's foreground group: a pipeline of three with a program's child in it
+    piped = b"ctest signals with-child | busybox cat | busybox cat"
+    name = b"[2]+  Stopped  " + piped
+    step(piped + b"\n", [b"$ " + piped, b"ready"], "a three-process pipeline with a grandchild")
+    s.wait_for_prompt = False
+    # (at once: `ready` is the first program's, and the shell is still starting the others, which the key's signal does not find)
+    step(b"\x1a", [b"^Z", name], "Ctrl-Z while the pipeline is being started stops all of it")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", piped], "fg gives it the terminal again")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z", name], "Ctrl-Z stops the whole job")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", piped], "and fg brings it back again")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 3, "Ctrl-C ends the three stages and not the shell")
+    s.wait_for_prompt = True
+    # (the later stages read nothing: one that found the end of its input before the key reached it would end with 0, and say nothing)
+    sleepers = b"ctest signals with-child | busybox sleep 100 | busybox sleep 100"
+    step(sleepers + b"\n", [b"$ " + sleepers, b"ready"], "a pipeline whose later stages do not read")
+    s.wait_for_prompt = False
+    # (at once, as the Ctrl-Z above: a program the key ends before it runs has ended of the signal, and its start has not failed)
+    step(b"\x1c", [b"^\\"] + [b"[exit -2003]"] * 3, "Ctrl-backslash while it is being started ends all three stages")
+    s.wait_for_prompt = True
+    expect_re(s, b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "the grandchild is ended too")
+    # a job whose own output the shell is reading cannot be left stopped (nothing would read it on): Ctrl-Z does not wedge the shell,
+    # neither for a captured command nor for a command run for each line of one
+    step(b"print (busybox sleep 100)\n", [b"$ print (busybox sleep 100)"], "a captured command")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z"], "Ctrl-Z does not stop it for good")
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C ends it")
+    s.wait_for_prompt = True
+    step(b"spin | each @ l do busybox sleep 2 end\n", [b"$ spin | each @ l do busybox sleep 2 end"], "a command for each line")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [], "Ctrl-Z while the inner command runs")
+    time.sleep(0.5)
+    step(b"\x03", [], "Ctrl-C ends the pipeline")
+    for _ in range(4):
+        line = s.next_line("the end of the pipeline")
+        if line not in (b"^Z", b"^C"):
+            break
+    if line != b"[exit -2002]":
+        fail(s, f"each under Ctrl-Z: expected [exit -2002], got {line!r}")
+    s.wait_for_prompt = True
+    step(b"echo not wedged\n", [b"$ echo not wedged", b"not wedged"], "the shell reads on")
+    # the group a job was filed under is gone (its first stage ended) and the other stage has made one of its own: `fg` still finds it
+    step(b"busybox echo x | ctest signals own-group\n", [b"$ busybox echo x | ctest signals own-group", b"own"], "a program that takes the terminal for a group of its own")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    expect_stopped = re.compile(rb"\[\d+\]\+  Stopped  ctest signals own-group")
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", expect_stopped):
+        line = s.next_line("Ctrl-Z stops it")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"own-group: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"ctest signals own-group"], "fg gives it the terminal")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]"], "and Ctrl-C reaches it")
+    s.wait_for_prompt = True
+    # Ctrl-C while the shell's own command reads the terminal ends that command, and nothing that is started after it
+    s.p.stdin.write(b"lines\n")
+    s.p.stdin.flush()
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x03")
+    s.p.stdin.flush()
+    for want in (b"$ lines", b"^C"):
+        line = s.next_line("Ctrl-C ends the builtin's read")
+        if line != want:
+            fail(s, f"an interrupted read: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "a program after an interrupted read runs")
+    # the key typed with the command: it is pending when the read starts
+    s.prompt()
+    s.wait_for_prompt = False
+    s.p.stdin.write(b"lines\n\x03")
+    s.p.stdin.flush()
+    s.wait_for_prompt = False
+    for want in (b"$ lines", b"^C"):
+        line = s.next_line("a Ctrl-C typed with the command ends its read")
+        if line != want:
+            fail(s, f"a read with the key already typed: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    s.prompt()
+    step(b"busybox echo after\n", [b"$ busybox echo after", b"after"], "and the next program runs")
+    step(b"ctest signals foreground\n", [b"$ ctest signals foreground", b"foreground 1 1", b"own group 0", b"no such group 1"], "tcgetpgrp and tcsetpgrp of a C program")
+    # SGN10 (OD436): the escape key ends a program that turned ISIG off and blocked every signal; at the prompt it does nothing
+    step(b"ctest signals deaf\n", [b"$ ctest signals deaf", b"deaf"], "a program in raw mode that blocks every signal")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"byte 3"], "Ctrl-C is a byte to it")
+    step(b"\x1d", [b"[exit -1]"], "the escape key ends it")
+    s.wait_for_prompt = True
+    step(b"\x1d", [], "the escape key at the prompt")
+    step(b"echo still here\n", [b"$ echo still here", b"still here"], "leaves the shell alone")
 
     # jobs (SHELL-SPEC J1-J9, SH4b): spawn returns at once, poll sees it running, a bounded wait times out and leaves it
     # running, kill ends it, and Ctrl-C during a wait is an `interrupted` failure that try can catch and defer survives
@@ -697,6 +827,68 @@ def sec_basics(s):
     step(b"r = wait $k\n", [b"$ r = wait $k"], "the killed job's result")
     step(b"print $r.status\n", [b"$ print $r.status", b"-1"], "the killed job's status")
     step(b"echo done\n", [b"$ echo done", b"done"], "the shell after the jobs")
+    # SGN11: Ctrl-Z is SIGTSTP, so a vi-like program's handler puts the screen back before it stops, and draws it again on `fg`
+    step(b"ctest signals vi\n", [b"$ ctest signals vi", b"screen up"], "a full-screen program")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", b"screen restored", re.compile(rb"\[\d+\]\+  Stopped  ctest signals vi")):
+        line = s.next_line("Ctrl-Z to the full-screen program")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"vi: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"ctest signals vi", b"screen redrawn"], "fg draws the screen again")
+    s.wait_for_prompt = False
+    step(b"q\n", [b"q", b"vi read q"], "and it reads on")
+    s.wait_for_prompt = True
+    # SGN11: a job that ended behind is told once, at the next prompt
+    step(b"busybox sleep 2\n", [b"$ busybox sleep 2"], "a job to send behind")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    s.p.stdin.write(b"\x1a")
+    s.p.stdin.flush()
+    for want in (b"^Z", re.compile(rb"\[\d+\]\+  Stopped  busybox sleep 2")):
+        line = s.next_line("Ctrl-Z to sleep")
+        if not (line == want if isinstance(want, bytes) else want.fullmatch(line)):
+            fail(s, f"sleep: expected {want!r}, got {line!r}")
+    s.wait_for_prompt = True
+    expect_re(s, b"bg\n", [b"$ bg", re.compile(rb"\[\d+\]\+  busybox sleep 2 &")], "bg lets it end behind")
+    time.sleep(3)
+    expect_re(s, b"\n", [b"$ "], "an empty line, after which the job is told of")
+    expect_re(s, b"\n", [re.compile(rb"\[\d+\]\+  Done  busybox sleep 2"), b"$ "], "told at the next prompt")
+    step(b"echo once\n", [b"$ echo once", b"once"], "and only once")
+
+
+def sec_job_pipeline(s):
+    """SGN12 (SIG4's acceptance): a pipeline that spins is stopped, resumed and interrupted as one job. A part of its own, which CI runs at two and at four harts."""
+    step = s.step
+    stopped = b"[1]+  Stopped  spin | cat"
+    step(b"spin | cat\n", [b"$ spin | cat", b"spinning"], "a spinning pipeline")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z", stopped], "Ctrl-Z stops it")
+    s.wait_for_prompt = True
+    step(b"print (jobs)\n", [b"$ print (jobs)", b'[{"id":1,"state":"Stopped","name":"spin | cat"}]'], "jobs lists it stopped")
+    step(b"bg\n", [b"$ bg", b"[1]+  spin | cat &"], "bg resumes it behind")
+    step(b"print (jobs)\n", [b"$ print (jobs)", b'[{"id":1,"state":"Running","name":"spin | cat"}]'], "jobs shows it running")
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "fg brings it to the foreground")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x1a", [b"^Z", stopped], "Ctrl-Z stops it again")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "and fg resumes it")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    # (had `fg` not resumed it, the shell would have said it is stopped before the key's echo)
+    step(b"\x1a", [b"^Z", stopped], "it was running: Ctrl-Z stops it a third time")
+    s.wait_for_prompt = True
+    step(b"fg\n", [b"$ fg", b"spin | cat"], "fg for the last time")
+    s.wait_for_prompt = False
+    time.sleep(0.5)
+    step(b"\x03", [b"^C", b"[exit -2002]", b"[exit -2002]"], "Ctrl-C ends every stage")
+    s.wait_for_prompt = True
+    step(b"print (len (jobs))\n", [b"$ print (len (jobs))", b"0"], "the table is empty")
 
 
 def sec_busybox(s):
@@ -759,23 +951,41 @@ def sec_busybox(s):
     step(b"busybox nosuchapplet\n", [b"$ busybox nosuchapplet", b"nosuchapplet: applet not found", b"[exit 127]"], "an unknown applet")
 
     # a pipeline has no count of stages (it was refused above 16: "too many commands in pipeline"), and a canonical line may be 4095 bytes
-    # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left
-    # (the first stage reads nothing from the terminal: a Ctrl-C that comes while the stages are still being started, as it does on a slow machine, is then left
-    # on the terminal for the shell to find when the job is registered (T31), and is not read by a stage that is already running as input. The stages after it read
-    # a pipe. So the Ctrl-C is typed at once, with no wait for the stages: whichever of the two things it meets, the job's registration or the shell's look at the
-    # terminal after it, it ends all twenty)
-    twenty = b" | ".join([b"busybox sleep 100000"] + [b"busybox cat"] * 19)
-    step(twenty + b"\n", [b"$ " + twenty], "a 20-stage pipeline")
+    # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left.
+    # The first stage says a line and then waits for the terminal, so the line comes out of the last one when all twenty run: then the key is the
+    # terminal's SIGINT to the foreground group, and each of the twenty says it ended by it.
+    twenty = b" | ".join([b"busybox cat hello.txt -"] + [b"busybox cat"] * 19)
+    step(twenty + b"\n", [b"$ " + twenty, hello.strip()], "a 20-stage pipeline")
     s.wait_for_prompt = False
-    step(b"\x03", [b"^C"] + [b"[exit -130]"] * 20, "Ctrl-C ends every one of the twenty stages")
+    step(b"\x03", [b"^C"] + [b"[exit -2002]"] * 20, "Ctrl-C ends every one of the twenty stages")
     s.wait_for_prompt = True
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "none of the twenty is left")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
+    # the same key typed at once, while the stages are still being started (T31). Since SGN10 (OD486) a key is a signal at the moment it is typed and
+    # not a byte the shell finds later: the line may not be started at all, or some stages end by the signal and one started after it ends by the end of
+    # its input (status 0, which says nothing). So the count is not fixed; nothing but those statuses is said, and none of the twenty is left.
+    step(twenty.replace(b" hello.txt -", b" -") + b"\n", [b"$ " + twenty.replace(b" hello.txt -", b" -")], "a 20-stage pipeline, interrupted at once")
+    s.wait_for_prompt = False
+    step(b"\x03", [b"^C"], "Ctrl-C while the stages are being started")
+    ended = 0
+    deadline = time.time() + base.TIMEOUT
+    while not (s.partial == b"$ " and s.lines.empty()):
+        if time.time() > deadline:
+            fail(s, "no prompt after a Ctrl-C during the start of a pipeline")
+        try:
+            line = s.lines.get(timeout=1)
+        except queue.Empty:
+            continue
+        ended += 1
+        if line != b"[exit -2002]" or ended > 20:
+            fail(s, f"Ctrl-C during the start of a pipeline: {line!r} ({ended})")
+    s.wait_for_prompt = True
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "none of the twenty is left")
     # a 1000-byte line typed to a program in canonical mode comes back whole
     step(b"cat\n", [b"$ cat"], "cat reads the terminal")
     s.wait_for_prompt = False
     line = b"x" * 1000
     step(line + b"\n", [line, line], "a 1000-byte line is echoed and read by cat whole")
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends cat")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C ends cat")
     s.wait_for_prompt = True
     step(b"busybox --list | busybox grep -x xargs\n", [b"$ busybox --list | busybox grep -x xargs", b"xargs"], "busybox --list names the applets")
     step_re(b"busybox --list | busybox wc -l\n", [b"$ busybox --list | busybox wc -l", re.compile(rb"8[0-9]|9[0-9]|1[0-9][0-9]")], "... the configured applets (the count follows scripts/busybox_configure.sh)")
@@ -811,8 +1021,8 @@ def sec_busybox(s):
     m = re.fullmatch(rb"real\t(\d+)m ([\d.]+)s", got[1])
     secs = int(m.group(1)) * 60 + float(m.group(2))
     print(f"spawn rate: 100 programs in {secs:.2f} s of guest time ({100 / max(secs, 0.01):.0f} per second); calibration {cal_secs:.2f} s, ratio {secs / cal_secs:.1f}", flush=True)
-    # (12.9 s when the shell watched only the first program's spawn channel: a request from any other waited for a 100 ms timeout; a healthy
-    # kernel is at about 4.2 times the calibration)
+    # (12.9 s when the shell watched only the first program's spawn channel: a request from any other waited for a 100 ms timeout; what a
+    # healthy kernel measures: at `RATIO_BOUND`)
     if secs > RATIO_BOUND * cal_secs:
         fail(s, f"100 spawns took {secs:.1f} s, {secs / cal_secs:.1f} times the calibration ({cal_secs:.2f} s); the bound is {RATIO_BOUND}")
     # the compat shell (SH7): BusyBox hush, which has a mode for systems that cannot fork. Each script's expected output is what the
@@ -987,6 +1197,10 @@ def sec_libc_signals_mmap(s):
         step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")
     else:
         print("the Open POSIX Test Suite is not fetched (make fetch-third-party): its step is skipped", flush=True)
+    # SGN12: the two signal and timer cases that `exec` another program, which the suite has none to give them (their verdicts alone)
+    if posix_tests.fetched():
+        step(b"ctest pts programs\n", [b"$ ctest pts programs", b"Test PASSED", b"sigaltstack/9-1: exit 0", b"timer_create/9-1: exit 0", b"pts: 2 of 2 passed"],
+             "the Open POSIX cases that exec: an alternate stack is gone and a timer deleted in the new program")
 
 
 def sec_pshared(s):
@@ -1064,22 +1278,28 @@ def sec_env_proc(s):
     step(b"busybox env busybox sleep 100\n", [b"$ busybox env busybox sleep 100"], "a program that has started a program")
     s.wait_for_prompt = False
     time.sleep(0.5)
-    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends it")
+    step(b"\x03", [b"^C", b"[exit -2002]"], "Ctrl-C ends it")
     s.wait_for_prompt = True
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "nothing it started is left running")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "nothing it started is left running")
     # a background job asks for a program while the shell sits at its prompt: it is served, and the job ends
+    # (the job's PID ends as the program `env` became: since SGN9 an `exec` is true, and `ps` shows the new program's arguments, as on Linux)
     step(b'bg = spawn { "out": "discard" } busybox env busybox echo hi\n', [b'$ bg = spawn { "out": "discard" } busybox env busybox echo hi'], "a background job that starts a program")
     time.sleep(1.0)
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ Z busybox env busybox echo hi"), re.compile(rb"\d+ R ps")], "it was served while the shell was idle")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ Z busybox echo hi"), re.compile(rb"\d+ R ps")], "it was served while the shell was idle")
     step(b"set r = wait $bg\n", [b"$ set r = wait $bg"], "wait for it")
-    # a program may signal only the programs of its own chain: a job the shell started on its own is out of reach
+    # a program may signal what its scope holds, or a scope nested in it (OD441 (1), INVARIANTS SV2; since SGN7 signals go by scope and not by chain). The shell's
+    # own programs are one scope; what `confine` runs is in a new one, and from there the job is not there
     step(b'j2 = spawn { "out": "discard" } spin\n', [b'$ j2 = spawn { "out": "discard" } spin'], "another background job")
     time.sleep(0.5)
-    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "its pid")
-    spid = rows[2].split()[0]
-    step_re(b"busybox kill -TERM " + spid + b"\n", [b"$ busybox kill -TERM " + spid, re.compile(rb"kill: can't kill pid \d+: No such process"), b"[exit 1]"], "a program cannot signal one outside its chain")
-    step(b"kill $j2\n", [b"$ kill $j2"], "end it")
+    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "its pid")
+    spid = rows[3].split()[0]
+    confined = b'confine { "/home": "r" } do busybox kill -TERM ' + spid + b" end"
+    step_re(confined + b"\n", [b"$ " + confined, re.compile(rb"kill: can't kill pid \d+: No such process"), b"[exit 1]"], "a program cannot signal one outside its scope")
+    step(b"busybox kill -TERM " + spid + b"\n", [b"$ busybox kill -TERM " + spid], "a program of the same scope ends it")
     step(b"set r = wait $j2\n", [b"$ set r = wait $j2"], "wait for it")
+    # a pipeline that fails to start inside a foreground pipeline shares its group: only the stages of its own that started are ended
+    outer = b"busybox hush -c 'echo a; sleep 2; echo b' | each @ l do try do busybox sleep 1 | nosuch end catch e do print $l end end"
+    step(outer + b"\n", [b"$ " + outer, b"a", b"b"], "the outer pipeline lives through an inner one that could not start")
 
     # /proc (UV6): each file read by a real program (`ps`, `free`, `nproc`, `cat`); only this session's programs are listed
     cpus = os.environ.get("OS_SMP", "1").encode()
@@ -1096,30 +1316,30 @@ def sec_env_proc(s):
     if mem_total != commit_limit or not 131072 <= mem_total <= 524288 or total != mem_total:
         fail(s, f"meminfo: MemTotal {mem_total} kB, CommitLimit {commit_limit} kB and free's {total}: wanted all three equal, between 131072 and 524288 kB on the 512 MiB machine")
     step_re(b"cat /proc/uptime\n", [b"$ cat /proc/uptime", re.compile(rb"\d+\.\d\d 0\.00")], "uptime")
-    step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 1/\d+ \d+")], "loadavg: only cat is running")
+    step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 2/\d+ \d+")], "loadavg: the shell and cat are running")
     # a program sees itself and nothing else: not the services, not other sessions
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps lists itself and nothing outside the session")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "ps lists itself and nothing outside the session")
     step(b'j = spawn { "out": "discard" } spin\n', [b'$ j = spawn { "out": "discard" } spin'], "a background program")
     time.sleep(0.5)
-    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "ps lists a background job, in pid order")
-    pid = rows[2].split()[0]
-    if int(pid) >= int(rows[3].split()[0]):
+    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R spin"), re.compile(rb"\d+ R ps")], "ps lists a background job, in pid order")
+    pid = rows[3].split()[0]
+    if not int(rows[2].split()[0]) < int(pid) < int(rows[4].split()[0]):
         fail(s, "ps rows are not in pid order")
-    step(b"cat /proc/" + pid + b"/status\n", [b"$ cat /proc/" + pid + b"/status", b"Name:\tspin", b"State:\tR", b"Pid:\t" + pid], "a program's status")
+    step_re(b"cat /proc/" + pid + b"/status\n", [b"$ cat /proc/" + pid + b"/status", b"Name:\tspin", b"State:\tR", b"Pid:\t" + pid, re.compile(rb"PPid:\t\d+")], "a program's status")
     step(b"cat /proc/" + pid + b"/stat\n", [b"$ cat /proc/" + pid + b"/stat", pid + b" (spin) R"], "a program's stat")
-    step(b"ls /proc/" + pid + b"\n", [b"$ ls /proc/" + pid, b"cmdline", b"stat", b"status"], "a program's directory")
+    step(b"ls /proc/" + pid + b"\n", [b"$ ls /proc/" + pid, b"cmdline", b"environ", b"stat", b"status"], "a program's directory")
     step(b"kill $j\n", [b"$ kill $j"], "end the background program")
     step(b"set r = wait $j\n", [b"$ set r = wait $j"], "wait for it")
     step(b"cat /proc/" + pid + b"/status\n", [b"$ cat /proc/" + pid + b"/status", b"cat: /proc/" + pid + b"/status: not found", b"[exit 1]"], "a waited-for program is gone from /proc")
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps after the job is gone")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "ps after the job is gone")
     # an ended program that has not been waited for is shown as Z, with its exit code, until it is
     step(b'e = spawn { "out": "discard" } echo hi\n', [b'$ e = spawn { "out": "discard" } echo hi'], "a program that ends at once")
     time.sleep(0.5)
-    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ Z echo hi"), re.compile(rb"\d+ R ps")], "ps shows an ended program as Z")
-    zpid = rows[2].split()[0]
-    step(b"cat /proc/" + zpid + b"/status\n", [b"$ cat /proc/" + zpid + b"/status", b"Name:\techo", b"State:\tZ", b"Pid:\t" + zpid, b"ExitCode:\t0"], "a Z program's status")
+    rows = step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ Z echo hi"), re.compile(rb"\d+ R ps")], "ps shows an ended program as Z")
+    zpid = rows[3].split()[0]
+    step_re(b"cat /proc/" + zpid + b"/status\n", [b"$ cat /proc/" + zpid + b"/status", b"Name:\techo", b"State:\tZ", b"Pid:\t" + zpid, re.compile(rb"PPid:\t\d+"), b"ExitCode:\t0"], "a Z program's status")
     step(b"set r = wait $e\n", [b"$ set r = wait $e"], "wait for it")
-    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps once it is waited for")
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R sh"), re.compile(rb"\d+ R ps")], "ps once it is waited for")
 
     # a program's arguments and environment at Linux's size (LLIM3, OD408): the startup message and the spawn request carry strings in a VMO. ish sets 40 variables (its `$env`
     # binding: they end with this session) and a program started by it is given all of them; and `busybox sh -c` makes one command line of 131,072 words (262,143 bytes: the strings
@@ -1282,14 +1502,15 @@ NEEDS.update({
     sec_rwlock_chain: ["rwlock"],
 })
 
-# The shell test is three parts, each a boot of its own with its own disk volume, run by three CI jobs (`kernel (shell test)`, `(shell
-# test, part 2)`, `(shell test, part 3)`: TESTING.md, "Budgets"): one session took 19 minutes of a runner's 20. A part is a list of sections;
+# The shell test is four parts, each a boot of its own with its own disk volume, run by three CI jobs (`kernel (shell test)`, `(shell
+# test, part 2)`, `(shell test, part 3)`, which runs part 4 too, at two and at four harts: TESTING.md, "Budgets"): one session took 19 minutes of a runner's 20. A part is a list of sections;
 # a section needs nothing another leaves behind (a variable of the shell, a file in /tmp or on the volume), so they can be moved between parts.
 # Balance by `S4_TRACE=1` (the time each step began and took).
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
     [sec_files_paths, sec_pshared],
+    [sec_job_pipeline],
 ]
 
 

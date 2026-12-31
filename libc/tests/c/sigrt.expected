@@ -1,0 +1,41 @@
+order: USR1 code -1 self 1 value 100
+order: RT+0 code -1 self 1 value 10
+order: RT+0 code -1 self 1 value 11
+order: RT+1 code -1 self 1 value 1
+order: RT+1 code -1 self 1 value 2
+order: RT+1 code -1 self 1 value 3
+order: left -1 errno 1
+handler: ran 5: 1 2 3 4 5
+signalfd: RT+2 code -1 self 1 value 21
+signalfd: RT+2 code -1 self 1 value 22
+kill: RT+0 code 0 self 1
+kill: RT+0 code 0 self 1
+raise: RT+1 self 1
+raise: RT+1 code -6 self 1
+raise: left -1 errno 1
+thread: RT+3 code -1 self 1 value 30
+thread: RT+3 code -1 self 1 value 31
+thread: RT+3 code -1 self 1 value 32
+thread: left -1 errno 1
+child: 100 of 100 in order
+child: left -1 errno 1
+batches: 41 of 41 in order
+batches: left -1 errno 1
+vfork: RT+0 code -1 self 1 value 50
+vfork: RT+0 code -1 self 1 value 51
+vfork: RT+0 code -1 self 1 value 52
+vfork: left -1 errno 1
+ignored: left -1 errno 1
+ignored forty: left -1 errno 1
+ignored forty: left -1 errno 1
+timer: code -2 value 7
+timer: code -2 value 9
+timer: left -1 errno 1
+errors: -1 1
+errors: -1 1
+errors: 0
+before exec: RT+0 code -1 self 0 value 40
+exec: RT+0 code -1 self 0 value 41
+exec: RT+0 code -1 self 0 value 42
+exec: RT+0 code -1 self 1 value 43
+exec: left -1 errno 1

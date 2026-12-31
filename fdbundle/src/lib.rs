@@ -220,6 +220,41 @@ pub enum Body<'a> {
     Alias { of: u32 },
     /// The working directory (1 handle: its connection) and its path from the root. No numbers.
     Cwd { path: &'a [u8] },
+    /// What an `exec` keeps of the process's own state (SGN9): the signal mask and the ignored signals (bit `n - 1` for signal `n`) and the
+    /// file-creation mask. No handles, no numbers.
+    Kept {
+        blocked: u64,
+        ignored: u64,
+        umask: u32,
+    },
+    /// An `fcntl` lock owner (STR13): the file it locks, what it may lock and whether the receiver releases it at once (a descriptor of the file
+    /// was close-on-exec). 1 handle: the owner's channel. No numbers.
+    LockOwner {
+        dev: u64,
+        ino: u64,
+        can: u32,
+        release: bool,
+    },
+    /// The event whose koid is the process's deadlock token (1 handle). No numbers.
+    LockToken,
+    /// The registration with the process server of the listening socket at descriptor `at`, which an `exec` keeps (1 handle: the end the
+    /// server watches). No numbers.
+    Listening { at: u32 },
+    /// `alarm`'s next expiry on the monotonic clock and its interval, in nanoseconds (SGN5: what `exec` hands the program). No handle, no number.
+    Alarm { value: u64, period: u64 },
+    /// What turns the timerfd at descriptor `at`, armed for a wall-clock time, at a step of the clock, which an `exec` hands the program: the
+    /// clock page's reading its monotonic expiry was worked out under (`generation`, `offset`, `ppb`), its period, whether a step cancels it,
+    /// whether one has and no read has said so, and then the monotonic expiry to arm it with after that read (0: none). No handle, no number.
+    TimerWall {
+        at: u32,
+        generation: u64,
+        offset: i64,
+        ppb: i64,
+        period: u64,
+        cancel_on_set: bool,
+        cancelled: bool,
+        next: u64,
+    },
 }
 
 const K_FILE: u16 = 1;
@@ -234,6 +269,15 @@ const K_CWD: u16 = 9;
 const K_PID: u16 = 10;
 const K_MEMFD: u16 = 11;
 const K_UNIX: u16 = 12;
+const K_ALARM: u16 = 14;
+const K_KEPT: u16 = 15;
+const K_LOCK_OWNER: u16 = 16;
+const K_LOCK_TOKEN: u16 = 17;
+// (18 was a child's record: the process server says what children an `exec`'s program has)
+const K_LISTENING: u16 = 19;
+const K_TIMER_WALL: u16 = 20;
+/// The bytes of a [`Body::TimerWall`] record.
+const TIMER_WALL_BYTES: usize = 45;
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
 pub const MAX_UNIX_ADDR: usize = 110;
@@ -246,10 +290,12 @@ pub struct UnixOpts {
     pub rcvbuf: u32,
     pub sndbuf: u32,
     pub reuse: bool,
+    /// Not an option: the peer's PID as this description has resolved it (`SO_PEERCRED`; 0: not known).
+    pub peer_pid: u32,
 }
 
 /// The bytes the options take in a record.
-const UNIX_OPTS_BYTES: usize = 25;
+const UNIX_OPTS_BYTES: usize = 29;
 
 /// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist, in a record of this build's header [`VERSION`]
 /// ([`unix_role_handles_at`]). The roles: 0 a socket that was only made, 1 bound, 2 listening
@@ -524,6 +570,7 @@ impl Writer {
                 put(&mut b, &opts.rcvbuf.to_le_bytes())?;
                 put(&mut b, &opts.sndbuf.to_le_bytes())?;
                 put(&mut b, &[u8::from(opts.reuse)])?;
+                put(&mut b, &opts.peer_pid.to_le_bytes())?;
                 put(&mut b, local)?;
                 put(&mut b, p)?;
                 K_UNIX
@@ -558,9 +605,15 @@ impl Writer {
                 K_SOCKET
             }
             Body::Epoll => K_EPOLL,
-            Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } => {
-                return Err(Error::Invalid)
-            }
+            Body::EpollRegs { .. }
+            | Body::Alias { .. }
+            | Body::Cwd { .. }
+            | Body::Alarm { .. }
+            | Body::TimerWall { .. }
+            | Body::Kept { .. }
+            | Body::LockOwner { .. }
+            | Body::LockToken
+            | Body::Listening { .. } => return Err(Error::Invalid),
         };
         let first = numbers.len().min(MAX_NUMBERS);
         self.record(kind, flags, &numbers[..first], &b, handles)?;
@@ -592,6 +645,73 @@ impl Writer {
             return Err(Error::TooBig);
         }
         self.record(K_CWD, 0, &[], path, &[handle])
+    }
+
+    /// A record of no numbers about the process itself: [`Body::Kept`], [`Body::LockOwner`], [`Body::LockToken`], [`Body::Listening`] or [`Body::TimerWall`], with
+    /// its `handles`.
+    pub fn process(&mut self, body: &Body<'_>, handles: &[u64]) -> Result<(), Error> {
+        let mut b = Vec::new();
+        let kind = match *body {
+            Body::Kept {
+                blocked,
+                ignored,
+                umask,
+            } => {
+                put(&mut b, &blocked.to_le_bytes())?;
+                put(&mut b, &ignored.to_le_bytes())?;
+                put(&mut b, &umask.to_le_bytes())?;
+                K_KEPT
+            }
+            Body::LockOwner {
+                dev,
+                ino,
+                can,
+                release,
+            } => {
+                put(&mut b, &dev.to_le_bytes())?;
+                put(&mut b, &ino.to_le_bytes())?;
+                put(&mut b, &can.to_le_bytes())?;
+                put(&mut b, &[u8::from(release)])?;
+                K_LOCK_OWNER
+            }
+            Body::LockToken => K_LOCK_TOKEN,
+            Body::Listening { at } => {
+                put(&mut b, &at.to_le_bytes())?;
+                K_LISTENING
+            }
+            Body::TimerWall {
+                at,
+                generation,
+                offset,
+                ppb,
+                period,
+                cancel_on_set,
+                cancelled,
+                next,
+            } => {
+                put(&mut b, &at.to_le_bytes())?;
+                put(&mut b, &generation.to_le_bytes())?;
+                put(&mut b, &offset.to_le_bytes())?;
+                put(&mut b, &ppb.to_le_bytes())?;
+                put(&mut b, &period.to_le_bytes())?;
+                put(&mut b, &next.to_le_bytes())?;
+                put(
+                    &mut b,
+                    &[u8::from(cancel_on_set) | u8::from(cancelled) << 1],
+                )?;
+                K_TIMER_WALL
+            }
+            _ => return Err(Error::Invalid),
+        };
+        self.record(kind, 0, &[], &b, handles)
+    }
+
+    /// The time left on `alarm` and its interval, ns (`value` 0 is no alarm, and is not written).
+    pub fn alarm(&mut self, value: u64, period: u64) -> Result<(), Error> {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&value.to_le_bytes());
+        b[8..].copy_from_slice(&period.to_le_bytes());
+        self.record(K_ALARM, 0, &[], &b, &[])
     }
 
     /// The messages, in order.
@@ -803,6 +923,9 @@ impl Decoder {
             K_ALIAS => (handles.is_empty(), 0, true),
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
             K_CWD => (handles.len() == 1, 0, false),
+            K_KEPT => (handles.is_empty(), 0, false),
+            K_LOCK_OWNER | K_LOCK_TOKEN | K_LISTENING => (handles.len() == 1, 0, false),
+            K_ALARM | K_TIMER_WALL => (handles.is_empty(), 0, false),
             _ => return false,
         };
         if !nh_ok || flags & !flag_mask != 0 || (nnum == 0) == wants_numbers {
@@ -914,7 +1037,7 @@ impl Decoder {
                     || ln > MAX_UNIX_ADDR
                     || pn > MAX_UNIX_ADDR
                     || b.len() != 5 + UNIX_OPTS_BYTES + ln + pn
-                    || b[5 + UNIX_OPTS_BYTES - 1] > 1
+                    || b[5 + 24] > 1
                 {
                     return None;
                 }
@@ -931,6 +1054,7 @@ impl Decoder {
                         rcvbuf: rd_u32(b, o + 16),
                         sndbuf: rd_u32(b, o + 20),
                         reuse: b[o + 24] == 1,
+                        peer_pid: rd_u32(b, o + 25),
                     },
                 }
             }
@@ -1009,6 +1133,63 @@ impl Decoder {
                     return None;
                 }
                 Body::Cwd { path: b }
+            }
+            K_KEPT => {
+                if b.len() != 20 {
+                    return None;
+                }
+                Body::Kept {
+                    blocked: rd_u64(b, 0),
+                    ignored: rd_u64(b, 8),
+                    umask: rd_u32(b, 16),
+                }
+            }
+            K_LOCK_OWNER => {
+                if b.len() != 21 || b[20] > 1 {
+                    return None;
+                }
+                Body::LockOwner {
+                    dev: rd_u64(b, 0),
+                    ino: rd_u64(b, 8),
+                    can: rd_u32(b, 16),
+                    release: b[20] == 1,
+                }
+            }
+            K_LOCK_TOKEN => {
+                if !b.is_empty() {
+                    return None;
+                }
+                Body::LockToken
+            }
+            K_LISTENING => {
+                if b.len() != 4 {
+                    return None;
+                }
+                Body::Listening { at: rd_u32(b, 0) }
+            }
+            K_TIMER_WALL => {
+                if b.len() != TIMER_WALL_BYTES || b[44] > 3 {
+                    return None;
+                }
+                Body::TimerWall {
+                    at: rd_u32(b, 0),
+                    generation: rd_u64(b, 4),
+                    offset: rd_u64(b, 12) as i64,
+                    ppb: rd_u64(b, 20) as i64,
+                    period: rd_u64(b, 28),
+                    next: rd_u64(b, 36),
+                    cancel_on_set: b[44] & 1 != 0,
+                    cancelled: b[44] & 2 != 0,
+                }
+            }
+            K_ALARM => {
+                if b.len() != 16 || rd_u64(b, 0) == 0 {
+                    return None;
+                }
+                Body::Alarm {
+                    value: rd_u64(b, 0),
+                    period: rd_u64(b, 8),
+                }
             }
             _ => return None,
         })

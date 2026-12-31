@@ -1,0 +1,40 @@
+# Offsets and sizes of Linux riscv64's signal frame, printed by a C program over the headers of Linux v6.12
+# (arch/riscv/include/uapi/asm/{ucontext,sigcontext,ptrace}.h; stack_t, sigset_t and siginfo_t's head from include/uapi/asm-generic),
+# compiled by clang --target=riscv64-linux-gnu -march=rv64gcv. Offsets of uc_mcontext, sc_*, uc_* and ext_* are from the start of the ucontext;
+# reg_* from the start of user_regs_struct; v_* from the start of __riscv_v_ext_state.
+siginfo_size	128
+siginfo_signo	0
+siginfo_errno	4
+siginfo_code	8
+siginfo_addr	16
+ucontext_size	960
+uc_flags	0
+uc_link	8
+uc_stack	16
+ss_sp	0
+ss_flags	8
+ss_size	16
+uc_sigmask	40
+uc_mcontext	176
+sc_regs	176
+reg_pc	0
+reg_ra	8
+reg_sp	16
+reg_tp	32
+reg_a0	80
+reg_t6	248
+sc_fpregs	432
+fp_d_fcsr	256
+fp_union_size	528
+ext_reserved	948
+ext_hdr	952
+ctx_hdr_size	8
+v_state_size	48
+v_vstart	0
+v_vl	8
+v_vtype	16
+v_vcsr	24
+v_vlenb	32
+v_datap	40
+v_magic	1397118039
+end_magic	0

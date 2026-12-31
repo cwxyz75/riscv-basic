@@ -12,6 +12,7 @@
 use falloc::{try_format, FString, FVec, NoMemory, OrAbort};
 use proto::startup::Role;
 use rt::io;
+use supervise::console::{LineReader, ReadEnd, Serial};
 
 /// A named entry of the boot image.
 pub fn image_entry<'a>(
@@ -179,7 +180,7 @@ fn optional<T>(r: Result<T, StartError>) -> Result<Option<T>, StartError> {
 const WITHOUT: StartError = StartError::Ended;
 
 /// The most handles a start holds at once.
-const HELD: usize = 40;
+const HELD: usize = 48;
 
 /// What a start has made and not yet handed on. Its drop closes every handle still here and, unless the start succeeded, first ends the session's job
 /// (and with it every process started in it): a start that is refused leaves nothing behind.
@@ -262,6 +263,19 @@ impl Services<'_> {
         handles: &[u64],
         extra: &[(&[u8], &[u8])],
     ) -> Result<u64, StartError> {
+        self.start_gated(build, name, roles, handles, extra, None)
+    }
+
+    /// [`Services::start`] of a process that is bound to the process server through `gate` before it starts.
+    fn start_gated(
+        &self,
+        build: &mut Build,
+        name: &[u8],
+        roles: &[(Role, u32)],
+        handles: &[u64],
+        extra: &[(&[u8], &[u8])],
+        gate: Option<rt::pid::Gate>,
+    ) -> Result<u64, StartError> {
         let mut path = [0u8; 4 + 255];
         let n = 4 + name.len();
         if n > path.len() {
@@ -293,7 +307,11 @@ impl Services<'_> {
         for &h in handles {
             build.give(h); // (a spawn consumes them whether it succeeds or not)
         }
-        match rt::spawn::spawn_in_exact(image, &bytes, handles, job) {
+        let spawned = match gate {
+            Some(g) => rt::spawn::spawn_in_gated(image, &bytes, handles, job, g),
+            None => rt::spawn::spawn_in_exact(image, &bytes, handles, job),
+        };
+        match spawned {
             Ok(p) => Ok(build.hold(p)),
             Err(e) => {
                 rt::println!("sessiond: could not start {}: {e:?}", Lossy(name));
@@ -329,6 +347,9 @@ pub struct Powers {
     pub resource: u64,
     /// The attach channel to `memd` (T322), if `init` started one: a session opens its scope on it (`proto::memd::OP_SCOPE`). `None`: no memory policy.
     pub memd_attach: Option<u64>,
+    /// The session manager's own connection to the process server (SGN6): the shell of each session is reserved on it, with a scope and a
+    /// session of its own, and the session's launcher and `/proc` get connections of theirs made on it.
+    pub pidd: u64,
 }
 
 /// The request ids of the session manager's calls on the attach channel (one at a time: they are made in turn).
@@ -540,6 +561,14 @@ pub fn start_stack(
         memfsd_job,
         devmgr_job: 0,
     };
+    // the process server (SGN6): the shell's PID, connection and bind token. It leads a session in a scope of its own, nested in the root: the
+    // session's programs see each other and nothing else.
+    let pid_refused = |e: i32| refused(rt::pid::kernel_status(e), 39);
+    let mut shell = {
+        use proto::pid::reserve as r;
+        rt::pid::reserve(powers.pidd, r::NEW_SCOPE | r::NEW_SESSION | r::AUTOREAP)
+            .map_err(pid_refused)?
+    };
     // the launcher: its only client is the shell
     let (launch_sh, launch_theirs) = chan(b)?;
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
@@ -556,11 +585,46 @@ pub fn start_stack(
     }
     b.close(apps);
     let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
+    let binder = b.hold(rt::pid::binder(powers.pidd).map_err(pid_refused)?);
+    // the clock page and its step event (SGN5): made here, since the launcher starts before `clockd`. `clockd` is given them to write and signal,
+    // the launcher a read-only view and the event's WAIT, which it passes on to every program. A program's event also has TRANSFER (its starter's
+    // message could not carry it without) and DUPLICATE (`process_clone_handles` gives a `fork` child only the handles that have it); neither raises it.
+    let clock_page = b.hold(made(sys::vmo_create(1), 39)?);
+    let clock_step = b.hold(made(sys::event_create(), 39)?);
+    let page_view = dup(
+        b,
+        clock_page,
+        Rights::READ.0
+            | rt::abi::rights::VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0,
+        39,
+    )?;
+    let step_view = dup(
+        b,
+        clock_step,
+        // (an event has no INSPECT: asking for it is ACCESS_DENIED)
+        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+        39,
+    )?;
     let launcher = services.start(
         b,
         b"launcher",
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
-        &[launch_theirs, apps_for_launcher],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::ServicePid, 2),
+            (Role::Clock, 3),
+            (Role::ClockStep, 4),
+        ],
+        &[
+            launch_theirs,
+            apps_for_launcher,
+            binder,
+            page_view,
+            step_view,
+        ],
         &[],
     )?;
     // the filesystem: init clones one connection for the shell and lets go of the root
@@ -660,26 +724,27 @@ pub fn start_stack(
     if let Some(d) = &dev_conn {
         b.hold(d.ch);
     }
-    // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a control channel on
-    // which the shell tells it about the programs it starts; the shell gets one connection to its root.
-    let proc_conn = optional((|| -> Result<(rt::fs::Fs, u64), StartError> {
+    // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a connection to the process server
+    // that only looks, with the view of the shell's scope; the shell gets one connection to its root.
+    let shell_pid = shell.pid;
+    let proc_conn = optional((|| -> Result<rt::fs::Fs, StartError> {
         let (root_mine, root_theirs) = chan(b)?;
-        let (ctl_mine, ctl_theirs) = chan(b)?;
+        let viewer = b.hold(rt::pid::viewer(powers.pidd, shell_pid).map_err(pid_refused)?);
         let job = dup(b, session, Rights::INSPECT.0 | Rights::TRANSFER.0, 38)?;
         let mut roles = [
             (Role::ServiceFs, 0),
             (Role::Job, 1),
-            (Role::ServiceProc, 2),
+            (Role::ServicePid, 2),
             (Role::ServiceMemd, 3),
         ];
-        let mut hs = [root_theirs, job, ctl_theirs, 0];
+        let mut hs = [root_theirs, job, viewer, 0];
         let n = match &scope {
             Some((_, conn)) => {
                 hs[3] = *conn;
                 4
             }
             None => {
-                roles[3] = (Role::ServiceProc, 2);
+                roles[3] = (Role::ServicePid, 2);
                 3
             }
         };
@@ -690,10 +755,10 @@ pub fn start_stack(
             .map_err(fs_failed);
         b.give(root_mine);
         d.close();
-        Ok((c?, ctl_mine))
+        c
     })())?;
-    if let Some((c, _)) = &proc_conn {
-        b.hold(c.ch); // (`ctl_mine` is held already)
+    if let Some(c) = &proc_conn {
+        b.hold(c.ch);
     }
     // the console server: the serial line, the terminal socket, the control channel (a session with a terminal socket of its
     // own has none: its shell reads a script from the socket)
@@ -707,66 +772,88 @@ pub fn start_stack(
             let (tty_console, tty_sh) = (b.hold(tty.a1 as u64), b.hold(tty.a2 as u64));
             let (ctl_console, ctl_sh) = chan(b)?;
             let serial_dup = dup(b, serial, Rights::SAME.0, 37)?;
-            let mut roles = [
+            // (the terminal is the shell's session's (SGN10): the console server gets the end of a channel to the process server
+            // that can only raise that terminal's keys, and the escape key, which nothing in the session can change)
+            let keys = b.hold(rt::pid::terminal(powers.pidd, shell.pid).map_err(pid_refused)?);
+            let roles = [
                 (Role::Serial, 0),
                 (Role::Tty, 1),
                 (Role::ServiceConsole, 2),
-                (Role::ServiceTerm, 3),
+                (Role::Terminal, 3),
+                (Role::ServiceTerm, 4),
             ];
-            let mut hs = [serial_dup, tty_console, ctl_console, 0];
-            let mut n = 3;
-            let mut env: &[(&[u8], &[u8])] = &[];
+            let mut hs = [serial_dup, tty_console, ctl_console, keys, 0];
+            let mut n = 4;
+            let mut digits = [0u8; 3];
+            let mut at = digits.len();
+            let mut key = who.profile.escape_key.unwrap_or(0);
+            loop {
+                at -= 1;
+                digits[at] = b'0' + key % 10;
+                key /= 10;
+                if key == 0 {
+                    break;
+                }
+            }
+            let mut env: [(&[u8], &[u8]); 2] = [(b"ESCAPE_KEY", &digits[at..]), (b"", b"")];
+            let mut vars = 1;
             if matches!(term, Term::Backend(_)) {
                 let (mine, theirs) = chan(b)?;
                 term_init = Some(mine);
-                hs[3] = theirs;
-                n = 4;
-                env = &[(b"DETACHABLE", b"1")];
-            } else {
-                roles[3] = (Role::ServiceConsole, 2);
+                hs[4] = theirs;
+                n = 5;
+                env[1] = (b"DETACHABLE", b"1");
+                vars = 2;
             }
-            let consoled = services.start(b, b"consoled", &roles[..n], &hs[..n], env)?;
+            let consoled = services.start(b, b"consoled", &roles[..n], &hs[..n], &env[..vars])?;
             (Some(consoled), tty_sh, Some(ctl_sh))
         }
         Term::Socket(h) => (None, h, None),
     };
     // the volumes (FS-SPEC 5d, 5e): the device manager, the registry, the clock and the volume manager, best effort: a machine
-    // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed
+    // with no disk, or a service that does not start, leaves the session without volumes and nothing else changed. A session on a socket has
+    // the clock alone (FS-SPEC 7: every program holds the page and the event): the device manager for the real-time clock and the registry
+    // `clockd` publishes to, whose channels stay here. The shell is given neither, so its programs cannot set the clock or reach a device.
     let with_volumes = matches!(term, Term::Serial(_) | Term::Backend(_));
     if with_volumes {
         // (`stop_stack` syncs the volumes and must not be refused room: it is taken now, and a login it is refused for fails)
         rt::fs::reserve_buffers().map_err(fs_failed)?;
     }
     let volumes = optional((|| -> Result<(rt::fs::Fs, rt::fs::Fs), StartError> {
-        if !with_volumes {
-            return Err(WITHOUT);
-        }
         let res = dup(b, powers.resource, Rights::SAME.0, 38)?;
         let (dm_mine, dm_theirs) = chan(b)?;
-        // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more
-        let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
-        mark_nonpaged(drivers);
-        if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
-            mark_nonpaged(dj);
-            services.devmgr_job = b.hold(dj);
-        }
-        let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
-        b.close(drivers);
-        let for_mgr = b.hold(made(for_mgr, 38)?);
+        // the job the manager makes each driver's job under (IOMMU10): a child of the session's, to make jobs in and nothing more. A session on a
+        // socket gives none, and its manager then leaves the bus alone: it is for the real-time clock only
+        let for_mgr = if with_volumes {
+            let drivers = b.hold(made(sys::job_create(session, &sys::NO_LIMITS), 38)?);
+            mark_nonpaged(drivers);
+            if let Some(dj) = optional(made(sys::job_create(session, &sys::NO_LIMITS), 38))? {
+                mark_nonpaged(dj);
+                services.devmgr_job = b.hold(dj);
+            }
+            let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
+            b.close(drivers);
+            Some(b.hold(made(for_mgr, 38)?))
+        } else {
+            None
+        };
         let res_dup = dup(b, res, Rights::SAME.0, 38)?;
         let image_dup = dup(b, image_vmo, Rights::SAME.0, 34)?;
-        keep(services.start(
-            b,
-            b"devmgr",
-            &[
-                (Role::Resource, 0),
-                (Role::BootImage, 1),
-                (Role::Job, 2),
-                (Role::ServiceDevmgr, 3),
-            ],
-            &[res_dup, image_dup, for_mgr, dm_theirs],
-            &[],
-        )?);
+        let roles = [
+            (Role::Resource, 0),
+            (Role::BootImage, 1),
+            (Role::ServiceDevmgr, 2),
+            (Role::Job, 3),
+        ];
+        let mut give = [res_dup, image_dup, dm_theirs, 0];
+        let n = match for_mgr {
+            Some(j) => {
+                give[3] = j;
+                4
+            }
+            None => 3,
+        };
+        keep(services.start(b, b"devmgr", &roles[..n], &give[..n], &[])?);
         b.close(res);
         let (reg_mine, reg_theirs) = chan(b)?;
         keep(services.start(
@@ -778,7 +865,7 @@ pub fn start_stack(
         )?);
         let mut reg = rt::fs::Fs::new(reg_mine);
         // `/svc/memd` (T322): the registry forwards the opens of it to this session's scope at `memd` (the volume servers register as pagers through it)
-        if let Some((listener, _)) = &scope {
+        if let Some((listener, _)) = scope.as_ref().filter(|_| with_volumes) {
             if let Some(l) = optional(dup(b, *listener, Rights::SAME.0, 38))? {
                 b.give(l); // (a publish takes it, and closes it if it fails)
                 optional(reg.publish(b"memd", l).map_err(fs_failed))?;
@@ -787,24 +874,19 @@ pub fn start_stack(
         // the clock service is a second client of the device manager
         let (cd_mine, cd_theirs) = chan(b)?;
         let req = proto::devmgr::encode_connect(1)?;
-        let w = sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1);
-        if w.status != 0 {
-            return Err(refused(w.status, 30));
-        }
-        b.give(cd_theirs);
-        let w = sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000);
-        if w.status != 0 {
-            return Err(refused(w.status, 30));
-        }
+        // (a call: the device manager answers or dies, so there is no deadline, which would cost the session its clock on a slow machine)
         let mut rb = [0u8; 16];
-        let r = sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
-        if r.status != 0 {
-            return Err(refused(r.status, 30));
-        }
+        let answer = rt::rpc::call(dm_mine, &req, &[cd_theirs], &mut rb, &mut [], u64::MAX);
+        // (sent or not: PEER_CLOSED does not say which, and a handle value is never used again, so closing a gone one does nothing)
+        b.close(cd_theirs);
+        let n = match answer {
+            Ok((n, _)) => n,
+            Err(e) => return Err(refused(e.status(), 30)),
+        };
         // (refused for room, the device manager closed the clock's end: the login fails rather than go without a clock unsaid)
         use proto::devmgr::Status as Dm;
         if matches!(
-            proto::devmgr::decode_reply(&rb[..r.a1]),
+            proto::devmgr::decode_reply(&rb[..n]),
             Some((_, Dm::NoMemory | Dm::Quota))
         ) {
             return Err(StartError::Memory);
@@ -813,13 +895,46 @@ pub fn start_stack(
             .clone_conn(proto::file::rights::ALL)
             .map_err(fs_failed)?;
         b.hold(clock_pub.ch);
+        // (the channel the session calls `clockd` on, to hear that the clock page holds the time)
+        let (ready_mine, ready_theirs) = chan(b)?;
         keep(services.start(
             b,
             b"clockd",
-            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-            &[cd_mine, clock_pub.ch],
+            &[
+                (Role::ServiceDevmgr, 0),
+                (Role::ServiceRegistry, 1),
+                (Role::Clock, 2),
+                (Role::ClockStep, 3),
+                (Role::Ready, 4),
+            ],
+            &[cd_mine, clock_pub.ch, clock_page, clock_step, ready_theirs],
             &[],
         )?);
+        // no program of the session is to run before the clock is set (the shell is started below): a call that `clockd` answers once the page
+        // holds the time. A call, so that `clockd` runs at our priority meanwhile; no deadline, as it answers or ends (PEER_CLOSED)
+        let mut heard = [0u8; 4];
+        let said = rt::rpc::call(
+            ready_mine,
+            &1u32.to_le_bytes(),
+            &[],
+            &mut heard,
+            &mut [],
+            u64::MAX,
+        );
+        b.close(ready_mine);
+        match said {
+            Ok(_) => {}
+            Err(e) if e.status() == rt::abi::status::Status::PeerClosed.code() => {
+                rt::println!("sessiond: clockd did not set the clock");
+            }
+            Err(e) => return Err(refused(e.status(), 30)),
+        }
+        if !with_volumes {
+            // (the services end when their first client goes: held as long as the session, and closed with it)
+            keep(dm_mine);
+            keep(reg.ch);
+            return Err(WITHOUT);
+        }
         // the AF_UNIX record service (D31): a socket description that several processes hold has its state here
         let unix_pub = reg
             .clone_conn(proto::file::rights::ALL)
@@ -874,7 +989,7 @@ pub fn start_stack(
     let mut n = 0usize;
     // (a role and the handle it names, at the next place)
     let mut add = |role: Role, h: u64| {
-        // INVARIANT: the shell is given at most ten handles
+        // INVARIANT: the shell is given at most eleven handles
         roles[n] = (role, n as u32);
         hs[n] = h;
         n += 1;
@@ -899,16 +1014,23 @@ pub fn start_stack(
     if let Some(d) = &dev_conn {
         add(Role::DevDir, d.ch);
     }
-    if let Some((c, ctl)) = &proc_conn {
+    if let Some(c) = &proc_conn {
         add(Role::ProcDir, c.ch);
-        add(Role::ServiceProc, *ctl);
     }
-    let sh = services.start(
+    add(Role::Process, b.hold(shell.take_conn()));
+    let gate = rt::pid::Gate::new(
+        powers.pidd,
+        shell.take_token(),
+        rt::pid::name_strings(who.profile.shell.as_bytes(), session),
+        proc_conn.as_ref().map_or(0, |c| c.ch),
+    );
+    let sh = services.start_gated(
         b,
         who.profile.shell.as_bytes(),
         &roles[..n],
         &hs[..n],
         &[(b"PROFILE", who.text.as_bytes())],
+        Some(gate),
     )?;
     // the stack takes what is left of the start: every process, and the channels it answers on
     for h in [launcher, memfsd, sh]
@@ -1113,6 +1235,16 @@ pub fn supervise(
                 unwatched = r.status;
             }
         }
+        // (the orphans of the session's programs are this process's to reap, as the process server says they end: SGN7)
+        let r = sys::port_bind(
+            port,
+            powers.pidd,
+            signals::READABLE | proto::pid::ASK,
+            KEY_ORPHANS,
+        );
+        if r.status != 0 {
+            unwatched = r.status;
+        }
         if unwatched != 0 {
             stop_stack(stack);
             sys::handle_close(port);
@@ -1124,22 +1256,31 @@ pub fn supervise(
             }
             continue;
         }
-        let r = sys::port_wait(port, u64::MAX);
+        let asked = rt::pid::Asked::new();
+        let r = loop {
+            let r = sys::port_wait(port, u64::MAX);
+            if r.status != 0 || r.a1 as u64 != KEY_ORPHANS {
+                break r;
+            }
+            reap_orphans(powers.pidd, &asked);
+        };
         sys::handle_close(port);
         if r.status != 0 {
             stop_stack(stack);
             return 42;
         }
-        // A port reports the oldest ready thing first, and `consoled` ends (code 0) when the shell's console closes, a moment
-        // before the shell itself is reported ended: that order is the shell ending, not a service dying.
-        let consoled_exit = match (r.a1 as u64, stack.consoled) {
-            (supervise::KEY_CONSOLED, Some(c)) => {
-                let e = sys::process_exit_code(c);
-                (e.status == 0).then_some(e.a1 as u64)
-            }
+        // the exit code of the server that ended, if one did (the order of the reports is not the order of the ends: `session_end`)
+        let ended = match r.a1 as u64 {
+            supervise::KEY_CONSOLED => stack.consoled,
+            supervise::KEY_LAUNCHER => Some(stack.launcher),
+            supervise::KEY_MEMFSD => Some(stack.memfsd),
             _ => None,
         };
-        let end = supervise::session_end(r.a1 as u64, consoled_exit);
+        let exit = ended.and_then(|p| {
+            let e = sys::process_exit_code(p);
+            (e.status == 0).then_some(e.a1 as u64)
+        });
+        let end = supervise::session_end(r.a1 as u64, exit);
         match end {
             supervise::SessionEnd::Halt => {
                 // `halt`: leave only if the message really was a halt
@@ -1163,7 +1304,12 @@ pub fn supervise(
                 stop_stack(stack);
             }
             supervise::SessionEnd::ServiceDied => {
-                sys::debug_write(b"sessiond: a service died, restarting the session\n");
+                // (which one and how, so that a surprise names itself)
+                rt::println!(
+                    "sessiond: a service died, restarting the session (watch {}, exit {:?})",
+                    r.a1,
+                    exit.map(|e| e as i64)
+                );
                 failures += 1;
                 stop_stack(stack);
             }
@@ -1267,6 +1413,8 @@ const LINE_MAX: usize = 200;
 pub enum LineError {
     /// The terminal is gone.
     Gone,
+    /// The serial line's read failed with this status (WN7): a defect, not a terminal that left.
+    Failed(i32),
     Memory,
     /// The manager ends, with this code.
     Exit(i32),
@@ -1275,19 +1423,39 @@ pub enum LineError {
 /// The login prompts, on the serial line (before the console server of a session exists, and after it is gone).
 pub struct Login {
     pub serial: u64,
-    /// Read and not yet used: `pending[at..len]`.
-    pending: [u8; 64],
-    at: usize,
-    len: usize,
+    reader: LineReader,
+}
+
+/// The serial socket as the line reader takes it.
+struct SerialSocket(u64);
+
+impl Serial for SerialSocket {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        io::read(self.0, buf).map_err(|e| match e {
+            io::IoError::PeerClosed => rt::abi::status::Status::PeerClosed.code(),
+            io::IoError::NoMemory => rt::abi::status::Status::NoMemory.code(),
+            io::IoError::Other(s) => s,
+        })
+    }
+
+    fn echo(&mut self, text: &str) {
+        let _ = io::write_all(self.0, text.as_bytes());
+    }
+}
+
+/// The code the manager ends with when there are no more lines; a read that failed is said, with its status.
+fn end_of_lines(e: ReadEnd) -> i32 {
+    if let ReadEnd::Failed(status) = e {
+        rt::println!("sessiond: the console's read failed: status {status}");
+    }
+    e.exit_code()
 }
 
 impl Login {
     pub fn new(serial: u64) -> Login {
         Login {
             serial,
-            pending: [0; 64],
-            at: 0,
-            len: 0,
+            reader: LineReader::new(),
         }
     }
 
@@ -1295,60 +1463,26 @@ impl Login {
         let _ = io::write_all(self.serial, text.as_bytes());
     }
 
-    /// One line into `out`, its length (echoed unless `secret`); `None` when the terminal is gone. Takes no room.
-    fn read_line(&mut self, secret: bool, out: &mut [u8; LINE_MAX]) -> Option<usize> {
-        let mut n = 0;
-        loop {
-            if self.at == self.len {
-                match io::read(self.serial, &mut self.pending) {
-                    Ok(0) | Err(_) => return None,
-                    Ok(got) => {
-                        self.at = 0;
-                        self.len = got;
-                    }
-                }
-            }
-            let b = self.pending[self.at];
-            self.at += 1;
-            match b {
-                b'\r' | b'\n' => {
-                    // (a \n straight after \r belongs to the same Enter)
-                    if b == b'\r' && self.at < self.len && self.pending[self.at] == b'\n' {
-                        self.at += 1;
-                    }
-                    self.say("\r\n");
-                    return Some(n);
-                }
-                0x7f | 0x08 => {
-                    if n > 0 {
-                        n -= 1;
-                        if !secret {
-                            self.say("\x08 \x08");
-                        }
-                    }
-                }
-                b if b >= 0x20 && n < LINE_MAX => {
-                    out[n] = b;
-                    n += 1;
-                    if !secret {
-                        self.say(core::str::from_utf8(&[b]).unwrap_or("?"));
-                    }
-                }
-                _ => {}
-            }
-        }
+    /// One line into `out`, its length (echoed unless `secret`). Takes no room.
+    fn read_line(&mut self, secret: bool, out: &mut [u8; LINE_MAX]) -> Result<usize, LineError> {
+        self.reader
+            .read_line(&mut SerialSocket(self.serial), secret, out)
+            .map_err(|e| match e {
+                ReadEnd::Gone => LineError::Gone,
+                ReadEnd::Failed(status) => LineError::Failed(status),
+            })
     }
 
     /// Show `prompt`, read one line (echoed unless `secret`).
     pub fn line(&mut self, prompt: &str, secret: bool) -> Result<FString, LineError> {
         self.say(prompt);
         let mut buf = [0u8; LINE_MAX];
-        let n = self.read_line(secret, &mut buf).ok_or(LineError::Gone)?;
+        let n = self.read_line(secret, &mut buf)?;
         lossy(&buf[..n]).map_err(|NoMemory| LineError::Memory)
     }
 
     /// A login was refused for room: said, and, where nothing else would wait for the user (an autologin), Enter is what asks for it again.
-    /// `Err` is the manager's exit code (the terminal is gone).
+    /// `Err` is the manager's exit code (the terminal is gone, or its read failed).
     pub fn refused(&mut self, autologin: bool) -> Result<(), i32> {
         rt::sys::debug_write(b"sessiond: login failed: out of memory\n");
         self.say("login failed: out of memory\r\n");
@@ -1360,7 +1494,11 @@ impl Login {
         if autologin {
             self.say("press Enter to try again\r\n");
             let mut buf = [0u8; LINE_MAX];
-            self.read_line(false, &mut buf).ok_or(47)?;
+            match self.read_line(false, &mut buf) {
+                Ok(_) => {}
+                Err(LineError::Failed(s)) => return Err(end_of_lines(ReadEnd::Failed(s))),
+                Err(_) => return Err(end_of_lines(ReadEnd::Gone)),
+            }
         }
         Ok(())
     }
@@ -1418,7 +1556,7 @@ fn prompt(
                 let pw = console.line("password: ", true)?;
                 if authd.set(name, &pw).map_err(memory)?.bytes() != b"ok" {
                     console.say("the credential could not be set\r\n");
-                    return Err(LineError::Exit(48));
+                    return Err(LineError::Exit(44));
                 }
                 profiles.try_push(l).map_err(memory)?;
                 console.say("setup: done\r\n");
@@ -1530,10 +1668,31 @@ pub fn choose_profile(
         match prompt(console, authd, profiles, step) {
             Ok(Some(who)) => return Ok(who),
             Ok(None) => {}
-            Err(LineError::Gone) => return Err(47),
+            Err(LineError::Gone) => return Err(end_of_lines(ReadEnd::Gone)),
+            Err(LineError::Failed(s)) => return Err(end_of_lines(ReadEnd::Failed(s))),
             Err(LineError::Exit(code)) => return Err(code),
             // (the next round prompts, and so waits for the user)
             Err(LineError::Memory) => console.refused(false)?,
         }
     }
+}
+
+/// The key of the process server's connection on the session's port (beside the services' numbers).
+const KEY_ORPHANS: u64 = 10;
+
+/// What the process server has said: each child of this process's that has ended and waits to be reaped is (the programs that outlived
+/// the one that started them).
+fn reap_orphans(pidd: u64, asked: &rt::pid::Asked) {
+    // (an ask refused for room is made again at the next word of the server's)
+    let _ = rt::pid::take(pidd, asked, &mut |p| {
+        if let rt::pid::Push::Exited {
+            child,
+            released: false,
+            koid,
+            ..
+        } = p
+        {
+            rt::pid::reap(pidd, child, koid);
+        }
+    });
 }

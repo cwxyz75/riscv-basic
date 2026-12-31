@@ -152,6 +152,18 @@ pub fn spawn_in_exact(
     spawn_src_exact(image, startup, handles, job)
 }
 
+/// [`spawn_in_exact`] of a process that is bound to the process server through `gate` before it starts: the process handle.
+pub fn spawn_in_gated(
+    image: &[u8],
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+    gate: crate::pid::Gate,
+) -> Result<u64, SpawnError> {
+    let mut env = SysEnv { gate: Some(gate) };
+    aload::spawn_sync(&mut env, image, startup, handles, job)
+}
+
 /// Create a process from the ELF image in `len` bytes of `vmo` from `offset`, streamed segment by segment from the VMO (KLIM4): `spawn` for an image that is
 /// not in memory. The image has no size of its own: the job's quota refuses what it cannot hold, where the segment's memory is made. A VMO that does not hold
 /// the extent is `BadElf`. The handles are consumed as `spawn` consumes them.
@@ -204,7 +216,7 @@ fn spawn_src_exact<S: Source + ?Sized>(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    aload::spawn_sync(&mut SysEnv, image, startup, handles, job)
+    aload::spawn_sync(&mut SysEnv::default(), image, startup, handles, job)
 }
 
 /// Give the new process (the full handle, before it is narrowed) a display name from the program's name in the startup message: the last path component
@@ -267,7 +279,7 @@ pub fn map_image_src<S: Source + ?Sized>(
     job: u64,
 ) -> Result<(u64, u64), SpawnError> {
     check_abi_src(image)?;
-    aload::map_sync(&mut SysEnv, proc, parsed, image, job)
+    aload::map_sync(&mut SysEnv::default(), proc, parsed, image, job)
 }
 
 /// A static-PIE segment's relocations applied in place (KLIM4): `vmo` (`pages` pages, the segment's bytes at `lead`) is mapped read-write into the caller, the
@@ -303,8 +315,12 @@ fn relocate_in_place(
     Ok(())
 }
 
-/// The loader's window on the kernel (`svc::aload::Env`): each call is the system call of its name.
-pub struct SysEnv;
+/// The loader's window on the kernel (`svc::aload::Env`): each call is the system call of its name. With a [`crate::pid::Gate`] the new process
+/// is bound to the process server before it starts.
+#[derive(Default)]
+pub struct SysEnv {
+    pub gate: Option<crate::pid::Gate>,
+}
 
 impl aload::Env for SysEnv {
     fn running_abi(&mut self) -> Option<(u32, u32)> {
@@ -400,6 +416,13 @@ impl aload::Env for SysEnv {
     fn close(&mut self, h: u64) {
         sys::handle_close(h);
     }
+    fn before_start(&mut self, proc: u64) -> i32 {
+        self.gate.as_mut().map_or(0, |g| g.pass(proc))
+    }
+    fn has_an_ender(&mut self, _proc: u64) -> bool {
+        // (the process server, which holds the right to end what is bound to it and no right to start it)
+        self.gate.is_some()
+    }
 }
 
 /// Where the kernel would put `bytes` of address space in `proc`: map a RESERVE VMO ANYWHERE and note the address; the caller unmaps it (the reservation
@@ -444,6 +467,7 @@ pub struct Load {
     reader: Option<crate::aread::Reader>,
     image: ImageRef,
     job: u64,
+    env: SysEnv,
     /// The read in flight goes to a VMO (else a `Vec`).
     to_vmo: bool,
 }
@@ -456,6 +480,7 @@ impl Load {
         startup: &[u8],
         handles: &[u64],
         job: u64,
+        gate: Option<crate::pid::Gate>,
     ) -> Result<Load, SpawnError> {
         let early = |e: SpawnError| {
             for &h in handles {
@@ -484,9 +509,10 @@ impl Load {
             reader: None,
             image,
             job,
+            env: SysEnv { gate },
             to_vmo: false,
         };
-        let first = load.machine.advance(&mut SysEnv, aload::Fed::Start);
+        let first = load.machine.advance(&mut load.env, aload::Fed::Start);
         match load.apply(first) {
             None => Ok(load),
             Some(r) => r.map(|_| load),
@@ -496,6 +522,11 @@ impl Load {
     /// The handle of the read request the load waits for, to bind (READABLE, `ONESHOT`); `None` once the load is over.
     pub fn handle(&self) -> Option<u64> {
         self.reader.as_ref().and_then(crate::aread::Reader::handle)
+    }
+
+    /// The PID the program was bound with (0: it had no gate, or has not been bound).
+    pub fn pid(&self) -> u32 {
+        self.env.gate.as_ref().map_or(0, |g| g.pid)
     }
 
     /// Whether the load is waiting for a read.
@@ -520,7 +551,7 @@ impl Load {
             core::task::Poll::Ready(Err(c)) => aload::Fed::Failed(c),
         };
         self.reader = None;
-        let step = self.machine.advance(&mut SysEnv, fed);
+        let step = self.machine.advance(&mut self.env, fed);
         match self.apply(step) {
             None => LoadStep::Waiting { rebind: true },
             Some(r) => LoadStep::Done(r),
@@ -554,7 +585,7 @@ impl Load {
                     }
                     Err(c) => {
                         // (a refusal of the request, or of the room for the bytes: the load ends, and releases what it made)
-                        self.machine.abort(&mut SysEnv);
+                        self.machine.abort(&mut self.env);
                         Some(Err(SpawnError::Sys(c)))
                     }
                 }
@@ -567,7 +598,7 @@ impl Drop for Load {
     fn drop(&mut self) {
         // (the pending request is closed first (the cancel), then what the load made: the process and its VMOs)
         self.reader = None;
-        self.machine.abort(&mut SysEnv);
+        self.machine.abort(&mut self.env);
     }
 }
 
@@ -589,6 +620,26 @@ impl ImageRef {
     /// [`spawn_from_vmo_in`] of this image.
     pub fn spawn_in(&self, startup: &[u8], handles: &[u64], job: u64) -> Result<u64, SpawnError> {
         spawn_from_vmo_in(self.vmo, self.offset, self.len, startup, handles, job)
+    }
+
+    /// [`ImageRef::spawn_in`] (the caller's debug resource handed on: a trusted service that a supervisor starts) of a process that is bound
+    /// to the process server through `gate` before it starts.
+    pub fn spawn_gated(
+        &self,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+        gate: crate::pid::Gate,
+    ) -> Result<u64, SpawnError> {
+        let Some(src) = VmoSource::new(self.vmo, self.offset, self.len) else {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            return Err(SpawnError::BadElf);
+        };
+        let (bytes, hs) = with_debug(startup, handles)?;
+        let mut env = SysEnv { gate: Some(gate) };
+        aload::spawn_sync(&mut env, &src, &bytes, &hs, job)
     }
 
     /// [`spawn_from_vmo_exact`] of this image.

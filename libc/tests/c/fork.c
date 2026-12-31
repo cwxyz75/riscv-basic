@@ -6,6 +6,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -260,7 +261,7 @@ static int threaded(void) {
 }
 
 /* At the job's page limit a fork fails with nothing left behind (NR13: the job's QUOTA is EAGAIN, as POSIX says of a resource limit; NO_MEMORY is ENOMEM), and works again once the memory is given back. The suite runs it in a job of the
- * program's own pages and 2048 more. */
+ * program's own pages, as many again (the child's copy) and 1024 more. */
 static int limit(void) {
     enum { PAGES = 1300 };
     char *m = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -279,6 +280,45 @@ static int limit(void) {
     if (p < 0) return 5;
     if (p == 0) _exit(0);
     return wait_code(p) == 0 ? 0 : 6;
+}
+
+/* A fork that is refused leaves nothing behind, at whichever step it is refused (the suite runs this with a process server, which holds a handle on a child
+ * once it is bound: closing ours does not end it). The job is filled, and each try is made with two pages less in it, so that each fork is refused further
+ * along; the child of a refused one holds every descriptor, the write end of the pipe among them, until it is ended. */
+static int abandoned(void) {
+    enum { STEP = 2, MOST = 4096 };
+    int end[2], refusals = 0;
+    if (pipe(end) || fcntl(end[0], F_SETFL, O_NONBLOCK)) return 1;
+    for (long n = MOST; n >= 0; n -= STEP) {
+        char *m = n ? mmap(NULL, n * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : NULL;
+        if (m == MAP_FAILED) continue;
+        errno = 0;
+        pid_t p = fork();
+        if (p == 0) _exit(0);
+        int refused = p < 0 && (errno == EAGAIN || errno == ENOMEM);
+        if (n && munmap(m, n * 4096)) return 2;
+        if (p > 0) {
+            if (wait_code(p) != 0) return 3;
+            break;
+        }
+        if (!refused) return 4;
+        if (waitpid(-1, NULL, WNOHANG) != -1 || errno != ECHILD) return 5;
+        refusals++;
+        if (!n) return 6;
+    }
+    close(end[1]);
+    char c;
+    ssize_t got = -1;
+    for (int i = 0; i < 500 && (got = read(end[0], &c, 1)) != 0; i++) usleep(10000);
+    if (got != 0) return 8;
+    return refusals >= 3 ? 0 : 9;
+}
+
+/* A `posix_spawn` that is told its start failed (the suite binds the program first): it returns an error. */
+static int lostspawn(void) {
+    char *av[] = {"lost", NULL};
+    pid_t p;
+    return posix_spawn(&p, "lost", NULL, NULL, av, environ) ? 0 : 1;
 }
 
 /* A program whose job allows one process (OD247: a profile entry lowered it) gets EAGAIN from fork, every time, and keeps its memory. */
@@ -504,12 +544,12 @@ static int pipefill(void) {
     return 0;
 }
 
-/* NR13 (4): `sigwait` returns on a `raise` from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a
+/* NR13 (4): `sigwait` returns on a `kill` of the process from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a
  * handful of system calls, where a tick would cost some for each of thirty. */
 static void *raiser(void *a) {
     struct timespec ts = {0, 300000000};
     nanosleep(&ts, NULL);
-    raise(SIGUSR1);
+    kill(getpid(), SIGUSR1); // (the process's: a raise is the raising thread's own, SGN2)
     return a;
 }
 /* NR13: a blocked SIGALRM from `alarm` is what `sigwait` waits for, with nothing else to wake it; and a raise before the program's first wait is not lost. */
@@ -540,10 +580,12 @@ static int sigwaitevent(void) {
     return used < 60 ? 0 : 3;
 }
 
-/* NR13 (8): a call to the shell has no deadline. The suite answers a signal request after 31 s, past the 30 s the library used to give up at (ETIMEDOUT): the
- * call waits for its reply and succeeds. (`kill` of a pid that is no child of this program goes to the shell.) */
+/* NR13 (8): a call to the shell has no deadline. The suite answers a start request after 31 s, past the 30 s the library used to give up at (ETIMEDOUT):
+ * the call waits for its reply, which says there is no such program. */
 static int shellwait(void) {
-    return kill(12345, SIGUSR1) == 0 ? 0 : 1;
+    char *av[] = {(char *)"nothing", NULL};
+    pid_t p;
+    return posix_spawn(&p, "/bin/nothing", NULL, NULL, av, NULL) == ENOENT ? 0 : 1;
 }
 
 /* STR23 (OD446): `fork` of a process with a writable private mapping of a file, over a disk file and over a /tmp file alike (the suite runs it on both): it worked over /tmp and was ENOMEM over a
@@ -659,7 +701,18 @@ static int privatecut(const char *dir) {
 }
 
 /* STR24: ftruncate under a MAP_SHARED mapping in another process works (it was EBUSY on a memory file); the page the mapping holds that lies wholly past the new end is a SIGBUS for its toucher
- * (a host's rule: SIGBUS; here the PAGER fault ends the program until SGN3 delivers the signal), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+ * (SIGBUS with BUS_ADRERR, caught or not: SGN3), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+static sigjmp_buf cutback;
+static volatile sig_atomic_t cut_code;
+static void *volatile cut_addr;
+static void cut_bus(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)uc;
+    cut_code = si->si_code;
+    cut_addr = si->si_addr;
+    siglongjmp(cutback, 1);
+}
+
 static int truncmapped(const char *dir) {
     char path[256];
     int fd = privfile_make(dir, "forktrunc.dat", path, sizeof path);
@@ -679,7 +732,19 @@ static int truncmapped(const char *dir) {
         c = 'k';
         write(top[1], &c, 1);
         read(toc[0], &c, 1);
-        volatile char sink = m[2 * 4096]; /* a page wholly past the end: SIGBUS */
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = cut_bus;
+        sa.sa_flags = SA_SIGINFO;
+        if (sigaction(SIGBUS, &sa, NULL)) _exit(5);
+        volatile char sink;
+        if (sigsetjmp(cutback, 1) == 0) {
+            sink = m[2 * 4096 + 9]; /* a page wholly past the end: SIGBUS */
+            _exit(6);
+        }
+        if (cut_code != BUS_ADRERR || cut_addr != (void *)(m + 2 * 4096 + 9)) _exit(7);
+        signal(SIGBUS, SIG_DFL);
+        sink = m[2 * 4096]; /* uncaught: ends us */
         (void)sink;
         _exit(0);
     }
@@ -692,7 +757,7 @@ static int truncmapped(const char *dir) {
     write(toc[1], &c, 1);
     int st = 0;
     if (waitpid(p, &st, 0) != p) return 8;
-    if (!WIFSIGNALED(st) || (WTERMSIG(st) != SIGBUS && WTERMSIG(st) != SIGSEGV)) return 9; /* SIGBUS once SGN3 delivers it; until then the PAGER exit reads as SIGSEGV (`fault_signal`) */
+    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGBUS) return 9;
     if (ftruncate(fd, 4 * 4096) != 0) return 10;
     char back[4096];
     if (pread(fd, back, sizeof back, 2 * 4096) != (ssize_t)sizeof back) return 11;
@@ -719,6 +784,8 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "killed")) return killed();
     if (!strcmp(which, "threaded")) return threaded();
     if (!strcmp(which, "limit")) return limit();
+    if (!strcmp(which, "abandoned")) return abandoned();
+    if (!strcmp(which, "lostspawn")) return lostspawn();
     if (!strcmp(which, "forkrace")) return forkrace();
     if (!strcmp(which, "semrace")) return semrace();
     if (!strcmp(which, "contwait")) return contwait();
@@ -727,4 +794,54 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "alarmwait")) return alarmwait();
     if (!strcmp(which, "pipefill")) return pipefill();
     return 90;
+}
+
+/* `ctest chaintmp` (D39): a program's private /tmp lasts as long as anything it started. This one writes a file there, leaves three programs running
+ * (a `fork` child, a spawned program, and a spawned one that `exec`s another) and ends; each of them, seconds later, reads that file and writes and
+ * reads one of its own. */
+static int chaintmp_file(const char *path, const char *text, int make) {
+    int fd = open(path, make ? O_RDWR | O_CREAT | O_TRUNC : O_RDONLY, 0644);
+    if (fd < 0) return errno ? errno : -1;
+    char got[32] = {0};
+    int bad = 0;
+    if (make && (write(fd, text, strlen(text)) != (ssize_t)strlen(text) || lseek(fd, 0, SEEK_SET) != 0)) bad = errno ? errno : -1;
+    if (!bad && (read(fd, got, sizeof got - 1) != (ssize_t)strlen(text) || strcmp(got, text) != 0)) bad = -1;
+    close(fd);
+    return bad;
+}
+static int chaintmp_later(const char *who, unsigned secs) {
+    sleep(secs);
+    char mine[64];
+    snprintf(mine, sizeof mine, "/tmp/%s", who);
+    int e = chaintmp_file("/tmp/first", "from the first", 0);
+    if (!e) e = chaintmp_file(mine, who, 1);
+    if (e)
+        printf("chaintmp %s: no /tmp (%d)\n", who, e);
+    else
+        printf("chaintmp %s: /tmp is there\n", who);
+    fflush(stdout);
+    return 0;
+}
+static int chaintmp_spawn(const char *what) {
+    char *av[] = {"ctest", "chaintmp", (char *)what, NULL};
+    pid_t p;
+    return posix_spawn(&p, "/bin/ctest", NULL, NULL, av, environ);
+}
+int chaintmp_test(int argc, char **argv) {
+    const char *what = argc > 2 ? argv[2] : "";
+    if (!strcmp(what, "spawned")) return chaintmp_later("spawned", 3);
+    if (!strcmp(what, "execd")) return chaintmp_later("execd", 4);
+    if (!strcmp(what, "exec")) {
+        char *av[] = {"ctest", "chaintmp", "execd", NULL};
+        execv("/bin/ctest", av);
+        return 1;
+    }
+    if (chaintmp_file("/tmp/first", "from the first", 1)) return 2;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p < 0) return 3;
+    if (p == 0) _exit(chaintmp_later("forked", 2));
+    if (chaintmp_spawn("spawned") || chaintmp_spawn("exec")) return 4;
+    printf("chaintmp: left three running\n");
+    return 0;
 }

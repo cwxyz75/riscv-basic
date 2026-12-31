@@ -40,6 +40,9 @@ HOST_COVERS = {
     # STR4: the leaf of a trapped file's grant is refused by the job's kernel-byte limit, and by a failing allocation, on the host
     ("pager_grant", "QUOTA"): "host:ksys/tests/trap_calls.rs::a_grant_with_no_quota_for_its_leaf_is_refused_and_grants_nothing",
     ("pager_grant", "NO_MEMORY"): "host:kcore/tests/grant_alloc.rs::a_trapped_grant_that_cannot_build_its_leaf_grants_nothing_and_charges_nothing",
+    # SGN1: `thread_self`'s QUOTA needs a full handle table and its NO_MEMORY a failing allocation: the host's tests make both
+    ("thread_self", "QUOTA"): "host:ksys/tests/spawn_calls.rs::thread_self_names_the_one_object_and_the_two_counts_are_their_own",
+    ("thread_self", "NO_MEMORY"): "host:ksys/tests/allocfail.rs::every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean",
     ("stream_writev", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_growing_write_is_made_or_refused_with_nothing_changed",
 }
 

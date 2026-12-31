@@ -361,11 +361,14 @@ impl Worker {
             crate::irq::off(|| self.wake());
         }
         // (prepare first, then the look: an end, or a finisher that took the node, after the look finds the thread prepared)
-        let _ = thread::wait_unstopping(
-            || node.woken() || ends.load(Ordering::SeqCst) != seen,
-            || Registered::Yes,
-            deadline,
-        );
+        // (a worker's end is the kernel's own or a device's, on a deadline: a call may hold its section through it)
+        thread::bounded_sleep(|| {
+            let _ = thread::wait_unstopping(
+                || node.woken() || ends.load(Ordering::SeqCst) != seen,
+                || Registered::Yes,
+                deadline,
+            );
+        });
         if !node.woken() {
             // (leaving early: take the list ourselves, which ends our node, then wait for a finisher that took it first to be done with it)
             finish(waiters);

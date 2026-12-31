@@ -1,8 +1,8 @@
 //! OD411 (2): the decisions of buffer autotuning, which are the connection's (the grant is the adapter's): Linux's
 //! `tcp_rcv_space_adjust` without timestamps for the receive side, `tcp_sndbuf_expand` for the send side.
 mod common;
-use common::{established, limiter, tuple_a, tuple_b, A, B, MS};
-use nettcp::conn::{Config, Conn, Event, RateLimit};
+use common::{established, tuple_a, tuple_b, A, B, MS};
+use nettcp::conn::{Config, Conn, Event};
 use netwire::tcp::{self, Tcp};
 use std::collections::VecDeque;
 
@@ -34,7 +34,6 @@ struct Pair {
     b: Conn,
     wire: VecDeque<(u64, bool, Vec<u8>)>, // (arrival, to b?, bytes)
     now: u64,
-    lim: RateLimit,
     delivered: u64,
     read_all: bool,
     write_all: bool,
@@ -43,7 +42,6 @@ struct Pair {
 
 impl Pair {
     fn new(ca: Config, cb: Config) -> Pair {
-        let mut lim = limiter();
         let mut a = Conn::connect(tuple_a(), 100, ca, 0);
         let mut wire = VecDeque::new();
         for s in drain(&mut a, 0) {
@@ -54,13 +52,11 @@ impl Pair {
             b: Conn::connect(tuple_b(), 1, cb, 0), // replaced when the SYN arrives
             wire,
             now: 0,
-            lim: limiter(),
             delivered: 0,
             read_all: true,
             write_all: true,
             grant: false,
         };
-        let _ = &mut lim;
         // the SYN reaches b: the listener's job
         let (_, _, syn) = p.wire.pop_front().unwrap();
         let parsed: Tcp = tcp::parse(&syn, A, B).unwrap();
@@ -81,7 +77,7 @@ impl Pair {
                     (&mut self.a, B, A)
                 };
                 let parsed = tcp::parse(&bytes, from, to).unwrap();
-                c.on_segment(&parsed, self.now, &mut self.lim);
+                c.on_segment(&parsed, self.now);
                 // an ACK for each segment, as a link that spaces them out would draw
                 for out in drain(c, self.now) {
                     self.wire.push_back((self.now + RTT / 2, !to_b, out));

@@ -121,6 +121,9 @@ dependencies = [
 [[package]]
 name = "clockmodel"
 version = "0.1.0"
+dependencies = [
+ "loom",
+]
 
 [[package]]
 name = "console"
@@ -164,6 +167,7 @@ dependencies = [
  "netring",
  "netwire",
  "pcicore",
+ "pidtable",
  "profile",
  "proto",
  "rngcore",
@@ -740,6 +744,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "cfmt",
+ "clockmodel",
  "falloc",
  "fdbundle",
  "fdtable",
@@ -751,6 +756,7 @@ dependencies = [
  "proto",
  "resolve",
  "rt",
+ "sigframe",
  "sockshim",
  "unixshim",
  "waitcore",
@@ -778,6 +784,14 @@ dependencies = [
 
 [[package]]
 name = "pcicore"
+version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
+
+[[package]]
+name = "pidtable"
 version = "0.1.0"
 dependencies = [
  "failalloc",
@@ -1037,6 +1051,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sigframe"
+version = "0.1.0"
+
+[[package]]
 name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1089,6 +1107,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "supervise"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "failalloc",
  "falloc",
 ]
@@ -1264,8 +1283,8 @@ dependencies = [
 name = "waitcore"
 version = "0.1.0"
 dependencies = [
+ "falloc",
  "loom",
- "shuttle",
 ]
 
 [[package]]

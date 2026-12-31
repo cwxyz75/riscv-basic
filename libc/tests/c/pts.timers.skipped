@@ -1,0 +1,4 @@
+# Cases of `pts.timers.list` that do not run, and why (the first word of a line is the case).
+clock_getcpuclockid/5-1 needs setuid and setgid (the C library has one user)
+clock_getcpuclockid/1-2 asks for the CPU clock of process 1: the C library gives the CPU clock of the calling process only, a clock being read through a handle to its process, which a program does not hold to init (the answer is EPERM, which POSIX allows and the case does not accept)
+clock_gettime/4-1 spins for about 100 s of processor time in `clock` calls under the emulator, more than the suite's boots have; the clock it reads is `clock_gettime`'s, which the other cases cover

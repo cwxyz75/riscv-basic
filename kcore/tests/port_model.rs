@@ -963,3 +963,57 @@ fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
     );
     w.reg.cx().recycle_notify(n);
 }
+
+/// WN3: a poll over the registry's own view is not refused for the dead bindings one call's pruning leaves (it prunes at most `RELEASE_UNITS`): it takes
+/// what is ready, the one live binding, with dead ones still to prune; and a dead binding left so is no key to `port_rearm` or `port_unbind`.
+#[test]
+fn a_poll_of_a_port_with_more_dead_bindings_than_one_call_prunes_is_not_refused() {
+    // (each call below prunes `RELEASE_UNITS`: enough for the three of them to leave some)
+    let n = 3 * kcore::object::RELEASE_UNITS + 50;
+    let mut jobs = Jobs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    reg.obs_enable().unwrap();
+    let mut table = HandleTable::new(4000);
+    let port = ipc::port_create(&mut reg, &mut table).unwrap();
+    let live = ipc::event_create(&mut reg, &mut table).unwrap();
+    let evs: Vec<Handle> = (0..n)
+        .map(|_| ipc::event_create(&mut reg, &mut table).unwrap())
+        .collect();
+    for (key, &e) in evs.iter().chain([&live]).enumerate() {
+        ipc::port_bind_flags_in(
+            &mut reg,
+            &table,
+            port,
+            e,
+            u64::from(MASK),
+            key as u64,
+            0,
+            &mut jobs,
+        )
+        .unwrap();
+    }
+    for e in evs {
+        table.close(&mut reg, e).unwrap();
+    }
+    while !reg.release_step(kcore::object::RELEASE_UNITS) {}
+    ipc::object_signal(&mut reg, &table, live, 0, MASK).unwrap();
+    let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 8, true).unwrap();
+    assert!(
+        matches!(got[..], [PortItem::Signal { key, .. }] if key == n as u64),
+        "the live binding: {got:?}"
+    );
+    // (the chain is newest death first, so keys 0 and 1 are pruned last: still dead and chained when each call comes to it)
+    assert_eq!(
+        ipc::port_rearm_in(&mut reg, &table, port, 0, &mut jobs),
+        Err(Status::InvalidArgs),
+        "rearm of a dead key"
+    );
+    assert_eq!(
+        ipc::port_unbind_in(&mut reg, &table, port, 1, &mut jobs),
+        Err(Status::InvalidArgs),
+        "unbind of a dead key"
+    );
+    let po = table.get(port).unwrap().obj;
+    ipc::port_audit(&reg, po).unwrap();
+}

@@ -14,6 +14,7 @@ use crate::observe::{Arrival, CallRec, CallStart, CallState, Settled, View};
 use crate::sockbuf::{
     Claim, Page, Payload, SockBuf, Stage, WriteCx, WriteErr, PAGE, PAGE_COST, SMALL,
 };
+use crate::suspend::Words;
 use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_IO_MAX};
 use abi::rights::{kind, Need, Rights};
 use abi::signals;
@@ -614,6 +615,8 @@ pub struct ThreadObj {
     pub terminated: bool,
     /// Stopped by `thread_suspend` (EX1): raises SUSPENDED.
     pub suspended: bool,
+    /// Parked at the return to user mode by a suspend (SGN1): raises STOPPED_AT_USER.
+    pub stopped_at_user: bool,
     pub exit_code: i32,
     /// CPU nanoseconds the thread ran, final once it has ended (the THREAD topic's CPU time, AB6).
     pub cpu_ns: u64,
@@ -737,7 +740,7 @@ pub struct VectorRef {
 /// * `alive`: false from the moment the pager is found dead or is destroyed; every path checks it first, under the lock (P15).
 /// * `waiters`: the index of the threads waiting for its pages, by `(VMO uid, page)` (`klock::waitlist::WaitIndex`, nodes on the waiters' stacks; the rules are `kcore::pager`'s, AVR1).
 /// * `area`: the swap area this pager is, once `swap_attach` made it one (T324).
-/// * `own`: the object's own id, set by its creator once it is made (the destruction, which gets the body by value, unlists it by this).
+/// * `own`: the object's own id, set by its creator once it is made (the destruction, which is handed the body, unlists it by this).
 pub struct PagerObj {
     pub id: u64,
     pub own: Option<ObjId>,
@@ -857,6 +860,8 @@ struct Binding {
     /// The byte count of the binding (D32; 0: none): its READABLE means "at least this many bytes are queued, or the stream has ended, or the peer can add no more", the end's own
     /// low-water mark playing no part. Fixed for the binding's life.
     min: u64,
+    /// The last poll call that reported it (`PortObj::polls`): a call's later rounds stop at a binding they reported already (WN4). It fills padding.
+    seen: u32,
 }
 
 impl Binding {
@@ -941,6 +946,8 @@ pub struct PortObj {
     head: u32,
     tail: u32,
     listed: usize,
+    /// The number of the last poll call that began (never 0 once one has; WN4).
+    polls: u32,
     /// How many slots hold a binding and how many a packet.
     bindings: usize,
     packets: usize,
@@ -1052,6 +1059,7 @@ impl PortObj {
             head: NIL,
             tail: NIL,
             listed: 0,
+            polls: 0,
             bindings: 0,
             packets: 0,
             dead: NIL,
@@ -3421,18 +3429,37 @@ pub fn channel_reply_in(
 /// freed: the end's job's charge given back, its handles released (left to the full path, `Answer::release`). A request still in the server's
 /// queue stays there; the reply to it will say CALLER_GONE. Ending a call that has no record (it ended already, or its end went) does nothing.
 pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
-    call_end_if(v, end, id, jobs, false);
+    for e in call_end_take(v, end, id, jobs, false) {
+        v.answer().push_release(e.obj);
+    }
 }
 
-/// [`call_end`], ending the call only if it is parked when the record is taken out (`parked_only`): the abandon of a handle close, whose list of ids was made in an
-/// earlier take, finds a call a resume has taken back since still alive.
-fn call_end_if(
+/// [`call_end`] for a caller on the registry's own view (WN6): a freed reply's references go straight on the call's dying list, so no note is made and
+/// the end needs no room, whatever the section has (a call ended after its refit was refused, the fifth kept call ending the oldest).
+pub fn call_end_owed(reg: &mut Kobjs, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
+    let owed = call_end_take(&mut reg.view(), end, id, jobs, false);
+    release_each(reg, owed);
+}
+
+/// The references of `owed` (a freed reply's handles) given up: each destruction begins if the reference was the last, and what it frees waits on
+/// the call's dying list for its payer, so no note room is needed and nothing is paid here (a frame of its own: KT13).
+fn release_each(reg: &mut Kobjs, owed: Vec<Entry>) {
+    for e in owed {
+        reg.release_later(e.obj);
+    }
+}
+
+/// [`call_end`]'s take: the record removed and the reply's charge given back; what it returns are the reply's entries, whose references are now owed.
+/// `parked_only`: the call is ended only if it is parked when the record is taken out: the abandon of a handle close, whose list of ids was made in an
+/// earlier take, finds a call a resume has taken back since still alive. A frame of its own (KT13).
+#[inline(never)]
+fn call_end_take(
     v: &mut View<'_, KObj>,
     end: ObjId,
     id: u64,
     jobs: &mut dyn JobsAt,
     parked_only: bool,
-) {
+) -> Vec<Entry> {
     let mut ended = crate::observe::CallEnded::new();
     ended.parked_only = parked_only;
     let found = v.call_remove(end, id, &mut ended, &mut |j, cost| {
@@ -3441,20 +3468,16 @@ fn call_end_if(
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
         }
     });
-    if !found {
-        return;
+    if !found || ended.cost == 0 {
+        return Vec::new();
     }
-    if ended.cost != 0 {
-        let shared = v.shared();
-        for e in &ended.reply.handles {
-            shared.infl_out(e.obj);
-            shared.shade(e.obj);
-            v.answer().push_release(e.obj);
-        }
-        // (the bytes are freed here, after the end's lock: `call_remove` moved the reply out whole)
-        ended.reply.handles.clear();
+    let shared = v.shared();
+    for e in &ended.reply.handles {
+        shared.infl_out(e.obj);
+        shared.shade(e.obj);
     }
-    drop(ended);
+    // (the bytes are freed here, after the end's lock: `call_remove` moved the reply out whole)
+    core::mem::take(&mut ended.reply.handles)
 }
 
 /// What an interrupt of a `channel_call` found its call at (CALL3, OD421).
@@ -3756,7 +3779,7 @@ const ABANDON_BATCH: usize = 16;
 /// CALLER_GONE. The end's own list of parked calls is walked, in takes of at most [`ABANDON_VISIT`] records, and nothing else of the end's calls: an end with none
 /// parked costs one look.
 fn abandon_through(
-    v: &mut View<'_, KObj>,
+    reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
     obj: ObjId,
     gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
@@ -3766,7 +3789,7 @@ fn abandon_through(
         let mut ids = [0u64; ABANDON_BATCH];
         let mut found = 0usize;
         let mut next = 0u64;
-        let seen = v.with_obj(obj, |o| {
+        let seen = reg.view().with_obj(obj, |o| {
             let map = o.call_map_ref()?;
             // (a cursor that names no parked record any more starts the walk again: what was ended is gone from the list, so the walk goes on)
             let mut cur = if cursor != 0 && map.get(&cursor).is_some_and(CallRec::is_parked) {
@@ -3793,7 +3816,8 @@ fn abandon_through(
             return;
         }
         for &id in ids.iter().take(found) {
-            call_end_if(v, obj, id, jobs, true);
+            let owed = call_end_take(&mut reg.view(), obj, id, jobs, true);
+            release_each(reg, owed);
         }
         if next == 0 {
             return;
@@ -4921,10 +4945,13 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
         KObj::Thread(t) => {
             if t.terminated {
                 signals::TERMINATED
-            } else if t.suspended {
-                signals::SUSPENDED
             } else {
-                0
+                (if t.suspended { signals::SUSPENDED } else { 0 })
+                    | (if t.stopped_at_user {
+                        signals::STOPPED_AT_USER
+                    } else {
+                        0
+                    })
             }
         }
         KObj::Channel(c) => {
@@ -6131,13 +6158,30 @@ pub fn socket_claim_in(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, HotError> {
-    socket_claim_rights_in(v, table, h, max, None)
+    // (the hot path's: a view that may not allocate leaves an end with a rights record queued to the full path)
+    let records = v.may_grow();
+    let (me, peer) = socket_claim_end(v, table, h, max)?;
+    socket_claim_make(v, (me, peer), max, None, records)
+}
+
+/// The end a claim of `max` bytes names: the read's errors, and TOO_BIG.
+fn socket_claim_end(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+) -> Result<(ObjId, Option<ObjId>), HotError> {
+    let ends = socket_read_end(v, table, h)?;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    Ok(ends)
 }
 
 /// [`socket_claim_in`] of a read that asked for RIGHTS when `room` is `Some` (OQ2, OD464): `room` is whether the caller's table has room for one handle (made before the call).
 /// A read of an end that holds rights records is **bounded** whether it asks or not: it ends at the end of the span of the first record whose first byte it takes, so it takes at
-/// most one (`RightsQ::bound`). A read that would take a record when `room` is `Some(false)` is QUOTA with nothing taken. A read of an end with a record queued is the full
-/// path's (a hot view finds `Full(Refused)` before it takes anything): a record's handle moves into a table, or is closed on the call's dying list.
+/// most one (`RightsQ::bound`). A read that would take a record when `room` is `Some(false)` is QUOTA with nothing taken. This is the full path's claim: it takes a
+/// record whatever section it runs on (a thread's own, WN5, has room for the one reference a read can owe), where [`socket_claim_in`], the hot path's, does not.
 pub fn socket_claim_rights_in(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
@@ -6145,11 +6189,8 @@ pub fn socket_claim_rights_in(
     max: usize,
     room: Option<bool>,
 ) -> Result<ReadClaim, HotError> {
-    let (me, peer) = socket_read_end(v, table, h)?;
-    if max > SOCKET_IO_MAX {
-        return Err(Status::TooBig.into());
-    }
-    socket_claim_make(v, (me, peer), max, room)
+    let (me, peer) = socket_claim_end(v, table, h, max)?;
+    socket_claim_make(v, (me, peer), max, room, true)
 }
 
 /// The claim of a read of `max` bytes at the end `me` (a frame of its own: KT13).
@@ -6159,6 +6200,7 @@ fn socket_claim_make(
     (me, peer): (ObjId, Option<ObjId>),
     max: usize,
     room: Option<bool>,
+    records: bool,
 ) -> Result<ReadClaim, HotError> {
     if max == 0 {
         return Ok(ReadClaim {
@@ -6172,7 +6214,7 @@ fn socket_claim_make(
     }
     // (the claim's room is made before any lock)
     let mut claim = Claim::new();
-    let (n, hit) = socket_claim_take(v, (me, peer), max, room, &mut claim)?;
+    let (n, hit) = socket_claim_take(v, (me, peer), max, (room, records), &mut claim)?;
     Ok(ReadClaim {
         obj: me,
         claim,
@@ -6210,14 +6252,14 @@ fn socket_claim_take(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
     max: usize,
-    room: Option<bool>,
+    (room, records): (Option<bool>, bool),
     claim: &mut Claim,
 ) -> Result<(usize, bool), HotError> {
-    v.with_pair_settled(me, peer, |cx, ms, y| {
+    v.with_pair_settled(me, peer, |_, ms, y| {
         let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
             return refused(Err(Status::BadHandle.into()));
         };
-        let (max, hit) = match rights_bound(s, max, cx.may_grow) {
+        let (max, hit) = match rights_bound(s, max, records) {
             Ok(b) => b,
             Err(e) => return refused(Err(e)),
         };
@@ -6258,12 +6300,12 @@ fn socket_claim_take(
 
 /// What a read of up to `max` bytes (above 0) of the end `s` may deliver for its rights records (OQ2, the end's lock held): `(bytes, hit)`, `hit` when the ask reaches the first byte of
 /// the front record, the bytes ending at the end of that record's span (**a candidate**: the bytes the queue delivers may stop short of it, `record_reached`). An end with no
-/// record is `(max, false)` and costs one test. A view that may not allocate (a hot call) gets `Full(Refused)` for an end with a record queued, before anything is taken.
-fn rights_bound(s: &SocketEnd, max: usize, may_grow: bool) -> Result<(usize, bool), HotError> {
+/// record is `(max, false)` and costs one test. A caller that takes no record (`records` false: a hot call) gets `Full(Refused)` for an end with one queued, before anything is taken.
+fn rights_bound(s: &SocketEnd, max: usize, records: bool) -> Result<(usize, bool), HotError> {
     let Some(q) = s.rights.as_ref().filter(|q| !q.is_empty()) else {
         return Ok((max, false));
     };
-    if !may_grow {
+    if !records {
         return Err(HotError::Full(Full::Refused));
     }
     let front = s.buf.front_pos();
@@ -6434,7 +6476,7 @@ pub fn socket_claim(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, Status> {
-    socket_claim_in(&mut reg.view(), table, h, max).map_err(HotError::own)
+    socket_claim_rights(reg, table, h, max, None)
 }
 
 /// `socket_claim_rights_in` on the registry's own view (OQ2): the claim of a read that asked for RIGHTS when `room` is `Some`.
@@ -7762,6 +7804,7 @@ fn port_bind_made(
                 armed: true,
                 dead: false,
                 min,
+                seen: 0,
             }));
             p.bindings = p.bindings.saturating_add(1);
             if let Some(signals) = early {
@@ -7816,7 +7859,7 @@ pub fn end_bindings_made_through(
         last = Some(obj);
         end_object_bindings(&mut reg.view(), jobs, obj, &gone);
         // (the parked calls made through a removed handle of this end, CALL3)
-        abandon_through(&mut reg.view(), jobs, obj, &gone);
+        abandon_through(reg, jobs, obj, &gone);
     }
 }
 
@@ -7930,6 +7973,8 @@ pub fn port_unbind_core(
     key: u64,
 ) -> Result<(), Status> {
     prune_port(v, jobs, port_obj);
+    // (the slice may have left this key's binding dead: it is no key, `prune_key`)
+    prune_key(v, jobs, port_obj, key);
     loop {
         // (take 1: the binding's slot, its generation and its object, by its key; let go. Take 2, in `remove_binding`: its object's lock and the port's under
         // it, which look again at the slot's generation and the key and end it. A mismatch means another call bound or unbound that key between the takes
@@ -7998,9 +8043,12 @@ pub fn port_poll_many_in(
         table,
         port,
         (max, user_ok),
-        &mut out,
         jobs,
-        |_, _| Ok(()),
+        |items, _, _| {
+            out.try_reserve(items.len()).map_err(|_| Status::NoMemory)?;
+            out.extend_from_slice(items);
+            Ok(())
+        },
         as_ledger,
     )?;
     Ok(out)
@@ -8012,32 +8060,51 @@ pub fn as_ledger<'r>(j: &'r mut (dyn JobsAt + '_)) -> &'r mut dyn JobsAt {
 }
 
 /// The full path's poll of a port (one implementation: `hot::port_poll` over the registry's own view, after the bindings of dead objects are pruned):
-/// up to `max` items into `out`, taken out under `PORTQ`, then `copy` over the caller's context `cx` (its write of the records), then the commit with
-/// the ledger reached through `cx`, or, when `copy` fails, the put-back (nothing taken; its status). How many items.
-#[allow(clippy::too_many_arguments)] // (a poll's arguments, and the caller's context with its two hooks)
+/// up to `max` items in rounds (`hot::poll_rounds`), each taken out under `PORTQ`, then `copy` (its records, and how many went before them, over the
+/// caller's context `cx`), then its commit with the ledger reached through `cx`, or, when `copy` fails, its put-back. A failure in the first round is the
+/// call's (nothing taken); a later one ends the call with the count delivered. How many items.
 pub fn port_poll_with<C: ?Sized>(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     port: Handle,
     (max, user_ok): (usize, bool),
-    out: &mut Vec<PortItem>,
     cx: &mut C,
-    copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
+    mut copy: impl FnMut(&[PortItem], usize, &mut C) -> Result<(), Status>,
     ledger: impl Fn(&mut C) -> &mut dyn JobsAt,
 ) -> Result<usize, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
     prune_port(&mut reg.view(), ledger(cx), port_obj);
-    hot::port_poll(
-        &mut reg.view(),
-        table,
-        port,
-        (max, user_ok),
-        out,
-        cx,
-        copy,
-        ledger,
-    )
+    hot::poll_rounds(max, |got, want, round| {
+        full_round(
+            reg,
+            table,
+            port,
+            (want, user_ok),
+            round,
+            cx,
+            |items, cx| copy(items, got, cx),
+            &ledger,
+        )
+    })
     .map_err(HotError::own)
+}
+
+/// One round of [`port_poll_with`]. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // (a poll's arguments)
+fn full_round<C: ?Sized>(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    port: Handle,
+    want: (usize, bool),
+    round: &mut hot::PollRound,
+    cx: &mut C,
+    copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
+    ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
+) -> Result<usize, HotError> {
+    // (the caller pruned what one call prunes: more dead bindings than that, or one that died since, do not refuse the poll)
+    round.pruned = true;
+    hot::port_poll(&mut reg.view(), table, port, want, round, cx, copy, ledger)
 }
 
 /// `port_queue(port, key, payload)` (OF3): post a user packet at the tail of the port's ready list. Rights: WRITE on the port. The packet is made, and charged
@@ -8144,6 +8211,7 @@ pub fn port_rearm_core(
     key: u64,
 ) -> Result<(), Status> {
     prune_port(v, jobs, port_obj);
+    prune_key(v, jobs, port_obj, key);
     let (at, obj) = with_port_v(v, port_obj, |p| {
         let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
         Ok((at, p.binding(at).ok_or(Status::InvalidArgs)?.obj))
@@ -9160,7 +9228,7 @@ pub fn sync_pressure_signals(
     jobs: &mut dyn JobsAt,
     level: crate::pressure::Level,
 ) {
-    sync_pressure_view(&mut reg.view(), jobs, level);
+    sync_pressure_view(&mut reg.view(), jobs, level, &mut |_| {});
 }
 
 /// [`sync_pressure_signals`] over a view of the registry's shared part and an answer of the caller's (ORG3: the collector thread's walk, which holds no
@@ -9169,6 +9237,7 @@ pub fn sync_pressure_view(
     v: &mut crate::observe::View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     level: crate::pressure::Level,
+    before_step: &mut dyn FnMut(&mut crate::observe::Answer),
 ) {
     let mut cursor = crate::job::PressureCursor::start();
     loop {
@@ -9191,7 +9260,9 @@ pub fn sync_pressure_view(
                 _ => refused(None),
             });
         }
-        // (KLIM1, KW1: a preemption point between two steps of 256 looks and takes)
+        // (KLIM1, KW1: a preemption point between two steps of 256 looks and takes; the caller makes the wakes so far before it, since a chain of
+        // wakes must not cross one, `Answer::drain_wakes`)
+        before_step(v.answer());
         jobs.step_point();
     }
 }
@@ -10317,7 +10388,6 @@ pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool, mark: &dy
     });
 }
 
-/// Record that the thread behind `obj` has stopped for `thread_suspend` or runs again (raises or clears SUSPENDED).
 /// Record the kernel thread a thread object stands for.
 /// The thread behind `obj` ended with its process (OF2): a timer set on its CPU clock now finds its subject gone.
 pub fn thread_set_gone(reg: &mut Kobjs, obj: ObjId) {
@@ -10339,16 +10409,19 @@ pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
     });
 }
 
-pub fn thread_set_suspended(reg: &mut Kobjs, obj: ObjId, suspended: bool) {
-    thread_set_suspended_in(&mut reg.view(), obj, suspended);
+/// Record how the thread behind `obj` stands for `thread_suspend`: stopped or not (SUSPENDED), and parked at its return to user code or not
+/// (STOPPED_AT_USER).
+pub fn thread_set_stop(reg: &mut Kobjs, obj: ObjId, words: Words) {
+    thread_set_stop_in(&mut reg.view(), obj, words);
 }
 
-/// [`thread_set_suspended`] over a view (the registry's own, or a lock-free call's: `hot::thread_set_suspended`, TTB3): the thread object's word stored and
+/// [`thread_set_stop`] over a view (the registry's own, or a lock-free call's: `hot::thread_set_stop`, TTB3): the thread object's words stored and
 /// its observers told in one take of its lock.
-pub(crate) fn thread_set_suspended_in(reg: &mut View<'_, KObj>, obj: ObjId, suspended: bool) {
+pub(crate) fn thread_set_stop_in(reg: &mut View<'_, KObj>, obj: ObjId, words: Words) {
     reg.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
         Some(KObj::Thread(t)) => {
-            t.suspended = suspended && !t.terminated;
+            t.suspended = words.suspended && !t.terminated;
+            t.stopped_at_user = words.at_user && !t.terminated;
             Settled {
                 out: (),
                 changed: true,
@@ -10491,6 +10564,7 @@ pub fn thread_object_create_in(
             tid: None,
             terminated: false,
             suspended: false,
+            stopped_at_user: false,
             exit_code: 0,
             cpu_ns: 0,
             gone: false,
@@ -10520,6 +10594,7 @@ pub fn thread_object_promised(
             tid: Some(tid),
             terminated: false,
             suspended: false,
+            stopped_at_user: false,
             exit_code: 0,
             cpu_ns: 0,
             gone: false,

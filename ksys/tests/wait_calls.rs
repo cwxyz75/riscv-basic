@@ -392,7 +392,7 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
         object_wait_check(&w.us, 1, [no_wait.0, 1 << 24, 5, 0, 0, 0]),
         Err(Status::AccessDenied)
     );
-    for mask in [0u64, 1 << 32, 1 << 16, 1 << 14] {
+    for mask in [0u64, 1 << 32, 1 << 17, 1 << 14] {
         assert_eq!(
             object_wait_check(&w.us, 1, [e, mask, 5, 0, 0, 0]),
             Err(Status::InvalidArgs),
@@ -1971,4 +1971,394 @@ fn a_call_that_ends_takes_its_unread_request_back_and_says_so() {
     assert_eq!(req.lent.map(|t| t.id), Some(call.id));
     server_replies(&mut w, server, call.id, b"ok").unwrap();
     assert!(call_reply_ends(&mut w, &call, false, true).is_ok());
+}
+
+// ---- WN6: a reply found on a section with no room for its notes ----
+
+/// `n` new events of process 1, and their object ids.
+fn events(w: &mut W, n: usize) -> (Vec<abi::Handle>, Vec<kcore::object::ObjId>) {
+    let hs: Vec<abi::Handle> = (0..n).map(|_| abi::Handle(w.event())).collect();
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let ids = hs
+        .iter()
+        .map(|&h| {
+            kcore::hview::Lookup::get(p.handles.held_mut(), h)
+                .unwrap()
+                .obj
+        })
+        .collect();
+    (hs, ids)
+}
+
+/// A call sent and read, then answered with `n` events: the client's end, the server's, the call and the events' object ids.
+fn answered_call(
+    w: &mut W,
+    n: usize,
+    w_next: u64,
+) -> ((u64, u64), ksys::Call, Vec<kcore::object::ObjId>) {
+    let (client, server) = w.channel();
+    let a = call_record(w, client, 8, 1_000);
+    let call = send_as(w, a, false, w_next).unwrap();
+    let _ = server_reads(w, server);
+    let ids = reply_with_events(w, server, call.id, n);
+    ((client, server), call, ids)
+}
+
+fn reply_with_events(w: &mut W, server: u64, id: u64, n: usize) -> Vec<kcore::object::ObjId> {
+    let (hs, ids) = events(w, n);
+    ipc::channel_reply_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        id,
+        b"yes!",
+        &hs,
+        &mut w.jobs,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    ids
+}
+
+/// What the kernel does with a reply take that was refused for room, with its one refit refused too.
+fn refit_refused(w: &mut W, call: &ksys::Call, killed: bool) -> Option<ksys::Reply> {
+    assert!(w.us.sec.answer().take_refused());
+    w.us.sec.answer().clear_refused();
+    let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+    ksys::channel_call_unroomed(objs, call, killed)
+}
+
+/// The section's room is made again, as a refit does.
+fn refit(w: &mut W) {
+    w.us.sec.fit_call(w.us.shared.reg.shared()).unwrap();
+}
+
+/// The call's end, as the kernel's (`call_end_free`, a fifth keep's abandon).
+fn end_call(w: &mut W, call: &ksys::Call) {
+    let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    ksys::channel_call_end(objs, &mut mem, call);
+}
+
+fn pay_all(w: &mut W) {
+    let mut objs = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+    while !objs.release_step(kcore::object::RELEASE_UNITS) {}
+}
+
+#[test]
+fn a_call_whose_wake_is_refused_is_kept_and_resumes() {
+    let mut w = world();
+    let ((client, server), call, ids) = answered_call(&mut w, 2, 1);
+    // the caller slept, so its section gave its room back, and the reply is found with none
+    w.us.sec.idle();
+    assert_eq!(
+        call_reply(&mut w, &call, false),
+        Err((Status::NoMemory, None, None))
+    );
+    assert!(!call.kept.get(), "one refit comes first");
+    assert_eq!(
+        refit_refused(&mut w, &call, false),
+        Some(Err((Status::NoMemory, None, None)))
+    );
+    assert!(call.kept.get(), "kept, with its reply");
+    refit(&mut w);
+    let again = resume(&mut w, (client, call.id, MEM), true).unwrap();
+    assert_eq!(
+        call_reply(&mut w, &again, false),
+        Ok((Some(4), Some(2))),
+        "the reply is taken whole"
+    );
+    assert_eq!(w.peek(MEM + 0x400, 4), b"yes!");
+    for id in ids {
+        assert_eq!(
+            w.us.shared.reg.refs(id),
+            Some(1),
+            "one reference: the caller's handle"
+        );
+    }
+    let second = ipc::channel_read_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        4096,
+        8,
+        &mut w.jobs,
+    );
+    assert!(second.is_err(), "the server saw one request");
+}
+
+#[test]
+fn a_reply_with_no_handle_needs_no_room() {
+    let mut w = world();
+    let (_, call, _) = answered_call(&mut w, 0, 1);
+    w.us.sec.idle();
+    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(4), Some(0))));
+    assert!(!w.us.sec.answer().take_refused());
+}
+
+#[test]
+fn a_threads_own_section_takes_no_reply_with_a_handle() {
+    let mut w = world();
+    let (_, call, _) = answered_call(&mut w, 1, 1);
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.us.sec, &mut *own);
+    assert_eq!(
+        call_reply(&mut w, &call, false),
+        Err((Status::NoMemory, None, None))
+    );
+    assert!(w.us.sec.answer().take_refused() && !call.kept.get());
+}
+
+/// WN8: a reply with no handle leaves no note, so the own section takes it as it is (a resumed call with the heap refusing).
+#[test]
+fn a_threads_own_section_takes_a_reply_with_no_handle() {
+    let mut w = world();
+    let (_, call, _) = answered_call(&mut w, 0, 1);
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.us.sec, &mut *own);
+    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(4), Some(0))));
+    assert!(!w.us.sec.answer().take_refused());
+}
+
+/// A reply another read holds cannot be kept: the caller waits for that read again. A killed caller's call ends and waits for nothing.
+#[test]
+fn an_unroomed_reply_that_a_read_holds_is_waited_for_again() {
+    let mut w = world();
+    let ((client, _), call, _) = answered_call(&mut w, 2, 1);
+    w.us.sec.idle();
+    let _ = call_reply(&mut w, &call, false);
+    let held = {
+        let mut sec = kcore::observe::Section::new();
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::channel_take(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut sec),
+            p.handles.held_mut(),
+            abi::Handle(client),
+            Some(call.id),
+            64,
+            4,
+        )
+        .unwrap()
+    };
+    assert_eq!(refit_refused(&mut w, &call, false), None);
+    assert!(!call.kept.get());
+    let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+    assert_eq!(
+        ksys::channel_call_unroomed(objs, &call, true),
+        Some(Err((Status::NoMemory, None, None))),
+        "killed"
+    );
+    assert!(!call.kept.get());
+    ipc::channel_abort(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        held,
+    );
+}
+
+/// A fifth kept call ends the oldest, whose reply was never read: every reference of its handles is given up, on a section with no room for a note.
+#[test]
+fn a_fifth_keep_after_a_refused_refit_gives_up_every_reference_of_the_oldest() {
+    let mut w = world();
+    let mut set = kcore::parkedset::ParkedSet::new();
+    let mut calls = Vec::new();
+    for i in 0..5u64 {
+        let (_, call, ids) = answered_call(&mut w, if i == 0 { 8 } else { 1 }, i + 1);
+        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+        assert!(ksys::channel_call_park(objs, &call));
+        calls.push((call, ids));
+    }
+    // (a section with room for four notes, none of which may grow: the thread's own, as `call_cold` has)
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.us.sec, &mut *own);
+    let mut oldest = None;
+    for (i, (call, _)) in calls.iter().enumerate() {
+        oldest = oldest.or(set.push(kcore::parkedset::ParkedRef {
+            end: call.end,
+            id: call.id,
+        }));
+        assert_eq!(oldest.is_some(), i == 4);
+    }
+    let oldest = oldest.unwrap();
+    assert_eq!(oldest.id, calls[0].0.id);
+    end_call(&mut w, &calls[0].0);
+    assert_eq!(w.us.sec.gone_short(), 0);
+    pay_all(&mut w);
+    for &id in &calls[0].1 {
+        assert_eq!(w.us.shared.reg.refs(id), None, "given up and destroyed");
+    }
+}
+
+// ---- WN4: `port_wait_many` delivers in rounds of eight records ----
+
+/// A port of process 1 (with room in the ledger), `n` user packets queued on it with keys `0..n`.
+fn port_with_packets(w: &mut W, n: u64) -> abi::Handle {
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let port = ipc::port_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
+    for key in 0..n {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::port_queue_in(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &p.handles,
+            port,
+            key,
+            [key as u8; 32],
+            &mut w.jobs,
+        )
+        .unwrap();
+    }
+    port
+}
+
+fn poll_port(w: &mut W, port: abi::Handle, cap: usize, rec: usize) -> Result<usize, Status> {
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+    port_poll_many(
+        &mut w.us,
+        &mut own.of(1),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        port,
+        MEM,
+        cap,
+        rec,
+    )
+}
+
+fn key_at(w: &mut W, i: usize, rec: usize) -> u64 {
+    u64::from_le_bytes(w.peek(MEM + (i * rec) as u64, 8).try_into().unwrap())
+}
+
+#[test]
+fn a_poll_of_twenty_packets_delivers_them_in_order() {
+    for cap in [20usize, 64, 1] {
+        let mut w = world();
+        let port = port_with_packets(&mut w, 20);
+        let mut next = 0u64;
+        while next < 20 {
+            let n = poll_port(&mut w, port, cap, 48).unwrap();
+            assert_eq!(n, cap.min(20), "cap {cap}");
+            for i in 0..n {
+                assert_eq!(key_at(&mut w, i, 48), next, "cap {cap}");
+                next += 1;
+            }
+        }
+        assert_eq!(poll_port(&mut w, port, cap, 48), Ok(0), "all taken");
+    }
+}
+
+/// A level binding stays ready and goes behind the others when it is reported: the rounds of one call still report each at most once.
+#[test]
+fn a_poll_reports_each_level_binding_once_across_rounds() {
+    let mut w = world();
+    let port = port_with_packets(&mut w, 0);
+    for key in 0..10u64 {
+        let e = w.event();
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::port_bind_in(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &p.handles,
+            port,
+            abi::Handle(e),
+            1 << 24,
+            key,
+            &mut w.jobs,
+        )
+        .unwrap();
+        ipc::object_signal(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            &w.us.shared.procs[&1].handles,
+            abi::Handle(e),
+            0,
+            1 << 24,
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(poll_port(&mut w, port, 64, 48), Ok(10));
+        for i in 0..10 {
+            assert_eq!(key_at(&mut w, i, 48), i as u64);
+        }
+    }
+}
+
+/// The caller's space, which is `after` once the first use of it (the check of the whole buffer) has ended: what a sibling's unmap between the check
+/// and a later round's copy leaves.
+struct Unmapping<'a> {
+    before: &'a mut AddressSpace,
+    after: &'a mut AddressSpace,
+    checked: bool,
+}
+
+impl kcore::usercopy::SpaceAt for Unmapping<'_> {
+    fn space(&mut self) -> &mut AddressSpace {
+        if self.checked {
+            self.after
+        } else {
+            self.before
+        }
+    }
+    fn let_go(&mut self) {
+        self.checked = true;
+    }
+}
+
+#[test]
+fn a_copy_that_fails_in_the_third_round_answers_sixteen_and_leaves_the_rest() {
+    let mut w = world();
+    let port = port_with_packets(&mut w, 20);
+    // the same buffer with its first page only
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    let mut short = AddressSpace::new(PageTable::new_with_kernel_half(&mut w.mm, &kernel).unwrap());
+    let vr = w.vmos.vr(w.vmo);
+    short
+        .map_region(&mut w.vmos, MEM, 1, vr, 0, Perms::RW.user())
+        .unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    kcore::usercopy::verify_writable_in(&mut short, &mut mem, MEM, 4096).unwrap();
+    // (records of 256 bytes: a round is 2 KiB, so the third begins on the second page)
+    let shared = w.us.shared.clone();
+    let got = {
+        let ksys::Shared { reg, procs, .. } = &*shared;
+        let objs = &mut kcore::ipc::Kobjs::new(reg, &mut w.us.sec);
+        let p = procs.get(&1).unwrap();
+        let mut space = Unmapping {
+            before: p.aspace.held_mut(),
+            after: &mut short,
+            checked: false,
+        };
+        ksys::port_poll_many(objs, &p.handles, &mut space, &mut mem, port, MEM, 20, 256)
+    };
+    drop(mem);
+    assert_eq!(got, Ok(16), "two rounds delivered, the third's copy failed");
+    for i in 0..16 {
+        assert_eq!(key_at(&mut w, i, 256), i as u64);
+    }
+    // the four left are still queued, in order
+    assert_eq!(poll_port(&mut w, port, 20, 48), Ok(4));
+    for i in 0..4 {
+        assert_eq!(key_at(&mut w, i, 48), 16 + i as u64);
+    }
+}
+
+#[test]
+fn a_record_size_above_48_is_zero_filled() {
+    for rec in [49usize, 64, 100, 113, 1024] {
+        let mut w = world();
+        let port = port_with_packets(&mut w, 10);
+        let len = 10 * rec;
+        assert!(len + 8 <= 4 * 4096);
+        w.poke(MEM, &vec![0xee; len + 8]);
+        assert_eq!(poll_port(&mut w, port, 10, rec), Ok(10), "record {rec}");
+        let got = w.peek(MEM, len + 8);
+        for (i, r) in got[..len].chunks(rec).enumerate() {
+            assert_eq!(u64::from_le_bytes(r[..8].try_into().unwrap()), i as u64);
+            assert_eq!(&r[16..48], &[i as u8; 32]);
+            assert!(r[48..].iter().all(|&b| b == 0), "record {i} of {rec}");
+        }
+        assert_eq!(&got[len..], &[0xee; 8], "nothing past the records");
+    }
 }

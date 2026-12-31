@@ -121,6 +121,7 @@ pub unsafe extern "C" fn vsnprintf(
     fmt: *const c_char,
     ap: *const u64,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let Some(out) = render(fmt, ap) else {
         return -1;
     };

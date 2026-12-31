@@ -33,8 +33,9 @@ base.fail = fail
 
 def check_quota_session(s):
     """QDEF1: alice's quota (32 MiB, 16 processes) bounds her programs and nothing else does. A process bomb is refused with -15 and so is a thread bomb
-    (by the session's kernel bytes: no count of threads limits it), a memory hog stops at no more than 32 MiB, a queued-data hog at no more than a
-    quarter of... an eighth of it (4 MiB), each the same the second time, and a pipe works after them."""
+    (by the session's kernel bytes: no count of threads limits it), a memory hog stops at no more than 32 MiB, a queued-data hog queues no more in messages than an
+    eighth of it (4 MiB of IPC bytes) and no more in sockets than its kernel bytes (16 MiB, 1 MiB for each of 16 processes: a socket's data is
+    its maker's kernel bytes, OD429), each the same the second time, and a pipe works after them."""
     lines = []
     while True:
         l = s.next_line("the quota session")
@@ -54,13 +55,19 @@ def check_quota_session(s):
         fail(s, f"the hog: wanted the same figure twice, at no more than 32 MiB, got {hogs}")
     if text.count(b"survived") != 1:
         fail(s, "the shell did not survive the hog")
-    ipc = re.findall(rb'"ipchog: queued (\d+) KiB","ipchog: made (\d+) events"' , text)
-    # The queued figure is exact. The event figure is the count of events made before the session's handle table is refused its next growth chunk
-    # (1024 slots, 24576 bytes, charged between calls) or its objects run out, and the room left at that point moves in steps of 4096 bytes from run to
-    # run (T388, unexplained: present on the epic too). Two such steps are 8192 bytes, about 16 events at ~512 bytes each, so the second figure may
-    # differ from the first by 16 events. A leak between the runs of more than ~8 KiB still fails.
-    if len(ipc) != 2 or ipc[0][0] != ipc[1][0] or abs(int(ipc[0][1]) - int(ipc[1][1])) > 16 or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
-        fail(s, f"ipchog: wanted the same queued figure twice (at no more than 4096 KiB) and event figures within 16 of each other, got {ipc}")
+    ipc = re.findall(rb'"ipchog: queued (\d+) KiB in messages","ipchog: queued (\d+) KiB in sockets","ipchog: made (\d+) events"', text)
+    # The message figure is exact. The socket and event figures share what was left of the session's kernel bytes. That moves by 4096-byte steps from run to run
+    # (cause not known), and near the point where one more socket pair (about 28 KiB before its data) is just afforded or not, what the pair would have held
+    # goes to events (two a KiB) instead: so the two are compared together. A KiB of queued data costs about two of kernel bytes, so what this is sure to
+    # catch is a leak between the runs of more than about 62 KiB. The socket bounds are about what alice's 16 MiB holds (some 8 MiB of data, its pages at
+    # 4364 bytes each and each pair's two ends and objects).
+    ok = len(ipc) == 2
+    if ok:
+        (m1, s1, e1), (m2, s2, e2) = [tuple(map(int, r)) for r in ipc]
+        ok = m1 == m2 and 3072 <= m1 <= 4096 and all(6144 <= s <= 11264 for s in (s1, s2)) and abs((s1 + e1 // 2) - (s2 + e2 // 2)) <= 32
+    if not ok:
+        fail(s, f"ipchog: wanted (messages KiB, socket KiB, events) with messages the same twice at 3072 to 4096, sockets at 6144 to 11264, and socket KiB plus half the events within 32 of each other, got {ipc}")
+    print(f"quota session: ipchog {ipc}", flush=True)
     pf = re.findall(rb'procfd: refused at (\d+) \S+: Disk quota exceeded', text)
     if len(pf) != 1 or not 2 <= int(pf[0]) <= 300:
         fail(s, f"procfd: wanted one program refused by its /proc account with the quota message at 2 to 300 files, got {pf} in {text[-400:]!r}")
@@ -83,18 +90,21 @@ def main():
         b"alice| bin/", b"alice| dev/", b"alice| etc/", b"alice| home/", b"alice| include/", b"alice| lib/",
         b"alice| mnt/", b"alice| run/", b"alice| share/", b"alice| svc/", b"alice| tmp/", b"alice| usr/",
         # /proc lists the session's own programs and nothing else: not the services, not bob's session
-        b"alice| PID STATE COMMAND", b"alice| 8 R ps",
+        b"alice| PID STATE COMMAND", re.compile(rb"alice\| \d+ R sh"), re.compile(rb"alice\| \d+ R ps"),
         b"alice status 0",
         b"bob| bob 1002",
         b"bob| bob's notes",
         b'bob| 1 ["cat: /homes/alice/secret.txt: not found"]',
         b"bob| 1",
-        b"bob| PID STATE COMMAND", b"bob| 5 R ps",
+        # a socket session has the machine's clock (FS-SPEC 7): the year is not the monotonic clock's 1970
+        re.compile(rb"bob\| 20[2-9]\d"),
+        b"bob| PID STATE COMMAND", re.compile(rb"bob\| \d+ R sh"), re.compile(rb"bob\| \d+ R ps"),
         b"bob status 0",
     ]
     for want in expected:
         got = s.next_line("a session's output")
-        if got != want:
+        # (a `ps` row's PID is the machine's: a pattern)
+        if not (want.fullmatch(got) if isinstance(want, re.Pattern) else got == want):
             fail(s, f"expected {want!r}, got {got!r}")
     check_quota_session(s)
     expected = [

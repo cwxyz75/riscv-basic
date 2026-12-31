@@ -27,6 +27,7 @@ pub unsafe extern "C" fn fstatat(
     out: *mut fd::Stat,
     flags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     at(dirfd, path, |p| {
         fd::stat_b(p, out, flags & AT_SYMLINK_NOFOLLOW != 0)
     })
@@ -34,6 +35,7 @@ pub unsafe extern "C" fn fstatat(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, _flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     // (`AT_REMOVEDIR` or not: `rmdir` is `unlink` here, the server tells a directory from a file)
     at(dirfd, path, fd::unlink_b)
 }
@@ -45,6 +47,7 @@ pub unsafe extern "C" fn faccessat(
     mode: c_int,
     _flags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     at(dirfd, path, |p| fd::access_b(p, mode))
 }
 
@@ -55,6 +58,7 @@ pub unsafe extern "C" fn fchmodat(
     mode: u32,
     _flags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     at(dirfd, path, |p| fd::chmod_b(p, mode))
 }
 
@@ -66,12 +70,14 @@ pub unsafe extern "C" fn fchownat(
     gid: c_int,
     _flags: c_int,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     // (`lchown` is `chown` here, as in compat.rs: a link's own attributes are the link's node's)
     at(dirfd, path, |p| fd::chown_b(p, uid, gid))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
+    let _entry = crate::sig::enter();
     at(dirfd, path, |p| fd::mkdir_b(p, mode as c_int))
 }
 
@@ -82,6 +88,7 @@ pub unsafe extern "C" fn readlinkat(
     buf: *mut c_char,
     size: usize,
 ) -> isize {
+    let _entry = crate::sig::enter();
     at(dirfd, path, |p| {
         fd::readlink_b(p, buf, size) as i64 as isize
     }) as isize
@@ -93,6 +100,7 @@ pub unsafe extern "C" fn symlinkat(
     dirfd: c_int,
     linkpath: *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let t = match fd::path_arg(target) {
         Ok(t) => t,
         Err(e) => {
@@ -110,6 +118,7 @@ pub unsafe extern "C" fn renameat(
     newdirfd: c_int,
     new: *const c_char,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let (a, b) = match (fd::resolve_at(olddirfd, old), fd::resolve_at(newdirfd, new)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
@@ -156,6 +165,7 @@ pub static mut error_print_progname: *const c_void = core::ptr::null();
 /// `error`: `program: message[: strerror]\n` on standard error; ends the program when `status` is not 0.
 #[no_mangle]
 pub unsafe extern "C" fn verror(status: c_int, errnum: c_int, fmt: *const c_char, ap: *const u64) {
+    let _entry = crate::sig::enter();
     let err = crate::file::stderr.0;
     crate::file::fflush(crate::file::stdout.0);
     let prog = crate::start::program_name();
@@ -184,6 +194,7 @@ pub unsafe extern "C" fn verror_at_line(
     fmt: *const c_char,
     ap: *const u64,
 ) {
+    let _entry = crate::sig::enter();
     let err = crate::file::stderr.0;
     crate::file::fflush(crate::file::stdout.0);
     let prog = crate::start::program_name();
@@ -229,6 +240,7 @@ unsafe fn collect(
 
 #[no_mangle]
 pub unsafe extern "C" fn vexecl(path: *const c_char, arg0: *const c_char, ap: *const u64) -> c_int {
+    let _entry = crate::sig::enter();
     let (args, _) = collect(arg0, ap);
     crate::spawn::execv(path, args.as_ptr())
 }
@@ -239,6 +251,7 @@ pub unsafe extern "C" fn vexeclp(
     arg0: *const c_char,
     ap: *const u64,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let (args, _) = collect(arg0, ap);
     crate::spawn::execvp(file, args.as_ptr())
 }
@@ -249,6 +262,7 @@ pub unsafe extern "C" fn vexecle(
     arg0: *const c_char,
     ap: *const u64,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let (args, after) = collect(arg0, ap);
     let envp = *after as *const *const c_char;
     crate::spawn::execve(path, args.as_ptr(), envp)
@@ -285,6 +299,8 @@ pub unsafe extern "C" fn rindex(s: *const c_char, c: c_int) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
+    let _point = crate::cancel::point();
+    let _entry = crate::sig::enter();
     // O_WRONLY | O_CREAT | O_TRUNC
     fd::open(path, 1 | 0x40 | 0x200, mode)
 }
@@ -297,16 +313,21 @@ pub unsafe extern "C" fn ftello(f: *mut crate::file::File) -> i64 {
 /// `mkostemp`: `mkstemp` with the open flags `flags` added to the file's (`O_CLOEXEC` marks the descriptor close-on-exec; `O_APPEND`, `O_SYNC` and the like are `open`'s).
 #[no_mangle]
 pub unsafe extern "C" fn mkostemp(tmpl: *mut c_char, flags: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     crate::compat::mkostemp_flags(tmpl, flags)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_sigmask(how: c_int, set: *const u64, old: *mut u64) -> c_int {
+    let _entry = crate::sig::enter();
+    let was = crate::errno::get();
     if crate::sig::sigprocmask(how, set, old) == 0 {
-        0
-    } else {
-        22
+        return 0;
     }
+    // (returned, not left in `errno`)
+    let e = crate::errno::get();
+    crate::errno::set(was);
+    e
 }
 
 /// The C locale only: nothing to read.
@@ -337,6 +358,7 @@ pub unsafe extern "C" fn fpurge(_f: *mut crate::file::File) -> c_int {
 /// `flock`: a whole-file lock held by the open file description (see `locks.rs`).
 #[no_mangle]
 pub extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
+    let _entry = crate::sig::enter();
     crate::fd::locks::flock(fd, op)
 }
 
@@ -349,6 +371,7 @@ pub unsafe extern "C" fn vfscanf(
     fmt: *const c_char,
     ap: *const u64,
 ) -> c_int {
+    let _entry = crate::sig::enter();
     let fmt = core::ffi::CStr::from_ptr(fmt).to_bytes();
     let r = (*f).scan_stream(fmt);
     crate::compat::store_scanned(&r, ap);
@@ -357,5 +380,6 @@ pub unsafe extern "C" fn vfscanf(
 
 #[no_mangle]
 pub unsafe extern "C" fn vscanf(fmt: *const c_char, ap: *const u64) -> c_int {
+    let _entry = crate::sig::enter();
     vfscanf(crate::file::stdin.0, fmt, ap)
 }

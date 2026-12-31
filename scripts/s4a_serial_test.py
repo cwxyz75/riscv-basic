@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores)
 
 TIMEOUT = float(os.environ.get("S4_TIMEOUT", "90"))
-BANNER = (b"riscv-os S4a init ready; image: bin/init bin/crash bin/hello bin/launcher bin/memfsd bin/consoled bin/spin bin/echo bin/cat bin/ls bin/probe bin/sh bin/hog bin/bomb bin/ipchog bin/blkd bin/devmgr bin/basic bin/ctest bin/lua bin/registryd bin/netsup bin/netdrv bin/netd bin/dhcpc bin/ping bin/udpecho bin/netinfo bin/rngd bin/fetch bin/httpd bin/fsd bin/clockd bin/volmgr bin/devd bin/authd bin/busybox bin/kilo bin/sqlite3 bin/gzip bin/sessiond bin/procd bin/ps bin/free bin/nproc bin/memd bin/unixd bin/forkbomb etc/boot etc/mounts etc/trusted "
+BANNER = (b"riscv-os S4a init ready; image: bin/init bin/crash bin/hello bin/launcher bin/memfsd bin/consoled bin/spin bin/echo bin/cat bin/ls bin/probe bin/sh bin/hog bin/bomb bin/ipchog bin/blkd bin/devmgr bin/basic bin/ctest bin/lua bin/registryd bin/netsup bin/netdrv bin/netd bin/dhcpc bin/ping bin/udpecho bin/netinfo bin/rngd bin/fetch bin/httpd bin/fsd bin/clockd bin/volmgr bin/devd bin/authd bin/busybox bin/kilo bin/sqlite3 bin/gzip bin/sessiond bin/pidd bin/procd bin/ps bin/free bin/nproc bin/memd bin/unixd bin/forkbomb etc/boot etc/mounts etc/trusted "
           b"home/hello.txt home/lines.txt home/sub/inner.txt")
 
 
@@ -135,7 +135,7 @@ def main():
     s.step(b"run hello after-errors\n", [b"args=hello after-errors", b"[exit 2]"], "the launcher still works")
     # S4c: the filesystem server, through init's `ls`, `cat` and `write` test commands
     s.step(b"ls .\n", [b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"run/", b"share/", b"svc/", b"tmp/", b"usr/"], "the top level")
-    s.step(b"ls bin\n", [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"], "the programs")
+    s.step(b"ls bin\n", [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"], "the programs")
     s.step(b"ls home\n", [b"hello.txt", b"lines.txt", b"sub/"], "the home directory")
     s.step(b"cat home/hello.txt\n", [b"hello, world"], "a fixture")
     s.step(b"cat home/sub/inner.txt\n", [b"inner"], "a nested fixture")
@@ -147,8 +147,9 @@ def main():
     s.step(b"cat nope\n", [b"cat: nope: not found"], "a missing file")
     s.step(b"cat ../etc/trusted\n", [b"cat: ../etc/trusted: bad path"], "a path with ..")
     s.step(b"ls tmp\n", [b"note"], "the writable directory")
-    # the boot image handle is read-only
-    s.step(b"rights\n", [b"rights: write=-3 mapw=-3 mapr=0 mapx=-3 dup_all=-3 dup_same=0 "
+    # the boot image handle is read-only. It carries EXECUTE (DL3, OD423: the boot image's VMO holds code, and EXECUTE is given where a VMO is
+    # made), so it maps readable and executable, never writable
+    s.step(b"rights\n", [b"rights: write=-3 mapw=-3 mapr=0 mapx=0 dup_all=-3 dup_same=0 "
                          b"write_dup=-3"], "the boot image rights")
     # an unterminated program line must not swallow the kernel's verdict
     s.step(b"quitx\n", [b"bye-no-newline",

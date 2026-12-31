@@ -290,8 +290,8 @@ impl World {
             us.objs().take_cleanups()
         };
         for obj in bodies {
-            if let kcore::ipc::KObj::Pager(b) = obj {
-                pager_destroyed(&mut env, &mut mem, b);
+            if let kcore::ipc::KObj::Pager(mut b) = obj {
+                pager_destroyed(&mut env, &mut mem, &mut b);
             }
         }
         self.steps(&mut env, &mut mem);

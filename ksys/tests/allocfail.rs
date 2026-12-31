@@ -390,6 +390,12 @@ fn all_names() -> Vec<&'static str> {
 }
 
 fn child(name: &str, n: usize, persist: bool) {
+    if nscenarios().iter().any(|s| s.name == name) {
+        return nchild(name, n, persist);
+    }
+    if nuscenarios().iter().any(|s| s.name == name) {
+        return nuchild(name, n, persist);
+    }
     if pscenarios().iter().any(|s| s.name == name) {
         return pchild(name, n, persist);
     }
@@ -986,8 +992,11 @@ impl UW {
                 break;
             }
         }
-        let n = self.us.objs().take_notify();
-        self.us.objs().recycle_notify(n);
+        // (a thread's own section has no spare answer: its wakes go on its chain)
+        if !self.us.sec.own_of_thread() {
+            let n = self.us.objs().take_notify();
+            self.us.objs().recycle_notify(n);
+        }
     }
     /// A channel end in process 1 (both ends its own).
     fn channel(&mut self) -> u64 {
@@ -1352,6 +1361,68 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::Best,
             teardown: |w| exc_teardown(w, 5),
         },
+        // T417: a covered thread with a binding on it ends: its room's handle to it goes, which is nobody's to bind through, so no note is made of it
+        // (the section has no room for one and none can be had)
+        UScenario {
+            name: "covered_thread_with_a_binding_ends",
+            created: false,
+            setup: |w| {
+                w.us.add_thread(5, 2, None).unwrap();
+                let ch = exception_channel_on(w, false);
+                deliver_once(w, 0).unwrap();
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let mut objs = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                let r = kcore::ipc::channel_read_in(
+                    &mut objs,
+                    p.handles.held_mut(),
+                    abi::Handle(ch),
+                    64,
+                    4,
+                    &mut w.jobs,
+                )
+                .unwrap();
+                let th = r.handles[0];
+                let port = kcore::ipc::port_create_in(
+                    &mut objs,
+                    p.handles.held_mut(),
+                    &mut kcore::ipc::Quota::new(
+                        &mut w.jobs,
+                        kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
+                    ),
+                )
+                .unwrap();
+                kcore::ipc::port_bind_flags_in(
+                    &mut objs,
+                    p.handles.held_mut(),
+                    port,
+                    th,
+                    abi::signals::TERMINATED.into(),
+                    1,
+                    0,
+                    &mut w.jobs,
+                )
+                .unwrap();
+                // (as a thread's own section of a kernel call that could be given no room: what it holds goes back)
+                let _ = w.us.sec.answer().take_gone();
+                (
+                    |w, _| {
+                        w.us.unregister_thread(5, &mut w.jobs)
+                            .map(|_| ())
+                            .ok_or(abi::status::Status::BadState)
+                    },
+                    0,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| {
+                if let Some(h) = w.us.shared.procs.get(&2).unwrap().lock().exc_channel.take() {
+                    let _ = w.us.shared.ktable.lock().close(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        h,
+                    );
+                }
+            },
+        },
         // `thread_resume` of a suspended thread allocates nothing
         UScenario {
             name: "thread_resume",
@@ -1373,13 +1444,35 @@ fn uscenarios() -> Vec<UScenario> {
                     w.us.add_thread(5, 2, Some(obj)).unwrap();
                     h
                 };
-                ksys::thread_suspend(&mut w.us, 1, 7, h.0).unwrap();
+                ksys::thread_suspend(&mut w.us, 1, 7, h.0, 0).unwrap();
                 (
-                    |w, h| ksys::thread_resume(&mut w.us, 1, 7, h).map(|_| ()),
+                    |w, h| ksys::thread_resume(&mut w.us, 1, 7, h, 0).map(|_| ()),
                     h.0,
                 )
             },
             class: Class::N,
+            teardown: |w| {
+                w.us.unregister_thread(5, &mut w.jobs);
+            },
+        },
+        // SGN1: `thread_self` of a thread with no object (a process's first): the handle's room, the object and its charge
+        UScenario {
+            name: "thread_self",
+            created: true,
+            setup: |w| {
+                w.us.add_thread(5, 2, None).unwrap();
+                (
+                    |w, _| {
+                        let p = w.us.shared.procs.get(&2).unwrap();
+                        let parts = w.us.parts;
+                        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                        ksys::thread_self(parts, objs, &p.handles, &mut w.jobs, (2, p.job), 5)
+                            .map(|_| ())
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
             teardown: |w| {
                 w.us.unregister_thread(5, &mut w.jobs);
             },
@@ -1641,13 +1734,13 @@ fn uscenarios() -> Vec<UScenario> {
                 PAGER_BODY.with(|b| *b.borrow_mut() = Some(body));
                 (
                     |w, _| {
-                        let body = PAGER_BODY.with(|b| b.borrow_mut().take()).unwrap();
+                        let mut body = PAGER_BODY.with(|b| b.borrow_mut().take()).unwrap();
                         let end = body.end;
                         let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
                         ksys::pager::pager_destroyed(
                             &mut env,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-                            body,
+                            &mut body,
                         );
                         PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
                         if w.us.shared.ktable.get(end).is_ok() {
@@ -1919,12 +2012,12 @@ fn pager_setup(w: &mut UW) {
 
 /// The pager goes (as the kernel does when its last handle closes), and the waits it ended are collected.
 fn pager_teardown(w: &mut UW) {
-    let body = pager_close(w);
+    let mut body = pager_close(w);
     let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
     ksys::pager::pager_destroyed(
         &mut env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        body,
+        &mut body,
     );
     PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
     pager_waits_end(w);
@@ -2419,4 +2512,762 @@ fn a_failed_copy_with_the_heap_out_gives_the_reserve_back() {
     failalloc::set_persist(false);
     assert!(bad.is_err(), "a bad pointer: {bad:?}");
     assert_eq!(good.map(|(n, _)| n), Ok(Some(5)), "the reserve came back");
+}
+
+/// WN4: a `port_wait_many` with packets queued allocates nothing: with the N-th allocation and every one after it failing, for every N, it delivers
+/// them all.
+#[test]
+fn a_port_poll_with_packets_queued_takes_no_memory() {
+    for n in 1..=8usize {
+        let mut w = world();
+        let port = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+        for key in 0..20u64 {
+            w.ok(nr::PORT_QUEUE, [port, key, 0, 0, 0, 0]);
+        }
+        // (the buffer's pages are there: supplying one is not the poll's allocation)
+        w.poke(BASE, &[0; 64 * 48]);
+        failalloc::set_persist(true);
+        start(n);
+        arm();
+        let r = {
+            let World {
+                objs,
+                handles,
+                aspace,
+                mm,
+                vmos,
+                jobs,
+                ..
+            } = &mut w;
+            ksys::port_poll_many(
+                &mut objs.cx(),
+                handles,
+                aspace,
+                &mut kcore::vmofam::Single::new(mm, vmos, jobs),
+                abi::Handle(port),
+                BASE,
+                64,
+                48,
+            )
+        };
+        let made = disarm();
+        failalloc::set_persist(false);
+        assert_eq!(r, Ok(20), "failing allocation {n}");
+        assert_eq!(made, 0, "allocations of the poll, failing allocation {n}");
+    }
+}
+
+/// WN4: a copy of a page or less, across a page boundary, allocates nothing (the hot `port_wait_many`'s copy of a round's records).
+#[test]
+fn a_copy_of_a_page_or_less_takes_no_memory() {
+    let mut w = world();
+    let data = vec![7u8; 4096];
+    w.poke(BASE, &[0; 3 * 4096]);
+    failalloc::set_persist(true);
+    start(1);
+    arm();
+    let r = kcore::usercopy::copy_to_user_in(
+        &mut w.aspace,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        BASE + 100,
+        &data,
+    );
+    let made = disarm();
+    failalloc::set_persist(false);
+    assert_eq!((r, made), (Ok(()), 0));
+    assert_eq!(w.peek(BASE + 100, 4096), data);
+}
+
+// ---- the calls that make nothing (WN5): a call `ksys::entry` calls `Nothing` never answers NO_MEMORY, whichever allocation fails. Each scenario
+// makes its one call over a **thread's own section** (`Section::new_own`), which is where the kernel runs it when the heap has no call context to
+// give: that section allocates nothing under a lock, so a path that needs to is a finding here too. ----
+
+/// A `Nothing` call over the world: what it needs, made unarmed, and the call. `defer`: a big read is made as the kernel makes it.
+struct NScenario {
+    name: &'static str,
+    defer: bool,
+    setup: fn(&mut World) -> (usize, [u64; 6]),
+}
+
+/// A socket pair with `len` bytes queued for the second end (its read buffers' pages touched, so no page is made by the armed call).
+fn n_queued(w: &mut World, flags: u64, len: usize) -> (u64, u64) {
+    let (x, y) = w.ok(nr::SOCKET_CREATE, [0, flags, 0, 0, 0, 0]);
+    let (x, y) = (x.unwrap(), y.unwrap());
+    w.poke(BASE, &vec![7u8; len]);
+    w.poke(BASE + 0x3800, &vec![0u8; len]);
+    w.ok(nr::SOCKET_WRITE, [x, BASE, len as u64, 0, 0, 0]);
+    (x, y)
+}
+
+/// The record and vector of a `socket_readv` of `bufs` (offsets from `BASE + 0x3800` and lengths), and the call's arguments.
+fn n_readv(w: &mut World, y: u64, flags: u64, bufs: &[(u64, u64)]) -> (usize, [u64; 6]) {
+    let (rec, iov) = (BASE + 0x2000, BASE + 0x2100);
+    let v: Vec<u8> = bufs
+        .iter()
+        .flat_map(|&(at, len)| [BASE + 0x3800 + at, len])
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    w.poke(iov, &v);
+    let words: Vec<u8> = [1u64, iov, bufs.len() as u64, flags]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    w.poke(rec, &words);
+    (nr::SOCKET_READV, [y, rec, 32, 0, 0, 0])
+}
+
+/// A socket made with RIGHTS whose second end has `abc` queued with a handle carried (a rights record).
+fn n_rights_queued(w: &mut World) -> u64 {
+    let (x, y) = w.ok(
+        nr::SOCKET_CREATE,
+        [0, abi::socket_create_flags::RIGHTS, 0, 0, 0, 0],
+    );
+    let (x, y) = (x.unwrap(), y.unwrap());
+    let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+    let (rec, iov) = (BASE + 0x2000, BASE + 0x2100);
+    w.poke(BASE, b"abc");
+    w.poke(BASE + 0x3800, &[0; 16]);
+    let v: Vec<u8> = [BASE, 3].iter().flat_map(|x| x.to_le_bytes()).collect();
+    w.poke(iov, &v);
+    let words: Vec<u8> = [1u64, iov, 1, 0]
+        .iter()
+        .flat_map(|x: &u64| x.to_le_bytes())
+        .collect();
+    w.poke(rec, &words);
+    w.ok(nr::SOCKET_WRITEV, [x, rec, 32, e, 0, 0]);
+    y
+}
+
+/// A port with `n` events bound to it by keys 1..=n.
+fn n_bound(w: &mut World, n: u64) -> (u64, Vec<u64>) {
+    let p = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+    let events = (1..=n)
+        .map(|key| {
+            let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+            w.ok(nr::PORT_BIND, [p, e, 1 << 24, key, 0, 0]);
+            e
+        })
+        .collect();
+    (p, events)
+}
+
+fn nscenarios() -> Vec<NScenario> {
+    fn n(name: &'static str, setup: fn(&mut World) -> (usize, [u64; 6])) -> NScenario {
+        NScenario {
+            name,
+            defer: false,
+            setup,
+        }
+    }
+    fn deferred(name: &'static str, setup: fn(&mut World) -> (usize, [u64; 6])) -> NScenario {
+        NScenario {
+            name,
+            defer: true,
+            setup,
+        }
+    }
+    vec![
+        n("nothing_close_bound_event", |w| {
+            let (_, events) = n_bound(w, 3);
+            (nr::HANDLE_CLOSE, [events[1], 0, 0, 0, 0, 0])
+        }),
+        n("nothing_close_channel_with_a_handle_queued", |w| {
+            let (x, y) = w.pair(nr::CHANNEL_CREATE);
+            let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+            w.poke(BASE, &e.to_le_bytes());
+            w.ok(nr::CHANNEL_WRITE, [x, BASE, 0, BASE, 1, 0]);
+            (nr::HANDLE_CLOSE, [y, 0, 0, 0, 0, 0])
+        }),
+        n("nothing_close_port_with_bindings", |w| {
+            let (p, _) = n_bound(w, 8);
+            (nr::HANDLE_CLOSE, [p, 0, 0, 0, 0, 0])
+        }),
+        n("nothing_close_socket_with_rights_queued", |w| {
+            let y = n_rights_queued(w);
+            (nr::HANDLE_CLOSE, [y, 0, 0, 0, 0, 0])
+        }),
+        n("nothing_object_signals", |w| {
+            let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+            (nr::OBJECT_SIGNALS, [e, 0, 0, 0, 0, 0])
+        }),
+        n("nothing_object_signal_a_bound_event", |w| {
+            let (_, events) = n_bound(w, 3);
+            (nr::OBJECT_SIGNAL, [events[0], 0, 1 << 24, 0, 0, 0])
+        }),
+        n("nothing_object_signal_peer_bound", |w| {
+            let (x, y) = w.pair(nr::CHANNEL_CREATE);
+            let p = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+            w.ok(nr::PORT_BIND, [p, y, 1 << 24, 1, 0, 0]);
+            (nr::OBJECT_SIGNAL_PEER, [x, 0, 1 << 24, 0, 0, 0])
+        }),
+        n("nothing_timer_cancel", |w| {
+            let t = w.ok(nr::TIMER_CREATE, [0; 6]).0.unwrap();
+            let rec: Vec<u8> = [
+                abi::timer::CLOCK_MONOTONIC,
+                1_000_000,
+                0,
+                abi::timer::SLACK_KEEP,
+                0,
+            ]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+            w.poke(BASE + 0x2000, &rec);
+            w.ok(nr::TIMER_SET, [t, BASE + 0x2000, rec.len() as u64, 0, 0, 0]);
+            let p = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+            w.ok(
+                nr::PORT_BIND,
+                [p, t, abi::signals::SIGNALED as u64, 1, 0, 0],
+            );
+            (nr::TIMER_CANCEL, [t, 0, 0, 0, 0, 0])
+        }),
+        n("nothing_interrupt_ack", |w| {
+            let mut q = kcore::ipc::Quota::uncharged(&mut w.jobs);
+            let (h, obj) =
+                kcore::ipc::interrupt_object_create_in(&mut w.objs.cx(), &mut w.handles, 3, &mut q)
+                    .unwrap();
+            assert!(kcore::ipc::interrupt_fire(&mut w.objs.cx(), obj, 3));
+            (nr::INTERRUPT_ACK, [h.0, 0, 0, 0, 0, 0])
+        }),
+        n("nothing_socket_read", |w| {
+            let (_, y) = n_queued(w, 0, 100);
+            (nr::SOCKET_READ, [y, BASE + 0x3800, 100, 0, 0, 0])
+        }),
+        deferred("nothing_socket_read_deferred", |w| {
+            let (_, y) = n_queued(w, 0, 2000);
+            (nr::SOCKET_READ, [y, BASE + 0x3800, 2000, 0, 0, 0])
+        }),
+        n("nothing_socket_read_with_rights_queued", |w| {
+            let y = n_rights_queued(w);
+            (nr::SOCKET_READ, [y, BASE + 0x3800, 16, 0, 0, 0])
+        }),
+        n("nothing_socket_readv_many_buffers", |w| {
+            let (_, y) = n_queued(w, 0, 100);
+            let bufs: Vec<(u64, u64)> = (0..40u64).map(|i| (i * 8, i % 3)).collect();
+            n_readv(w, y, 0, &bufs)
+        }),
+        n("nothing_socket_readv", |w| {
+            let (_, y) = n_queued(w, 0, 100);
+            n_readv(w, y, 0, &[(0, 10), (64, 0), (128, 200)])
+        }),
+        deferred("nothing_socket_readv_deferred", |w| {
+            let (_, y) = n_queued(w, 0, 2000);
+            n_readv(w, y, 0, &[(0, 1500), (1600, 500)])
+        }),
+        n("nothing_socket_readv_peek", |w| {
+            let (_, y) = n_queued(w, 0, 2000);
+            n_readv(w, y, abi::socket_read_flags::PEEK, &[(0, 2000)])
+        }),
+        n("nothing_socket_readv_with_rights_queued", |w| {
+            let y = n_rights_queued(w);
+            n_readv(w, y, 0, &[(0, 16)])
+        }),
+        n("nothing_socket_readv_peek_with_rights_queued", |w| {
+            let y = n_rights_queued(w);
+            n_readv(w, y, abi::socket_read_flags::PEEK, &[(0, 16)])
+        }),
+        n("nothing_socket_shutdown", |w| {
+            let (x, _) = n_queued(w, 0, 100);
+            (
+                nr::SOCKET_SHUTDOWN,
+                [x, abi::socket_shutdown_how::BOTH, 0, 0, 0, 0],
+            )
+        }),
+        // (WN8: a signal's delivery arms the binding of the thread's stop again)
+        n("nothing_port_rearm", |w| {
+            let (p, _) = n_bound(w, 3);
+            (nr::PORT_REARM, [p, 2, 0, 0, 0, 0])
+        }),
+        n("nothing_port_unbind", |w| {
+            let (p, _) = n_bound(w, 3);
+            (nr::PORT_UNBIND, [p, 2, 0, 0, 0, 0])
+        }),
+        // (WN3 found a full-path poll refused for a port with more dead bindings than one prune removes: `events` closed leave the dead behind)
+        n("nothing_port_unbind_with_many_dead", |w| {
+            let p = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+            let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+            w.ok(nr::PORT_BIND, [p, e, 1 << 24, 1, 0, 0]);
+            for key in 2..=600u64 {
+                let (x, y) = w.pair(nr::CHANNEL_CREATE);
+                w.ok(nr::PORT_BIND, [p, y, 1 << 24, key, 0, 0]);
+                w.ok(nr::HANDLE_CLOSE, [y, 0, 0, 0, 0, 0]);
+                w.ok(nr::HANDLE_CLOSE, [x, 0, 0, 0, 0, 0]);
+            }
+            (nr::PORT_UNBIND, [p, 1, 0, 0, 0, 0])
+        }),
+    ]
+}
+
+/// The end of a call over a thread's own section: what died is handed to its cleanup (the collector's sweep is not a call's).
+fn nothing_cleanup(w: &mut World) {
+    while let Some(o) = w.objs.cx().take_cleanup() {
+        match o {
+            kcore::ipc::KObj::Vmo(id, _) => {
+                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
+            }
+            kcore::ipc::KObj::Job(j) => {
+                let _ = kcore::ipc::job_object_gone(&mut w.objs.cx(), &mut w.jobs, &j);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The wired source's `interrupt_ack`, as the kernel's dispatch makes it (the world has no vectors: `iodomain`'s scenarios have them).
+fn n_ack(w: &mut World, h: u64) -> Reply {
+    let mut objs = w.objs.cx();
+    let (obj, _) = kcore::ipc::interrupt_kind_of(
+        &objs,
+        &w.handles,
+        abi::Handle(h),
+        abi::rights::Rights::MANAGE,
+    )
+    .map_err(|s| (s, None, None))?;
+    let (_, claims) = kcore::ipc::interrupt_ack(&mut objs, obj).map_err(|s| (s, None, None))?;
+    Ok((Some(claims), None))
+}
+
+fn nchild(name: &str, n: usize, persist: bool) {
+    let sc = nscenarios()
+        .into_iter()
+        .find(|s| s.name == name)
+        .expect("scenario");
+    let mut w = world_with(1024);
+    let (call, a) = (sc.setup)(&mut w);
+    armed_cleanup(&mut w);
+    w.defer_reads = sc.defer;
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.objs.sec, &mut *own);
+    failalloc::set_persist(persist);
+    start(n);
+    arm();
+    let r = if call == nr::INTERRUPT_ACK {
+        n_ack(&mut w, a[0])
+    } else {
+        dispatch(&mut w, call, a)
+    };
+    nothing_cleanup(&mut w);
+    let _ = disarm();
+    failalloc::set_persist(false);
+    let short = w.objs.cx().answer().gone_short();
+    std::mem::swap(&mut w.objs.sec, &mut *own);
+    assert!(
+        r.is_ok(),
+        "scenario {name}, failing allocation {n}: a call that makes nothing answered {r:?}"
+    );
+    assert_eq!(short, 0, "scenario {name}: a note found no room");
+    w.defer_reads = false;
+    armed_cleanup(&mut w);
+    cleanup(&mut w);
+    audit(&mut w).unwrap_or_else(|e| panic!("scenario {name}, failing allocation {n}: {e}"));
+    baseline(&mut w).unwrap_or_else(|e| panic!("scenario {name}, failing allocation {n}: {e}"));
+    failalloc::report_count();
+}
+
+#[test]
+fn a_call_that_makes_nothing_never_answers_no_memory() {
+    let names: Vec<&str> = nscenarios()
+        .iter()
+        .map(|s| s.name)
+        .chain(nuscenarios().iter().map(|s| s.name))
+        .collect();
+    // (every allocation from the N-th on fails, as a heap that refuses does; then the N-th alone, so each allocation is refused with the rest given)
+    for persist in [true, false] {
+        let report = failalloc::Runner::from_env("child_entry")
+            .site_crates(&["kcore::", "ksys::"])
+            .persist(persist)
+            .run(&names);
+        for s in &report.summary {
+            eprintln!("{s}");
+        }
+        assert!(
+            report.findings.is_empty(),
+            "{} failing allocations (persist {persist}):\n{}",
+            report.findings.len(),
+            report.findings.join("\n")
+        );
+    }
+}
+
+/// The `Nothing` calls over the process-table world (threads, processes, jobs, exceptions): as `uscenarios`, over the thread's own section, and
+/// the call must succeed whatever fails (`class` is not read).
+fn nuscenarios() -> Vec<UScenario> {
+    fn n(
+        name: &'static str,
+        setup: fn(&mut UW) -> (UCall, u64),
+        teardown: fn(&mut UW),
+    ) -> UScenario {
+        UScenario {
+            name,
+            created: false,
+            setup,
+            class: Class::Best,
+            teardown,
+        }
+    }
+    vec![
+        n(
+            "nothing_thread_suspend",
+            |w| {
+                let h = n_thread(w);
+                (
+                    |w, h| {
+                        ksys::thread_suspend(&mut w.us, 1, 7, h, abi::suspend_flags::AT_USER)
+                            .map(|_| ())
+                    },
+                    h,
+                )
+            },
+            |w| {
+                w.us.unregister_thread(5, &mut w.jobs);
+            },
+        ),
+        n(
+            "nothing_thread_resume",
+            |w| {
+                let h = n_thread(w);
+                ksys::thread_suspend(&mut w.us, 1, 7, h, abi::suspend_flags::AT_USER).unwrap();
+                (
+                    |w, h| {
+                        ksys::thread_resume(&mut w.us, 1, 7, h, abi::suspend_flags::AT_USER)
+                            .map(|_| ())
+                    },
+                    h,
+                )
+            },
+            |w| {
+                w.us.unregister_thread(5, &mut w.jobs);
+            },
+        ),
+        n(
+            "nothing_process_suspend",
+            |w| {
+                (
+                    |w, h| {
+                        let procs = &w.us.shared.procs;
+                        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                        ksys::stop_target(objs, procs, 1, abi::Handle(h), true).map(|_| ())
+                    },
+                    w.ph,
+                )
+            },
+            |_| {},
+        ),
+        n(
+            "nothing_process_resume",
+            |w| {
+                let h = w.ph;
+                let procs = &w.us.shared.procs;
+                let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                ksys::stop_target(objs, procs, 1, abi::Handle(h), true).unwrap();
+                (
+                    |w, h| {
+                        let procs = &w.us.shared.procs;
+                        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+                        ksys::stop_target(objs, procs, 1, abi::Handle(h), false).map(|_| ())
+                    },
+                    h,
+                )
+            },
+            |_| {},
+        ),
+        n(
+            "nothing_job_kill",
+            |w| {
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let h = kcore::ipc::job_object_create(
+                    &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                    p.handles.held_mut(),
+                    kcore::job::JobId::ROOT,
+                    abi::rights::Rights::JOB,
+                    &mut PW::quota(&mut w.jobs),
+                )
+                .unwrap();
+                (
+                    |w, h| {
+                        let h = abi::Handle(h);
+                        let (reg, procs) = (&w.us.shared.reg, &w.us.shared.procs);
+                        let (mut walk, _) = ksys::job_kill_begin(reg, procs, &mut w.jobs, 1, h)?;
+                        while ksys::job_kill_next(reg, procs, &mut w.jobs, 1, h, &mut walk)
+                            .is_some()
+                        {}
+                        Ok(())
+                    },
+                    h.0,
+                )
+            },
+            |_| {},
+        ),
+        n(
+            "nothing_exception_resume_retry",
+            |w| {
+                let eh = delivered(w);
+                (|w, eh| n_resume(w, eh, abi::exception::RETRY), eh)
+            },
+            |w| exc_teardown(w, 5),
+        ),
+        n(
+            "nothing_exception_resume_next",
+            |w| {
+                let eh = delivered(w);
+                (|w, eh| n_resume(w, eh, abi::exception::NEXT), eh)
+            },
+            |w| exc_teardown(w, 5),
+        ),
+        n(
+            "nothing_exception_resume_next_to_the_job",
+            |w| {
+                let eh = delivered_with_the_job(w);
+                (|w, eh| n_resume(w, eh, abi::exception::NEXT), eh)
+            },
+            |w| exc_teardown(w, 5),
+        ),
+    ]
+}
+
+/// Thread 5 of process 2 with its object, and process 1's handle to it.
+fn n_thread(w: &mut UW) -> u64 {
+    let p1 = w.us.shared.procs.get(&1).unwrap();
+    let (h, obj) = kcore::ipc::thread_object_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p1.handles.held_mut(),
+        2,
+        &mut PW::quota(&mut w.jobs),
+    )
+    .unwrap();
+    w.us.add_thread(5, 2, Some(obj)).unwrap();
+    h.0
+}
+
+fn n_resume(w: &mut UW, eh: u64, how: u64) -> Result<(), abi::status::Status> {
+    ksys::exception::exception_resume(&mut w.us, &mut w.jobs, 1, eh, how).map(|_| ())
+}
+
+fn nuchild(name: &str, n: usize, persist: bool) {
+    let sc = nuscenarios()
+        .into_iter()
+        .find(|s| s.name == name)
+        .expect("scenario");
+    let mut w = uworld(sc.created);
+    let (call, aux) = (sc.setup)(&mut w);
+    w.cleanup();
+    let mut own = kcore::observe::Section::new_own().unwrap();
+    std::mem::swap(&mut w.us.sec, &mut *own);
+    failalloc::set_persist(persist);
+    start(n);
+    arm();
+    let r = call(&mut w, aux);
+    w.cleanup();
+    let _ = disarm();
+    failalloc::set_persist(false);
+    let short = w.us.objs().answer().gone_short();
+    std::mem::swap(&mut w.us.sec, &mut *own);
+    assert!(
+        r.is_ok(),
+        "scenario {name}, failing allocation {n}: a call that makes nothing answered {r:?}"
+    );
+    assert_eq!(short, 0, "scenario {name}: a note found no room");
+    (sc.teardown)(&mut w);
+    for p in w.us.shared.procs.values() {
+        p.handles
+            .held_mut()
+            .drain(&mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec));
+    }
+    w.cleanup();
+    w.us.objs().sweep(&[]);
+    w.cleanup();
+    assert_eq!(
+        w.us.reg.live(),
+        0,
+        "scenario {name}, failing allocation {n}: objects alive after every handle was closed"
+    );
+    failalloc::report_count();
+}
+
+/// What one run of `channel_call` with an armed heap came to.
+#[derive(Debug, PartialEq)]
+enum Called {
+    Replied,
+    /// Refused before the request was sent.
+    NotSent,
+    /// Kept: resumed with the heap back.
+    Kept,
+}
+
+/// Process 1's call over `us`, through `f` with what a reply half takes.
+fn call_take(w: &mut UW, call: &ksys::Call) -> ksys::Reply {
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+    let ksys::UserState { shared, sec, .. } = &mut w.us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
+    let mut objs = kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&1).expect("process 1");
+    let mut handles = ksys::Handles::new(&p.handles);
+    ksys::channel_call_reply(
+        &mut objs,
+        &mut handles,
+        (
+            &mut own.of(1),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        ),
+        call,
+        (|| false, || false, || false),
+    )
+}
+
+/// The kernel's `call_reply` (`waits.rs`) from the wake on: a take refused for the section's room is followed by **one** refit, then the call is kept.
+fn call_woken(w: &mut UW, call: &ksys::Call) -> ksys::Reply {
+    loop {
+        let r = call_take(w, call);
+        if !w.us.sec.answer().take_refused() {
+            return r;
+        }
+        w.us.sec.answer().clear_refused();
+        if w.us.sec.fit_call(w.us.shared.reg.shared()).is_ok() {
+            continue;
+        }
+        let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
+        return ksys::channel_call_unroomed(objs, call, false)
+            .expect("nothing else reads the reply");
+    }
+}
+
+/// One `channel_call` whose caller's every allocation from the `n`-th on (`persist`; else the `n`-th alone) fails, from the send to the reply taken,
+/// with the server reading and answering (two handles) with memory. Whether the failure was reached, and what the call came to.
+fn call_with_the_nth_failing(n: usize, persist: bool) -> (bool, Called) {
+    let mut w = uworld(false);
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let (client, server) = kcore::ipc::channel_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut PW::quota(&mut w.jobs),
+    )
+    .unwrap();
+    let events: Vec<abi::Handle> = (0..2)
+        .map(|_| {
+            kcore::ipc::event_create_in(
+                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                p.handles.held_mut(),
+                &mut PW::quota(&mut w.jobs),
+            )
+            .unwrap()
+        })
+        .collect();
+    // (the record: eight bytes of request, the reply's bytes and handles beside it)
+    w.record(&[
+        REC + 0x100,
+        0,
+        8,
+        REC + 0x200,
+        REC + 0x300,
+        64 | (4 << 32),
+        1_000,
+    ]);
+    let a = [client.0, REC, 0, 0, 0, 0];
+    let read = |w: &mut UW| {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        kcore::ipc::channel_read_in(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            p.handles.held_mut(),
+            server,
+            64,
+            4,
+            &mut w.jobs,
+        )
+    };
+
+    failalloc::set_persist(persist);
+    start(n);
+    arm();
+    let sent = {
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+        let ksys::UserState { shared, sec, .. } = &mut w.us;
+        let ksys::Shared { reg, procs, .. } = &**shared;
+        let mut objs = kcore::ipc::Kobjs::new(reg, sec);
+        let p = procs.get(&1).unwrap();
+        let mut handles = ksys::Handles::new(&p.handles);
+        ksys::channel_call_send(
+            &mut objs,
+            &mut handles,
+            (
+                &mut own.of(1),
+                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            ),
+            (1, 1, None),
+            a,
+            || false,
+        )
+    };
+    let made = disarm();
+    let call = match sent {
+        Ok(call) => call,
+        Err(e) => {
+            failalloc::set_persist(false);
+            assert_eq!(e, abi::status::Status::NoMemory, "n={n}");
+            assert!(read(&mut w).is_err(), "n={n}: the server saw nothing");
+            return (made >= n, Called::NotSent);
+        }
+    };
+    read(&mut w).expect("the server reads the one request");
+    let p = w.us.shared.procs.get(&1).unwrap();
+    kcore::ipc::channel_reply_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        server,
+        call.id,
+        b"yes!",
+        &events,
+        &mut w.jobs,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    // (the caller slept: its section gave its room back)
+    w.us.sec.idle();
+    arm();
+    let r = call_woken(&mut w, &call);
+    let made = disarm();
+    failalloc::set_persist(false);
+    assert!(read(&mut w).is_err(), "n={n}: never a second request");
+    w.us.sec.fit_call(w.us.shared.reg.shared()).unwrap();
+    let out = match r {
+        Ok(r) => {
+            assert_eq!(r, (Some(4), Some(2)), "n={n}");
+            Called::Replied
+        }
+        Err((st, ..)) => {
+            assert_eq!(st, abi::status::Status::NoMemory, "n={n}");
+            assert!(call.kept.get(), "n={n}: a sent request is never lost");
+            assert_eq!(
+                call_take(&mut w, &call),
+                Ok((Some(4), Some(2))),
+                "n={n}: resumed"
+            );
+            Called::Kept
+        }
+    };
+    (made >= n, out)
+}
+
+/// WN6 (acceptance): at every N a `channel_call` answers OK, or NO_MEMORY before its send, or NO_MEMORY with the call kept, whose reply is then
+/// taken whole: never a lost request, never a second one.
+#[test]
+fn a_channel_call_short_of_memory_never_loses_or_repeats_its_request() {
+    for persist in [true, false] {
+        let mut seen = Vec::new();
+        for n in 1.. {
+            assert!(n < 500, "a call makes a bounded number of allocations");
+            let (reached, out) = call_with_the_nth_failing(n, persist);
+            if !reached {
+                assert_eq!(out, Called::Replied);
+                break;
+            }
+            seen.push(out);
+        }
+        assert!(
+            seen.contains(&Called::NotSent),
+            "persist {persist}: {seen:?}"
+        );
+        if persist {
+            assert!(seen.contains(&Called::Kept), "{seen:?}");
+        }
+    }
 }

@@ -670,8 +670,10 @@ fn timegm_normalises_like_the_host() {
 
 #[test]
 fn strftime_matches_the_host() {
+    // `%s` goes through the host's `mktime`, which reads the zone: ours has UTC only. (No other test here reads TZ.)
+    std::env::set_var("TZ", "UTC0");
     let mut r = Rng(0xabcd_ef01_2345_6789);
-    let convs = b"aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYz%";
+    let convs = b"aAbBcCdDeFgGhHIjmMnprRsStTuUVwWxXyYz%";
     for _ in 0..4000 {
         let t = (r.next() % 250_000_000_000) as i64 - 30_000_000_000;
         let h = host_tm(t);
@@ -680,6 +682,15 @@ fn strftime_matches_the_host() {
             // Apple's %z comes from the local zone, not tm_gmtoff: only glibc is comparable
             if c == b'z' && cfg!(not(target_os = "linux")) {
                 continue;
+            }
+            // `%s` is the time the fields came from; the host is asked from the epoch on (before it, hosts' `mktime` differ)
+            if c == b's' {
+                let mut got = Vec::new();
+                cfmt::time::strftime(b"%s", &o, &mut got).expect("%s is a conversion");
+                assert_eq!(String::from_utf8_lossy(&got), t.to_string(), "%s");
+                if t < 0 {
+                    continue;
+                }
             }
             let f = CString::new(vec![b'%', c]).unwrap();
             let mut buf = vec![0u8; 128];

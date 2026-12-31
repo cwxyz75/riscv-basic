@@ -154,6 +154,12 @@ fault-early-reap = []
 kstack-poison = []
 # KT9 (guest half): the kernel heap fails the Nth allocation made by an armed thread (`debug_stat` 200 to 202); only for `make os-allocfail`
 fault-alloc = []
+# WN3's negative control: a wait that can sleep takes the hart's section as any call does (`a_wait_is_never_refused_for_memory` fails).
+fault-wait-on-hart-section = []
+# Negative control (WN6): a woken `channel_call` waits for memory to make its section's room again, as before; the suite's test must time out.
+fault-wake-waits-for-room = []
+# WN5's negative control: a call that makes nothing is refused for memory at entry as any call is (`calls_that_make_nothing_are_never_refused` fails).
+fault-nothing-entry-refuses = []
 # Negative control for the AIA: an acknowledged source is never unmasked again (needs the AIA machine).
 fault-aia-no-unmask = []
 # Negative control for the AIA: an acknowledged source whose line is still high is not re-pended.

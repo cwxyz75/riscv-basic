@@ -545,10 +545,22 @@ struct Pci {
     nap: u64,
     /// The service's port, where the drivers' processes are watched (`DRIVER_KEY`).
     port: u64,
+    /// A wait on `nap` failed (WN7): the manager ends, the orderly way.
+    wait_failed: bool,
 }
 
-fn sleep(nap: u64, ms: u64) {
-    let _ = sys::object_wait(nap, 1 << 24, sys::clock_get() + ms);
+/// The exit code for a wait that failed (WN7).
+const EXIT_WAIT: i32 = 9;
+
+/// A timed wait on an event nobody signals. `false`: the wait failed (said here), a defect; what is under way is finished without the pause (every
+/// loop it paces has its own time limit) and the manager ends ([`Service::tick`]), the drivers first.
+fn sleep(nap: u64, ms: u64) -> bool {
+    let w = sys::object_wait(nap, 1 << 24, sys::clock_get() + ms);
+    let failed = supervise::wait::woken(w.status).err();
+    if let Some(status) = failed {
+        rt::println!("devmgr: a wait failed: status {status}");
+    }
+    failed.is_none()
 }
 
 /// Enumerate bus 0 (see the header comment). `None` if the tree names no PCI host or its windows cannot be mapped.
@@ -744,6 +756,7 @@ fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci>
         devs,
         nap: nap.a1 as u64,
         port: 0,
+        wait_failed: false,
     })
 }
 
@@ -830,13 +843,15 @@ impl Pci {
                     cfg_wr8(d.cfg, off, v as u8);
                 }
             }
-            sleep(nap, pcicore::FLR_WAIT_MS);
+            let mut waits = sleep(nap, pcicore::FLR_WAIT_MS);
             let until = sys::clock_get() + pcicore::FLR_READY_MS;
             while cfg_rd16(d.cfg, pcicore::reg::VENDOR) == pcicore::NO_VENDOR
                 && sys::clock_get() < until
             {
-                sleep(nap, 10);
+                // (a failed wait is said once, and not tried again)
+                waits = waits && sleep(nap, 10);
             }
+            self.wait_failed |= !waits;
             if cfg_rd16(d.cfg, pcicore::reg::VENDOR) == pcicore::NO_VENDOR {
                 print_reset_failed(d.bdf, "the function-level reset did not complete");
             }
@@ -911,6 +926,12 @@ impl Service for DevMgr {
 
     fn core(&mut self) -> &mut Core<u64> {
         &mut self.core
+    }
+
+    fn tick(&mut self) {
+        if self.pci.as_ref().is_some_and(|p| p.wait_failed) {
+            self.core.exit_with(EXIT_WAIT);
+        }
     }
 
     fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
@@ -1647,14 +1668,16 @@ pub fn app_main() -> i32 {
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
-    let (Some(res), Some(bi), Some(drivers), Some(chan)) = (
+    let (Some(res), Some(bi), Some(chan)) = (
         env.handle(Role::Resource),
         env.handle(Role::BootImage),
-        env.handle(Role::Job),
         env.handle(Role::ServiceDevmgr),
     ) else {
         return 3;
     };
+    // (with no job to make drivers in, the manager is for the real-time clock alone: it must not touch the bus, whose devices another manager may
+    // be driving. Enumerating resets every one of them)
+    let drivers = env.handle(Role::Job);
     let me = sys::process_self().a1 as u64;
     let Some(blob) = read_dtb(res, me) else {
         return 4;
@@ -1677,7 +1700,7 @@ pub fn app_main() -> i32 {
             }
         }
     }
-    let mut pci = pci_enumerate(res, me, &tree);
+    let mut pci = drivers.and_then(|_| pci_enumerate(res, me, &tree));
     let image = rt::spawn::boot_entry(bi, b"bin/blkd");
     let p = sys::port_create();
     if p.status != 0 {
@@ -1697,7 +1720,7 @@ pub fn app_main() -> i32 {
             rt::service::Frame::Devmgr,
         ),
         res,
-        drivers,
+        drivers: drivers.unwrap_or(0),
         bound: FVec::new(),
         rtcs,
         image,

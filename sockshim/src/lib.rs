@@ -79,6 +79,7 @@ pub fn errno_of_kernel(s: i32) -> i32 {
         -9 => EMSGSIZE,      // TOO_BIG
         -10 => EPIPE,        // BAD_STATE (a write after our own shutdown)
         -12 => ETIMEDOUT,    // TIMED_OUT
+        -14 | -18 => 4,      // EINTR: INTERRUPTED, and NOT_DELIVERED (a request a signal took back)
         _ => EINVAL,
     }
 }

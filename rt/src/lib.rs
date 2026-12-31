@@ -32,6 +32,8 @@ pub mod net;
 #[cfg(feature = "heap")]
 pub mod paths;
 #[cfg(feature = "heap")]
+pub mod pid;
+#[cfg(feature = "heap")]
 pub mod pipeline;
 pub mod random;
 pub mod ring;
@@ -43,6 +45,7 @@ pub mod spawn;
 #[cfg(feature = "heap")]
 pub mod startup;
 pub mod svc;
+pub mod tls;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
 /// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.
@@ -159,13 +162,35 @@ impl Ret {
 pub fn syscall(number: usize, args: [usize; 6]) -> Ret {
     // (a load of a word that is written once, unless a test asked for the count)
     if COUNTING.load(Ordering::Relaxed) {
-        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+        count_one();
     }
     call(library::entry(number), number, args)
 }
 
+/// [`syscall`] through the call's cancellable wrapper (SGN4): nothing is asked of the kernel if the word at `poke` is not zero, and the answer
+/// is that of a call interrupted before it began. Only a call of `libsys::CANCELLABLE`.
+pub fn syscall_c(number: usize, poke: *const u32, args: [usize; 6]) -> Ret {
+    if COUNTING.load(Ordering::Relaxed) {
+        count_one();
+    }
+    // (`a6` is the word's address: the wrapper reads it, and the kernel ignores it)
+    call(library::cancellable(number), poke as usize, args)
+}
+
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// One call of the program's: the C library's own threads (the signal thread and its watchdog, `SignalState::library`), whose calls are
+/// there or not with the timing of a signal, are not counted.
+#[cold]
+fn count_one() {
+    let library = tls::current()
+        // SAFETY: the block lives as long as the calling thread.
+        .is_some_and(|t| unsafe { (*t.as_ptr()).signal.library.load(Ordering::Relaxed) != 0 });
+    if !library {
+        SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The system calls this process has made through [`syscall`] since the first call of this function, which starts the count: a test
 /// takes two readings and subtracts.
@@ -219,6 +244,13 @@ pub mod library {
     /// The library's own functions, which have no kernel number (`sys_clock_get`, `sys_port_wait`).
     static CLOCK_GET: AtomicUsize = AtomicUsize::new(0);
     static PORT_WAIT: AtomicUsize = AtomicUsize::new(0);
+    /// The cancellable wrappers (`sys_<name>_c`, SGN4), by number; 0 where there is none.
+    #[allow(clippy::declare_interior_mutable_const)]
+    static CANCELLABLE: [AtomicUsize; abi::syscall::LIMIT] = {
+        const NONE: AtomicUsize = AtomicUsize::new(0);
+        [NONE; abi::syscall::LIMIT]
+    };
+    static CANCEL_TABLE: AtomicUsize = AtomicUsize::new(0);
     /// `sys_abi_version` (AC1b): the data page's major and minor, no kernel entry.
     static ABI_VERSION: AtomicUsize = AtomicUsize::new(0);
     /// The base the kernel mapped the library at, and the data page's address.
@@ -253,6 +285,15 @@ pub mod library {
                 PORT_WAIT.store(at, Ordering::Relaxed);
             } else if sym.name == "sys_abi_version" {
                 ABI_VERSION.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_cancel_table" {
+                CANCEL_TABLE.store(at, Ordering::Relaxed);
+            } else if let Some(plain) = sym.name.strip_suffix("_c") {
+                if let Some(&(_, n)) = abi::syscall::TABLE
+                    .iter()
+                    .find(|&&(c, _)| libsys::is_wrapper_of(plain, c))
+                {
+                    CANCELLABLE[n].store(at, Ordering::Relaxed);
+                }
             } else if sym.name.starts_with("sys_") {
                 if let Some(&(_, n)) = abi::syscall::TABLE
                     .iter()
@@ -279,6 +320,30 @@ pub mod library {
             unsafe { core::arch::asm!("unimp", options(noreturn)) }
         }
         f
+    }
+
+    /// The cancellable wrapper of `number`: the program stops if there is none.
+    pub fn cancellable(number: usize) -> usize {
+        nonzero(
+            CANCELLABLE
+                .get(number)
+                .map_or(0, |e| e.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// The stubs' ranges (`sys_cancel_table`): where `pc` is to go if it lies between a stub's check and its `ecall`. It reads the library's
+    /// mapped table with no lock.
+    pub fn cancel_exit(pc: usize) -> Option<usize> {
+        let t = CANCEL_TABLE.load(Ordering::Relaxed);
+        if t == 0 {
+            return None;
+        }
+        // SAFETY: the table lies in the library's mapped code segment: a count, then three words a stub.
+        let word = |i: usize| unsafe { core::ptr::read_volatile((t + 4 * i) as *const u32) } as i32;
+        (0..word(0) as usize).find_map(|i| {
+            let at = |k: usize| t.wrapping_add_signed(word(1 + 3 * i + k) as isize);
+            (at(0) <= pc && pc <= at(1)).then(|| at(2))
+        })
     }
 
     /// A library function's address, or the stop `entry` makes when there is no library (`unimp`).
@@ -817,6 +882,43 @@ pub mod sys {
             ],
         )
     }
+    /// [`object_wait`] through the cancellable wrapper (SGN4, [`super::syscall_c`]).
+    pub fn object_wait_c(poke: *const u32, h: u64, mask: u32, deadline: u64) -> Ret {
+        super::syscall_c(
+            OBJECT_WAIT,
+            poke,
+            [
+                h as usize,
+                mask as usize,
+                deadline_ns(deadline) as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+    /// [`object_wait_bytes`] through the cancellable wrapper.
+    pub fn object_wait_bytes_c(
+        poke: *const u32,
+        h: u64,
+        mask: u32,
+        bytes: u32,
+        flags: u64,
+        deadline: u64,
+    ) -> Ret {
+        super::syscall_c(
+            OBJECT_WAIT_BYTES,
+            poke,
+            [
+                h as usize,
+                mask as usize,
+                deadline_ns(deadline) as usize,
+                bytes as usize,
+                flags as usize,
+                0,
+            ],
+        )
+    }
     /// `object_get_info(handle, topic, buffer, size)` (AC5): `a1` the bytes written (`actual`), `a2` the record's size (`avail`).
     pub fn object_get_info(h: u64, topic: u64, buf: &mut [u8]) -> Ret {
         object_get_info_raw(h, topic, buf.as_mut_ptr() as usize, buf.len())
@@ -1304,6 +1406,28 @@ pub mod sys {
             [addr as usize, expected as usize, deadline as usize, 0, 0, 0],
         )
     }
+    /// [`futex_wait`] (with flags 0 and bitset 0) or [`futex_wait_ext`] through the cancellable wrapper (SGN4).
+    pub fn futex_wait_c(
+        poke: *const u32,
+        addr: *const u32,
+        expected: u32,
+        deadline: u64,
+        flags: u64,
+        bitset: u32,
+    ) -> Ret {
+        super::syscall_c(
+            FUTEX_WAIT,
+            poke,
+            [
+                addr as usize,
+                expected as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                bitset as usize,
+                0,
+            ],
+        )
+    }
     /// `futex_wait` with the flags word (`abi::futex_flags`: SHARED, BITSET) and the bitset (used with BITSET; else 0). The deadline is in milliseconds as
     /// `futex_wait`'s (OF4).
     pub fn futex_wait_ext(
@@ -1395,6 +1519,21 @@ pub mod sys {
     pub fn futex_lock_pi_flags(addr: *const u64, deadline: u64, flags: u64) -> Ret {
         syscall(
             FUTEX_LOCK_PI,
+            [
+                addr as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+    /// [`futex_lock_pi_flags`] through the cancellable wrapper (SGN4).
+    pub fn futex_lock_pi_c(poke: *const u32, addr: *const u64, deadline: u64, flags: u64) -> Ret {
+        super::syscall_c(
+            FUTEX_LOCK_PI,
+            poke,
             [
                 addr as usize,
                 deadline_ns(deadline) as usize,
@@ -1918,6 +2057,26 @@ pub mod sys {
             ],
         )
     }
+    /// [`port_wait_many`] through the cancellable wrapper (SGN4).
+    pub fn port_wait_many_c(
+        poke: *const u32,
+        port: u64,
+        buf: &mut [super::PortPacket],
+        deadline: u64,
+    ) -> Ret {
+        super::syscall_c(
+            PORT_WAIT_MANY,
+            poke,
+            [
+                port as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                deadline_ns(deadline) as usize,
+                core::mem::size_of::<super::PortPacket>(),
+                0,
+            ],
+        )
+    }
     /// `channel_reply_wait` (IPF1): write `bytes` and `handles` to channel `ch`, then wait on `port` for up to `buf.len()` packets as
     /// `port_wait_many` does (`deadline` as for it). The write's errors come first and nothing is waited for. `a1` is how many packets were written,
     /// `a2` 1 when the message was sent (the status is then the wait's) and 0 when it was not.
@@ -2252,6 +2411,21 @@ pub mod sys {
     pub fn thread_resume(thread: u64) -> Ret {
         syscall(THREAD_RESUME, [thread as usize, 0, 0, 0, 0, 0])
     }
+    /// `thread_suspend` with its flags word (SGN1, `abi::suspend_flags`): `AT_USER` stops the thread only at its return to user code.
+    pub fn thread_suspend_flags(thread: u64, flags: u64) -> Ret {
+        syscall(
+            THREAD_SUSPEND,
+            [thread as usize, flags as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `thread_resume` of the count `flags` names.
+    pub fn thread_resume_flags(thread: u64, flags: u64) -> Ret {
+        syscall(THREAD_RESUME, [thread as usize, flags as usize, 0, 0, 0, 0])
+    }
+    /// A handle to the calling thread (SGN1): `a1`.
+    pub fn thread_self() -> Ret {
+        syscall(THREAD_SELF, [0; 6])
+    }
     /// Read a stopped thread's registers into `buf` (EX1): `kind` is `abi::thread_state::GENERAL`, `FP` or `VECTOR`; `len` is exactly the layout's size.
     pub fn thread_read_state(thread: u64, kind: u64, buf: *mut u8, len: usize) -> Ret {
         syscall(
@@ -2272,9 +2446,9 @@ pub mod sys {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }
     pub fn thread_exit(code: i32) -> ! {
-        // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' caches itself)
+        // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' blocks itself)
         #[cfg(feature = "heap")]
-        crate::heap::retire_entry_thread();
+        crate::tls::retire_entry_thread();
         syscall(THREAD_EXIT, [code as usize, 0, 0, 0, 0, 0]);
         loop {
             core::hint::spin_loop();
@@ -2361,6 +2535,27 @@ pub mod sys {
             deadline: deadline_ns(args.deadline),
         };
         channel_call_resume_ns(ch, id, &ns)
+    }
+    /// [`channel_call`] (`id` none) or [`channel_call_resume`] through the cancellable wrapper (SGN4).
+    pub fn channel_call_c(
+        poke: *const u32,
+        ch: u64,
+        id: Option<u64>,
+        args: &super::CallArgs,
+    ) -> Ret {
+        let ns = super::CallArgs {
+            deadline: deadline_ns(args.deadline),
+            ..*args
+        };
+        let at = &ns as *const super::CallArgs as usize;
+        match id {
+            None => super::syscall_c(CHANNEL_CALL, poke, [ch as usize, at, 0, 0, 0, 0]),
+            Some(id) => super::syscall_c(
+                CHANNEL_CALL_RESUME,
+                poke,
+                [ch as usize, id as usize, at, 0, 0, 0],
+            ),
+        }
     }
     /// `channel_call_resume` with `args.deadline` in nanoseconds (the ABI's own unit).
     pub fn channel_call_resume_ns(ch: u64, id: u64, args: &super::CallArgs) -> Ret {
@@ -2543,50 +2738,20 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
             sys::exit(EXIT_ABI_MISMATCH);
         }
     }
-    // (T244: the argument is the thread's own: kept in a block on its stack, which `tp` points to unless the creator gave the thread a `tp` of its own)
-    let block = ThreadBlock::new(arg);
+    // (T244: the argument is the thread's own: kept in the thread's control block, which `tp` points past (DL5) unless the creator gave the thread a `tp` of
+    // its own)
     if thread_pointer() == 0 {
-        set_thread_pointer(&block as *const ThreadBlock as usize);
+        tls::enter(arg, run_app)
     }
-    core::hint::black_box(&block);
+    run_app()
+}
+
+/// The program's `app_main`, then the exit with its result.
+extern "C" fn run_app() -> ! {
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
 }
-
-/// What `tp` points to in a thread that entered at `rt_start` (T244): the start argument the kernel passed in `a0`, per thread. A C library that takes `tp` over for its
-/// own thread control block begins that block with one (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry, and the
-/// allocator finds the thread's cache (LSC1). A creator that gives a thread a `tp` of its own points it at memory of its own (the first word of which is read), or
-/// the thread neither allocates nor asks for its start argument.
-#[repr(C)]
-pub struct ThreadBlock {
-    /// [`THREAD_BLOCK_MAGIC`]: what says the block is one (a `tp` a creator chose for its own purposes is not read).
-    pub magic: usize,
-    /// The start argument.
-    pub start_arg: usize,
-    /// The thread's cache of small blocks (`heap`).
-    #[cfg(feature = "heap")]
-    pub cache: core::cell::UnsafeCell<heap::ThreadCache>,
-    /// The thread's file message buffers (`fs`), kept from call to call (LSC2).
-    #[cfg(feature = "heap")]
-    pub(crate) buffers: core::cell::UnsafeCell<fs::BufferSlot>,
-}
-
-impl ThreadBlock {
-    pub const fn new(start_arg: usize) -> ThreadBlock {
-        ThreadBlock {
-            magic: THREAD_BLOCK_MAGIC,
-            start_arg,
-            #[cfg(feature = "heap")]
-            cache: core::cell::UnsafeCell::new(heap::ThreadCache::new()),
-            #[cfg(feature = "heap")]
-            buffers: core::cell::UnsafeCell::new(None),
-        }
-    }
-}
-
-/// The first word of a [`ThreadBlock`].
-pub const THREAD_BLOCK_MAGIC: usize = 0x7274_5f74_6862_6c6b;
 
 fn thread_pointer() -> usize {
     let tp: usize;
@@ -2596,8 +2761,8 @@ fn thread_pointer() -> usize {
 }
 
 fn set_thread_pointer(tp: usize) {
-    // SAFETY: writes the thread pointer register, which nothing in Rust code here uses; the kernel saves and restores it for each thread.
-    unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nomem, nostack)) };
+    // SAFETY: writes the thread pointer register, which only thread-local accesses use; the kernel saves and restores it for each thread.
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nostack)) };
 }
 
 /// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
@@ -2615,20 +2780,8 @@ static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::
 /// The start argument the kernel passed in `a0` to the calling thread when it entered at the program's entry (`rt_start`): each thread's own, however many were
 /// started with other arguments (T244). 0 for a thread that did not enter there, or that was started with a `tp` of its own.
 pub fn start_arg() -> usize {
-    let tp = thread_pointer();
-    if tp == 0 {
-        return 0;
-    }
-    // SAFETY: a `tp` that is not 0 is a block `rt_start` made on this thread's stack (alive for as long as `app_main` runs), a C library's control block, which begins with
-    // the same two words, or a value its creator chose for the thread (checked by the magic word: a creator that gives a thread a `tp` points it at memory of its own).
-    unsafe {
-        let block = tp as *const ThreadBlock;
-        if core::ptr::read_volatile(&(*block).magic) == THREAD_BLOCK_MAGIC {
-            core::ptr::read_volatile(&(*block).start_arg)
-        } else {
-            0
-        }
-    }
+    // SAFETY: the calling thread's own block.
+    tls::current().map_or(0, |t| unsafe { (*t.as_ptr()).start_arg })
 }
 
 #[panic_handler]

@@ -1,0 +1,23 @@
+altstack: none at first: ok
+default: a fault ends the process with SIGSEGV: ok
+ignored: a fault ends the process with SIGSEGV: ok
+blocked: a fault ends the process with SIGSEGV: ok
+map: sigaction: ok
+map: the handler maps the page and the load goes on: ok
+map: si_signo, si_code, si_addr: ok
+map: the signal is blocked in the handler and not after: ok
+nested: without SA_NODEFER a fault in the handler ends the process: ok
+nested: with SA_NODEFER the handler runs inside itself: ok
+resethand: the disposition is the default after: ok
+overflow: without an alternate stack the process ends with SIGSEGV: ok
+altstack: too small is ENOMEM: ok
+altstack: set: ok
+altstack: SS_ONSTACK in what is given is taken: ok
+overflow: caught twice on the alternate stack: ok
+overflow: SS_ONSTACK there, and no change is allowed: ok
+jump: siglongjmp put the mask back: ok
+jump: with no mask saved the handler's stays: ok
+jump: longjmp puts back a mask that sigsetjmp saved: ok
+raise: SA_ONSTACK runs on the alternate stack: ok
+bus: uncaught, a touch past the end of a file ends the process with SIGBUS: ok
+bus: caught, with si_code and si_addr: ok

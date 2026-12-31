@@ -102,11 +102,14 @@ impl PauseHook {
             // (asleep in 1 ms naps, not spinning: the suite runs busy threads beside it, and a test hook is no reason to hold a hart)
             while self.go.swap(0, Ordering::SeqCst) == 0 && super::lifecycle::killed_now().is_none()
             {
-                thread::wait_unstopping(
-                    || self.go.load(Ordering::SeqCst) != 0,
-                    || thread::Registered::Yes,
-                    thread::now_ns().saturating_add(1_000_000),
-                );
+                // (a test's hook: the call keeps what it holds, as a preempted one would)
+                thread::bounded_sleep(|| {
+                    thread::wait_unstopping(
+                        || self.go.load(Ordering::SeqCst) != 0,
+                        || thread::Registered::Yes,
+                        thread::now_ns().saturating_add(1_000_000),
+                    )
+                });
             }
         }
     }

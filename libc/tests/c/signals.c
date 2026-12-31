@@ -266,6 +266,20 @@ static int child_tests(const char *self) {
     return 0;
 }
 
+/* as a full-screen editor does it: put the screen back, stop as if there were no handler, draw again when it goes on */
+static void on_tstp_restore(int s) {
+    sigset_t one;
+    (void)s;
+    write(1, "screen restored\n", 16);
+    signal(SIGTSTP, SIG_DFL);
+    sigemptyset(&one);
+    sigaddset(&one, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &one, NULL);
+    raise(SIGTSTP);
+    signal(SIGTSTP, on_tstp_restore);
+    write(1, "screen redrawn\n", 15);
+}
+
 static void on_int_report(int s) {
     (void)s;
     got = SIGINT;
@@ -301,6 +315,56 @@ int signals_test(int argc, char **argv) {
         tcsetattr(0, TCSANOW, &orig);
         return 0;
     }
+    /* a vi-like program (SGN11): Ctrl-Z runs its handler before the stop (the shell test types the keys) */
+    if (argc > 2 && strcmp(argv[2], "vi") == 0) {
+        char line[64];
+        ssize_t n;
+        signal(SIGTSTP, on_tstp_restore);
+        write(1, "screen up\n", 10);
+        do {
+            n = read(0, line, sizeof line);
+        } while (n < 0 && errno == EINTR);
+        printf("vi read %c\n", n > 0 ? line[0] : '-');
+        return 0;
+    }
+    /* a read of the terminal (SGN11): from the background it stops with SIGTTIN, in the foreground it gets the line */
+    if (argc > 2 && strcmp(argv[2], "reader") == 0) {
+        char line[64];
+        /* a group of its own, as a shell gives a job; the suite says whether it is the foreground one */
+        setpgid(0, 0);
+        printf("reading\n");
+        fflush(stdout);
+        /* held: the suite gives it the terminal while it is stopped, and continues it */
+        if (argc > 3 && strcmp(argv[3], "held") == 0) raise(SIGSTOP);
+        ssize_t n = read(0, line, sizeof line);
+        printf("read %c errno %d\n", n > 0 ? line[0] : '-', n < 0 ? errno : 0);
+        return n > 0 && line[0] == 'x' ? 0 : 1;
+    }
+    /* a write under TOSTOP (set by the suite) from a group of its own, which the suite leaves in the background (SGN11): it stops with SIGTTOU */
+    if (argc > 2 && strcmp(argv[2], "writer") == 0) {
+        setpgid(0, 0);
+        return write(1, "written\n", 8) == 8 ? 0 : 1;
+    }
+    /* a writer of the output is left behind, by `fork` alone: what was written before must not wait for it (SGN11) */
+    if (argc > 2 && strcmp(argv[2], "leaves-writer") == 0) {
+        if (write(1, "early\n", 6) != 6) return 1;
+        pid_t k = fork();
+        if (k == 0) {
+            sleep(20);
+            _exit(0);
+        }
+        return k > 0 ? 0 : 1;
+    }
+    /* TOSTOP on or off (SGN11) */
+    if (argc > 3 && strcmp(argv[2], "tostop") == 0) {
+        struct termios t;
+        if (tcgetattr(0, &t) != 0) return 1;
+        if (strcmp(argv[3], "on") == 0) t.c_lflag |= TOSTOP;
+        else t.c_lflag &= ~TOSTOP;
+        if (tcsetattr(0, TCSANOW, &t) != 0 || tcgetattr(0, &t) != 0) return 1;
+        printf("tostop %d\n", !!(t.c_lflag & TOSTOP));
+        return 0;
+    }
     /* Ctrl-C reaches a program that handles SIGINT as the signal, and the program decides (the shell test types it) */
     if (argc > 2 && strcmp(argv[2], "int-handler") == 0) {
         signal(SIGINT, on_int_report);
@@ -314,6 +378,46 @@ int signals_test(int argc, char **argv) {
         sleep(2);
         write(1, "survived\n", 9);
         return 0;
+    }
+    /* the foreground group is this program's (SGN10): tcsetpgrp by the shell, read back through tcgetpgrp */
+    if (argc > 2 && strcmp(argv[2], "foreground") == 0) {
+        int g = -1;
+        printf("foreground %d %d\n", tcgetpgrp(0) == getpgrp(), ioctl(0, TIOCGPGRP, &g) == 0 && g == getpgrp());
+        printf("own group %d\n", tcsetpgrp(0, getpgrp()));
+        printf("no such group %d\n", tcsetpgrp(0, 999999) == -1 && errno == EPERM);
+        return 0;
+    }
+    /* a program in raw mode that blocks every signal: only the escape key ends it (SGN10, OD436) */
+    if (argc > 2 && strcmp(argv[2], "deaf") == 0) {
+        struct termios t;
+        sigset_t all;
+        sigfillset(&all);
+        sigprocmask(SIG_BLOCK, &all, NULL);
+        tcgetattr(0, &t);
+        t.c_lflag &= ~(ICANON | ECHO | ISIG);
+        t.c_cc[VMIN] = 1;
+        tcsetattr(0, TCSANOW, &t);
+        write(1, "deaf\n", 5);
+        for (;;) {
+            char c;
+            if (read(0, &c, 1) == 1) printf("byte %d\n", c);
+            fflush(stdout);
+        }
+    }
+    /* a program and its child, both in the job's group: Ctrl-C ends both */
+    if (argc > 2 && strcmp(argv[2], "with-child") == 0) {
+        pid_t c = fork();
+        if (c < 0) return 1;
+        if (c > 0) write(2, "ready\n", 6);
+        for (;;) pause();
+    }
+    /* a program that leaves the job's group for one of its own and takes the terminal with it (SGN10): `fg` still finds it */
+    if (argc > 2 && strcmp(argv[2], "own-group") == 0) {
+        signal(SIGTTOU, SIG_IGN);
+        if (setpgid(0, 0) != 0) { fprintf(stderr, "setpgid %d\n", errno); return 1; }
+        if (tcsetpgrp(2, getpgrp()) != 0) { fprintf(stderr, "tcsetpgrp %d\n", errno); return 1; }
+        write(2, "own\n", 4);
+        for (;;) pause();
     }
     /* a program that ignores SIGINT and never waits: Ctrl-C cannot end it, Ctrl-\\ does (T149) */
     if (argc > 2 && strcmp(argv[2], "int-hold") == 0) {

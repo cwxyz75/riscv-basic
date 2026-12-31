@@ -17,6 +17,8 @@ pub struct Launched {
     /// The program's job, duplicated with MANAGE and TRANSFER only: the asker names it as the payer of what it reads on the program's behalf (a request's strings,
     /// `crate::aread`), and **closes it when the program is reaped**.
     pub job: u64,
+    /// The PID the launcher bound the program with (0: the request carried no token).
+    pub pid: u32,
 }
 
 /// Start the ELF at `offset`..`offset + len` of `image_vmo` with `startup`, forwarding `forward`
@@ -24,7 +26,8 @@ pub struct Launched {
 /// Returns the process handle and the program's job ([`Launched`]), or the
 /// launcher's status (negative; a kernel status or a `proto::file::status` value). The request is one `channel_call`; the channel must
 /// have no other request of this process under way. `processes` is how many processes the program's job may
-/// hold (OD247; 0 is none of its own: the parent's limits apply).
+/// hold (OD247; 0 is none of its own: the parent's limits apply). `token` is the bind token of a `pidd` reservation (SGN6, 0: none): the launcher
+/// binds the program with it before the program starts, and it is **consumed in every case**.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_via(
     ch: u64,
@@ -35,7 +38,71 @@ pub fn spawn_via(
     forward: &[u64],
     txid: u32,
     processes: u16,
+    token: u64,
 ) -> Result<Launched, i32> {
+    let extra = if token != 0 {
+        Extra::Token(token)
+    } else {
+        Extra::None
+    };
+    let r = send(
+        ch, image_vmo, offset, len, startup, forward, txid, processes, extra,
+    );
+    // (a token that did not go is closed here; one that went names nothing)
+    if r.is_err() && token != 0 {
+        sys::handle_close(token);
+    }
+    r
+}
+
+/// [`spawn_via`] into the job `job` (MANAGE and TRANSFER; SGN9, an `exec`): no job is made and the program is bound to no PID. The job
+/// handle is given away and answered back: in [`Launched::job`], or beside the refusal (where the call did not give it back, the value
+/// names nothing, and closing it is harmless).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_in_job(
+    ch: u64,
+    image_vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &Startup,
+    forward: &[u64],
+    txid: u32,
+    processes: u16,
+    job: u64,
+) -> Result<Launched, (i32, u64)> {
+    let mut back = job;
+    let extra = Extra::Job(&mut back);
+    send(
+        ch, image_vmo, offset, len, startup, forward, txid, processes, extra,
+    )
+    .map_err(|e| (e, back))
+}
+
+/// The handle between the image and the program's.
+enum Extra<'a> {
+    None,
+    Token(u64),
+    /// Replaced by the one that comes back with a refusal.
+    Job(&'a mut u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send(
+    ch: u64,
+    image_vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &Startup,
+    forward: &[u64],
+    txid: u32,
+    processes: u16,
+    mut extra: Extra,
+) -> Result<Launched, i32> {
+    let (token, in_job) = match &extra {
+        Extra::None => (0, false),
+        Extra::Token(t) => (*t, false),
+        Extra::Job(j) => (**j, true),
+    };
     // (LLIM3: strings over the inline limit go in a VMO of ours, which travels with the other handles: the launcher forwards it and never reads it)
     // (room for the strings' VMO handle `pack` may add is made here with the copy: `pack` then cannot refuse for want of it)
     let mut own: FVec<u64> = FVec::try_with_capacity(forward.len().saturating_add(1))
@@ -49,6 +116,8 @@ pub fn spawn_via(
         image_len: len,
         processes,
         startup: &startup_bytes,
+        bound: token != 0 && !in_job,
+        in_job,
     }
     .encode()
     .map_err(|e| {
@@ -65,10 +134,13 @@ pub fn spawn_via(
         close_extra(forward, &fwd);
         return Err(d.status);
     }
-    let hs = match FVec::try_with_capacity(1 + fwd.len()) {
+    let hs = match FVec::try_with_capacity(2 + fwd.len()) {
         Ok(mut hs) => {
             // (room was made: these cannot refuse)
             hs.try_push(d.a1 as u64).reserved();
+            if token != 0 {
+                hs.try_push(token).reserved();
+            }
             hs.try_extend_from_slice(&fwd).reserved();
             hs
         }
@@ -98,9 +170,13 @@ pub fn spawn_via(
         Some((_, 0)) if nhandles == launch::reply_handles(0) => Ok(Launched {
             proc: h[0],
             job: h[1],
+            pid: launch::reply_pid(&buf[..len]),
         }),
-        Some((_, status)) if status != 0 && nhandles == 0 => {
-            close_handles();
+        Some((_, status)) if status != 0 && nhandles == 0 => Err(status),
+        Some((_, status)) if status != 0 && nhandles == 1 && in_job => {
+            if let Extra::Job(j) = &mut extra {
+                **j = h[0];
+            }
             Err(status)
         }
         _ => {

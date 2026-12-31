@@ -6,15 +6,15 @@
 //! musl does: the heap has no ceiling of its own, memory is the limit. This file is the machine under it: the lock, the words of
 //! memory, `vmo_create` with `process_map`, and where a thread's cache is.
 //!
-//! **A thread's cache** is in its [`ThreadBlock`] (T244), which `tp` points to: the block `rt_start` makes for the first thread,
-//! or the C library's thread control block. A thread with no block (one started with `thread_spawn` and no `tp`, or a `tp` of its
+//! **A thread's cache** is in its control block ([`Tcb`], T244), below where `tp` points (DL5). A thread with no block (one started with `thread_spawn` and no `tp`, or a `tp` of its
 //! creator's own) allocates from the central part, under the lock.
 //!
 //! **Memory is charged when it is mapped** (`vmo_create` charges the whole size, OD192), so exhaustion (the job's page limit, the
 //! machine's commit limit) is a null return from the allocator and never a fault on first touch. A chunk or a large run with nothing
 //! live in it goes back (`process_unmap`), except one of each, kept for the next request.
 
-use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
+use crate::sys;
+use crate::tls::Tcb;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 use heapcore::{Central, Env, MapError};
@@ -248,23 +248,11 @@ impl Env for UserHeap {
     }
 }
 
-/// The calling thread's block, if `tp` points to one.
-fn block<'a>() -> Option<&'a ThreadBlock> {
-    let tp = crate::thread_pointer();
-    if tp == 0 {
-        return None;
-    }
-    // SAFETY: a `tp` that is not 0 is a thread block of this thread's (`rt_start`'s, on its stack, or a C library's control block,
-    // which begins with one) or memory of the thread's own that its creator chose (the contract of `ThreadBlock`); the magic word
-    // says which. The cache in a block is touched only by its thread, which is in one allocator call at a time: the allocator does
+/// The calling thread's block, if it has one.
+fn block<'a>() -> Option<&'a Tcb> {
+    // SAFETY: the calling thread's own block. The cache in it is touched only by its thread, which is in one allocator call at a time: the allocator does
     // not call itself and no signal handler runs inside it (handlers run where a program waits or calls the library, OD119).
-    unsafe {
-        let block = tp as *const ThreadBlock;
-        if core::ptr::read(core::ptr::addr_of!((*block).magic)) != THREAD_BLOCK_MAGIC {
-            return None;
-        }
-        Some(&*block)
-    }
+    crate::tls::current().map(|t| unsafe { &*t.as_ptr() })
 }
 
 /// The calling thread's cache, if it has a block.
@@ -297,21 +285,6 @@ pub fn retire_thread() {
     }
 }
 
-/// `sys::thread_exit` of a thread whose block is the one `rt_start` made, on its own stack above the caller. Any other `tp` is not
-/// looked into: a creator's value that is no address is left alone, and a C library's block is in the heap, below every stack (the
-/// library retires it itself).
-pub(crate) fn retire_entry_thread() {
-    let probe = 0u8;
-    let sp = core::ptr::addr_of!(probe) as usize;
-    let tp = crate::thread_pointer();
-    // (KLIM4: a thread has no stack maximum of its own but the arena's, so the block `rt_start` made is above the stack pointer and inside the stack arena, as
-    // the stack is: a value outside the arena is a creator's or a C library's)
-    let arena = abi::user::STACK_ARENA_BASE as usize..abi::user::STACK_ARENA_END as usize;
-    if tp > sp && arena.contains(&sp) && arena.contains(&tp) {
-        retire_thread();
-    }
-}
-
 /// FA13's negative control: while set, the heap refuses every allocation.
 #[cfg(feature = "fault-alloc-refuse-every")]
 static FAULT_REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -333,6 +306,7 @@ fn refusing() -> bool {
 // asked; memory is mapped before it is handed out. The host model checks both.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _inside = inside();
         if refusing() {
             return core::ptr::null_mut();
         }
@@ -340,12 +314,14 @@ unsafe impl GlobalAlloc for UserHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _inside = inside();
         if !ptr.is_null() {
             heapcore::free(self, cache(), ptr as usize, layout.size(), layout.align());
         }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _inside = inside();
         if heapcore::same_block(layout.size(), layout.align(), new_size) {
             return ptr;
         }
@@ -360,6 +336,53 @@ unsafe impl GlobalAlloc for UserHeap {
             unsafe { self.dealloc(ptr, layout) };
         }
         new
+    }
+}
+
+/// What runs as a thread that was poked while it was in the heap comes out of it ([`set_poked`]).
+static POKED: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Install what a thread calls as it leaves the heap with its poke word set (the C library, at start-up: a signal that was sent while the thread
+/// was inside is delivered now).
+pub fn set_poked(f: fn()) {
+    POKED.store(f as *mut (), Ordering::Release);
+}
+
+/// The calling thread is in the heap: its count of things it holds is raised (`SignalState::held`), so that no signal handler, which might
+/// allocate, is set up over a cache half changed. Plain loads and stores: the word is the thread's own, and whoever stops the thread reads it
+/// with the thread stopped.
+struct Inside(Option<core::ptr::NonNull<crate::tls::Tcb>>);
+
+fn inside() -> Inside {
+    let t = crate::tls::current();
+    if let Some(t) = t {
+        // SAFETY: the calling thread's block.
+        let held = unsafe { &(*t.as_ptr()).signal.held };
+        held.store(held.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+    Inside(t)
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        let Some(t) = self.0 else {
+            return;
+        };
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: as in `inside`.
+        let signal = unsafe { &(*t.as_ptr()).signal };
+        let held = signal.held.load(Ordering::Relaxed) - 1;
+        signal.held.store(held, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if held == 0 && signal.poke.load(Ordering::Relaxed) != 0 {
+            let f = POKED.load(Ordering::Acquire);
+            if !f.is_null() {
+                // SAFETY: the only value stored is a `fn()` (`set_poked`).
+                unsafe { core::mem::transmute::<*mut (), fn()>(f)() };
+            }
+        }
     }
 }
 

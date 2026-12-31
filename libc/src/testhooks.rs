@@ -1,0 +1,268 @@
+//! What `ctest sigrestart` (SGN2) needs and C cannot do: interrupt another thread for a signal (`pthread_kill` is SGN4's), and be the server of its own
+//! calls, so that a signal lands exactly between a server's read of a request and its answer. Not an interface of the library.
+
+use core::ffi::c_int;
+use core::sync::atomic::Ordering;
+
+use proto::net as pn;
+use rt::abi::signals as sg;
+use rt::sys;
+use rt::tls::Tcb;
+
+use crate::errno;
+
+/// Send `sig` to the thread `t` and end its wait.
+///
+/// # Safety
+/// `t` is a live, joinable thread's `pthread_t`.
+#[no_mangle]
+pub unsafe extern "C" fn __os_signal_thread(t: usize, sig: c_int) -> c_int {
+    let t = t as *mut Tcb;
+    let _entry = crate::sig::enter();
+    crate::sig::send_quiet(&(*t).signal, sig);
+    sys::thread_interrupt((*t).posix.handle.load(Ordering::SeqCst)).status
+}
+
+/// Make `sig` pending for the thread `t` without ending its wait: it is due with the next one that does.
+///
+/// # Safety
+/// As [`__os_signal_thread`].
+#[no_mangle]
+pub unsafe extern "C" fn __os_post_thread(t: usize, sig: c_int) {
+    let _entry = crate::sig::enter();
+    crate::sig::send_quiet(&(*(t as *mut Tcb)).signal, sig);
+}
+
+/// Make `sig` pending for the calling thread and look at nothing: as it is after a stop that found the thread inside the library, with no look
+/// left to come before the library is left.
+#[no_mangle]
+pub extern "C" fn __os_pend_quietly(sig: c_int) {
+    crate::sig::send_quiet(crate::sig::me(), sig);
+}
+
+/// The next wait of the calling thread that sleeps first sets `*entered` and waits `ms` more, taking whatever interrupt comes meanwhile: the
+/// gap between its look for signals and its sleep, as wide as a sender needs (`sig::sleep_gap`).
+///
+/// # Safety
+/// `entered` stays writable until that wait.
+#[no_mangle]
+pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
+    crate::sig::set_sleep_gap(entered, ms as u64);
+}
+
+/// The calling thread's next wait, as it asks whether it can hear, finds an ask of the process server's to make again, as after a refusal,
+/// and sets `*entered` and waits `ms` more before it makes it: after its look for signals, before its sleep.
+///
+/// # Safety
+/// `entered` stays writable until that wait.
+#[no_mangle]
+pub unsafe extern "C" fn __os_word_gap(entered: *mut c_int, ms: c_int) {
+    crate::sig::set_word_gap(entered, ms as u64);
+}
+
+/// `sig` is delivered to the calling thread as the library is left, and that delivery sleeps `ms` after its last look for signals, with `entered` set.
+///
+/// # Safety
+/// `entered` stays writable until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_leave_gap(entered: *mut c_int, ms: c_int, sig: c_int) {
+    crate::sig::leave_gap(entered, ms as u64, sig);
+}
+
+/// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent
+/// passed on). 0 where the kernel has no such selector.
+#[no_mangle]
+pub extern "C" fn __os_test_debug_stat(which: u64, arg: u64) -> u64 {
+    sys::debug_stat2(which, arg)
+}
+
+/// The calling thread's library depth: 0 in the program's own code.
+#[no_mangle]
+pub extern "C" fn __os_test_depth() -> c_int {
+    rt::tls::current().map_or(0, |t| {
+        // SAFETY: the calling thread's own block.
+        unsafe { (*t.as_ptr()).signal.depth.load(Ordering::Relaxed) as c_int }
+    })
+}
+
+/// A channel: `fds[0]` for [`__os_test_call`] and the like, `fds[1]` for the server's end.
+///
+/// # Safety
+/// `ends` has room for two.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_channel(ends: *mut u64) -> c_int {
+    let r = sys::channel_create();
+    *ends = r.a1 as u64;
+    *ends.add(1) = r.a2 as u64;
+    r.status
+}
+
+fn done(r: Result<u64, rt::fs::FsError>) -> i64 {
+    match r {
+        Ok(a) => a as i64,
+        Err(e) => {
+            errno::set(crate::fd::errno_of(e.status()));
+            -1
+        }
+    }
+}
+
+/// A file call (`SYNC`) on `ch`: the number the server answered with, or -1 and `errno`.
+#[no_mangle]
+pub extern "C" fn __os_test_call(ch: u64) -> i64 {
+    let _entry = crate::sig::enter();
+    let mut fs = rt::fs::Fs::new(ch);
+    done(
+        fs.call(proto::file::op::SYNC, 0, 0, 0, 0, &[], None)
+            .map(|a| a.a),
+    )
+}
+
+/// A `MakeRoom` on `ch`: what the server answered, or -1 and `errno`.
+#[no_mangle]
+pub extern "C" fn __os_test_room(ch: u64) -> i64 {
+    let _entry = crate::sig::enter();
+    let mut fs = rt::fs::Fs::new(ch);
+    done(
+        fs.call(
+            proto::file::op::MAKE_ROOM,
+            proto::file::room::BUDGET,
+            0,
+            0,
+            4096,
+            &[],
+            None,
+        )
+        .map(|a| a.a),
+    )
+}
+
+/// A file write (`WRITE`, the connection has no stream): the number of bytes, or -1 and `errno`.
+///
+/// # Safety
+/// `buf` holds `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_write(ch: u64, buf: *const u8, len: usize) -> i64 {
+    let _entry = crate::sig::enter();
+    let mut fs = rt::fs::Fs::new(ch);
+    let data = core::slice::from_raw_parts(buf, len);
+    done(fs.write(0, data).map(|n| n as u64))
+}
+
+/// An `Accept` on `ch` as a listener's channel: 0, or -1 and `errno`.
+#[no_mangle]
+pub extern "C" fn __os_test_accept(ch: u64) -> c_int {
+    let _entry = crate::sig::enter();
+    let listener = rt::net::Listener::from_channel(ch, 1, (0, 0));
+    let r = listener.try_accept();
+    // (the channel is the program's)
+    core::mem::forget(listener);
+    match r {
+        Ok(_) => 0,
+        Err(e) => {
+            errno::set(crate::socket::errno_of_net(e));
+            -1
+        }
+    }
+}
+
+/// The server's end: wait (up to `ms`) for a request and read it. The call's reply id (0: none came), with the request's txid in `txid`.
+///
+/// # Safety
+/// `txid` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_read(ch: u64, ms: u64, txid: *mut u32) -> u64 {
+    let w = sys::object_wait(ch, sg::READABLE, sys::clock_get() + ms);
+    if w.status != 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 4096];
+    let mut handles = [0u64; 4];
+    let r = sys::channel_read(
+        ch,
+        buf.as_mut_ptr(),
+        buf.len(),
+        handles.as_mut_ptr(),
+        handles.len(),
+    );
+    if r.status != 0 {
+        return 0;
+    }
+    for &h in handles.iter().take(r.a2) {
+        sys::handle_close(h);
+    }
+    *txid = proto::file::peek_txid(&buf[..r.a1]).unwrap_or(0);
+    r.a3 as u64
+}
+
+/// Answer a file call with the number `a` (and `a` as the count of a write).
+#[no_mangle]
+pub extern "C" fn __os_test_reply(ch: u64, id: u64, txid: u32, a: u64) -> c_int {
+    let _entry = crate::sig::enter();
+    let reply = proto::file::Reply {
+        txid,
+        status: 0,
+        a,
+        payload: &[],
+    }
+    .encode()
+    .unwrap_or_default();
+    rt::service::answer(ch, id, &reply, &[]);
+    0
+}
+
+/// Say on the server's end that a connection waits (what `netd` sets on a listener's channel).
+#[no_mangle]
+pub extern "C" fn __os_test_waiting(server: u64) -> c_int {
+    sys::object_signal_peer(server, 0, pn::LISTENER_WAITING).status
+}
+
+/// Answer an `Accept` with a connection.
+#[no_mangle]
+pub extern "C" fn __os_test_reply_accept(server: u64, id: u64) -> c_int {
+    let _entry = crate::sig::enter();
+    let Ok(body) = pn::encode_accept_reply(([127, 0, 0, 1], 1), ([127, 0, 0, 1], 2)) else {
+        return -1;
+    };
+    let Ok(reply) = pn::encode_ep_reply(0, &body) else {
+        return -1;
+    };
+    rt::service::answer(server, id, &reply, &[]);
+    0
+}
+
+/// The thread whose next server call between a look and a sleep drops the socket held in `LINGERING`, and that socket.
+static LINGER_OF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LINGER_ENTERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LINGERING: crate::sync::Mutex<Option<crate::socket::SockRef>> =
+    crate::sync::Mutex::new(None);
+
+/// The calling thread's next wait on a set drops, between its look and its sleep, the reference to the socket `fd` taken here: the last one,
+/// once `fd` is closed, so that a socket with `SO_LINGER` lingers there. `*entered` is set as the drop begins.
+///
+/// # Safety
+/// `entered` is writable until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_linger_in_next_look(fd: c_int, entered: *mut c_int) {
+    let _entry = crate::sig::enter();
+    if let Ok(Some(s)) = crate::fd::socket_of(fd) {
+        *LINGERING.lock() = Some(s);
+        LINGER_ENTERED.store(entered as usize, Ordering::SeqCst);
+        LINGER_OF.store(
+            crate::sig::me() as *const rt::tls::SignalState as usize,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+pub(crate) fn linger_now() {
+    if LINGER_OF.load(Ordering::Relaxed) != crate::sig::me() as *const rt::tls::SignalState as usize
+    {
+        return;
+    }
+    LINGER_OF.store(0, Ordering::SeqCst);
+    let held = LINGERING.lock().take();
+    // SAFETY: the hook's caller keeps it writable.
+    unsafe { (LINGER_ENTERED.load(Ordering::SeqCst) as *mut c_int).write_volatile(1) };
+    drop(held);
+}

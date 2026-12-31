@@ -974,7 +974,7 @@ pub fn flush_after_fail<M: PhysMem, E: Env + ?Sized>(
 pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
-    mut p: ipc::PagerObj,
+    p: &mut ipc::PagerObj,
 ) {
     // (a section the caller left open ends first: the kernel's table and the end's object come before the family in the order)
     mem.end();

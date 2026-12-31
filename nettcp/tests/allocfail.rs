@@ -98,13 +98,12 @@ fn a_half_open_record_allocates_nothing_and_a_refused_provide_changes_nothing() 
 fn a_refused_growth_leaves_each_ring_whole() {
     let make = || {
         let (mut a, mut b) = established(cfg(), 1000, 5000);
-        let mut lim = limiter();
         // (three full segments: Nagle would hold a short tail)
         assert_eq!(a.write(&[7u8; 4380]), 4380);
         let segs = out_segs(&mut a, 0);
         // every other segment, so that the receiver holds ranges
         for s in segs.iter().skip(1) {
-            feed(&mut b, s, 0, &mut lim);
+            feed(&mut b, s, 0);
         }
         (a, b, segs)
     };
@@ -135,8 +134,7 @@ fn a_refused_growth_leaves_each_ring_whole() {
             assert!(!b.grow(want_s, want_r).1, "with memory back it grows");
             assert_eq!(b.charged_bytes(), before + cost);
             // the ranges survived: the missing first segment releases everything
-            let mut lim = limiter();
-            feed(&mut b, &segs[0], 0, &mut lim);
+            feed(&mut b, &segs[0], 0);
             assert_eq!(b.readable(), 4380, "allocation {n}");
         }
         if !reached {
@@ -151,14 +149,13 @@ fn quiet(c: &mut Conn, s: &S, now: u64) -> Vec<Vec<u8>> {
     let (f, t) = (c.tuple.remote, c.tuple.local);
     let bytes = encode(s, f, t, c.tuple.rport, c.tuple.lport);
     let parsed = tcp::parse(&bytes, f, t).unwrap();
-    let mut lim = limiter();
     let mut out = [[0u8; 1600]; 16];
     let mut lens = [0usize; 16];
     let mut count = 0;
     failalloc::start(1);
     failalloc::set_persist(true);
     failalloc::arm();
-    c.on_segment(&parsed, now, &mut lim);
+    c.on_segment(&parsed, now);
     while count < 16 {
         match c.poll(now, &mut out[count]) {
             Some(n) => lens[count] = n,
@@ -228,15 +225,14 @@ fn the_events_waiting_never_exceed_their_bound() {
     let parsed = tcp::parse(&bytes, A, B).unwrap();
     let mut b = Conn::accept(tuple_b(), &parsed, 5000, cfg(), 0);
     out_segs(&mut b, 0);
-    let mut lim = limiter();
     // the handshake's ACK carries the FIN; then every call that can end it, without the events being taken
-    feed(&mut b, &seg(ACK | FIN, 1001, 5001, 65535, &[]), 0, &mut lim);
+    feed(&mut b, &seg(ACK | FIN, 1001, 5001, 65535, &[]), 0);
     for _ in 0..10 {
         b.abort();
         b.close();
         b.shutdown_write();
     }
-    feed(&mut b, &seg(RST, 1002, 0, 0, &[]), 1, &mut lim);
+    feed(&mut b, &seg(RST, 1002, 0, 0, &[]), 1);
     b.on_timer(u64::MAX / 2);
     b.abort();
     let ev = b.take_events();

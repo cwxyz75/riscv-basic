@@ -16,9 +16,6 @@ use crate::{rd_u16, rd_u32, startup, Enc};
 use falloc::{FVec, NoMemory};
 
 pub const OP_SPAWN: u16 = 1;
-/// Send a signal to a program in the asker's chain: `txid:u32, op:u16 (2), reserved:u16 (0), pid:u32, sig:u32`.
-pub const OP_SIGNAL: u16 = 2;
-pub const SIGNAL_BYTES: usize = 16;
 /// The terminal, for a program that is the foreground job: `txid:u32, op:u16 (3), what:u16, value:u32, reserved:u32 (0)`. The reply
 /// is the spawn reply with the answer in its last field. `what`: `TERM_GET_MODE` (the answer is `proto::console::mode` bits),
 /// `TERM_GET_SIZE` (`cols | rows << 16`), `TERM_SET_MODE` (`value` is the mode bits). The shell puts the mode back when the job ends.
@@ -33,12 +30,19 @@ pub const HEADER: usize = 24;
 pub const HANDLES: usize = 3;
 /// `flags` bit 1: the request carries the descriptor bundle (DSC2), one handle after the three standard ones and before the strings' VMO.
 pub const FLAG_BUNDLE: u32 = 2;
-/// The most handles a request carries: the three, the bundle and the strings' VMO.
-pub const MAX_HANDLES: usize = HANDLES + 1 + 1;
+/// `flags` bit 2 (SGN6): the request carries the new program's registration with the process server, two handles after the bundle and before
+/// the strings' VMO: its connection to `pidd` and the bind token, both from the requester's own `RESERVE`. A shell with a process server starts
+/// no program without them.
+pub const FLAG_PID: u32 = 4;
+/// `flags` bit 3 (SGN9): the program is the new image of an `exec` by the requester: one handle where the registration's two would be, its
+/// connection to `pidd`, from the requester's `EXEC_PREPARE`. It is started in the requester's job and bound to no PID; not with [`FLAG_PID`].
+pub const FLAG_EXEC: u32 = 8;
+/// The most handles a request carries: the three, the bundle, the registration's two and the strings' VMO.
+pub const MAX_HANDLES: usize = HANDLES + 1 + 2 + 1;
 
-/// How many handles a request carries: the three, the bundle if `bundle`, and the strings' VMO if `in_vmo`.
-pub const fn handle_count(bundle: bool, in_vmo: bool) -> usize {
-    HANDLES + bundle as usize + in_vmo as usize
+/// How many handles a request carries: the three, the bundle if `bundle`, the registration's two if `pid`, and the strings' VMO if `in_vmo`.
+pub const fn handle_count(bundle: bool, pid: bool, in_vmo: bool) -> usize {
+    HANDLES + bundle as usize + 2 * pid as usize + in_vmo as usize
 }
 /// `flags` bit 0: the strings are in a VMO, the request's fourth handle (read with `vmo_read`, `strings_len` bytes), not inline.
 pub const FLAG_STRINGS_VMO: u32 = 1;
@@ -52,6 +56,10 @@ pub struct Request<'a> {
     pub txid: u32,
     /// The request carries the descriptor bundle ([`FLAG_BUNDLE`]).
     pub bundle: bool,
+    /// The request carries a registration ([`FLAG_PID`]).
+    pub pid: bool,
+    /// The request is an `exec`'s ([`FLAG_EXEC`]).
+    pub exec: bool,
     /// The program, by the name the shell knows commands by.
     pub prog: &'a [u8],
     pub args: Strings<'a>,
@@ -104,6 +112,10 @@ pub struct Head<'a> {
     pub txid: u32,
     /// The request carries the descriptor bundle (see [`Request::bundle`]).
     pub bundle: bool,
+    /// The request carries a registration (see [`Request::pid`]).
+    pub pid: bool,
+    /// The request is an `exec`'s (see [`Request::exec`]).
+    pub exec: bool,
     pub prog: &'a [u8],
     pub nargs: usize,
     pub nenv: usize,
@@ -194,6 +206,41 @@ pub fn encode_with(
     env: &[&[u8]],
     bundle: bool,
 ) -> Result<Encoded, SpawnError> {
+    encode_registered(txid, prog, args, env, bundle, false)
+}
+
+/// [`encode_with`] for a request that may carry a registration with the process server ([`FLAG_PID`]).
+pub fn encode_registered(
+    txid: u32,
+    prog: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
+    bundle: bool,
+    pid: bool,
+) -> Result<Encoded, SpawnError> {
+    let flags = if pid { FLAG_PID } else { 0 };
+    encode_flagged(txid, prog, args, env, bundle, flags)
+}
+
+/// The request of an `exec` ([`FLAG_EXEC`]).
+pub fn encode_exec(
+    txid: u32,
+    prog: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
+    bundle: bool,
+) -> Result<Encoded, SpawnError> {
+    encode_flagged(txid, prog, args, env, bundle, FLAG_EXEC)
+}
+
+fn encode_flagged(
+    txid: u32,
+    prog: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
+    bundle: bool,
+    registration: u32,
+) -> Result<Encoded, SpawnError> {
     if prog.is_empty() {
         return Err(SpawnError::BadLength);
     }
@@ -216,7 +263,11 @@ pub fn encode_with(
             .u32(args.len() as u32)
             .u32(env.len() as u32)
             .u32(strings_len as u32)
-            .u32(if bundle { FLAG_BUNDLE } else { 0 } | if in_vmo { FLAG_STRINGS_VMO } else { 0 })
+            .u32(
+                if bundle { FLAG_BUNDLE } else { 0 }
+                    | registration
+                    | if in_vmo { FLAG_STRINGS_VMO } else { 0 },
+            )
             .u32(prog.len() as u32)
             .bytes(prog);
     };
@@ -272,10 +323,14 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     let nenv = rd_u32(b, 12).ok_or(SpawnError::TooShort)? as usize;
     let strings_len = rd_u32(b, 16).ok_or(SpawnError::TooShort)? as usize;
     let flags = rd_u32(b, 20).ok_or(SpawnError::TooShort)?;
-    if flags & !(FLAG_STRINGS_VMO | FLAG_BUNDLE) != 0 {
+    if flags & !(FLAG_STRINGS_VMO | FLAG_BUNDLE | FLAG_PID | FLAG_EXEC) != 0
+        || flags & (FLAG_PID | FLAG_EXEC) == FLAG_PID | FLAG_EXEC
+    {
         return Err(SpawnError::BadOp);
     }
     let bundle = flags & FLAG_BUNDLE != 0;
+    let pid = flags & FLAG_PID != 0;
+    let exec = flags & FLAG_EXEC != 0;
     let in_vmo = flags & FLAG_STRINGS_VMO != 0;
     if strings_len > startup::BLOCK_MAX {
         return Err(SpawnError::TooBig);
@@ -317,6 +372,8 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     Ok(Head {
         txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
         bundle,
+        pid,
+        exec,
         prog,
         nargs,
         nenv,
@@ -329,14 +386,14 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
 impl Head<'_> {
     /// How many handles the request carries (see [`handle_count`]).
     pub fn handle_count(&self) -> usize {
-        handle_count(self.bundle, self.in_vmo)
+        handle_count(self.bundle, self.pid, self.in_vmo) + self.exec as usize
     }
 }
 
 impl Request<'_> {
     /// How many handles the request carries (its strings are inline).
     pub fn handle_count(&self) -> usize {
-        handle_count(self.bundle, false)
+        handle_count(self.bundle, self.pid, false) + self.exec as usize
     }
 }
 
@@ -379,6 +436,8 @@ impl<'a> Head<'a> {
         Ok(Request {
             txid: self.txid,
             bundle: self.bundle,
+            pid: self.pid,
+            exec: self.exec,
             prog: self.prog,
             args: Strings {
                 rest: &block[args_at..],
@@ -402,7 +461,7 @@ pub fn decode(b: &[u8]) -> Result<Request<'_>, SpawnError> {
 }
 
 /// The reply to a spawn: `txid:u32, status:i32, pid:u32` (the new program's pid, 0 on failure), and on success its process
-/// handle. The reply to a signal request is the same shape with pid 0.
+/// handle. The reply to a terminal request is the same shape.
 pub fn encode_reply(txid: u32, status: i32, pid: u32) -> Result<FVec<u8>, NoMemory> {
     crate::new_buf(|out| encode_reply_into(out, txid, status, pid))
 }
@@ -426,33 +485,12 @@ pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, u32)> {
     Some((rd_u32(b, 0)?, rd_u32(b, 4)? as i32, rd_u32(b, 8)?))
 }
 
-pub fn encode_signal(txid: u32, pid: u32, sig: u32) -> Result<FVec<u8>, NoMemory> {
-    crate::new_buf(|out| encode_signal_into(out, txid, pid, sig))
-}
-
-/// [`encode_signal`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
-pub fn encode_signal_into(
-    out: &mut FVec<u8>,
-    txid: u32,
-    pid: u32,
-    sig: u32,
-) -> Result<(), NoMemory> {
-    let mut e = Enc::new(out, SIGNAL_BYTES)?;
-    e.u32(txid).u16(OP_SIGNAL).u16(0).u32(pid).u32(sig);
-    e.done()
-}
-
 /// A request a program sends the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
     Spawn(Request<'a>),
     /// A spawn request whose strings are in the VMO it carries as its fourth handle (read them, then [`Head::with_strings`]).
     SpawnSplit(Head<'a>),
-    Signal {
-        txid: u32,
-        pid: u32,
-        sig: u32,
-    },
     Term {
         txid: u32,
         what: u16,
@@ -485,16 +523,6 @@ pub fn decode_message(b: &[u8]) -> Result<Message<'_>, SpawnError> {
             txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
             what: rd_u16(b, 6).ok_or(SpawnError::TooShort)?,
             value: rd_u32(b, 8).ok_or(SpawnError::TooShort)?,
-        });
-    }
-    if rd_u16(b, 4) == Some(OP_SIGNAL) {
-        if b.len() != SIGNAL_BYTES || rd_u16(b, 6) != Some(0) {
-            return Err(SpawnError::BadLength);
-        }
-        return Ok(Message::Signal {
-            txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
-            pid: rd_u32(b, 8).ok_or(SpawnError::TooShort)?,
-            sig: rd_u32(b, 12).ok_or(SpawnError::TooShort)?,
         });
     }
     let h = decode_head(b)?;
@@ -559,8 +587,17 @@ mod tests {
         let r = decode(&b).unwrap();
         assert!(r.bundle);
         assert_eq!(r.handle_count(), 4);
-        assert_eq!(handle_count(false, true), HANDLES_WITH_VMO);
-        assert_eq!(handle_count(true, true), MAX_HANDLES);
+        assert_eq!(handle_count(false, false, true), HANDLES_WITH_VMO);
+        assert_eq!(handle_count(true, true, true), MAX_HANDLES);
+        // a registration: the flag, and two more handles
+        let Encoded::Inline(p) = encode_registered(7, b"ls", &[b"ls"], &[], true, true).unwrap()
+        else {
+            panic!("split")
+        };
+        assert_eq!(p[20..24], 6u32.to_le_bytes());
+        let r = decode(&p).unwrap();
+        assert!(r.pid);
+        assert_eq!(r.handle_count(), 6);
         // with the strings in a VMO both the bundle bit and the VMO flag are in the head
         let big: Vec<Vec<u8>> = (0..5000u32)
             .map(|i| std::format!("argument-{i}").into_bytes())
@@ -573,8 +610,19 @@ mod tests {
             panic!("not split")
         };
         assert_eq!((h.bundle, h.in_vmo, h.handle_count()), (true, true, 5));
-        // the streams' bits of STR9 (4, 8, 16) are gone: refused like any unknown bit
-        for bit in [4u8, 8, 16] {
+        // an `exec` (SGN9): the flag, and one handle where a registration's two would be; never with a registration
+        let Encoded::Inline(e) = encode_exec(7, b"ls", &[b"ls"], &[], true).unwrap() else {
+            panic!("split")
+        };
+        assert_eq!(e[20..24], 10u32.to_le_bytes());
+        let r = decode(&e).unwrap();
+        assert!(r.exec && !r.pid && r.bundle);
+        assert_eq!(r.handle_count(), 5);
+        let mut both = e.to_vec();
+        both[20] |= FLAG_PID as u8;
+        assert_eq!(decode(&both), Err(SpawnError::BadOp));
+        // unknown bits are refused (8, the other of STR9's streams' bits, is `exec`'s now)
+        for bit in [16u8, 32] {
             let mut f = b.clone();
             f[20] = bit | FLAG_BUNDLE as u8;
             assert_eq!(decode(&f), Err(SpawnError::BadOp));
@@ -719,43 +767,11 @@ mod tests {
     }
 
     #[test]
-    fn replies_and_signals_round_trip() {
+    fn replies_round_trip() {
         assert_eq!(
             decode_reply(&encode_reply(5, -3, 9).unwrap()),
             Some((5, -3, 9))
         );
         assert_eq!(decode_reply(&[0; 8]), None);
-        let m = encode_signal(4, 77, 15).unwrap().to_vec();
-        assert_eq!(
-            decode_message(&m),
-            Ok(Message::Signal {
-                txid: 4,
-                pid: 77,
-                sig: 15
-            })
-        );
-        for cut in 0..m.len() {
-            assert!(decode_message(&m[..cut]).is_err(), "cut {cut}");
-        }
-        let mut longer = m.clone();
-        longer.push(0);
-        assert!(decode_message(&longer).is_err());
-        let t = encode_term(6, TERM_SET_MODE, 5).unwrap().to_vec();
-        assert_eq!(
-            decode_message(&t),
-            Ok(Message::Term {
-                txid: 6,
-                what: TERM_SET_MODE,
-                value: 5
-            })
-        );
-        for cut in 0..t.len() {
-            assert!(decode_message(&t[..cut]).is_err(), "cut {cut}");
-        }
-        let mut dirty = t.clone();
-        dirty[12] = 1;
-        assert!(decode_message(&dirty).is_err());
-        let sp = inline(encode(1, b"x", &[b"x"], &[]).unwrap());
-        assert!(matches!(decode_message(&sp), Ok(Message::Spawn(_))));
     }
 }

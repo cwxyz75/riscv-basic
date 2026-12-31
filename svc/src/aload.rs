@@ -77,6 +77,17 @@ pub trait Env {
     fn handle_replace(&mut self, h: u64, rights: u32) -> Result<u64, i32>;
     fn process_kill(&mut self, proc: u64);
     fn close(&mut self, h: u64);
+    /// The last thing before `proc` is given its startup message and started (SGN6: it is bound to the process server). A non-zero status
+    /// refuses the start: everything made is released.
+    fn before_start(&mut self, _proc: u64) -> i32 {
+        0
+    }
+    /// Whether [`Env::before_start`] gave someone the power to end `proc`. Its start is then BAD_STATE only because they have (a signal to
+    /// its PID, OD493; the process's teardown may still be under way, so there is nothing to look at yet): such a program was started, as far
+    /// as its starter is told. It has ended, of that signal.
+    fn has_an_ender(&mut self, _proc: u64) -> bool {
+        false
+    }
 }
 
 /// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
@@ -229,6 +240,10 @@ pub fn start_process<E: Env>(
     handles: &[u64],
     moved: &mut bool,
 ) -> Result<(), SpawnError> {
+    let gate = env.before_start(proc);
+    if gate != 0 {
+        return Err(sys_err(gate));
+    }
     let (mine, theirs) = env.channel_create().map_err(sys_err)?;
     let w = env.channel_write(mine, startup, handles);
     env.close(mine);
@@ -240,6 +255,9 @@ pub fn start_process<E: Env>(
     let started = env.process_start(proc, entry, stack_top, theirs);
     if started != 0 {
         env.close(theirs);
+        if started == abi::status::Status::BadState.code() && env.has_an_ender(proc) {
+            return Ok(());
+        }
         return Err(sys_err(started));
     }
     Ok(())
@@ -386,7 +404,8 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
     match built {
         Ok(()) => narrow(env, proc),
         Err(e) => {
-            // Closing the last handle to a process that never ran ends it, and frees it with everything mapped into it.
+            // Killed, not only closed: a process server may hold a handle by now (SGN6: `before_start`), so ours need not be the last.
+            env.process_kill(proc);
             env.close(proc);
             if !moved {
                 close_all(env, handles);
@@ -596,6 +615,8 @@ impl Machine {
             env.close(vmo);
         }
         if self.proc != 0 {
+            // (killed, not only closed: a process server may hold a handle by now, SGN6)
+            env.process_kill(self.proc);
             env.close(core::mem::take(&mut self.proc));
         }
         if !self.moved {

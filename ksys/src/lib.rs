@@ -24,6 +24,8 @@ extern crate alloc;
 pub use kcore::refuse;
 pub mod aread;
 mod create;
+mod entry;
+pub use entry::{entry, Entry};
 mod handles;
 pub mod stream;
 pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};
@@ -98,12 +100,12 @@ pub use thread::{
     charge_thread, charge_thread_sized, clamp_prio, credit_thread, credit_thread_sized,
     initial_general, part_resume, part_suspend, process_start, process_start_abandoned,
     process_start_commit, process_start_record, process_start_reserve, process_start_room_fit,
-    process_start_room_off, process_start_unmap, spawn_pre, thread_blocks, thread_is_suspended,
-    thread_registered_by_spawner, thread_registered_locked, thread_resume, thread_spawn,
-    thread_spawn_locked, thread_spawn_plan, thread_spawn_planned, thread_spawn_pre,
-    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
-    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnErr,
-    SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
+    process_start_room_off, process_start_unmap, spawn_pre, suspend_flags, thread_blocks,
+    thread_is_suspended, thread_registered_by_spawner, thread_registered_locked, thread_resume,
+    thread_self, thread_spawn, thread_spawn_locked, thread_spawn_plan, thread_spawn_planned,
+    thread_spawn_pre, thread_spawn_record, thread_spawn_sections, thread_state_target,
+    thread_stop_pending, thread_suspend, thread_suspend_forget, thread_unparked, total_threads,
+    Spawn, SpawnErr, SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,
@@ -114,16 +116,16 @@ pub use vmo::{
 pub use wait::{
     channel_call_end, channel_call_keep_failed, channel_call_park, channel_call_ready,
     channel_call_reply, channel_call_reply_deferred, channel_call_resume, channel_call_send,
-    channel_call_send_staged, channel_call_waits_again, encode_record, futex_flags,
-    futex_pi_maps_shared, futex_pi_peek, futex_pi_resolve, futex_pi_word_of_owner,
+    channel_call_send_staged, channel_call_unroomed, channel_call_waits_again, encode_record,
+    futex_flags, futex_pi_maps_shared, futex_pi_peek, futex_pi_resolve, futex_pi_word_of_owner,
     futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
     futex_wake_keyed, futex_wake_resolve, object_wait_bytes_check, object_wait_check,
     object_wait_report, port_poll_many, port_wait_many_check, port_wait_many_report,
-    reply_wait_args, reply_wait_record, settle_need, settle_step, settle_verdict, Call, FutexCheck,
-    FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord, ReplyWait, RequeueWord, SettleStep,
-    WakeArgs,
+    reply_wait_args, reply_wait_record, settle_need, settle_step, settle_verdict, write_records,
+    Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord, ReplyWait, RequeueWord,
+    SettleStep, WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};

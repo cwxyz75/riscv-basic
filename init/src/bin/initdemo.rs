@@ -13,9 +13,37 @@ use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
+#[path = "../../../daemons/src/init_stack.rs"]
+mod init_stack;
 #[path = "../../../daemons/src/session.rs"]
 mod session;
 use session::*;
+
+/// The processes `pidd` knows at which the `pidd-restart` command's aid makes it die: more than a session at its prompt has (init, `memd`,
+/// `sessiond`, the shell), so that the script says when, by starting programs.
+const KILL_AT: u32 = 12;
+
+/// The `pidd-restart` command's hand on `init`'s supervision: the process server is made to die once, when [`KILL_AT`] processes run.
+struct KillPidd {
+    killed: bool,
+}
+
+impl init_stack::Aid for KillPidd {
+    fn wake(&mut self) -> u64 {
+        if self.killed {
+            u64::MAX
+        } else {
+            rt::sys::clock_get() + 100
+        }
+    }
+
+    fn look(&mut self, pidd: u64, pidd_proc: u64) {
+        if rt::pid::summary(pidd, 0).is_ok_and(|(running, ..)| running >= KILL_AT) {
+            rt::sys::process_kill(pidd_proc, -1);
+            self.killed = true;
+        }
+    }
+}
 
 /// Read the boot image table through the VMO: (header, then entries) as `proto::bootimg::parse`
 /// wants contiguous bytes, so read the whole image (the REPL's test images are small) into the heap.
@@ -167,6 +195,11 @@ pub fn app_main() -> i32 {
                 if line.as_slice() == b"detach" {
                     // test aid for UV7: a terminal backend that closes and a new one that attaches
                     return detach_test(serial, image_vmo, &img, &entries);
+                }
+                if line.as_slice() == b"pidd-restart" {
+                    // test aid for SGN6: `init`'s own supervision, with a process server that dies under a running session
+                    let mut aid = KillPidd { killed: false };
+                    return init_stack::run_sessiond(serial, image_vmo, false, &mut aid);
                 }
                 if line.as_slice() == b"quit" {
                     let _ = io::write_all(serial, b"bye\r\n");
@@ -338,6 +371,7 @@ fn run_program(
         &[in_r, out_w],
         txid,
         0,
+        0,
     );
     sys::handle_close(in_w); // an empty stdin: end of stream at once
     let (proc, job) = match proc {
@@ -461,40 +495,20 @@ fn fs_write(root: &mut rt::fs::Fs, path: &[u8], text: &[u8]) -> String {
     }
 }
 
-/// Narrow a handle to `rights` (duplicate, then replace the duplicate, then close the original).
-fn narrow_handle(h: u64, rights: u32) -> Option<u64> {
-    use rt::sys;
-    let d = sys::handle_duplicate(h, rt::abi::rights::Rights::SAME.0);
-    if d.status != 0 {
-        return None;
-    }
-    let n = sys::handle_replace(d.a1 as u64, rights);
-    sys::handle_close(h);
-    (n.status == 0).then_some(n.a1 as u64)
-}
-
 /// S4d test aid: start `consoled` with the serial socket, then talk to it on the terminal socket
 /// as a stand-in for the shell. Lines from the terminal are answered like this:
-/// `spin` starts the `spin` program and registers it as the foreground job; `flood` writes
-/// 500000 bytes in one go; `quit` and Ctrl-D (a lone 0x04) end the session; a lone 0x03
-/// (Ctrl-C) reports `interrupt` and what became of the job; anything else answers `got: <line>`.
+/// `flood` writes 500000 bytes in one go; `quit` and Ctrl-D (a lone 0x04) end the session; anything else answers
+/// `got: <line>`. A Ctrl-C (the owner's `INTERRUPT` bit: it is no byte) reports `interrupt`. (What a key does to the
+/// foreground group is the shell test's: this stand-in is no process of the process server.)
 /// UV4: `raw`, `cbreak` and `size` switch the terminal's mode (see `terminal_demo`), `resize` sets the window size
 /// and reads it back.
 fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -> i32 {
-    use rt::abi::rights::Rights;
+    use rt::abi::status::Status;
     use rt::sys;
     let Some(cimg) = image_entry(img, entries, b"bin/consoled") else {
         return 20;
     };
-    let kill_wait =
-        rt::abi::rights::ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
-    let (Some(spin_img), tty, ctl_pair) = (
-        image_entry(img, entries, b"bin/spin"),
-        sys::socket_create(),
-        sys::channel_create(),
-    ) else {
-        return 21;
-    };
+    let (tty, ctl_pair) = (sys::socket_create(), sys::channel_create());
     if tty.status != 0 || ctl_pair.status != 0 {
         return 22;
     }
@@ -514,14 +528,22 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
         return 24;
     };
     let _ = io::write_all(tty_mine, b"console ready\n");
-    let mut job: Option<u64> = None;
     let mut line: Vec<u8> = Vec::new();
     let mut txid = 0u32;
     let mut buf = [0u8; 64];
     'session: loop {
-        let n = match io::read(tty_mine, &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        if owner_bits(ctl_mine) & proto::console::owner::INTERRUPT != 0 {
+            line.clear();
+            let _ = io::write_all(tty_mine, b"interrupt\n");
+        }
+        let r = sys::socket_read(tty_mine, buf.as_mut_ptr(), buf.len());
+        let n = match r.status() {
+            Some(Status::Ok) if r.a1 > 0 => r.a1,
+            Some(Status::ShouldWait) => {
+                io::nap(5);
+                continue;
+            }
+            _ => break,
         };
         for &b in &buf[..n] {
             match b {
@@ -529,107 +551,11 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
                     let _ = io::write_all(tty_mine, b"eof\n");
                     break 'session;
                 }
-                0x03 if line.is_empty() => {
-                    let _ = io::write_all(tty_mine, b"interrupt\n");
-                    if let Some(j) = job.take() {
-                        let w = sys::object_wait(
-                            j,
-                            rt::abi::signals::TERMINATED,
-                            sys::clock_get() + 3000,
-                        );
-                        let msg = if w.status == 0 {
-                            alloc::format!("job: exit {}\n", sys::process_exit_code(j).a1 as i64)
-                        } else {
-                            String::from("job: still running\n")
-                        };
-                        let _ = io::write_all(tty_mine, msg.as_bytes());
-                        sys::handle_close(j);
-                    }
-                }
                 b'\n' => {
                     let cmd = core::mem::take(&mut line);
                     if cmd.as_slice() == b"quit" {
                         let _ = io::write_all(tty_mine, b"bye\n");
                         break 'session;
-                    } else if cmd.as_slice() == b"spin" {
-                        let out = sys::socket_create();
-                        let spawned = (out.status == 0)
-                            .then(|| {
-                                let st =
-                                    proto::startup::Startup::of(&[b"spin"], &[(Role::Stdout, 0)])
-                                        .ok()?;
-                                let bytes = st.encode_inline().ok()?;
-                                let out_w = narrow_handle(
-                                    out.a2 as u64,
-                                    Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
-                                )?;
-                                rt::spawn::spawn(spin_img, &bytes, &[out_w]).ok()
-                            })
-                            .flatten();
-                        if out.status == 0 {
-                            sys::handle_close(out.a1 as u64);
-                        }
-                        let msg = match spawned {
-                            Some(p) => {
-                                let dup = sys::handle_duplicate(p, kill_wait);
-                                txid += 1;
-                                let hs = [dup.a1 as u64];
-                                let sent = proto::console::encode(
-                                    txid,
-                                    proto::console::Control::SetForeground,
-                                )
-                                .is_ok_and(|msg| {
-                                    sys::channel_write(
-                                        ctl_mine,
-                                        msg.as_ptr(),
-                                        msg.len(),
-                                        hs.as_ptr(),
-                                        1,
-                                    )
-                                    .status
-                                        == 0
-                                });
-                                if dup.status != 0 || !sent {
-                                    sys::process_kill(p, -1);
-                                    sys::handle_close(p);
-                                    String::from("spin: could not register\n")
-                                } else {
-                                    // wait for the acknowledgement: from then on Ctrl-C reaches it
-                                    let mut ok = false;
-                                    let mut rb = [0u8; 16];
-                                    for _ in 0..200 {
-                                        let r = sys::channel_read(
-                                            ctl_mine,
-                                            rb.as_mut_ptr(),
-                                            rb.len(),
-                                            core::ptr::null_mut(),
-                                            0,
-                                        );
-                                        if r.status == 0 {
-                                            // (an event from an earlier Ctrl-C may come first: it is not the reply)
-                                            if let Some(rep) =
-                                                proto::console::decode_reply(&rb[..r.a1])
-                                            {
-                                                ok = rep == (txid, 0);
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                        io::nap(5);
-                                    }
-                                    if ok {
-                                        job = Some(p);
-                                        String::from("spin: started\n")
-                                    } else {
-                                        sys::process_kill(p, -1);
-                                        sys::handle_close(p);
-                                        String::from("spin: no acknowledgement\n")
-                                    }
-                                }
-                            }
-                            None => String::from("spin: could not start\n"),
-                        };
-                        let _ = io::write_all(tty_mine, msg.as_bytes());
                     } else if cmd.as_slice() == b"raw" || cmd.as_slice() == b"cbreak" {
                         let m = if cmd.as_slice() == b"raw" {
                             proto::console::mode::RAW
@@ -673,10 +599,6 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
             }
         }
     }
-    if let Some(j) = job.take() {
-        sys::process_kill(j, -1);
-        sys::handle_close(j);
-    }
     // closing the terminal ends the console server; wait until it has flushed the serial line
     sys::handle_close(tty_mine);
     sys::handle_close(ctl_mine);
@@ -708,7 +630,7 @@ const SESSION_SCRIPTS: &[(&str, &str, &str)] = &[
     (
         "bob",
         "bob",
-        "print $env.USER $env.UID\ncat notes.txt\nr = run { \"out\": \"capture\" } cat /homes/alice/secret.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/secret.txt\nprint $r.status\nps\n",
+        "print $env.USER $env.UID\ncat notes.txt\nr = run { \"out\": \"capture\" } cat /homes/alice/secret.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/secret.txt\nprint $r.status\nlua -e \"local t=os.clock() while os.date('%Y')=='1970' and os.clock()-t<5 do end print(os.date('%Y'))\"\nps\n",
     ),
     // alice's quota (32 MiB, 16 processes: `bootfs/etc/profiles/alice.json`) bounds her programs and nothing else does (QDEF1): a bomb of processes and of
     // threads, a hog of memory and one of queued data are each refused at the quota, the same the second time, and a pipe works afterwards; a program that opens `/proc` files without closing them meets its own account's limit on `procd` (STR12: 1 MiB of renderings, a page each) and is refused with the disk-quota message
@@ -744,13 +666,25 @@ fn read_session_lines(sock: u64, mut each: impl FnMut(&str) -> bool) {
 /// non-interactive mode), and print what came back, line by line, to the serial line. Then a session whose shell runs a
 /// program forever, ended by closing the session: its job must be empty afterwards.
 /// The authority `init` alone has, for the test aids that build sessions themselves.
-fn own_powers() -> Option<Powers> {
+fn own_powers(image_vmo: u64, entries: &[proto::bootimg::Entry]) -> Option<Powers> {
     let job = rt::roots::job();
     let res = rt::roots::resource();
-    (job.status == 0 && res.status == 0).then_some(Powers {
+    if job.status != 0 || res.status != 0 {
+        return None;
+    }
+    // (the sessions' shells are processes of the process server, as `init` makes them)
+    let e = entries.iter().find(|e| e.name == b"bin/pidd")?;
+    let bin = rt::spawn::ImageRef {
+        vmo: image_vmo,
+        offset: u64::from(e.offset),
+        len: u64::from(e.size),
+    };
+    let (_, pidd) = rt::pid::start_server(bin, job.a1 as u64).ok()?;
+    Some(Powers {
         root_job: job.a1 as u64,
         resource: res.a1 as u64,
         memd_attach: None,
+        pidd,
     })
 }
 
@@ -765,7 +699,7 @@ fn sessions_test(
         let _ = io::write_all(serial, s.as_bytes());
     };
     let profiles = load_profiles(img, entries);
-    let Some(powers) = own_powers() else {
+    let Some(powers) = own_powers(image_vmo, entries) else {
         return 19;
     };
     say("sessions ready\r\n");
@@ -875,6 +809,16 @@ fn ctl_call(ctl: u64, txid: &mut u32, c: proto::console::Control) -> Option<u32>
     None
 }
 
+/// The owner's news on the control channel (`proto::console::owner`), taken.
+fn owner_bits(ctl: u64) -> u32 {
+    use rt::sys;
+    let bits = sys::object_signals(ctl).a1 as u32 & proto::console::owner::ALL;
+    if bits != 0 {
+        sys::object_signal(ctl, bits, 0);
+    }
+    bits
+}
+
 /// UV4 test aid: the stand-in shell takes the terminal in `mode` (asking the host for its size first if `query`),
 /// says `first`, then reports what happens, one line each: `raw: <hex>` for every byte the terminal delivers and
 /// `event: resize CxR`, `event: interrupt` or `event: hangup` for the events. The byte `q` (the carriage return when
@@ -915,6 +859,15 @@ fn terminal_demo(tty: u64, ctl: u64, txid: &mut u32, mode: u8, query: bool, firs
             Some(Status::ShouldWait) => {}
             _ => return,
         }
+        let bits = owner_bits(ctl);
+        if bits & proto::console::owner::INTERRUPT != 0 {
+            idle = false;
+            let _ = io::write_all(tty, b"event: interrupt\n");
+        }
+        if bits & proto::console::owner::HANGUP != 0 {
+            idle = false;
+            let _ = io::write_all(tty, b"event: hangup\n");
+        }
         let mut rb = [0u8; 16];
         let r = sys::channel_read(ctl, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
         if r.status == 0 {
@@ -923,11 +876,6 @@ fn terminal_demo(tty: u64, ctl: u64, txid: &mut u32, mode: u8, query: bool, firs
                 Some(Event::Resize { cols, rows }) => {
                     alloc::format!("event: resize {cols}x{rows}\n")
                 }
-                Some(Event::Interrupt) => String::from("event: interrupt\n"),
-                Some(Event::Hangup) => String::from("event: hangup\n"),
-                Some(Event::JobInterrupt) => String::from("event: job-interrupt\n"),
-                Some(Event::JobQuit) => String::from("event: job-quit\n"),
-                Some(Event::JobStop) => String::from("event: job-stop\n"),
                 None => String::from("event: ?\n"),
             };
             let _ = io::write_all(tty, line.as_bytes());
@@ -983,7 +931,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         let _ = io::write_all(serial, alloc::format!("detach| {s}\r\n").as_bytes());
     };
     let profiles = load_profiles(img, entries);
-    let Some(powers) = own_powers() else {
+    let Some(powers) = own_powers(image_vmo, entries) else {
         return 19;
     };
     let Some(who) = profiles.iter().find(|l| l.profile.name == "alice") else {
@@ -1073,7 +1021,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         say("reattached: nothing was shown");
     }
     let _ = io::write_all(mine, b"\x03");
-    if read_until(mine, b"[exit -130]", 8000).is_some() {
+    if read_until(mine, b"[exit -2002]", 8000).is_some() {
         say("the new backend's Ctrl-C reached the job");
     } else {
         say("the new backend's Ctrl-C did not reach the job");
@@ -1089,6 +1037,12 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
     let _ = io::write_all(mine, b"spin\r");
     let _ = read_until(mine, b"spinning", 5000);
     let hung = call(proto::console::term::OP_HANGUP, None);
+    // (the foreground job is ended by SIGHUP, which the shell reports before it goes)
+    say(if read_until(mine, b"[exit -2001]", 8000).is_some() {
+        "hangup: SIGHUP ended the job"
+    } else {
+        "hangup: the job was not ended by SIGHUP"
+    });
     let w = sys::object_wait(stack.sh, signals::TERMINATED, sys::clock_get() + 5000);
     say(&alloc::format!(
         "hangup: {}, the shell {}",

@@ -32,7 +32,7 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
     Some(match n {
         nr::PROCESS_CREATE => create(cx, a),
         nr::PROCESS_START => start(cx, a),
-        nr::PROCESS_SELF => table_call(cx, n, a),
+        nr::PROCESS_SELF | nr::THREAD_SELF => table_call(cx, n, a),
         nr::PROCESS_CLONE_HANDLES => clone_handles(cx, a),
         nr::PROCESS_SUSPEND => stop(cx, a, true),
         nr::PROCESS_RESUME => stop(cx, a, false),
@@ -143,6 +143,10 @@ fn refuse_install(cx: &mut CallCx, install: &mut ksys::exception::Install) {
         };
         ksys::exception::uncover_step(&mut us, &mut kmem::lazy_jobs(), install)
     }) {
+        // (the step's closes may have woken: made before the preemption point, `Answer::drain_wakes`)
+        if let Some(reg) = super::registry() {
+            super::call::wake_threads(reg, cx.objs().answer());
+        }
         irq::window();
     }
 }
@@ -159,6 +163,7 @@ fn exception_resume(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         ksys::exception::exception_resume(&mut us, &mut kmem::lazy_jobs(), me, a[0], a[1])
     })
     .map_err(|e| (e, None, None))?;
+    cx.wake_before_waiting();
     calls::act_on_resolution(Some(r));
     Ok((None, None))
 }
@@ -818,6 +823,9 @@ fn stop(cx: &mut CallCx, a: [u64; 6], stop: bool) -> Reply {
     })
     .map_err(|e| (e, None, None))?;
     if !stop {
+        // (the wakes of RESUMED's waiters first: on the thread's own section they are on the answer's chain, and waking the threads takes preemption
+        // points)
+        cx.wake_before_waiting();
         wake_threads_of(tpid);
     }
     Ok((None, None))
@@ -923,7 +931,7 @@ fn clone_cancel_section(cx: &mut CallCx, me: u64, a: &[u64; 6], run: &ksys::Clon
 
 // ---- the calls of the process table ----
 
-/// `process_self`, the PROCESS and THREAD topics of `object_get_info` and the name of a process (`ksys::proc_call`).
+/// `process_self`, `thread_self`, the PROCESS and THREAD topics of `object_get_info` and the name of a process (`ksys::proc_call`).
 #[inline(never)]
 fn table_call(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Reply {
     if n == nr::OBJECT_GET_INFO && matches!(a[1], abi::info::THREAD | abi::info::PROCESS) {
@@ -931,6 +939,9 @@ fn table_call(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Reply {
     }
     let me = cx.pid;
     let job = cx.job;
+    if n == nr::THREAD_SELF {
+        return pinned(|| self_pinned(cx, (me, job), n, a));
+    }
     let mut machine = calls::KernelMachine::default();
     if n == nr::OBJECT_SET_NAME {
         machine.set_current(thread::current()); // (handle 0 names the calling thread, OF6)
@@ -939,6 +950,29 @@ fn table_call(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Reply {
     match machine.label() {
         Some(label) if n == nr::OBJECT_SET_NAME && r.is_ok() => calls::give_label(label),
         _ => r,
+    }
+}
+
+/// `thread_self` (SGN1): the calling thread's own object and handle, under `HT`. It reaches the thread's record, which `ksys::proc_call`'s context does not
+/// have (a frame of its own, KT13).
+#[inline(never)]
+fn self_pinned(cx: &mut CallCx, (me, job): (u64, JobId), n: usize, a: [u64; 6]) -> Reply {
+    let shared = shared();
+    let _ht = htlocks::TableLocks::of_call(shared, me, n, &a);
+    let Some(p) = shared.procs.get(&me) else {
+        return bad(Status::BadState);
+    };
+    let r = ksys::thread_self(
+        &thread::KERNEL_PARTS,
+        &mut cx.objs(),
+        &p.handles,
+        &mut kmem::lazy_jobs(),
+        (me, job),
+        thread::current(),
+    );
+    match r {
+        Ok(h) => Ok((Some(h), None)),
+        Err(e) => bad(e),
     }
 }
 
