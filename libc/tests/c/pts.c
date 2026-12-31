@@ -276,13 +276,16 @@ static void run_signals(int group, int part, int parts, int *passed, int *ran) {
     for (int i = 0; i < pts_ncases; i++) {
         const struct pts_case *c = &pts_cases[i];
         if (group_of(c->name) != group || at++ % parts != part) continue;
-        while (n == TOGETHER) wait_one(cases, pids, &n, passed);
+        /* (these fork a spinning real-time child for every hart: nothing else of the group runs beside them) */
+        int alone = strcmp(c->name, "sched_setparam/2-1") == 0 || strcmp(c->name, "sched_setparam/2-2") == 0;
+        while (n == TOGETHER || (alone && n > 0)) wait_one(cases, pids, &n, passed);
         printf("%s: start\n", c->name);
         (*ran)++;
         pid_t pid = start_forked(c);
         if (pid < 0) continue;
         cases[n] = c;
         pids[n++] = pid;
+        while (alone && n > 0) wait_one(cases, pids, &n, passed);
     }
     while (n > 0) wait_one(cases, pids, &n, passed);
 }

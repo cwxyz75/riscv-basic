@@ -26,7 +26,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use rt::abi::arch::fault;
 use rt::abi::signals as sg;
@@ -139,6 +139,49 @@ unsafe fn frame_of<'a>(area: *mut Area) -> &'a mut [u8] {
 
 pub(crate) fn running() -> bool {
     PORT.load(Ordering::Acquire) != 0
+}
+
+/// The handle of the timers' notifier (0: none).
+static NOTE_THREAD: AtomicU64 = AtomicU64::new(0);
+/// The highest real-time base priority any thread of the program has been given (0: none). The library's own threads (the signal thread, the
+/// watchdog, the timers' notifier) are kept above it: at the priority they were started with, a FIFO thread that computes would hold off every
+/// signal and timer of the process for as long as the kernel's throttle let it.
+static PROGRAM_PRIO: AtomicU8 = AtomicU8::new(0);
+
+/// A thread of the program has been given the real-time base priority `base` (`sched.rs`).
+pub(crate) fn raise_services(base: u8) {
+    if PROGRAM_PRIO.fetch_max(base, Ordering::SeqCst) >= base {
+        return;
+    }
+    for h in [&THREAD, &WATCH, &NOTE_THREAD] {
+        keep_above(h.load(Ordering::SeqCst));
+    }
+}
+
+/// Put the service thread `h` (0: none) one above the program's highest, so that it preempts a FIFO thread there; at it where that is as high as
+/// the job allows.
+fn keep_above(h: u64) {
+    let mut p = PROGRAM_PRIO.load(Ordering::SeqCst);
+    while h != 0 && p != 0 {
+        if sys::thread_set_sched(h, (p + 1).min(63), 0).status != 0 {
+            sys::thread_set_sched(h, p, 0);
+        }
+        // (raised meanwhile: a priority only goes up, so this ends)
+        let now = PROGRAM_PRIO.load(Ordering::SeqCst);
+        if now == p {
+            break;
+        }
+        p = now;
+    }
+}
+
+/// The lowest base priority of the signal thread and the watchdog (0: they are not running): for a test.
+pub(crate) fn service_prio() -> c_int {
+    let base = |h: &AtomicU64| match h.load(Ordering::SeqCst) {
+        0 => 0,
+        h => (sys::thread_sched(h).a1 & 0xff) as c_int,
+    };
+    base(&THREAD).min(base(&WATCH))
 }
 
 /// Start the thread if there is none, and with `faults` the exception channel if there is none: a fault signal is caught from now on. A `vfork` child
@@ -288,7 +331,8 @@ fn start() -> Result<(), c_int> {
     MEM_LEN.store(len, Ordering::Relaxed);
     SCRATCH.store(top, Ordering::Relaxed);
     BLOCK.store(t as usize, Ordering::Relaxed);
-    THREAD.store(thread, Ordering::Relaxed);
+    THREAD.store(thread, Ordering::SeqCst);
+    keep_above(thread);
     TID.store(tid, Ordering::Relaxed);
     PORT.store(port, Ordering::Release);
     sys::thread_resume(thread);
@@ -311,6 +355,8 @@ pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(
     if crate::spawn::in_vfork_child() {
         return Err(EAGAIN);
     }
+    // (a `SIGEV_THREAD` thread may name the first thread, by the process's PID)
+    crate::sigsend::first_thread();
     let _one = START.lock();
     if NOTE_BLOCK.load(Ordering::Acquire) != 0 {
         return Ok(());
@@ -346,8 +392,9 @@ pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(
     };
     NOTE_MEM.store(mem, Ordering::Relaxed);
     NOTE_BLOCK.store(t as usize, Ordering::Release);
+    NOTE_THREAD.store(thread, Ordering::SeqCst);
+    keep_above(thread);
     sys::thread_resume(thread);
-    sys::handle_close(thread);
     Ok(())
 }
 
@@ -379,7 +426,8 @@ fn watcher() -> Result<(), c_int> {
         return fail();
     };
     WATCH_BLOCK.store(t as usize, Ordering::Relaxed);
-    WATCH.store(w, Ordering::Relaxed);
+    WATCH.store(w, Ordering::SeqCst);
+    keep_above(w);
     WATCH_PORT.store(port, Ordering::Release);
     sys::thread_resume(w);
     // (the areas made before the port: an area made from here on binds itself)
@@ -1548,12 +1596,15 @@ pub(crate) fn fork_child_close() {
         &PORT,
         &WATCH_PORT,
         &EVENT,
+        &NOTE_THREAD,
     ] {
         let h = h.swap(0, Ordering::AcqRel);
         if h != 0 {
             sys::handle_close(h);
         }
     }
+    // (the child's own threads say what its services are to be above)
+    PROGRAM_PRIO.store(0, Ordering::SeqCst);
     let mut at = AREAS.load(Ordering::Acquire) as *mut Area;
     while !at.is_null() {
         // SAFETY: the areas are copies of the parent's, mapped here.

@@ -192,3 +192,11 @@ mutex, a condition variable, a semaphore and a read-write lock are not granted b
 it). `exec` and `posix_spawn` start a program at its job's ordinary priority, not its caller's. A `sched_*` call naming another process, or a thread id, is
 `EPERM` or `ESRCH`: a process holds no handle to another's thread. The priorities are 1 to 32, not Linux's 1 to 99. There is no `SCHED_BATCH`, `SCHED_IDLE`,
 `SCHED_RESET_ON_FORK`, `nice`, `setpriority`, `posix_spawnattr_setschedparam` or priority-ceiling mutex.
+
+Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER` is at the normal band's default (10), not where it was before;
+`sched_rr_get_interval` answers 10 ms for `SCHED_RR`, which does not rotate; in a `vfork` child the calls that set scheduling succeed and do nothing
+(the child runs in its parent's thread, and `exec` carries no scheduling). The library's signal and timer threads are kept one level above the
+program's highest real-time thread; where that is the job's highest they are level with it, and a FIFO thread there on every hart delays signals and
+timers until the kernel's throttle lets them run. A `SIGEV_THREAD` thread is of the normal policy whatever the thread that set the timer.
+
+Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).

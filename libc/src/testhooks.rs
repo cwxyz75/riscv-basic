@@ -94,9 +94,28 @@ pub(crate) fn exec_hold() {
     let until = sys::clock_get() + 10_000;
     let never = core::sync::atomic::AtomicU32::new(0);
     // SAFETY: as above.
-    while unsafe { go.read_volatile() } == 0 && sys::clock_get() < until {
+    while unsafe { go.read_volatile() } == 0 {
+        if sys::clock_get() >= until {
+            // (said, so that a test whose hold lapsed does not pass)
+            // SAFETY: as above.
+            unsafe { entered.write_volatile(2) };
+            return;
+        }
+        // (a test's hold: the word is another thread's plain store, looked at each millisecond)
         sys::futex_wait(never.as_ptr(), 0, sys::clock_get() + 1);
     }
+}
+
+/// The calling thread's effective priority, a lent one included.
+#[no_mangle]
+pub extern "C" fn __os_test_sched_effective() -> c_int {
+    ((sys::thread_sched(0).a1 >> 16) & 0xff) as c_int
+}
+
+/// The lowest base priority of the signal thread and the watchdog (0: not running).
+#[no_mangle]
+pub extern "C" fn __os_test_service_prio() -> c_int {
+    crate::sigthread::service_prio()
 }
 
 /// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent

@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,8 @@
 #include <unistd.h>
 
 int sched_test(int argc, char **argv);
+int __os_test_sched_effective(void);
+int __os_test_service_prio(void);
 
 static int failures;
 static void check(const char *what, int ok) {
@@ -199,10 +202,54 @@ static int not_the_lent_priority(int policy, int priority) {
     /* (the waiter is above this thread, so it has reached the lock and lent its priority before this thread goes on; the sleep is for the other harts) */
     struct timespec nap = {0, 20000000};
     nanosleep(&nap, NULL);
-    int ok = runs_as(pthread_self(), policy, priority);
+    /* (the waiter's FIFO 20 is lent, and is not what is reported) */
+    int ok = __os_test_sched_effective() == 31 + 20 && runs_as(pthread_self(), policy, priority);
     pthread_mutex_unlock(&lent);
     pthread_join(t, NULL);
     return ok;
+}
+
+/* In a job whose highest priority is `max`: FIFO up to `max - 31` and no higher, which holds the policy's priorities to the kernel's levels. */
+static void edge(int max) {
+    int top = max - 31;
+    if (top >= 1)
+        check("the highest real-time priority of the job is had", set(pthread_self(), SCHED_FIFO, top) == 0 && runs_as(pthread_self(), SCHED_FIFO, top));
+    check("and the next is EPERM", set(pthread_self(), SCHED_FIFO, top < 0 ? 1 : top + 1) == EPERM);
+}
+
+static void on_usr1(int s) { (void)s; }
+
+static sem_t expired;
+static volatile int expired_policy = -1;
+static void on_expiry(union sigval v) {
+    (void)v;
+    expired_policy = sched_getscheduler(0);
+    sem_post(&expired);
+}
+
+/* The library's signal threads are kept above a real-time thread, and a timer's thread is not made real-time by that. */
+static void library_threads(void) {
+    signal(SIGUSR1, on_usr1); /* (starts them) */
+    set(pthread_self(), SCHED_FIFO, 9);
+    check("the signal threads are above a real-time thread", __os_test_service_prio() > 31 + 9);
+    pid_t c = fork();
+    if (c == 0) _exit(__os_test_service_prio() > 31 + 9 ? 0 : 1);
+    int st = 0;
+    check("in its fork child too", c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    struct sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD;
+    ev.sigev_notify_function = on_expiry;
+    timer_t tm;
+    struct itimerspec it = {{0, 0}, {0, 1000000}};
+    struct timespec limit;
+    sem_init(&expired, 0, 0);
+    int armed = timer_create(CLOCK_MONOTONIC, &ev, &tm) == 0 && timer_settime(tm, 0, &it, NULL) == 0;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 5;
+    check("a timer's thread is of the normal policy", armed && sem_timedwait(&expired, &limit) == 0 && expired_policy == SCHED_OTHER);
+    timer_delete(tm);
+    set(pthread_self(), SCHED_OTHER, 0);
 }
 
 static void full(void) {
@@ -249,16 +296,21 @@ static void full(void) {
     set(pthread_self(), SCHED_OTHER, 0);
     check("nor to a normal one", not_the_lent_priority(SCHED_OTHER, 0));
     check("a normal parent's fork child is normal", forked(SCHED_OTHER, 0));
+    library_threads();
 }
 
 int sched_test(int argc, char **argv) {
-    int all = argc > 2 && strcmp(argv[2], "full") == 0;
-    arguments();
-    attributes();
-    if (all)
-        full();
-    else
-        capped();
+    const char *mode = argc > 2 ? argv[2] : "capped";
+    if (strncmp(mode, "cap", 3) == 0 && mode[3] >= '0' && mode[3] <= '9') {
+        edge(atoi(mode + 3));
+    } else {
+        arguments();
+        attributes();
+        if (strcmp(mode, "full") == 0)
+            full();
+        else
+            capped();
+    }
     printf("sched: %d failures\n", failures);
     return failures != 0;
 }

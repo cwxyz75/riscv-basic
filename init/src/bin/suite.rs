@@ -76471,7 +76471,14 @@ const SCHED_CASES: usize = 69;
 /// at 20 as a program the launcher starts is, where a real-time policy is EPERM.
 fn scheduling_calls_obey_the_jobs_priority_limit() -> Outcome {
     let mut good = true;
-    for (mode, max) in [(b"full".as_slice(), None), (b"capped", Some(20))] {
+    // (the capped edges are the kernel's word on which levels the policy's priorities are)
+    for (mode, max) in [
+        (b"full".as_slice(), None),
+        (b"capped", Some(20)),
+        (b"cap31", Some(31)),
+        (b"cap32", Some(32)),
+        (b"cap40", Some(40)),
+    ] {
         let (_, got) = run_ctest_printed(&[b"ctest", b"sched", mode], max)?;
         let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
         if !got.ends_with("\nsched: 0 failures\n") {

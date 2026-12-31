@@ -205,10 +205,11 @@ pub(crate) fn start_detached(
     arg: *mut c_void,
     stack: u64,
 ) -> bool {
+    // (explicitly of the normal policy: the notifier that makes a `SIGEV_THREAD` thread is kept above the program's real-time threads)
     let attr = Attr {
         stacksize: stack,
         detached: 1,
-        inherit: 0,
+        inherit: 1,
         policy: 0,
         priority: 0,
     };
@@ -405,7 +406,8 @@ unsafe fn end_unstarted(t: *mut Tcb, handle: u64) {
 }
 
 /// A thread made SUSPENDED whose scheduling was refused: it ends, and is waited for here, so that a refused `pthread_create` leaves the process as it
-/// was (a `fork` right after it finds no thread).
+/// was (a `fork` right after it finds no thread). The wait lends no priority: the thread runs at the base priority the caller was made with it at, so
+/// a caller running on a lent one waits for a lower thread.
 unsafe fn end_refused(t: *mut Tcb, handle: u64) {
     (*t).posix.start = Some(abandoned);
     (*t).posix.state.store(0, Ordering::SeqCst);
@@ -414,9 +416,16 @@ unsafe fn end_refused(t: *mut Tcb, handle: u64) {
         // (it ended without running a line: its process is being killed)
         OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
     } else {
-        while rt::sys::object_wait(handle, signals::TERMINATED, u64::MAX).status()
-            == Some(Status::Interrupted)
-        {}
+        loop {
+            let w = rt::sys::object_wait(handle, signals::TERMINATED, u64::MAX);
+            if w.status == 0 && w.a1 as u32 & signals::TERMINATED != 0 {
+                break;
+            }
+            if w.status() != Some(Status::Interrupted) {
+                // (the wait is refused: the thread may still be using its record, which is left to the process)
+                return;
+            }
+        }
     }
     rt::sys::handle_close(handle);
     rt::tls::free_thread(t);
@@ -434,8 +443,8 @@ pub(crate) fn first_thread_handle() -> Option<u64> {
     }
 }
 
-/// The handle to read or set the scheduling of thread `th` by: 0 for the caller, else the thread object's, the first thread's and a detached
-/// thread's included (a detached thread's is the one `fork` waits for, its own until it ends). `None`: `ESRCH`.
+/// The handle to read or set the scheduling of thread `th` by: 0 for the caller, else the first thread's, or the one `fork` waits for, which the
+/// thread keeps until it ends (the joinable thread's other one is closed by a `pthread_detach` that may run meanwhile). `None`: `ESRCH`.
 ///
 /// # Safety
 /// `th` is 0 or a `pthread_t` whose thread has not been joined, and is not detached and ended.
@@ -450,15 +459,10 @@ pub(crate) unsafe fn sched_handle(th: PthreadT) -> Option<u64> {
     if (*t).posix.main {
         return first_thread_handle();
     }
-    let state = (*t).posix.state.load(Ordering::SeqCst);
-    if state & EXITED != 0 {
+    if (*t).posix.state.load(Ordering::SeqCst) & EXITED != 0 {
         return None;
     }
-    let h = if state & DETACHED != 0 {
-        (*t).posix.fork_handle
-    } else {
-        (*t).posix.handle.load(Ordering::SeqCst)
-    };
+    let h = (*t).posix.fork_handle;
     (h != 0).then_some(h)
 }
 

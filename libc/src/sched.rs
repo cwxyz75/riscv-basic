@@ -69,6 +69,8 @@ fn errno_of(status: i32) -> c_int {
     match Status::from_code(status) {
         Some(Status::AccessDenied) => EPERM,
         Some(Status::InvalidArgs) => EINVAL,
+        // (`ENOMEM`)
+        Some(Status::NoMemory | Status::Quota) => 12,
         // (the thread has ended, or its handle went with it)
         _ => ESRCH,
     }
@@ -95,7 +97,12 @@ fn write(h: u64, base: u8, rr: bool) -> Result<(), c_int> {
         0
     };
     match rt::sys::thread_set_sched(h, base, flags).status {
-        0 => Ok(()),
+        0 => {
+            if base > NORMAL_MAX {
+                crate::sigthread::raise_services(base);
+            }
+            Ok(())
+        }
         e => Err(errno_of(e)),
     }
 }
@@ -119,6 +126,10 @@ pub(crate) fn get(h: u64) -> Result<Sched, c_int> {
 /// Give thread `h` (0: the caller) the policy and priority `s`.
 pub(crate) fn set(h: u64, s: Sched) -> Result<(), c_int> {
     s.check()?;
+    // (a `vfork` child runs in its parent's thread, whose scheduling is not the child's to change; `exec` carries none to the new program)
+    if crate::spawn::in_vfork_child() {
+        return Ok(());
+    }
     if s.policy == SCHED_OTHER {
         let (base, rr) = read(h)?;
         return match (base <= NORMAL_MAX, rr) {

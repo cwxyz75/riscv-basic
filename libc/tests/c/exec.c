@@ -618,7 +618,7 @@ static int exec_while_it_ends(const int *end) {
     usleep(100000);
     __atomic_store_n(&hold_go, 1, __ATOMIC_SEQ_CST);
     pthread_join(e, NULL);
-    return failed;
+    return failed && hold_entered != 2; /* (2: the hold lapsed, and the window was not held) */
 }
 
 static void ending(void) {
