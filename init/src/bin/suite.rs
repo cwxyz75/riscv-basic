@@ -8612,8 +8612,10 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
     );
     // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart. One attempt (SFU3): a hart that went idle
     // after running P's thread published nothing (the switch away clears it), so no hart that runs nothing of P is told either.
+    // (T385: that P is asleep, and so published on no hart, is waited for and not assumed: a kick to a hart where P's thread still runs, its start-up
+    // on a slow host, is right and is not what this test looks for)
     let (p, mine) = launch(16)?;
-    nap(10)?; // (it has run and blocked)
+    process_started_and_blocked(p)?;
     STOP.store(0, Ordering::SeqCst);
     STARTED.store(0, Ordering::SeqCst);
     let mut spinners = Vec::new();
@@ -8629,12 +8631,17 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         }
     }
     nap(10)?; // (the spinners are running)
+    if let Err(e) = process_started_and_blocked(p) {
+        disband(&mut spinners); // (they would hold the other harts for the rest of the suite)
+        sys::process_kill(p, -7);
+        return Err(e);
+    }
     let (k0, f0) = (all(316, harts), all(317, harts));
     let r = (|| -> Outcome {
         ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
         nap(5)?;
         ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
-        nap(5)?;
+        process_started_and_blocked(p)?;
         ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
         wait_ended(p, 1000)
     })();
@@ -14336,11 +14343,22 @@ fn wait_signal(h: u64, signal: u32, ticks: u64, what: &str) -> Result<Ret, Detai
 /// store their start argument in one place (`rt::start_arg`), so a thread started with another argument before this one has read its own would change what
 /// this one does (T243: on a loaded four-hart run the first thread was seen starting more than 3 ms late).
 fn started_and_blocked(t: u64) -> Outcome {
+    settled(|| sys::thread_cpu_ns(t).a1 as u64, "the thread")
+}
+
+/// Process `p` has run and none of its threads is running, as `started_and_blocked` says of one thread (the callers' processes have one).
+fn process_started_and_blocked(p: u64) -> Outcome {
+    settled(|| sys::process_cpu_ns(p).a1 as u64, "the process")
+}
+
+/// A CPU time that is above 0 and has not moved over two naps: a running thread's time is brought up to date before it is read (AB6), so
+/// whatever it is the time of is not running.
+fn settled(cpu_ns: impl Fn() -> u64, what: &str) -> Outcome {
     let mut last = 0u64;
     let mut steady = 0u32;
     for _ in 0..400 {
         nap(5)?;
-        let now = sys::thread_cpu_ns(t).a1 as u64;
+        let now = cpu_ns();
         // (it has run at all, and has not moved over two naps: a release build's start-up is well under a millisecond)
         if now > 0 && now == last {
             steady += 1;
@@ -14352,7 +14370,7 @@ fn started_and_blocked(t: u64) -> Outcome {
         }
         last = now;
     }
-    Err(detail("the thread never settled"))
+    Err(detail(&format!("{what} never settled")))
 }
 
 /// `wait_ended` that says what the process and its threads look like when the wait runs out (T243: a failure seen only on the CI runners).
