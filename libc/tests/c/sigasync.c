@@ -23,6 +23,7 @@
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
+extern void __os_word_gap(volatile int *entered, int ms);
 extern void __os_leave_gap(volatile int *entered, int ms, int sig);
 extern void __os_pend_quietly(int sig);
 extern void __os_timer_hold(unsigned long long ms);
@@ -309,6 +310,7 @@ static void widened(void) {
 
 #ifndef STANDALONE
 static volatile int in_gap;
+static atomic_int left_done_asked;
 static int fds[2];
 static void *gapped(void *arg) {
     long how = (long)arg;
@@ -368,6 +370,74 @@ static void gap(void) {
         printf("sent between the check and the sleep, wait %ld: %d EINTR %d, ran %d\n", how, atomic_load(&result),
                atomic_load(&err) == EINTR, atomic_load(&usr1s) == before + 1);
     }
+}
+
+// A signal or a cancellation that comes while a wait asks the process server again, after a refusal, before it sleeps: the ask uses up the
+// wake-up, which must be said again. `how`: a `poll` with a caught signal; a `poll` of a signalfd and a `read` of one, with the signal
+// blocked and sent to this thread; a `poll` that is cancelled.
+static int asked_fd;
+static void *asked(void *arg) {
+    long how = (long)arg;
+    struct pollfd p = {how == 1 ? asked_fd : fds[0], POLLIN, 0};
+    struct signalfd_siginfo si;
+    atomic_store(&ready, 1);
+    __os_word_gap(&in_gap, 100);
+    int r = how == 2 ? read(asked_fd, &si, sizeof si) == (ssize_t)sizeof si : poll(&p, 1, 4000);
+    atomic_store(&err, errno);
+    atomic_store(&result, r);
+    atomic_store(&left_done_asked, 1);
+    return 0;
+}
+
+static long since_ms(const struct timespec *from) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - from->tv_sec) * 1000 + (now.tv_nsec - from->tv_nsec) / 1000000;
+}
+
+static void ask_gap(void) {
+    catch(SIGUSR1, 0);
+    CHECK(pipe(fds) == 0);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    for (long how = 0; how < 4; how++) {
+        block(how == 1 || how == 2 ? SIG_BLOCK : SIG_UNBLOCK, SIGUSR1);
+        asked_fd = signalfd(-1, &one, 0);
+        CHECK(asked_fd >= 0);
+        in_gap = 0;
+        atomic_store(&left_done_asked, 0);
+        atomic_store(&result, -2);
+        int before = atomic_load(&usr1s);
+        struct timespec from;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        pthread_t t = start(asked, (void *)how);
+        while (!in_gap && since_ms(&from) < 5000)
+            sched_yield();
+        CHECK(in_gap);
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        CHECK(how == 3 ? pthread_cancel(t) == 0 : pthread_kill(t, SIGUSR1) == 0);
+        while (how == 2 && !atomic_load(&left_done_asked) && since_ms(&from) < 2000)
+            nap(10);
+        int woken = how != 2 || atomic_load(&left_done_asked);
+        if (!woken) // (the reader is slept past: end it)
+            CHECK(pthread_cancel(t) == 0);
+        void *back = 0;
+        CHECK(pthread_join(t, &back) == 0);
+        int soon = since_ms(&from) < 2000;
+        if (how == 0)
+            printf("sent as a refused ask was made again, poll: %d EINTR %d, ran %d\n", atomic_load(&result),
+                   atomic_load(&err) == EINTR, atomic_load(&usr1s) == before + 1);
+        else if (how == 1)
+            printf("and a blocked one, poll of a signalfd: %d, at once %d\n", atomic_load(&result), soon);
+        else if (how == 2)
+            printf("and a blocked one, read of a signalfd: %d, at once %d\n", woken && atomic_load(&result) == 1, woken);
+        else
+            printf("and a cancellation: cancelled %d, at once %d\n", back == PTHREAD_CANCELED, soon);
+        CHECK(close(asked_fd) == 0);
+    }
+    block(SIG_UNBLOCK, SIGUSR1);
+    CHECK(close(fds[0]) == 0 && close(fds[1]) == 0);
 }
 
 static atomic_int left_done, left_given_up, left_saw;
@@ -659,6 +729,8 @@ int sigasync_test(const char *what) {
     } else if (!strcmp(what, "two")) {
         two();
 #ifndef STANDALONE
+    } else if (!strcmp(what, "askgap")) { // (with a process server: the ask that is made again is a call to it)
+        ask_gap();
     } else if (!strcmp(what, "gap")) {
         gap();
         leaving_gap();

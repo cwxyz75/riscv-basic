@@ -50,6 +50,16 @@ pub unsafe extern "C" fn __os_sleep_gap(entered: *mut c_int, ms: c_int) {
     crate::sig::set_sleep_gap(entered, ms as u64);
 }
 
+/// The calling thread's next wait, as it asks whether it can hear, finds an ask of the process server's to make again, as after a refusal,
+/// and sets `*entered` and waits `ms` more before it makes it: after its look for signals, before its sleep.
+///
+/// # Safety
+/// `entered` stays writable until that wait.
+#[no_mangle]
+pub unsafe extern "C" fn __os_word_gap(entered: *mut c_int, ms: c_int) {
+    crate::sig::set_word_gap(entered, ms as u64);
+}
+
 /// `sig` is delivered to the calling thread as the library is left, and that delivery sleeps `ms` after its last look for signals, with `entered` set.
 ///
 /// # Safety

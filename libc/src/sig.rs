@@ -1512,7 +1512,7 @@ pub(crate) fn due() -> bool {
     let me = me();
     let _depth = Depth::raise();
     // (the look, as `deliver_pass`: clear, then read. The caller looks for a cancellation after this)
-    me.poke.swap(0, Ordering::SeqCst);
+    waitcore::sigpoke::clear(&me.poke, &me.used_up);
     crate::reactor::look();
     if me.held.load(Ordering::Relaxed) == 0 {
         crate::reactor::catch_up();
@@ -1558,7 +1558,7 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
     let me = me();
     let _depth = Depth::raise();
     // (the look: what is posted from here on finds the word set, and the next sleep does not begin)
-    me.poke.swap(0, Ordering::SeqCst);
+    waitcore::sigpoke::clear(&me.poke, &me.used_up);
     loop {
         // (with no process server, what the children have done is looked at here; with one, the signal thread hears it)
         if look {
@@ -1695,6 +1695,7 @@ fn deliver_pass(mut look: bool, inner: bool, out: &mut Delivered) -> u64 {
                 crate::sigsend::masks_changed(blocked);
                 mask_changed();
                 out.ran = true;
+                me.handled.fetch_add(1, Ordering::Relaxed);
                 if flags & SA_RESTART == 0 {
                     out.restart = false;
                 }
@@ -1955,27 +1956,32 @@ pub extern "C" fn __os_sleep_objects() -> u64 {
 }
 
 /// Run `f`, between a look for signals and the sleep that follows it: `f` may call a server, and such a call uses up the word the sleep
-/// looks at. What the word said before it, and what came in during it, is said again.
-pub(crate) fn keeping_the_word(f: impl FnOnce()) {
+/// looks at, which is then said again (`waitcore::sigpoke::keeping`).
+pub(crate) fn keeping_the_word<R>(f: impl FnOnce() -> R) -> R {
     let me = me();
-    let (word, before) = (me.poke.load(Ordering::SeqCst), pending());
-    f();
-    if word != 0
-        || pending() & !before & !me.mask.load(Ordering::Relaxed) != 0
-        || crate::cancel::interrupts()
-    {
-        me.poke.store(1, Ordering::SeqCst);
-    }
+    waitcore::sigpoke::keeping(&me.poke, &me.used_up, f)
+}
+
+/// The handlers the calling thread has run from deliveries of its own, so far: a wait compares it around what may run one.
+pub(crate) fn handled() -> u32 {
+    me().handled.load(Ordering::Relaxed)
 }
 
 /// The server holds a signal and the ask for it is refused for want of memory: a call that would sleep while the program waits for
 /// signals (a handler, a signalfd) answers `ENOMEM`, as nothing else makes it hear. Asks again first.
 pub(crate) fn cannot_hear() -> bool {
+    // (a test's hook: an ask was refused, as far as this look can tell)
+    if WORD_GAP_OF.load(Ordering::Relaxed) == me() as *const SignalState as usize {
+        crate::reactor::pretend_refused();
+    }
     let deaf = || crate::reactor::refused() || crate::reactor::unacked();
     if !deaf() {
         return false;
     }
-    keeping_the_word(crate::reactor::check);
+    keeping_the_word(|| {
+        test_gap(&WORD_GAP_OF);
+        crate::reactor::check();
+    });
     deaf() && waits_for_signals(&TABLE.lock())
 }
 
@@ -2161,6 +2167,15 @@ pub(crate) fn leave_gap(entered: *mut c_int, ms: u64, sig: c_int) {
     GAP_MS.store(ms, Ordering::SeqCst);
     LEAVE_GAP_OF.store(me() as *const SignalState as usize, Ordering::SeqCst);
     send_quiet(me(), sig);
+}
+
+/// The same, in [`cannot_hear`], inside [`keeping_the_word`] and before the ask.
+static WORD_GAP_OF: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_word_gap(entered: *mut c_int, ms: u64) {
+    GAP_FLAG.store(entered as usize, Ordering::SeqCst);
+    GAP_MS.store(ms, Ordering::SeqCst);
+    WORD_GAP_OF.store(me() as *const SignalState as usize, Ordering::SeqCst);
 }
 
 pub(crate) fn set_sleep_gap(entered: *mut c_int, ms: u64) {

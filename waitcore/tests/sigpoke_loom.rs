@@ -291,3 +291,48 @@ fn a_late_report_takes_no_other_threads_stop() {
 fn neg_a_release_without_the_generation_takes_another_threads_stop() {
     model(|| a_late_report(false));
 }
+
+/// A look, then a call to a server that looks too (and runs nothing, as under `DRAIN`) before the sleep, the sender anywhere: between
+/// `post`'s two writes included, where the first look has seen the signal and the word is not yet set. `kept`: the call is inside
+/// [`sigpoke::keeping`]; without it a signal the call's look clears the word of is slept past, which loom reports as a deadlock. A blocked
+/// signal is the same: what the look reads is not asked.
+fn a_call_between_a_look_and_a_sleep(kept: bool) {
+    model(move || {
+        let t = Target::new();
+        let sender = {
+            let t = t.clone();
+            thread::spawn(move || {
+                sigpoke::post(&t.pending, &t.poke, A);
+                t.kernel.interrupt();
+            })
+        };
+        let used = AtomicU32::new(0);
+        sigpoke::clear(&t.poke, &used);
+        if t.pending.load(Ordering::SeqCst) == 0 {
+            let call = || {
+                sigpoke::clear(&t.poke, &used);
+                t.kernel.internal_wait();
+            };
+            if kept {
+                sigpoke::keeping(&t.poke, &used, call);
+            } else {
+                call();
+            }
+            if sigpoke::stub_sleeps(&t.poke) {
+                t.kernel.sleep();
+            }
+        }
+        sender.join().unwrap();
+    });
+}
+
+#[test]
+fn a_call_between_a_look_and_a_sleep_uses_up_no_wake() {
+    a_call_between_a_look_and_a_sleep(true);
+}
+
+#[test]
+#[ignore = "a negative control (os-models)"]
+fn neg_a_call_that_keeps_no_word_loses_a_signal() {
+    a_call_between_a_look_and_a_sleep(false);
+}

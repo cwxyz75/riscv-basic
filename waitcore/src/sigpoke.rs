@@ -39,6 +39,25 @@ pub fn look(poke: &AtomicU32, pending: &AtomicU64, mask: u64) -> u64 {
     pending.load(Ordering::SeqCst) & !mask
 }
 
+/// A look's clearing of the word, counted in `used` when it takes a post: what [`keeping`] goes by.
+pub fn clear(poke: &AtomicU32, used: &AtomicU32) {
+    if poke.swap(0, Ordering::SeqCst) != 0 {
+        used.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Run `f`, which comes between a look and the sleep that follows it and may clear the word itself (a call to a server, which looks for the
+/// signals to say it was interrupted): a post it took is said again, so that the sleep does not begin. Whatever was posted: the clearing is
+/// what is detected, since what was posted may be blocked, or marked before the look and the word set after it.
+pub fn keeping<R>(poke: &AtomicU32, used: &AtomicU32, f: impl FnOnce() -> R) -> R {
+    let before = used.load(Ordering::SeqCst);
+    let r = f();
+    if used.load(Ordering::SeqCst) != before {
+        poke.swap(1, Ordering::SeqCst);
+    }
+    r
+}
+
 /// What a blocking stub does at its head: the call is made only if nothing was posted since the look (`libsys`'s `_c` wrappers).
 pub fn stub_sleeps(poke: &AtomicU32) -> bool {
     poke.load(Ordering::SeqCst) == 0

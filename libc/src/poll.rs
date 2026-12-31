@@ -483,6 +483,9 @@ fn open() -> Result<(u64, u64), c_int> {
     Ok((port, event))
 }
 
+/// What [`Set::collect`] answers: what was found, whether a report was left to a binding, whether a handler ran in the look.
+type Collected = (Vec<(u64, i16)>, bool, bool);
+
 impl Set {
     fn new() -> Result<Arc<Set>, c_int> {
         let (port, event) = open()?;
@@ -670,8 +673,8 @@ impl Set {
 
     /// One sleep, until `deadline` at the latest, and one look: what has something to report (at most `max` of them), each with what
     /// is true of it. `ONESHOT` registrations reported are disarmed. Empty: nothing, or what woke it was not a descriptor. The
-    /// flag: a report was left to a binding the look made, which the port holds by now.
-    fn collect(&self, deadline: u64, max: usize) -> Result<(Vec<(u64, i16)>, bool), c_int> {
+    /// flags: a report was left to a binding the look made, which the port holds by now; a handler ran in the look ([`between_looks`]).
+    fn collect(&self, deadline: u64, max: usize) -> Result<Collected, c_int> {
         let port = self.port();
         let mut wait_until = deadline;
         let mut found = Vec::new();
@@ -688,9 +691,12 @@ impl Set {
             }
             let garbage = core::mem::take(&mut st.garbage);
             drop(st);
-            // (between the look for signals and the sleep)
-            crate::sig::keeping_the_word(|| drop(garbage));
+            let ran = between_looks(|| drop(garbage)).1;
             r?;
+            // (nothing of the set is used after a handler: it may have forked)
+            if ran {
+                return Ok((found, false, true));
+            }
         }
         // (with no way to hear of a signal the wait does not sleep: what is ready now, or `ENOMEM`)
         let cannot = wait_until != 0 && crate::sig::cannot_hear();
@@ -761,10 +767,10 @@ impl Set {
         let r = self.report(&mut st, (&own, &keys), max, &mut found);
         let garbage = core::mem::take(&mut st.garbage);
         drop(st);
-        drop(garbage);
+        let ran = between_looks(|| drop(garbage)).1;
         match r {
             Ok(false) if cannot && found.is_empty() => Err(ENOMEM),
-            r => r.map(|again| (found, again)),
+            r => r.map(|again| (found, again, ran)),
         }
     }
 
@@ -944,9 +950,19 @@ impl Set {
             }
             // SAFETY: alive here (see above); the reference ends before `deliver`.
             let set = unsafe { &*this };
-            set.bind_sources()?;
-            interest(set)?;
-            let (found, again) = set.collect(until, max)?;
+            let (asked, ran) = between_looks(|| {
+                set.bind_sources()?;
+                interest(set)
+            });
+            // (a handler that ran there ends the wait, and nothing of the set is used after it)
+            if ran {
+                return ended_by_handler(Vec::new(), ready || (epoll && deadline == 0));
+            }
+            asked?;
+            let (found, again, ran) = set.collect(until, max)?;
+            if ran {
+                return ended_by_handler(found, ready || (epoll && deadline == 0));
+            }
             if !found.is_empty() {
                 return Ok(found);
             }
@@ -1260,6 +1276,22 @@ fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
     })
 }
 
+/// Run `f`, which comes between a look for signals and a sleep and may call a server or close a descriptor (`sig::keeping_the_word`): what
+/// it answers, and whether a handler ran in it (a lingering close hears signals).
+fn between_looks<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = crate::sig::handled();
+    let r = crate::sig::keeping_the_word(f);
+    (r, crate::sig::handled() != before)
+}
+
+/// The answer of a wait in which a handler ran outside its own delivery: what was found, or `EINTR` unless the call never says it.
+fn ended_by_handler(found: Vec<(u64, i16)>, never: bool) -> Result<Vec<(u64, i16)>, c_int> {
+    if found.is_empty() && !never {
+        return Err(EINTR);
+    }
+    Ok(found)
+}
+
 /// Make the set's registrations what `asks` says, touching only what differs.
 fn ask(set: &Set, weak: &Weak<Set>, asks: &BTreeMap<u64, Ask>) -> Result<(), c_int> {
     let port = set.port();
@@ -1334,7 +1366,10 @@ fn poll_list(list: &mut [PollFd], timeout_ms: c_int) -> Result<c_int, c_int> {
             }
         }
     }
-    drop(asks);
+    // (a last close may linger, and a signal that only this call's mask lets in is handled there)
+    if between_looks(|| drop(asks)).1 && at_once == 0 {
+        return Err(EINTR);
+    }
     let set = mine()?;
     let weak = Arc::downgrade(&set);
     // (the descriptors are looked up again at each round: a handler, or another thread, may have changed them)
