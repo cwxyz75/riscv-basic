@@ -4076,9 +4076,10 @@ impl Host for Os {
             };
             let abs = String::from_utf8_lossy(&abs).into_owned();
             // a grant must lie inside the table the shell has now, with no more rights (SHELL-SPEC SHI2); volumes come
-            // from the registry connection. The working directory, named either way, has its own rights (OD495)
+            // from the registry connection, and outside every block any of them may be named. The working directory, named
+            // either way, has its own rights (OD495)
             let is_volume = abs.starts_with("/mnt/") && self.registry.is_some();
-            let inside = is_volume
+            let inside = (is_volume && self.confined.is_empty())
                 || now.iter().any(|(e, r)| {
                     (e == "/"
                         || abs == *e
