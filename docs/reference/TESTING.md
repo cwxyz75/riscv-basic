@@ -201,6 +201,8 @@ The shell test met its 20 minutes (2026-12-25: the epic gate's run 51729329263 c
 
 SGN12 (2026-12-30): the shell test has a part 4 (`--part 4`: a spinning pipeline stopped, resumed and interrupted), run by the `(shell test, part 3)` job after part 3, once with `OS_SMP=2` and once with `OS_SMP=4` (about 15 s of boot each on a developer's machine); no new job. The Open POSIX signal cases are in two halves, `open_posix_signal_cases_pass` in shard `m` and `open_posix_signal_cases_pass_second_half` in shard `f` (9.4 s and 18.3 s of guest time on a developer's machine at four harts; the timer group, in `f` as well, is 53 s).
 
+T18 (2026-12-31): the `(shell test, part 3)` job ends with `make os-session-scripts` (the `repl` image and `uv5_sessions_test.py` with its control; no new job). The other serial session scripts of `os-serial-test` stay in the soak tier.
+
 The signals epic's first gate (2026-12-30, run 52770927033) cancelled `kernel (smoke a)` at its 10 minutes and left `kernel (smoke m)` at 512 s and `kernel (ktest window control)` at 567 s, neither with all of its steps. No new job: six tests changed shards (`a` to `d`, `h` and `j`; `m` to `j`; TEST-TOOLS.md), `kernel (smoke f)` and `(smoke m)` restore the fetched sources their Open POSIX tests are built from, `init` no longer compiles again on every second build (its build script watched files it writes itself: about 90 s a time on the runner), and the window control job compiles user space once. The moved jobs are estimated, not measured, at about 480 s or less.
 
 The shuttle models were split the same way (2026-12-07): `models (shuttle)` (`make os-models-shuttle`, mostly rebuilds of `kcore` for its
