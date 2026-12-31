@@ -25,8 +25,6 @@
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/eventfd.h>
-#include <sys/un.h>
-#include <stddef.h>
 
 #ifndef STANDALONE
 extern void __os_sleep_gap(volatile int *entered, int ms);
@@ -1225,28 +1223,6 @@ static void eventfd_full(void) {
     CHECK(fclose(f) == 0 && close(e) == 0);
 }
 
-// A stream's read of a datagram socket with no name to read from waits as `recv` does, and ends at its `SO_RCVTIMEO`.
-static void unnamed_datagram(int connected) {
-    int s = socket(AF_UNIX, SOCK_DGRAM, 0), server = socket(AF_UNIX, SOCK_DGRAM, 0);
-    CHECK(s >= 0 && server >= 0);
-    struct sockaddr_un a;
-    memset(&a, 0, sizeof a);
-    a.sun_family = AF_UNIX;
-    strcpy(a.sun_path + 1, "sigasync-unnamed");
-    socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(a.sun_path + 1);
-    CHECK(bind(server, (struct sockaddr *)&a, len) == 0);
-    if (connected)
-        CHECK(connect(s, (struct sockaddr *)&a, len) == 0);
-    struct timeval soon = {0, 100000};
-    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &soon, sizeof soon) == 0);
-    FILE *f = fdopen(s, "r");
-    char line[16];
-    CHECK(f != 0);
-    errno = 0;
-    CHECK(fgets(line, sizeof line, f) == 0 && errno == EAGAIN && ferror(f));
-    CHECK(fclose(f) == 0 && close(server) == 0);
-}
-
 // Streams on the kinds that are not a pipe or a file fail, wait and restart as `read` and `write` of the kind do (checks alone: no line).
 static void other_kinds(void) {
     int m = memfd_create("sealed", MFD_ALLOW_SEALING);
@@ -1285,8 +1261,6 @@ static void other_kinds(void) {
 static void fflush_cases(void) {
     other_kinds();
     eventfd_full();
-    unnamed_datagram(0);
-    unnamed_datagram(1);
     flush_blocked(SA_RESTART);
     flush_blocked(0);
     exit_blocked();

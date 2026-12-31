@@ -387,7 +387,26 @@ static void abstract_names(void) {
     close(srv);
 }
 
+/* A stream's read of a datagram socket with no name to read from waits as `recv` does, and ends at its `SO_RCVTIMEO` (checks alone). */
+static void stream_of_an_unnamed_datagram(int connected) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), server = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un a;
+    socklen_t al = abstract_addr(&a, "skt7-unnamed");
+    CHECKQ(s >= 0 && server >= 0 && bind(server, (struct sockaddr *)&a, al) == 0, "a server for the unnamed socket");
+    if (connected) CHECKQ(connect(s, (struct sockaddr *)&a, al) == 0, "connect with no name of one's own");
+    struct timeval soon = {0, 100000};
+    CHECKQ(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &soon, sizeof soon) == 0, "SO_RCVTIMEO");
+    FILE *f = fdopen(s, "r");
+    char line[16];
+    errno = 0;
+    CHECKQ(f && fgets(line, sizeof line, f) == 0 && errno == EAGAIN && ferror(f), "a stream of an unnamed datagram socket times out");
+    if (f) fclose(f);
+    close(server);
+}
+
 static void datagrams(void) {
+    stream_of_an_unnamed_datagram(0);
+    stream_of_an_unnamed_datagram(1);
     struct sockaddr_un a1, a2, from;
     socklen_t l1, l2, fl;
     char b[64];
