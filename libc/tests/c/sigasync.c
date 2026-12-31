@@ -354,6 +354,81 @@ static void count(void) {
     printf("a sleeping read and a contended lock slept: %d\n", __os_sleeps() > sleeps);
 }
 
+#ifndef STANDALONE
+extern void __os_test_refuse_signal_thread(int on);
+extern int __os_sig_thread_running(void);
+static atomic_int deaf_returned, deaf_in_gap[3];
+
+// A `sigwait` with no signal thread (its start refused) sleeps on the server's connection, and a `kill` of the process by another thread of its own
+// must be heard all the same: one waiter is asleep when it is sent, the other between its look and its sleep.
+static void *deaf_waiter(void *arg) {
+    long who = (long)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    struct timespec limit = {10, 0}, t0, t1;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    atomic_store(&ready, 1);
+    // (the flag says the wait has looked and is on its way to sleep; the second waiter is held there while the signal is sent)
+    __os_sleep_gap((int *)&deaf_in_gap[who], who == 1 ? 100 : 1);
+    int got = sigtimedwait(&set, 0, &limit);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    atomic_store(&deaf_returned, 1);
+    // (a wait that heard nothing still finds the signal when its own time is up: the time says which)
+    return (void *)(long)(got == SIGUSR1 && t1.tv_sec - t0.tv_sec < 5);
+}
+
+static volatile int deaf_leaver_go;
+static void *deaf_leaver(void *arg) {
+    (void)arg;
+    while (!deaf_leaver_go)
+        sched_yield();
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    return 0;
+}
+
+static void deaf(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    CHECK(pthread_sigmask(SIG_BLOCK, &set, 0) == 0);
+    __os_test_refuse_signal_thread(1);
+    // (the third wait comes after the bell has rung: it sleeps, and does not spin)
+    for (long who = 0; who < 3; who++) {
+        atomic_store(&deaf_returned, 0);
+        pthread_t t = start(deaf_waiter, (void *)who);
+        // (bounded: a waiter that never gets there is a failure that says so, not a hang)
+        for (int i = 0; i < 5000 && !atomic_load(&deaf_in_gap[who]); i++)
+            nap(1);
+        CHECK(atomic_load(&deaf_in_gap[who]));
+        if (who != 1)
+            nap(30);
+        if (who == 2) {
+            unsigned long before = __os_sleeps();
+            nap(100);
+            // (the nap is one of them)
+            printf("a second sigwait with no signal thread stays asleep: %d\n", __os_sleeps() - before < 5);
+        }
+        CHECK(!__os_sig_thread_running());
+        CHECK(kill(getpid(), SIGUSR1) == 0);
+        void *heard = 0;
+        CHECK(pthread_join(t, &heard) == 0);
+        printf("a sigwait with no signal thread heard a kill of its own process, %s: %d\n", who == 1 ? "before it slept" : "asleep", heard != 0);
+    }
+    // (the sender is the last other thread, and ends between the waiter's look and its sleep)
+    pthread_t leaver;
+    CHECK(pthread_create(&leaver, 0, deaf_leaver, 0) == 0);
+    CHECK(pthread_detach(leaver) == 0);
+    struct timespec limit = {10, 0}, t0, t1;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    __os_sleep_gap((int *)&deaf_leaver_go, 100);
+    int got = sigtimedwait(&set, 0, &limit);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    printf("a sigwait heard the last thread's kill as it ended: %d\n", got == SIGUSR1 && t1.tv_sec - t0.tv_sec < 5);
+    __os_test_refuse_signal_thread(0);
+}
+#endif
+
 static void gap(void) {
     catch(SIGUSR1, 0);
     CHECK(pipe(fds) == 0);
@@ -667,6 +742,8 @@ int sigasync_test(const char *what) {
         unlooked_more();
     } else if (!strcmp(what, "count")) {
         count();
+    } else if (!strcmp(what, "deaf")) {
+        deaf();
     } else if (!strcmp(what, "refused")) {
         refused();
 #endif

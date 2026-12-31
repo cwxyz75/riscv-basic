@@ -948,6 +948,8 @@ pub(crate) fn take_all_pending(pidd: u64) -> Result<u64, c_int> {
         }
     }
     if let Some(e) = refused {
+        // (what was held back is pending again: a `sigwait` that looked meanwhile looks again)
+        crate::reactor::changed();
         return Err(e);
     }
     let mut t = TABLE.lock();
@@ -1903,25 +1905,31 @@ pub enum Wait {
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, &[], None, deadline, restart)
+    wait_from(None, items, &[], None, deadline, restart, false)
 }
 
 /// [`wait_any`] for a read of a signalfd over `mask`: also over (`Ready`) once a signal of the mask is pending for the calling thread alone,
 /// which nothing that can be slept on says (a handler that runs here may send it).
 pub fn wait_signalfd(items: &[(u64, u32)], mask: &AtomicU64) -> Wait {
-    wait_from(None, items, &[], Some(mask), u64::MAX, true)
+    wait_from(None, items, &[], Some(mask), u64::MAX, true, false)
 }
 
 /// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
 /// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
 pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, bytes, None, deadline, restart)
+    wait_from(None, items, bytes, None, deadline, restart, false)
 }
 
 /// Wait until the word is no longer what it was (read before the caller looked at what it waits for): then `Wait::Ready(0)`. Otherwise as
 /// [`wait_any`].
 pub fn wait_change(change: (&AtomicU32, u32), deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(change), &[], &[], None, deadline, restart)
+    wait_from(Some(change), &[], &[], None, deadline, restart, false)
+}
+
+/// [`wait_change`] for a wait that no signal's poke ends (`sigwait`: the signal it waits for is blocked): a change this process records must be heard
+/// whatever the sleep is on.
+fn wait_change_local(change: (&AtomicU32, u32), deadline: u64) -> Wait {
+    wait_from(Some(change), &[], &[], None, deadline, false, true)
 }
 
 /// The sleeps a blocking call of this process went to (a wait that found its condition ready is not one), and the objects they named: what a test reads with `__os_sleeps` and
@@ -1971,6 +1979,7 @@ fn wait_from(
     own: Option<&AtomicU64>,
     deadline: u64,
     restart: bool,
+    local: bool,
 ) -> Wait {
     let mut looked = false;
     loop {
@@ -2022,6 +2031,12 @@ fn wait_from(
         let children = crate::pids::conn() == 0
             && (CHILD_CAUGHT.load(Ordering::SeqCst) || change.is_some() || own.is_some())
             && crate::spawn::has_children();
+        // (read once. With no other thread left, what the last one did before it ended is seen by a look made after this: it rang no
+        // bell for a sleeper that had bound none, and nobody else is left to wake this one)
+        let single = crate::thread::single_threaded();
+        if change.is_some_and(|(word, seen)| word.load(Ordering::SeqCst) != seen) {
+            return Wait::Ready(0);
+        }
         match (change, items) {
             (None, []) if !reads && !children => {
                 sys::futex_wait_c(poke(), poke(), 0, until, 0, 0);
@@ -2031,8 +2046,18 @@ fn wait_from(
                     return w;
                 }
             }
-            (Some((word, seen)), []) if !children => crate::reactor::sleep(word, seen, until),
-            _ => match sleep_on_several(items, bytes, reads, children, until) {
+            // (a sleep on the connection does not hear the futex: a `sigwait` of a program with threads takes the arm below)
+            (Some((word, seen)), []) if !children && !(local && reads && !single) => {
+                crate::reactor::sleep(word, seen, until)
+            }
+            _ => match sleep_on_several(
+                items,
+                bytes,
+                reads,
+                children,
+                change.filter(|_| local && !single),
+                until,
+            ) {
                 Some(Wait::Ready(i)) => return Wait::Ready(i),
                 Some(w) => return w,
                 None => {}
@@ -2048,6 +2073,7 @@ fn sleep_on_several(
     bytes: &[u64],
     reads: bool,
     children: bool,
+    change: Option<(&AtomicU32, u32)>,
     until: u64,
 ) -> Option<Wait> {
     let made = sys::port_create();
@@ -2055,6 +2081,9 @@ fn sleep_on_several(
         return Some(Wait::NoRoom);
     }
     let port = made.a1 as u64;
+    if change.is_some() {
+        crate::reactor::deaf_begin();
+    }
     let outcome = 'wait: {
         let room = |r: rt::Ret| !matches!(r.status(), Some(Status::NoMemory | Status::Quota));
         for (i, &(h, mask)) in items.iter().enumerate() {
@@ -2084,6 +2113,22 @@ fn sleep_on_several(
         if children && !crate::spawn::bind_children(port, OTHER_KEY) {
             break 'wait Some(Wait::NoRoom);
         }
+        if let Some((word, seen)) = change {
+            // (bound, then the word read: a change from here on rings into the port)
+            let Some(bell) = crate::reactor::bell() else {
+                break 'wait Some(Wait::NoRoom);
+            };
+            // (a binding reports the bits already up as it is made: the last ring's is lowered first, or every wait returns at once.
+            // What another waiter's binding has heard stays heard)
+            sys::object_signal(bell, crate::reactor::BELL, 0);
+            let flags = rt::abi::port_flags::EDGE;
+            if sys::port_bind_flags(port, bell, crate::reactor::BELL, BELL_KEY, flags).status != 0 {
+                break 'wait Some(Wait::NoRoom);
+            }
+            if word.load(Ordering::SeqCst) != seen {
+                break 'wait None;
+            }
+        }
         let mut packet = [rt::PortPacket::default()];
         let r = sys::port_wait_many_c(poke(), port, &mut packet, until);
         if r.status != 0 {
@@ -2095,6 +2140,9 @@ fn sleep_on_several(
         }
         None
     };
+    if change.is_some() {
+        crate::reactor::deaf_end();
+    }
     sys::handle_close(port);
     if reads {
         crate::reactor::drain();
@@ -2107,6 +2155,8 @@ fn sleep_on_several(
 
 /// The keys of what [`sleep_on_several`] binds beside the items.
 const OTHER_KEY: u64 = 1 << 62;
+/// The bell's: a port takes one binding a key, and the connection has `OTHER_KEY`.
+const BELL_KEY: u64 = OTHER_KEY - 1;
 
 /// Whether object `h` already shows `mask` for the count `need` (as [`wait_any_bytes`] reads it: `waitcore::CAPPED` caps it at the end's mark): one `object_wait_bytes` with a deadline
 /// that has passed, which never sleeps. A call that finds its bytes pays this one system call, not a wait on the whole set of its objects.
@@ -3091,11 +3141,16 @@ fn wait_for(set: u64, deadline: u64) -> Result<(c_int, Instance), c_int> {
             return Err(11);
         }
         // (a signal another thread raises rings the change bell (`raise`): the wait has no tick, only the caller's own deadline, NR13)
-        if matches!(wait_change(change, deadline, false), Wait::Interrupted) {
-            // (the handler was another signal's; `wanted` is looked at once more before the answer)
-            if pending() & wanted == 0 || crate::cancel::interrupts() {
-                return Err(EINTR);
+        match wait_change_local(change, deadline) {
+            Wait::Interrupted => {
+                // (the handler was another signal's; `wanted` is looked at once more before the answer)
+                if pending() & wanted == 0 || crate::cancel::interrupts() {
+                    return Err(EINTR);
+                }
             }
+            // (what the sleep needs is refused)
+            Wait::NoRoom => return Err(12),
+            _ => {}
         }
     }
 }

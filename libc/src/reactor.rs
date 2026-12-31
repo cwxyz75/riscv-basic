@@ -274,10 +274,27 @@ pub fn changes() -> (&'static AtomicU32, u32) {
     (&CHANGES, CHANGES.load(Ordering::SeqCst))
 }
 
+/// The `sigwait`s that sleep on a port and hear the changes by the [`bell`]: with no signal thread they sleep on the server's connection (or with no
+/// server, on the children), where the futex on [`CHANGES`] does not reach them.
+static DEAF: AtomicU32 = AtomicU32::new(0);
+
 /// Tell the threads that wait for a change (`sigwait`): after it is recorded.
 pub fn changed() {
     CHANGES.fetch_add(1, Ordering::SeqCst);
     sys::futex_wake(CHANGES.as_ptr(), u32::MAX);
+    // (both `SeqCst`, as the sleeper's count and read are: it sees the change, or it is counted here and the bell rings)
+    if DEAF.load(Ordering::SeqCst) != 0 {
+        ring();
+    }
+}
+
+/// Count the calling thread among [`changed`]'s ringers' listeners, until [`deaf_end`]: before it binds the [`bell`] and reads the word.
+pub(crate) fn deaf_begin() {
+    DEAF.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn deaf_end() {
+    DEAF.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Whether the calling thread sleeps on the connection itself, to read it: nothing else does. A program with threads starts the signal
@@ -339,6 +356,7 @@ pub fn fork_child() {
     EXPECTING.store(0, Ordering::SeqCst);
     ASKING.store(0, Ordering::SeqCst);
     ASKED.reset();
+    DEAF.store(0, Ordering::SeqCst);
     let bell = BELL_EVENT.swap(0, Ordering::SeqCst);
     if bell != 0 {
         sys::handle_close(bell);

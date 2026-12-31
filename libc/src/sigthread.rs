@@ -199,7 +199,18 @@ fn spawn(me: u64, entry: usize, sp: usize, tp: usize) -> Option<(u64, u64)> {
 /// `EAGAIN`: there is no room for the thread.
 const EAGAIN: c_int = 11;
 
+/// Test hook: refuse to start the signal thread from now on (0: no longer), as for want of memory.
+static START_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn __os_test_refuse_signal_thread(on: c_int) {
+    START_REFUSED.store(on != 0, Ordering::SeqCst);
+}
+
 fn start() -> Result<(), c_int> {
+    if START_REFUSED.load(Ordering::SeqCst) {
+        return Err(EAGAIN);
+    }
     let me = crate::compat::my_process().ok_or(EAGAIN)?;
     let port = sys::port_create();
     if port.status != 0 {

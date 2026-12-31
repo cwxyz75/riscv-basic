@@ -732,16 +732,25 @@ fn look_at(g: &mut Children, serial: u64) -> bool {
 
 /// No process server: what a port heard of child `serial`.
 pub fn scan_child(serial: u64) {
-    look_at(&mut CHILDREN.lock(), serial);
+    let heard = look_at(&mut CHILDREN.lock(), serial);
+    if heard {
+        crate::reactor::changed();
+    }
 }
 
 /// No process server: look at every child that runs (a test's program has a few).
 pub(crate) fn scan_all() {
+    let mut heard = false;
     let mut g = CHILDREN.lock();
     let mut at = 0;
     while let Some(&serial) = g.all.range(at..).next().map(|(k, _)| k) {
-        look_at(&mut g, serial);
+        heard |= look_at(&mut g, serial);
         at = serial + 1;
+    }
+    drop(g);
+    // (a `sigwait` for `SIGCHLD` whose binding went with the child's handle hears of it here)
+    if heard {
+        crate::reactor::changed();
     }
 }
 
@@ -1849,6 +1858,10 @@ unsafe fn exec_in_place(
         Err(e) => {
             for sig in (1..=64).filter(|s| pending & (1 << (s - 1)) != 0) {
                 crate::sig::post(sig);
+            }
+            // (a `sigwait` that looked while they were taken looks again)
+            if pending != 0 {
+                crate::reactor::changed();
             }
             // (the program that was started hears its `HELLO` fail as the connection closes, and ends: its handle went with the call)
             failed(pid_errno(e))
