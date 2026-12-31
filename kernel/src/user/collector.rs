@@ -359,6 +359,9 @@ fn unit_answer(
     shared: &kcore::object::Shared<ipc::KObj>,
     role: Role,
 ) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+    // (a helper has its call's section: the answer is beside it, interrupts off until the unit delivers it, HR2)
+    #[cfg(all(debug_assertions, feature = "fault-alloc"))]
+    debug_assert!(!thread::holds_full_section() || !irq::enabled());
     let kept = COLLECTOR.lock().ans.take();
     let made = match kept {
         Some(a) => Some(a),
@@ -549,7 +552,7 @@ fn sync_pressure() -> bool {
 /// Does the collector thread have work: a pass or a sweep runs or is asked for, the pressure level moved, or dead jobs wait for the unlink (atomics: the look of
 /// the prepare-first sleep).
 fn ready() -> bool {
-    obj_shared().is_some_and(|sh| sh.sweep_active() || sh.pass_wanted())
+    obj_shared().is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.orphans_pending())
         || crate::ledger::PRESSURE.moved()
         || unlinks_pending()
 }
@@ -620,6 +623,12 @@ fn main(_: usize) {
             Ordering::Relaxed,
         );
         count(u, false);
+        // (HR2: what ending threads had left to pay once their charge was given back is paid here, with the unit's own list)
+        if let Some(sh) = obj_shared() {
+            let mut list = thread::dying_get();
+            list.adopt(sh);
+            thread::dying_put(list);
+        }
         UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
         // (KLIM1: the jobs that died since the last round leave their parents' lists, a slice of them, before the unit's own preemption point)
         unlink_jobs();

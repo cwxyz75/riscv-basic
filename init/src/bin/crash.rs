@@ -986,6 +986,29 @@ pub fn app_main() -> i32 {
             }
             return code;
         }
+        177 => {
+            // HR2: at a job that allows one thread beside this one, a thread is made, waited for and made again. The wait ends only when the thread's
+            // charge is back, so none is refused. 0, or the round that was (plus 1).
+            let me = rt::sys::process_self().a1 as u64;
+            let top = core::ptr::addr_of_mut!(STACK) as u64 + 8192;
+            for round in 0..2_000 {
+                let t =
+                    rt::sys::thread_on_stack(me, exit_at_once as *const () as usize as u64, top, 0);
+                if t.status != 0 {
+                    return round + 1;
+                }
+                let w = rt::sys::object_wait(
+                    t.a1 as u64,
+                    rt::abi::signals::TERMINATED,
+                    rt::sys::clock_get() + 20_000,
+                );
+                rt::sys::handle_close(t.a1 as u64);
+                if w.status != 0 {
+                    return -1;
+                }
+            }
+            return 0;
+        }
         34 => {
             // S4.5c: an IPC hog. Make socket pairs and fill them with data until the job's budget
             // says no; the exit code is how many KiB it managed to queue.
@@ -1496,6 +1519,10 @@ fn spawn(f: extern "C" fn(usize) -> !, arg: usize) -> u64 {
         rt::sys::exit(100 + (-(r.status as i64)) as i32);
     }
     r.a1 as u64
+}
+
+extern "C" fn exit_at_once(_: usize) -> ! {
+    rt::sys::thread_exit(0)
 }
 
 extern "C" fn spin_forever(_: usize) -> ! {

@@ -120,6 +120,10 @@ impl CallCx {
         }
         let room = self.room;
         self.go_to_own();
+        // (a thread with no own section stays on its full one: nothing to take again)
+        if !self.sec().own_of_thread() {
+            return Parked(None);
+        }
         #[cfg(feature = "fault-alloc")]
         crate::heap::faultalloc::at_parked_wait();
         Parked(Some(room))
@@ -586,7 +590,7 @@ fn end_section(mut sec: FBox<Section>, kernel: bool, beside: Option<&mut FBox<Se
         super::collector::kick();
     }
     let _ = pay(&mut sec, false);
-    // (a kernel context never set the flag, and must not clear the one of the call it runs inside)
+    // (a kernel context never set the flag)
     let harts = !sec.own_of_thread() && !kernel;
     // (KLIM1: a destruction that freed a job's record left its slot for the collector's unlink; the setter cannot kick, so the end of the payment does)
     if super::collector::unlinks_pending() {

@@ -192,6 +192,8 @@ pub struct ThreadRec {
     full_sections: core::sync::atomic::AtomicU8,
     #[cfg(debug_assertions)]
     note_bufs: core::sync::atomic::AtomicBool,
+    /// HR2: the thread has given its charge back and not yet ended (debug builds: `note_uncharged`).
+    uncharged: core::sync::atomic::AtomicBool,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -293,6 +295,7 @@ impl ThreadRec {
             full_sections: core::sync::atomic::AtomicU8::new(0),
             #[cfg(debug_assertions)]
             note_bufs: core::sync::atomic::AtomicBool::new(false),
+            uncharged: core::sync::atomic::AtomicBool::new(false),
             paying: core::sync::atomic::AtomicBool::new(false),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
@@ -1847,6 +1850,10 @@ pub fn note_hot_bufs(held: bool) {
 #[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
 fn assert_holds_one(what: &str) {
     let Some(r) = running_rec_opt() else { return };
+    // (cleared before the panic, as below)
+    if r.uncharged.swap(false, Ordering::Relaxed) {
+        panic!("a thread that has given its charge back is at {what}");
+    }
     let sections = r.full_sections.load(Ordering::Relaxed);
     let bufs = r.note_bufs.load(Ordering::Relaxed);
     if sections > 1 || (sections == 1 && bufs) {
@@ -1855,6 +1862,34 @@ fn assert_holds_one(what: &str) {
         r.note_bufs.store(false, Ordering::Relaxed);
         panic!("{sections} full sections and {bufs} hot buffers held at {what}");
     }
+}
+
+/// The threads between giving their charge back and ending, and the most there have been at once (debug builds; `debug_stat` 455).
+#[cfg(debug_assertions)]
+static UNCHARGED: AtomicU64 = AtomicU64::new(0);
+#[cfg(debug_assertions)]
+static UNCHARGED_PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread has given its charge back (HR2, `lifecycle::thread_over`): from here to its end it is not switched out, so there is at most one such
+/// thread a hart. Debug builds only: every preemption point and block asks.
+pub fn note_uncharged() {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(!crate::irq::enabled(), "uncharged with interrupts on");
+        if let Some(r) = running_rec_opt() {
+            r.uncharged.store(true, Ordering::Relaxed);
+            let now = UNCHARGED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            UNCHARGED_PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The most threads there have been at once with their charge given back (0 in a release build).
+pub fn uncharged_peak() -> u64 {
+    #[cfg(debug_assertions)]
+    return UNCHARGED_PEAK.load(Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    0
 }
 
 /// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
@@ -3366,6 +3401,10 @@ pub fn exit() -> ! {
     drop(owed);
     irq::off(|| {
         let h = hart();
+        #[cfg(debug_assertions)]
+        if running_rec_opt().is_some_and(|r| r.uncharged.swap(false, Ordering::Relaxed)) {
+            UNCHARGED.fetch_sub(1, Ordering::Relaxed);
+        }
         {
             let sc = sched();
             sc.exit_on(h).expect("running thread");

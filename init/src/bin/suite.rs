@@ -50932,6 +50932,10 @@ extern "C" fn hr2_reply_server(arg: usize) -> ! {
 /// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 454 leaves the reap to that place, `fault-alloc` kernels; 444 sends
 /// the call by the full path.)
 fn call_meets_a_reap(nth: u64) -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        println!("suite: skipped, no reap left to a call without a fault-alloc kernel");
+        return Ok(());
+    }
     let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
     let (client, server) = channel()?;
     HR2_SERVED.store(0, Ordering::SeqCst);
@@ -50966,7 +50970,6 @@ fn call_meets_a_reap(nth: u64) -> Outcome {
     ensure_eq!(st(r), Some(S::Ok), "the call");
     wait_signal(t, sig::TERMINATED, SLOW_MS, "the server ended")?;
     ensure_eq!(HR2_SERVED.load(Ordering::SeqCst), 1, "the reply was sent");
-    // (on a kernel with no `fault-alloc` the knobs do nothing)
     if full_path && armed != u64::MAX {
         ensure_eq!(made, 1, "the call met the reap while it held a section");
     }
@@ -70469,6 +70472,51 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     Ok(())
 }
 
+/// HR2 (INVARIANTS J15): a thread's charge is back when a waiter on its TERMINATED wakes. A program at its job's thread limit makes a thread, waits for
+/// it and makes the next, 2,000 times, and none is refused.
+fn a_thread_joined_at_its_jobs_limit_can_be_made_again() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, 2, u64::MAX)?;
+    let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 177, j)?;
+    wait_ended(p, SLOW_MS)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "the round a create was refused in, after a join"
+    );
+    job_settled(j, R::Threads, 0)?;
+    for h in [p, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// HR2 (INVARIANTS J15): the threads that have given their charge back and not ended are at most one a hart, however many end at once (a debug kernel
+/// also stops if one is switched out; `debug_stat` 455 is the most there have been).
+fn threads_that_end_together_are_uncharged_one_a_hart_at_most() -> Outcome {
+    const N: usize = 64;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    let gate = event()?;
+    let mut ts = Vec::new();
+    for _ in 0..N {
+        ts.push(new_thread(worker_wait_event, gate as usize)?);
+    }
+    ok(sys::object_signal(gate, 0, 1 << 24), "open the gate")?;
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "a thread ended")?;
+        sys::handle_close(t);
+    }
+    sys::handle_close(gate);
+    let peak = sys::debug_stat(455);
+    if peak == 0 {
+        println!("suite: skipped, no count of uncharged threads in a release kernel");
+        return Ok(());
+    }
+    ensure!(peak <= harts, "more uncharged threads at once than harts");
+    Ok(())
+}
+
 fn job_limits_stop_a_thread_bomb() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, 2, u64::MAX)?;
@@ -84972,6 +85020,14 @@ pub fn app_main() -> i32 {
             a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section,
         ),
         (
+            "a_thread_joined_at_its_jobs_limit_can_be_made_again",
+            a_thread_joined_at_its_jobs_limit_can_be_made_again,
+        ),
+        (
+            "threads_that_end_together_are_uncharged_one_a_hart_at_most",
+            threads_that_end_together_are_uncharged_one_a_hart_at_most,
+        ),
+        (
             "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
             a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
         ),
@@ -87880,7 +87936,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 351] = [
+    const SHARD_J: [&str; 353] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88033,6 +88089,8 @@ pub fn app_main() -> i32 {
         "a_creation_short_of_room_takes_no_second_section",
         "a_call_that_reaps_at_its_send_takes_no_second_section",
         "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
+        "a_thread_joined_at_its_jobs_limit_can_be_made_again",
+        "threads_that_end_together_are_uncharged_one_a_hart_at_most",
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
