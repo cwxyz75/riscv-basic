@@ -241,6 +241,7 @@ static void heard_over_fifo_threads(int priority) {
     sigset_t alrm, old;
     pthread_attr_t a;
     struct sched_param sp = {priority};
+    /* (the function's thread is above the spinning ones; where there is no level below 1, the job has no real-time budget and all of them take turns) */
     int spinning = priority > 1 ? priority - 1 : priority;
     pthread_attr_init(&a);
     pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
@@ -297,7 +298,10 @@ static void a_looping_thread_is_signalled(void) {
         while (!killed && ms_since(&from) < 8000);
         _exit(!alarmed || late > 1000 ? 3 : !killed ? 4 : 0);
     }
+    /* (closed first: a child that fails before it writes is an end of file) */
+    close(ready[1]);
     check("the looping child starts", child > 0 && read(ready[0], &c, 1) == 1);
+    if (child <= 0) return; /* (`kill(-1)` would signal every process) */
     struct timespec nap = {1, 500000000}, sent;
     nanosleep(&nap, NULL);
     clock_gettime(CLOCK_MONOTONIC, &sent);
@@ -307,7 +311,6 @@ static void a_looping_thread_is_signalled(void) {
     printf("sched: a looping FIFO thread ended %ld ms after the kill (status %d)\n", took, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
     check("alarm and another process's kill reach it", posted && ended && WIFEXITED(st) && WEXITSTATUS(st) == 0 && took < 2000);
     close(ready[0]);
-    close(ready[1]);
 }
 
 /* In a job whose highest priority is `max`: FIFO up to `max - 31` and no higher, which holds the policy's priorities to the kernel's levels. */
