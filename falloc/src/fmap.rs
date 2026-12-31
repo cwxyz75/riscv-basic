@@ -48,21 +48,27 @@ pub const fn blocks_for(entries: usize) -> usize {
     entries.div_ceil(CHUNK / 4).saturating_add(2)
 }
 
-/// The entries every `FMap` iteration has stepped over since the process began (feature `count-visits`, host tests): a lookup (`get`, `range`'s start, `remove`) is a
-/// binary search and steps over none, a walk steps over every entry it passes.
+/// The entries every `FMap` iteration has stepped over on this thread since it began (feature `count-visits`, host tests): a lookup (`get`,
+/// `range`'s start, `remove`) is a binary search and steps over none, a walk steps over every entry it passes. Per thread, not per process: the
+/// tests of one binary run in parallel threads, and another test's walk must not count in this one's window.
 #[cfg(feature = "count-visits")]
-static VISITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+mod count {
+    extern crate std;
+    std::thread_local! {
+        pub static VISITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+}
 
-/// See [`VISITS`].
+/// See [`count::VISITS`].
 #[cfg(feature = "count-visits")]
 pub fn visits() -> u64 {
-    VISITS.load(core::sync::atomic::Ordering::Relaxed)
+    count::VISITS.with(core::cell::Cell::get)
 }
 
 #[inline(always)]
 fn visit() {
     #[cfg(feature = "count-visits")]
-    VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    count::VISITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// An ordered map from `K` to `V` whose allocations are all in `reserve`.

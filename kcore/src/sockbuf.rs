@@ -114,29 +114,31 @@ impl Page {
     }
 }
 
-/// The bytes copied and the pages moved (linked into or out of a queue) under an end's lock since the process began (feature `count-visits`, host tests): a call's
-/// work under the lock is bounded by the page and by [`MAX_PAGES`], whatever the capacity or the queue's length (`kcore --test sockbuf_work`).
+/// The bytes copied and the pages moved (linked into or out of a queue) under an end's lock on this thread since it began (feature `count-visits`,
+/// host tests): a call's work under the lock is bounded by the page and by [`MAX_PAGES`], whatever the capacity or the queue's length
+/// (`kcore --test sockbuf_work`). Per thread, not per process: the tests of one binary run in parallel threads.
 #[cfg(feature = "count-visits")]
-static WORK_COPIED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "count-visits")]
-static WORK_MOVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+mod count {
+    extern crate std;
+    std::thread_local! {
+        pub static WORK: core::cell::Cell<(u64, u64)> = const { core::cell::Cell::new((0, 0)) };
+    }
+}
 
-/// `(bytes copied, pages moved)` under the end's lock since the process began (see the statics).
+/// `(bytes copied, pages moved)` under the end's lock on this thread (see [`count::WORK`]).
 #[cfg(feature = "count-visits")]
 pub fn work() -> (u64, u64) {
-    use core::sync::atomic::Ordering::Relaxed;
-    (WORK_COPIED.load(Relaxed), WORK_MOVED.load(Relaxed))
+    count::WORK.with(core::cell::Cell::get)
 }
 
 #[inline(always)]
 #[allow(unused_variables)]
 fn note_work(copied: usize, moved: usize) {
     #[cfg(feature = "count-visits")]
-    {
-        use core::sync::atomic::Ordering::Relaxed;
-        WORK_COPIED.fetch_add(copied as u64, Relaxed);
-        WORK_MOVED.fetch_add(moved as u64, Relaxed);
-    }
+    count::WORK.with(|c| {
+        let (bytes, pages) = c.get();
+        c.set((bytes + copied as u64, pages + moved as u64));
+    });
 }
 
 /// The pages a write staged before any lock: the first in the struct itself (a write of one page, the claimed reserve's, allocates nothing for its list) and the rest in a
