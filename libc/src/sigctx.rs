@@ -174,11 +174,16 @@ core::arch::global_asm!(
 
 /// Code that a handler in a wait sent elsewhere has come back into the call it left.
 pub(crate) fn came_back() -> ! {
-    // (no handler from here: the depth is raised and never lowered)
+    // (no handler from here: the depth is raised and never lowered, and the thread counts as holding a lock, under which no server call or
+    // wait lets one run)
     crate::sig::hold_for_exit();
-    crate::fd::try_stderr(
-        b"libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n",
-    );
+    crate::sync::taken();
+    let line = b"libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n";
+    if !crate::fd::try_stderr(line) {
+        // (no stream there, or the table is busy: written as any write is)
+        // SAFETY: the line's own bytes.
+        unsafe { crate::fd::write(2, line.as_ptr().cast(), line.len()) };
+    }
     crate::sig::terminate(11)
 }
 

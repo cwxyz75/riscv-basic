@@ -519,8 +519,29 @@ pub(crate) struct ServerCall {
     calling: u32,
 }
 
+/// A wait of the library's own that holds no lock (a mutex's, a condition variable's, a semaphore's): as a server call, it is one a
+/// handler's changed `pc` leaves for good.
+pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
+    let me = me();
+    let record = ServerCall {
+        left: AtomicBool::new(false),
+        nparked: me.nparked.load(Ordering::Relaxed),
+        calling: me.calling.load(Ordering::Relaxed),
+    };
+    let around = me
+        .in_call
+        .swap(core::ptr::addr_of!(record) as usize, Ordering::SeqCst);
+    let r = wait();
+    me.in_call.store(around, Ordering::SeqCst);
+    if record.left.load(Ordering::SeqCst) {
+        crate::sigctx::came_back();
+    }
+    r
+}
+
 /// A handler's frame taken in the server call recorded at `call` goes back with another `pc`: the call is left for good, and its marks with
-/// it. No heap, no lock.
+/// it. No heap, no lock. No such call is made under a wait's own mask (`under_at`, `masked_was`) or in a wait for a child: one that was
+/// would have to let those go here too, as [`__os_longjmp_mark`] does.
 pub(crate) fn leave_server_call(call: usize, base: u32) {
     let me = me();
     // SAFETY: the address of a `ServerCall` in a frame of this thread's `block_on`, which the handler's frame was taken in.
@@ -1663,7 +1684,9 @@ fn deliver_from(mut look: bool, at_end: bool) -> Delivered {
     // (entered from inside an entry, whose frames are above: a handler run here ends nothing of them)
     let inner = me.depth.load(Ordering::Relaxed) > 0;
     loop {
-        let left = match deliver_pass(look, inner, at_end && !inner, &mut out) {
+        // (a signal that comes before a frame's handler has started, over a wait, is one of that wait)
+        let at_end = at_end && !inner && me.arriving.load(Ordering::SeqCst) == 0;
+        let left = match deliver_pass(look, inner, at_end, &mut out) {
             Pass::Done(left) => left,
             Pass::Run(c, depth) => {
                 let mut depth = Some(depth);
@@ -1881,11 +1904,11 @@ fn run_caught(
     // (the handler is the program's code: depth 0, and what it calls is an entry of its own)
     me.nest.fetch_add(1, Ordering::Relaxed);
     let in_call = me.in_call.swap(0, Ordering::SeqCst);
-    let base = me.handler_base.load(Ordering::Relaxed);
-    me.handler_base.store(
-        under_handler(me, point & crate::cancel::POINT != 0),
-        Ordering::Relaxed,
-    );
+    let arriving = me.arriving.swap(0, Ordering::SeqCst);
+    let mut base = me.handler_base.load(Ordering::Relaxed);
+    // (no cancellation point's mark is in force in a handler the thread runs itself)
+    me.handler_base
+        .store(under_handler(me, false), Ordering::Relaxed);
     let mut said = put_back;
     let (mut changed, mut jumps) = (false, false);
     let mut frame = None;
@@ -1922,6 +1945,7 @@ fn run_caught(
     me.nest.fetch_sub(1, Ordering::Relaxed);
     me.handler_base.store(base, Ordering::Relaxed);
     me.in_call.store(in_call, Ordering::SeqCst);
+    me.arriving.store(arriving, Ordering::SeqCst);
     me.calling.store(calling, Ordering::SeqCst);
     // (what the handler's own calls left is not the interrupted function's)
     me.cancel.fetch_and(!of_call, Ordering::SeqCst);
@@ -1960,6 +1984,15 @@ fn run_caught(
         crate::spawn::vfork_child_exit(SIGNALED_BASE - 11);
         terminate(11); // (SIGSEGV)
     }
+    // (a frame whose handler had not started, over a wait, is left with it)
+    if arriving != 0 {
+        me.arriving.store(0, Ordering::SeqCst);
+        if let Some(under) = crate::sigthread::arriving_record(arriving) {
+            me.frames.fetch_sub(1, Ordering::Relaxed);
+            me.handler_base.store(under.base, Ordering::Relaxed);
+            base = under.base;
+        }
+    }
     if let Some(left) = left {
         left.set(true);
         left_by_context();
@@ -1981,6 +2014,7 @@ fn run_caught(
         call: 0,
         base: me.handler_base.load(Ordering::Relaxed),
         pc: 0,
+        arriving: 0,
     };
     crate::sigctx::leave_for(capture, &info, &context, &trailer)
 }

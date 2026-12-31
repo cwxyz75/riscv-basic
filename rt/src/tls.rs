@@ -124,11 +124,14 @@ pub struct SignalState {
     pub under_mask: AtomicU64,
     pub under_at: AtomicU32,
     /// What lies under the innermost handler the thread runs itself, which a jump out of a handler further in leaves standing: the calls
-    /// parked (low byte), and whether a call's frames are there (bit 8). 0 outside a handler.
+    /// parked (low byte), whether a call's frames are there (bit 8), and whether that call is a cancellation point (bit 9). 0 outside a handler.
     pub handler_base: AtomicU32,
     /// The record of the server call the thread is making with handlers let in (`libc`'s `ServerCall`), 0 in the program's own code and
     /// in every handler.
     pub in_call: AtomicUsize,
+    /// The signal thread's frame whose handler is about to run, over a call left in its record: a signal delivered first is as one in
+    /// that call's wait. 0 otherwise.
+    pub arriving: AtomicUsize,
     /// The handlers the library itself has called and not had back.
     pub nest: AtomicU32,
     /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
@@ -179,6 +182,7 @@ impl SignalState {
             under_at: AtomicU32::new(0),
             handler_base: AtomicU32::new(0),
             in_call: AtomicUsize::new(0),
+            arriving: AtomicUsize::new(0),
             nest: AtomicU32::new(0),
         }
     }

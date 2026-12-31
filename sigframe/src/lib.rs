@@ -100,6 +100,8 @@ pub struct Trailer {
     /// The library's record of what lay under the handler around this one.
     pub base: u32,
     pub pc: u64,
+    /// The library's record of a frame under this one whose handler has not started (0: none).
+    pub arriving: u64,
 }
 
 /// The registers, in `thread_read_state`'s layouts: GENERAL is x1 to x31 then pc, FP is f0 to f31 then fcsr.
@@ -191,6 +193,7 @@ pub fn write(
     put32(f, t + 20, trailer.base);
     put(f, t + 24, trailer.call);
     put(f, t + 32, trailer.pc);
+    put(f, t + 40, trailer.arriving);
     true
 }
 
@@ -211,6 +214,7 @@ fn trailer_of(f: &[u8], t: usize) -> Trailer {
         base: get32(f, t + 20),
         call: get(f, t + 24),
         pc: get(f, t + 32),
+        arriving: get(f, t + 40),
     }
 }
 

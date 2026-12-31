@@ -72523,6 +72523,8 @@ fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
              libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
              came back into a wait: ended -11\n\
              libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a condition wait: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
              came back into a server call: ended -11\n\
              libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
              came back into a server call: ended -11\n",
@@ -72530,7 +72532,19 @@ fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
         (
             b"away",
             "out of a server call: left 5 times 1, a signal reached a loop 1\n\
-             out of a server call: cancelled at once 1\nout of a server call: ended 0\n",
+             out of a server call: cancelled at once 1\nout of a server call: ended 0\n\
+             out of a condition wait: left 5 times 1, a signal reached a loop 1\n\
+             out of a condition wait: cancelled at once 1\n\
+             out of a condition wait: ended 0\n\
+             out of a semaphore wait: left 5 times 1, a signal reached a loop 1\n\
+             out of a semaphore wait: cancelled at once 1\n\
+             out of a semaphore wait: ended 0\n\
+             out of a condition wait, another signal first: left 5 times 1, a signal reached a loop 1\n\
+             out of a condition wait, another signal first: cancelled at once 1\n\
+             out of a condition wait, another signal first: ended 0\n\
+             out of a server call, another signal first: left 5 times 1, a signal reached a loop 1\n\
+             out of a server call, another signal first: cancelled at once 1\n\
+             out of a server call, another signal first: ended 0\n",
         ),
     ] {
         let (code, out) = ctest_case_out(&[b"ctest", b"sigctx", case], u64::MAX, None, true, true)?;

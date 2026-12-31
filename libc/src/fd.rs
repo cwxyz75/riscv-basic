@@ -518,13 +518,18 @@ static FDS: Mutex<Tables> = Mutex::new(Tables {
 });
 
 /// One try to write `bytes` to standard error, that waits for nothing: no lock that is held is waited for, and a full stream takes what it
-/// takes. A file is not written. For the signal thread's watchdog, when the library's own state may be broken (SGN3).
-pub(crate) fn try_stderr(bytes: &[u8]) {
+/// takes. A file is not written. For the signal thread's watchdog, when the library's own state may be broken (SGN3). False: no stream
+/// was tried.
+pub(crate) fn try_stderr(bytes: &[u8]) -> bool {
     let Some(table) = FDS.try_lock() else {
-        return;
+        return false;
     };
-    if let Some(Entry::Stream(s)) = table.get(2) {
-        rt::sys::socket_write(s.h, bytes.as_ptr(), bytes.len());
+    match table.get(2) {
+        Some(Entry::Stream(s)) => {
+            rt::sys::socket_write(s.h, bytes.as_ptr(), bytes.len());
+            true
+        }
+        _ => false,
     }
 }
 

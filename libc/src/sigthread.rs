@@ -1302,12 +1302,19 @@ fn push(
         stack_size: size,
         sigmask: old,
     };
+    // (the handler is in no server call: a frame taken in it says nothing of this one. Over a call, this frame is "arriving" until its
+    // handler starts: a signal found meanwhile is one of that call's wait, also one for which a frame is pushed over this one)
+    let call = target.in_call.swap(0, Ordering::SeqCst) as u64;
+    let arriving = target
+        .arriving
+        .swap(if call != 0 { base as usize } else { 0 }, Ordering::SeqCst)
+        as u64;
     let trailer = sigframe::Trailer {
+        arriving,
         depth: target.depth.load(Ordering::Relaxed),
         ran: target.ran.load(Ordering::Relaxed) | mark,
         effect: target.effect.load(Ordering::Relaxed),
-        // (the handler is in no server call: a frame taken in it says nothing of this one)
-        call: target.in_call.swap(0, Ordering::SeqCst) as u64,
+        call,
         base: target.handler_base.load(Ordering::Relaxed),
         pc: g[31],
     };
@@ -1423,9 +1430,19 @@ fn stopped(area: *mut Area) {
     target.depth.store(trailer.depth, Ordering::Relaxed);
     target.ran.store(trailer.ran, Ordering::Relaxed);
     target.effect.store(trailer.effect, Ordering::Relaxed);
-    let back = if g[31] == trailer.pc { trailer.call } else { 0 };
+    let same = g[31] == trailer.pc;
+    let back = if same { trailer.call } else { 0 };
+    // (what lay under a frame that is left with this one lies under the handler around both)
+    let mut base = trailer.base;
+    if !same && trailer.arriving != 0 {
+        base = arriving_record(trailer.arriving as usize).map_or(base, |under| under.base);
+    }
+    target.arriving.store(
+        if same { trailer.arriving as usize } else { 0 },
+        Ordering::SeqCst,
+    );
     target.in_call.store(back as usize, Ordering::SeqCst);
-    target.handler_base.store(trailer.base, Ordering::Relaxed);
+    target.handler_base.store(base, Ordering::Relaxed);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,
@@ -1547,7 +1564,7 @@ core::arch::global_asm!(
     // (what was sent while the frame was on its way: the area is free for it now)
     "  mv s1, a0",
     "  mv s2, a3",
-    "  call {flush}",
+    "  call {arrive}",
     "  mv a0, s1",
     "  mv a3, s2",
     "  mv a1, sp",
@@ -1560,8 +1577,24 @@ core::arch::global_asm!(
     "  call {restore}",
     "  unimp",
     restore = sym restore,
-    flush = sym crate::sig::flush,
+    arrive = sym arrive,
 );
+
+/// A frame's handler is about to run: deliver what was sent while the frame was on its way. Over a call's wait, a signal found now is
+/// one of that wait (`SignalState::arriving`, set as the frame was made): its handler's changed `pc` leaves the call, and the frame with
+/// it (`sig.rs`).
+extern "C" fn arrive() {
+    crate::sig::flush();
+    crate::sig::me().arriving.store(0, Ordering::SeqCst);
+}
+
+/// The library's record in the frame at `frame`, an "arriving" one.
+pub(crate) fn arriving_record(frame: usize) -> Option<sigframe::Trailer> {
+    // SAFETY: the frame is on the thread's stack until its handler returns, which has not run.
+    let whole =
+        unsafe { core::slice::from_raw_parts(frame as *const u8, sigframe::frame_size(vlenb())) };
+    sigframe::left_at(whole, vlenb()).map(|(t, _)| t)
+}
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
 /// and, where the thread held a library lock when it faulted, no lock: it may have faulted anywhere.
@@ -1587,6 +1620,15 @@ extern "C" fn restore(frame: *const u8) -> ! {
     if let Some((trailer, pc)) = sigframe::left_at(whole, vlenb()) {
         if trailer.call != 0 && pc != trailer.pc {
             crate::sig::leave_server_call(trailer.call as usize, trailer.base);
+        }
+        // (and so is the frame under this one, whose handler had not started)
+        if trailer.arriving != 0 && pc != trailer.pc {
+            if let Some(under) = arriving_record(trailer.arriving as usize) {
+                crate::sig::me().frames.fetch_sub(1, Ordering::Relaxed);
+                if under.call != 0 {
+                    crate::sig::leave_server_call(under.call as usize, under.base);
+                }
+            }
         }
     }
     a.busy.store(1, Ordering::Release);

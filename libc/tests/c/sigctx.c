@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -561,10 +562,35 @@ static void comes_back(void) {
 
 #define AWAY 5
 static volatile int away_left, away_in, spinning, reached;
+static pthread_t away_target;
 static void (*volatile blocked_call)(void);
 static void on_reach(int sig) {
     (void)sig;
     reached = 1;
+}
+static void ignore_it(int sig) { (void)sig; }
+// Two signals that are pending together as a handler returns: the first gets a frame, and the second is found while that frame's handler
+// has not started.
+static void hold(int sig) {
+    (void)sig;
+    usleep(100000);
+}
+static void handlers_for_two_queued(void) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = ignore_it;
+    a.sa_flags = SA_NODEFER | SA_RESTART;
+    CHECK(sigaction(SIGHUP, &a, 0) == 0);
+    a.sa_handler = hold;
+    a.sa_flags = SA_RESTART;
+    sigaddset(&a.sa_mask, SIGHUP);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    CHECK(sigaction(SIGALRM, &a, 0) == 0);
+}
+static void queue_behind(void) {
+    CHECK(pthread_kill(away_target, SIGALRM) == 0);
+    usleep(20000);
+    CHECK(pthread_kill(away_target, SIGHUP) == 0);
 }
 static void again(long left) {
     if (left) {
@@ -606,6 +632,7 @@ static void left_for_good(const char *what, void (*setup)(void), void (*call)(vo
         away_left = AWAY;
         blocked_call = call;
         CHECK(pthread_create(&t, 0, away_thread, 0) == 0);
+        away_target = t;
         int n = 0;
         while (n < AWAY && until(&away_in, n + 1)) {
             at_server();
@@ -770,6 +797,24 @@ static int come_back(void) {
         }
         jumped("came back into a wait", p);
     }
+    // (and into a wait of the library's own, where the signal thread's frame is what the handler was given)
+    fflush(stdout);
+    pid_t w = fork();
+    if (w == 0) {
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        static pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+        struct sigaction a;
+        memset(&a, 0, sizeof a);
+        a.sa_sigaction = inject;
+        a.sa_flags = SA_SIGINFO;
+        CHECK(sigaction(SIGALRM, &a, 0) == 0);
+        struct itimerval in = {{0, 0}, {0, 30000}};
+        CHECK(setitimer(ITIMER_REAL, &in, 0) == 0);
+        CHECK(pthread_mutex_lock(&m) == 0);
+        pthread_cond_wait(&c, &m);
+        _exit(0);
+    }
+    jumped("came back into a condition wait", w);
     // (and into a call a server has, where the signal thread's frame may be what the handler was given)
     for (int i = 0; i < 2; i++) {
         fflush(stdout);
@@ -793,9 +838,47 @@ static int come_back(void) {
     return 0;
 }
 
+// The library's own waits, which no server has: a condition variable's and a semaphore's.
+static pthread_mutex_t held_across;
+static pthread_cond_t never_signalled = PTHREAD_COND_INITIALIZER;
+static sem_t never_posted;
+static void make_waits(void) {
+    pthread_mutexattr_t a;
+    CHECK(pthread_mutexattr_init(&a) == 0);
+    CHECK(pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK) == 0);
+    CHECK(pthread_mutex_init(&held_across, &a) == 0);
+    CHECK(sem_init(&never_posted, 0, 0) == 0);
+    handlers_for_two_queued();
+}
+static void in_cond_wait(void) {
+    pthread_mutex_lock(&held_across); // (held still if the signal came after the wait)
+    for (;;)
+        pthread_cond_wait(&never_signalled, &held_across);
+}
+static void in_sem_wait(void) {
+    for (;;)
+        sem_wait(&never_posted);
+}
+static void queued_asleep(void) {
+    usleep(30000);
+    queue_behind();
+}
+
 static void make_channel(void) { CHECK(__os_test_channel(ends) == 0); }
+static void make_queued_channel(void) {
+    make_channel();
+    handlers_for_two_queued();
+}
+static void queued_in_call(void) {
+    has_the_call();
+    queue_behind();
+}
 static int away(void) {
     left_for_good("out of a server call", make_channel, server_call, has_the_call);
+    left_for_good("out of a condition wait", make_waits, in_cond_wait, asleep);
+    left_for_good("out of a semaphore wait", make_waits, in_sem_wait, asleep);
+    left_for_good("out of a condition wait, another signal first", make_waits, in_cond_wait, queued_asleep);
+    left_for_good("out of a server call, another signal first", make_queued_channel, server_call, queued_in_call);
     return 0;
 }
 #else
