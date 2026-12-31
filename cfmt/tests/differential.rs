@@ -670,7 +670,7 @@ fn timegm_normalises_like_the_host() {
 
 #[test]
 fn strftime_matches_the_host() {
-    // `%s` goes through the host's `mktime`, which reads the zone: ours has UTC only. (No other test here reads TZ.)
+    // `%s` goes through the host's `mktime`, which reads the zone: ours has UTC only. (The other test that sets TZ sets the same.)
     std::env::set_var("TZ", "UTC0");
     let mut r = Rng(0xabcd_ef01_2345_6789);
     let convs = b"aAbBcCdDeFgGhHIjmMnprRsStTuUVwWxXyYz%";
@@ -742,7 +742,7 @@ fn strftime_flags_match_glibc() {
     let mut bad = Vec::new();
     let mut compare = |fmt: &str, t: i64| {
         let mut h = host_tm(t);
-        h.zone = b"UTC\0".as_ptr().cast();
+        h.zone = c"UTC".as_ptr();
         let f = CString::new(fmt).unwrap();
         for max in [256usize, 8] {
             let mut buf = vec![0u8; 256];
