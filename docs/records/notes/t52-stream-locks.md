@@ -238,3 +238,31 @@ uses bits 16-25 of that word for `handler_base`, and no count is needed: each ho
 (`sig::level`: signal-thread frames plus handlers the thread runs itself) at which it was taken, and `file::leave_holds(level)`
 gives up every hold at that level or deeper. `siglongjmp` passes the destination's level, a handler's changed `pc` the left
 call's, `pthread_exit` and `exit` pass 0. `jmp_buf`'s layout is untouched, and there is no `nholds`.
+
+## Addendum, 2026-12-31: the walk and a holder that starts to wait (OD508)
+
+The walk as first built skipped a stream only if its holder was already waiting for input when the walk looked; a holder that began
+to wait afterwards, or that held the stream by `flockfile`, left `exit` waiting for the input. Now the walk queues (`lock.rs`,
+`queue_for`) and the holder wakes it (`tell`). Each side stores and then loads, both `SeqCst`: the walk links itself and then reads
+the mark, the holder sets the mark and then reads the count of walks. The mark is a record on the hold chain, so that a jump,
+`pthread_exit` and `exit` take it back.
+
+A review of the whole lock with fresh context (Fable, 2026-12-31) found no high fault and five small ones, four fixed: an
+`*_unlocked` write by a handler over its thread's input wait now takes a record of its own, so it is written out and the mark
+comes back; a wait for a stream that the thread's own handler took meanwhile counts one take more instead of `EDEADLK`; the end
+of a nested input wait that marks the stream again tells the walks, `funlockfile` writes before it stops counting, and a
+`flockfile` given back by a later handler leaves the wait around it owed its mark; `materialize` waits for the lock, so one left
+by a dead owner is taken. The fifth stays: a walk on a thread for which no kernel handle can be made skips a busy stream, as
+OD506's refused walk does.
+
+`stdiocore/tests/walk_shuttle.rs` is a pure copy of the protocol under shuttle: it checks that the walk ends though the input
+never comes and that nothing is written to a marked stream, and fails unless it catches each fault it plants. It is a copy, so a
+change to `lock.rs`'s protocol is made in both.
+
+The Opus look at those fixes found two medium faults in them, both fixed and both planted in the model: a nested input wait that
+ended with output buffered left the wait around it unmarked (it is written out first now), and a write-out wrote only what was
+there when it looked, so what a handler added meanwhile sat in a marked stream (`stdiocore::drain` writes that too). Left, and
+harmless: a balanced `flockfile` pair under a call that lifted the mark can give an earlier take's count back early, so the
+stream is marked while `flockfile` holds it, its holder only waiting; and a `siglongjmp` out of the write `funlockfile` makes
+leaves the take held, to be given back by another `funlockfile`.
+

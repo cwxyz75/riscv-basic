@@ -59,6 +59,15 @@ pub trait Stream {
 /// failure that does not keep them ([`Stream::keeps`]) the rest is dropped.
 pub fn flush<S: Stream>(s: &mut S) -> Result<(), S::Error> {
     // (the bytes that were there at the first look, so that a busy writer cannot keep a flush for ever)
+    write_from(s, false)
+}
+
+/// [`flush`], and what is added meanwhile too (a handler's on this thread): on success nothing is left, unless a transfer moved nothing.
+pub fn drain<S: Stream>(s: &mut S) -> Result<(), S::Error> {
+    write_from(s, true)
+}
+
+fn write_from<S: Stream>(s: &mut S, added_too: bool) -> Result<(), S::Error> {
     let mut left = usize::MAX;
     loop {
         if let Err(e) = s.prepare(true) {
@@ -66,8 +75,12 @@ pub fn flush<S: Stream>(s: &mut S) -> Result<(), S::Error> {
         }
         let n = {
             let b = s.buf().ok_or_else(S::closed)?;
-            left = left.min(*b.wlen);
-            left.min(*b.wlen)
+            left = if added_too {
+                *b.wlen
+            } else {
+                left.min(*b.wlen)
+            };
+            left
         };
         if n == 0 {
             return Ok(());

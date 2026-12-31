@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 
 mod lock;
 use lock::lock_of;
-pub(crate) use lock::{leave_holds, Hold};
+pub(crate) use lock::{leave_holds, materialize, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -49,6 +49,8 @@ pub struct File {
     lock: StreamLock,
     /// The holder waits for input: a hint for the walk of `exit`, read with no lock.
     reading: AtomicBool,
+    /// The `flockfile` takes a handler made over its thread's input wait, which lifted the mark: the holder's.
+    lifted: u32,
     /// Closed, and held still (`fclose` from a handler over a call of this stream): the last take given back retires the record.
     dead: bool,
 }
@@ -70,6 +72,7 @@ impl File {
             seq: 0,
             lock: StreamLock::new(),
             reading: AtomicBool::new(false),
+            lifted: 0,
             dead: false,
         }
     }
@@ -232,19 +235,16 @@ impl stdiocore::Stream for Io {
     }
 
     fn wait(&mut self, on: fd::step::Wait) -> Result<(), c_int> {
-        // SAFETY: the stream of this call; the hint is put back before the call goes on.
-        unsafe {
-            let hint = if self.input {
-                lock::waiting(self.f)
+        let mut rec = Hold::new();
+        // SAFETY: the stream of this call, inside its entry; the mark is taken back before the call goes on.
+        let _mark = unsafe {
+            if self.input {
+                rec.input_wait(self.f)
             } else {
                 None
-            };
-            let r = fd::step::wait(on, &mut self.fd);
-            if let Some(was) = hint {
-                lock::waited(self.f, was);
             }
-            r
-        }
+        };
+        fd::step::wait(on, &mut self.fd)
     }
 
     fn keeps(e: &c_int) -> bool {
@@ -290,11 +290,25 @@ unsafe fn flush(f: *mut File) -> bool {
     }
 }
 
+/// [`flush`], and what a handler's calls add while it waits: nothing is left behind unless a write fails.
+///
+/// # Safety
+/// As [`flush`].
+unsafe fn drain(f: *mut File) {
+    let mut io = Io::new(f);
+    if let Err(e) = stdiocore::drain(&mut io) {
+        broke(f, io.seq, e);
+    }
+}
+
 /// Put `data` in the stream: how many bytes it took (written, or in its buffer to be).
 ///
 /// # Safety
 /// As [`flush`].
 unsafe fn put(f: *mut File, data: &[u8]) -> usize {
+    let mut rec = Hold::new();
+    // (dropped, and so written out, as this returns: a handler's `*_unlocked` write over its thread's input wait)
+    let _over = rec.over_wait(f);
     if (*f).flags & F_READ != 0 && (*f).flags & F_WRITE == 0 {
         errno::set(EBADF);
         (*f).flags |= F_ERR;
@@ -329,6 +343,39 @@ unsafe fn put(f: *mut File, data: &[u8]) -> usize {
 /// As [`flush`].
 unsafe fn put_all(f: *mut File, data: &[u8]) -> bool {
     put(f, data) == data.len()
+}
+
+/// A whole call's bytes into the buffer, if the program has had one thread only and that is all the call would do: nothing is written, so
+/// nothing waits, no handler runs inside, and there is nothing to record. `false`: nothing was done.
+///
+/// # Safety
+/// `f` is a live stream; inside an entry (which keeps a handler from making a second thread here).
+unsafe fn alone_buffered(f: *mut File, data: &[u8], newline: bool) -> bool {
+    if crate::thread::threaded() {
+        return false;
+    }
+    let mode = File::mode(f);
+    let total = data.len() + usize::from(newline);
+    // (as `put_buffered`; `total < cap - wlen`, or `put` would write)
+    if (*f).wlen == 0
+        || total >= (*f).cap - (*f).wlen
+        || (*f).ungot >= 0
+        || (*f).rlen > (*f).rpos
+        || mode == 2
+        || (mode == 1 && (newline || data.contains(&b'\n')))
+    {
+        return false;
+    }
+    // SAFETY: `wlen + total < cap`.
+    unsafe {
+        let at = (*f).buf.add((*f).wlen);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len());
+        if newline {
+            *at.add(data.len()) = b'\n';
+        }
+    }
+    (*f).wlen += total;
+    true
 }
 
 /// Standard output is written out before standard input is read from a terminal, so that a prompt is seen. Only if nobody has it: this waits
@@ -504,6 +551,8 @@ struct OpenList {
     head: *mut File,
     /// The records of closed streams, through `next`, for the next openings.
     free: *mut File,
+    /// The walks queued for busy streams ([`lock`]).
+    walkers: *mut lock::Queued,
     /// The last number given to an opening.
     seq: u64,
 }
@@ -512,6 +561,7 @@ unsafe impl Send for OpenList {}
 static OPEN: Mutex<OpenList> = Mutex::new(OpenList {
     head: core::ptr::null_mut(),
     free: core::ptr::null_mut(),
+    walkers: core::ptr::null_mut(),
     seq: 0,
 });
 
@@ -891,8 +941,12 @@ pub unsafe extern "C" fn fwrite(p: *const c_void, size: usize, n: usize, f: *mut
     if total == 0 {
         return 0;
     }
+    let data = core::slice::from_raw_parts(p as *const u8, total);
+    if alone_buffered(f, data, false) {
+        return n;
+    }
     take!(f, _held, 0);
-    let taken = put(f, core::slice::from_raw_parts(p as *const u8, total));
+    let taken = put(f, data);
     if taken == total {
         n
     } else {
@@ -1163,8 +1217,16 @@ unsafe fn puts_in(s: *const c_char, f: *mut File) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
+    let data = core::ffi::CStr::from_ptr(s).to_bytes();
+    if alone_buffered(f, data, false) {
+        return 0;
+    }
     take!(f, _held, EOF);
-    puts_in(s, f)
+    if put_all(f, data) {
+        0
+    } else {
+        EOF
+    }
 }
 
 #[no_mangle]
@@ -1177,8 +1239,12 @@ pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, f: *mut File) -> c_int
 pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
     let _entry = crate::sig::enter();
     let out = std_stream(1);
+    let data = core::ffi::CStr::from_ptr(s).to_bytes();
+    if alone_buffered(out, data, true) {
+        return 1;
+    }
     take!(out, _held, EOF);
-    if put_all(out, core::ffi::CStr::from_ptr(s).to_bytes()) && put_all(out, b"\n") {
+    if put_all(out, data) && put_all(out, b"\n") {
         1
     } else {
         EOF
@@ -1383,6 +1449,9 @@ pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const c_char, ap: *const u
         return -1;
     };
     // (rendered with no lock: it allocates, and reads the caller's strings)
+    if alone_buffered(f, &out, false) {
+        return out.len() as c_int;
+    }
     take!(f, _held, -1);
     if put_all(f, &out) {
         out.len() as c_int

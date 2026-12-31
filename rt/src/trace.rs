@@ -20,7 +20,8 @@ pub const MAX_FRAMES: usize = 64;
 pub static SIGNAL_RETURN: AtomicUsize = AtomicUsize::new(0);
 pub static SIGNAL_REGS: AtomicUsize = AtomicUsize::new(0);
 
-/// The word at `at`, if it is aligned and can be read. (A futex poll reads the word and refuses an address it cannot read; it never sleeps.)
+/// The word at `at`, if it is aligned and can be read. (A futex poll reads the word and refuses an address it cannot read. It is not queued,
+/// but a word in a page that a pager still owes is waited for: a corrupt chain that leads into such a page waits as any read of it would.)
 fn word(at: usize) -> Option<usize> {
     if at % 8 != 0 {
         return None;
@@ -58,6 +59,7 @@ pub fn walk(fp: usize, f: &mut dyn FnMut(usize)) {
 
 /// [`walk`] for code that was interrupted with `ra` and `s0 = fp` (a signal's context; report its `pc` first). Its `ra` is reported if the
 /// record at `fp` does not hold the same: a leaf's return address is nowhere else, nor is that of a function whose record is not made yet.
+/// (A function interrupted after a call it made holds a stale `ra`: the walk then reports one address more, inside that function.)
 pub fn walk_from(ra: usize, fp: usize, f: &mut dyn FnMut(usize)) {
     let (mut held, mut fp) = (ra, fp);
     for _ in 0..MAX_FRAMES {

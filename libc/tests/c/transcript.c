@@ -936,6 +936,7 @@ static int edquot_test(void) { return 0; }
 static int bigwrite_test(void) { return 0; }
 static int bigwrite2_test(void) { return 0; }
 static int stdiojump_test(int reading) { (void)reading; return 99; }
+#define RUN_STDIOJUMP(argc, argv) 0
 #define RUN_BIGWRITE2(argc, argv) 0
 #define RUN_BIGWRITE(argc, argv) 0
 static int memlimit_test(void) { return 0; }
