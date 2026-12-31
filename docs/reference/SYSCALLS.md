@@ -1879,7 +1879,8 @@ that was killed before it ever ran never runs user code.
 
 End the calling thread (see above). Its thread object is TERMINATED with exit code `code`, **after** what its end released has been paid and after
 its charge to its job has gone back (HR2): a thread made by a waiter that saw TERMINATED is not refused for the ended one's sake. The wait does not
-lend its priority to the ending thread. A thread that is its process's last is TERMINATED with the process.
+lend its priority to the ending thread. A thread that is its process's last is TERMINATED with the process: **after** the
+process's channels may have raised PEER_CLOSED, which says nothing about its threads.
 
 A syscall holds no lock across the call: it runs with interrupts off, takes interrupts only at its `irq::window()` points (T206), and takes the
 locks it needs in the order of INVARIANTS K5; syscalls on different harts serialise only on the locks they share (T11, closed by L20).

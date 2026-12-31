@@ -206,16 +206,23 @@ impl KernelMachine {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.reg, obj).filter(|t| {
-            s.procs
-                .get(&pid)
-                .is_some_and(|p| p.lock().live_tids.contains(t))
+        let tid = ipc::thread_object_tid(&s.reg, obj);
+        if tid.is_some() && !self.room(1) {
+            return;
+        }
+        // (the figure is read in the hold of `PROC` that finds the thread live: its final one is stored in the hold that takes it out, so no later read
+        // is lower, HR2)
+        let tid = tid.filter(|t| {
+            s.procs.get(&pid).is_some_and(|p| {
+                let g = p.lock();
+                let live = g.live_tids.contains(t);
+                if live {
+                    self.cpu.try_push((*t, thread::cpu_ns(*t))).reserved();
+                }
+                live
+            })
         });
         if let Some(t) = tid {
-            if !self.room(1) {
-                return;
-            }
-            self.cpu.try_push((t, thread::cpu_ns(t))).reserved();
             (self.sched, self.sched_live) =
                 sched_of(s, t).map_or_else(Default::default, |r| ((t, r), true));
         }

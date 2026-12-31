@@ -1077,14 +1077,15 @@ fn leave_set(s: &mut ksys::ProcCx<'_>, m: &mut Leaving) -> bool {
     // (held to the end of this function: it keeps the job's record. Once the thread is out of the set a sibling may be the last one and tear the process
     // down, but it waits a grace period before the process gives up its use of the job, and this thread's charge is given back in here)
     let _pin = klock::kdomain::pin();
-    // (the thread's and its process's CPU figures, this thread's last interval counted: here, where the process is still alive, and the thread is one
-    // its THREAD topic reads from the scheduler until now)
-    if let Some(p) = s.shared.procs.get(&m.left.pid) {
-        let cpu = thread::charge_and_cpu_ns();
-        ipc::thread_cpu_final(&mut s.objs(), m.left.obj, p.obj(), cpu);
-    }
     // (its exception room goes back to its job: T257; OLF1: the process's last thread moves it to `Ending` in the same hold of `PROC` as the removal)
-    s.finish_leave(tid, &mut m.left, &mut kmem::lazy_jobs(), Some(m.code));
+    // (with the thread's and its process's CPU figures, this thread's last interval counted: in the same hold of `PROC` as the removal, HR2)
+    s.finish_leave(
+        tid,
+        &mut m.left,
+        &mut kmem::lazy_jobs(),
+        Some(m.code),
+        Some(&thread::charge_and_cpu_ns),
+    );
     let last = m.left.alive == 0 && m.detached;
     if !last {
         thread_over(s, m);

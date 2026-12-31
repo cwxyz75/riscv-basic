@@ -36483,6 +36483,14 @@ fn closing_handles_early_and_kill_on_close() -> Outcome {
     let r = sys::object_wait(mine, sig::PEER_CLOSED, sys::clock_get() + 1000);
     ensure_eq!(r.status, 0, "the child is gone");
     for &t in &ts[4..] {
+        // (the channel closes early in the teardown, and the last thread is TERMINATED with the process, after it: HR2. The process's handle is gone, so
+        // the thread's own end is what there is to wait for)
+        wait_signal(
+            t,
+            sig::TERMINATED,
+            1000,
+            "a thread of the killed child ended",
+        )?;
         thread_ended_with(t, -2000)?;
     }
     Ok(())
@@ -70599,6 +70607,37 @@ fn a_cpu_timer_set_on_an_ending_thread_fires() -> Outcome {
     Ok(())
 }
 
+/// HR2 (SYSCALLS.md `object_get_info`, THREAD): a thread's CPU time, read over and over while it ends, never goes down: the figure read of a live thread
+/// is never above the final one.
+fn a_threads_cpu_time_never_steps_back_as_it_ends() -> Outcome {
+    for round in 0..300 {
+        let t = new_thread(cpu_clock_ends_at_once, 0)?;
+        let mut last = 0;
+        loop {
+            let now = thread_cpu(t)?;
+            ensure!(
+                now >= last,
+                "round {round}: the CPU time went from {last} to {now}"
+            );
+            last = now;
+            if ex1_signals(t) & sig::TERMINATED != 0 {
+                break;
+            }
+        }
+        let end = thread_cpu(t)?;
+        ensure!(
+            end >= last,
+            "round {round}: the final CPU time {end} is below {last}"
+        );
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
+extern "C" fn cpu_clock_ends_at_once(_: usize) -> ! {
+    sys::thread_exit(0)
+}
+
 fn job_limits_stop_a_thread_bomb() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, 2, u64::MAX)?;
@@ -85150,6 +85189,10 @@ pub fn app_main() -> i32 {
             a_cpu_timer_set_on_an_ending_thread_fires,
         ),
         (
+            "a_threads_cpu_time_never_steps_back_as_it_ends",
+            a_threads_cpu_time_never_steps_back_as_it_ends,
+        ),
+        (
             "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
             a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
         ),
@@ -88060,7 +88103,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 354] = [
+    const SHARD_J: [&str; 355] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88216,6 +88259,7 @@ pub fn app_main() -> i32 {
         "a_thread_joined_at_its_jobs_limit_can_be_made_again",
         "threads_that_end_together_are_uncharged_one_a_hart_at_most",
         "a_cpu_timer_set_on_an_ending_thread_fires",
+        "a_threads_cpu_time_never_steps_back_as_it_ends",
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
