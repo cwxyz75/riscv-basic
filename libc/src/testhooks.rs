@@ -69,6 +69,37 @@ pub unsafe extern "C" fn __os_leave_gap(entered: *mut c_int, ms: c_int, sig: c_i
     crate::sig::leave_gap(entered, ms as u64, sig);
 }
 
+/// The thread, and the point of a delivery, that is to take a breakpoint there (0: no thread).
+static TRAP_OF: AtomicUsize = AtomicUsize::new(0);
+static TRAP_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread's next pass of point `at` of a delivery (`trap_gap`'s callers) executes `ebreak`: its `SIGTRAP` handler is a
+/// second signal at exactly that point. The handler that returns skips the four bytes.
+#[no_mangle]
+pub extern "C" fn __os_trap_gap(at: c_int) {
+    TRAP_AT.store(at as usize, Ordering::SeqCst);
+    TRAP_OF.store(
+        core::ptr::from_ref(crate::sig::me()) as usize,
+        Ordering::SeqCst,
+    );
+}
+
+#[inline]
+pub(crate) fn trap_gap(at: usize) {
+    if TRAP_OF.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let me = core::ptr::from_ref(crate::sig::me()) as usize;
+    if TRAP_AT.load(Ordering::SeqCst) == at
+        && TRAP_OF
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        // SAFETY: a breakpoint, whose handler goes on after it or elsewhere.
+        unsafe { core::arch::asm!(".option push", ".option norvc", "ebreak", ".option pop") };
+    }
+}
+
 static EXEC_ENTERED: AtomicUsize = AtomicUsize::new(0);
 static EXEC_GO: AtomicUsize = AtomicUsize::new(0);
 

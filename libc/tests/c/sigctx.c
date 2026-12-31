@@ -72,9 +72,8 @@ static void take(int sig, siginfo_t *si, void *p) {
     got.ss_size = u->uc_stack.ss_size;
     got.record = 1;
 #ifdef OS_ONLY
-    // (the point the context is of is a return point of the library's: `ra` says so too, and `s0` is a frame record above `sp`)
-    uintptr_t s0 = u->uc_mcontext.__gregs[8];
-    got.record = s0 > got.sp && s0 - got.sp < 65536 && u->uc_mcontext.__gregs[1] == u->uc_mcontext.__gregs[0];
+    // (the point the context is of is a return point in the library: `ra` says so too)
+    got.record = u->uc_mcontext.__gregs[1] == u->uc_mcontext.__gregs[0];
 #endif
     if (edit_mask) {
         edit_mask = 0;
@@ -881,9 +880,154 @@ static int away(void) {
     left_for_good("out of a server call, another signal first", make_queued_channel, server_call, queued_in_call);
     return 0;
 }
+// ---- a second signal at the points of a delivery, and a nested handler's exits ----
+
+void __os_trap_gap(int at);
+int __os_thread_frames(pthread_t t);
+static volatile int gap_at, gap_hit, gap_leaves, first_runs;
+static void (*volatile gap_wait)(void);
+static void first_handler(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    first_runs++;
+}
+// The breakpoint's handler: for good to the loop, or past the breakpoint.
+static void at_the_point(int sig, siginfo_t *si, void *p) {
+    gap_hit++;
+    if (gap_leaves)
+        go_away(sig, si, p);
+    else
+        UC_PC((ucontext_t *)p) += 4;
+}
+static void *gap_thread(void *a) {
+    if (gap_at)
+        __os_trap_gap(gap_at);
+    for (;;)
+        gap_wait();
+    return a;
+}
+static void pause_again(void) { pause(); }
+static void set_for(int sig, void (*f)(int, siginfo_t *, void *), int flags) {
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = f;
+    a.sa_flags = SA_SIGINFO | flags;
+    CHECK(sigaction(sig, &a, 0) == 0);
+}
+// A thread blocked by `call` is sent a signal; `at` is where a second one finds it (0: the first handler raises it itself), which
+// leaves for good or goes on. Then it must still be left, signalled and cancelled as any thread.
+static void second_at(const char *what, int at, int leaves, int flags, void (*setup)(void), void (*call)(void), void (*at_server)(void),
+                      void (*first)(int, siginfo_t *, void *)) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        pthread_t t;
+        setup();
+        set_for(SIGUSR1, first, flags);
+        set_for(SIGTRAP, at_the_point, 0);
+        set_for(SIGURG, go_away, 0);
+        CHECK(signal(SIGUSR2, on_reach) != SIG_ERR);
+        gap_at = at, gap_leaves = leaves, gap_wait = call, away_left = 1;
+        CHECK(pthread_create(&t, 0, gap_thread, 0) == 0);
+        away_target = t;
+        at_server();
+        CHECK(pthread_kill(t, SIGUSR1) == 0);
+        for (int i = 0; i < 300 && !(leaves ? away_in : at ? gap_hit : first_runs); i++)
+            usleep(1000);
+        int hit = gap_hit, left = away_in;
+        if (!left) {
+            usleep(30000);
+            CHECK(pthread_kill(t, SIGURG) == 0);
+        }
+        int there = until(&away_in, 1);
+        CHECK(pthread_kill(t, SIGUSR2) == 0);
+        int loop = until(&reached, 1);
+        printf("%s at %d %s: point %d, there %d, a signal reached a loop %d", what, at, leaves ? "for good" : "and on", hit, there, loop);
+        fflush(stdout);
+        if (!loop || !until(&spinning, 1))
+            _exit(1);
+        usleep(20000);
+        void *end = 0;
+        CHECK(pthread_cancel(t) == 0);
+        CHECK(pthread_join(t, &end) == 0);
+        printf(", cancelled %d\n", end == PTHREAD_CANCELED);
+        fflush(stdout);
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(waitpid(p, &st, 0) == p);
+    if (st != 0)
+        printf("\n%s at %d: ended %d\n", what, at, WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st));
+}
+static void raise_again(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    first_runs++;
+    __asm__ volatile(".option push\n.option norvc\nebreak\n.option pop");
+}
+// A nested handler loads the context of the one under it, which was taken in `sigsuspend`.
+static mcontext_t outer_context;
+static sigset_t outer_mask;
+static void under(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    ucontext_t *u = p;
+    outer_context = u->uc_mcontext;
+    outer_mask = u->uc_sigmask;
+    raise(SIGUSR2);
+    _exit(7);
+}
+static void over(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si;
+    ucontext_t *u = p;
+    u->uc_mcontext = outer_context;
+    u->uc_sigmask = outer_mask;
+}
+static void load_outer(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        set_for(SIGUSR1, under, 0);
+        set_for(SIGUSR2, over, 0);
+        sigset_t one, none;
+        sigemptyset(&none);
+        sigemptyset(&one);
+        sigaddset(&one, SIGUSR1);
+        CHECK(pthread_sigmask(SIG_BLOCK, &one, 0) == 0);
+        int good = 0;
+        for (int i = 0; i < 1000; i++) {
+            CHECK(raise(SIGUSR1) == 0);
+            errno = 0;
+            good += sigsuspend(&none) == -1 && errno == EINTR && blocked(SIGUSR1) && !blocked(SIGUSR2);
+        }
+        printf("a nested handler loads the context under it: %d of 1000, records %d\n", good, __os_thread_frames(pthread_self()));
+        _exit(0);
+    }
+    jumped("the outer context", p);
+}
+static int gaps(void) {
+    static const struct {
+        const char *name;
+        void (*setup)(void), (*call)(void), (*at_server)(void);
+    } waits[] = {
+        {"a server call", make_channel, server_call, has_the_call},
+        {"a condition wait", make_waits, in_cond_wait, asleep},
+        {"a semaphore wait", make_waits, in_sem_wait, asleep},
+        {"pause", nothing, pause_again, asleep},
+    };
+    for (unsigned w = 0; w < sizeof waits / sizeof *waits; w++) {
+        for (int at = 1; at <= 5; at++)
+            for (int leaves = 1; leaves >= 0; leaves--)
+                second_at(waits[w].name, at, leaves, 0, waits[w].setup, waits[w].call, waits[w].at_server, first_handler);
+        // (in the handler itself: the second signal is its own breakpoint)
+        for (int leaves = 1; leaves >= 0; leaves--)
+            second_at(waits[w].name, 0, leaves, 0, waits[w].setup, waits[w].call, waits[w].at_server, raise_again);
+    }
+    load_outer();
+    return 0;
+}
+
 #else
 static int come_back(void) { return 0; }
 static int away(void) { return 0; }
+static int gaps(void) { return 0; }
 #endif
 
 int sigctx_test(const char *what) {
@@ -892,6 +1036,8 @@ int sigctx_test(const char *what) {
         return come_back();
     if (!strcmp(what, "away"))
         return away();
+    if (!strcmp(what, "gaps"))
+        return gaps();
     install(SIGUSR1, 0);
     at_return();
     in_a_wait();

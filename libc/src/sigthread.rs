@@ -1553,8 +1553,10 @@ core::arch::global_asm!(
 /// A frame's handler is about to run: deliver what was sent while the frame was on its way. A signal found now is one of the code the
 /// frame interrupted: its record says the handler has not started (`words.rs`).
 extern "C" fn arrive() {
+    crate::testhooks::trap_gap(1);
     crate::sig::flush();
     crate::words::started(crate::sig::me());
+    crate::testhooks::trap_gap(2);
 }
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
@@ -1592,6 +1594,7 @@ extern "C" fn restore(frame: *const u8) -> ! {
             words = Some(crate::words::direct(&now));
         }
     }
+    crate::testhooks::trap_gap(5);
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
     // as many bytes.

@@ -1811,10 +1811,12 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             // SAFETY: this frame's own record.
             unsafe { at.write_volatile(record) };
             words::write(me, &now);
+            crate::testhooks::trap_gap(3);
             // (what was sent while the depth was raised)
             if pending() & !me.mask.load(Ordering::Relaxed) & !seen != 0 {
                 flush();
             }
+            crate::testhooks::trap_gap(4);
         };
         // What the context says as the handler returns: the words that are to be.
         let end = |pc: u64, sp: u64, mask: u64| {
