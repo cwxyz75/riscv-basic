@@ -176,15 +176,20 @@ impl Hold {
     }
 
     unsafe fn push(&mut self, f: *mut File, kind: u8, was: bool, lifted: u32) -> Taken<'_> {
-        let info = table::Hold {
+        self.info = table::Hold {
             file: f as usize,
             kind,
             was,
             lifted,
         };
-        self.info = info;
         // SAFETY: the caller's entry.
-        self.id = unsafe { enter_hold(crate::sig::me(), core::ptr::from_mut(self) as u64, info) };
+        self.id = unsafe {
+            enter_hold(
+                crate::sig::me(),
+                core::ptr::from_mut(self) as u64,
+                self.info,
+            )
+        };
         Taken { rec: self }
     }
 

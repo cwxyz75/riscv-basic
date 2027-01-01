@@ -211,7 +211,7 @@ are in the thread's block. What is left:
 * **A stream held by a call that such a jump left** stays the thread's until the thread ends: its other calls go on using it, other threads wait for
   it, and `exit` and `fflush(NULL)` from another thread wait for it if it has output buffered. `siglongjmp` and a changed `pc` give it back at once.
 * **Stacks of the program's own making** (user-level threads): nothing on one is inferred dead. An entry taken inside a library function that is no
-  wait (a fault in `memcpy`) is never inferred dead on any stack. Stacks carved out of a thread's first stack (a local array) are not told from it. A stack given by
+  wait (a fault in `memcpy`) is never inferred dead on any stack. A stream's entry there goes when its very place is used again; eight left at eight places fill the thread's table, and a later call's stream is then not entered, so not even a seen exit lets it go before the thread ends. Stacks carved out of a thread's first stack (a local array) are not told from it. A stack given by
   `pthread_attr_setstack` is its thread's own, by the bounds given: what else lies in that mapping is not.
 * **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
   stays pending; a fault ends the process with `SIGSEGV`). A thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers. With 8 streams held at once a further take is not recorded, and a `siglongjmp` out of
