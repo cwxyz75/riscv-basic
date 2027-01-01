@@ -2104,6 +2104,8 @@ fn fill_threads(root: u64, limit: u64) -> Outcome {
         made += 1;
     };
     let used = job_use(root, R::Threads)?.0;
+    // (the stall report of a system this large allocates a bounded amount: it stopped the kernel before it did)
+    sweep_stat(476, 0);
     ok(sys::process_kill(p, 5), "kill the child")?;
     wait_ended(p, 20_000)?;
     sys::handle_close(m);
@@ -80159,20 +80161,17 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
         ..spawn_rec(spawn_wait_event)
     };
     let mut ts: Vec<u64> = Vec::new();
-    loop {
+    // (what is wrong is judged once the threads made are ended: one failure stays one)
+    let mut refused = None;
+    while ts.len() <= 512 {
         let r = sys::thread_spawn(me, &big);
         if r.status != 0 {
-            ensure_eq!(st(r), Some(S::NoMemory), "a full arena is NO_MEMORY");
+            refused = st(r);
             break;
         }
         ts.push(r.a1 as u64);
-        ensure!(ts.len() <= 512, "more stacks than the arena can hold");
     }
-    ensure!(
-        !ts.is_empty() && ts.len() < 100,
-        "{} 64 MiB stacks fit the machine's commit limit",
-        ts.len()
-    );
+    let made = ts.len();
     ensure_eq!(
         st(sys::object_signal(ev, 0, 1 << 24)),
         Some(S::Ok),
@@ -80183,6 +80182,11 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
         ensure_eq!(w.status, 0, "a thread ended");
         sys::handle_close(t);
     }
+    ensure_eq!(refused, Some(S::NoMemory), "a full arena is NO_MEMORY");
+    ensure!(
+        made != 0 && made < 100,
+        "{made} 64 MiB stacks fit the machine's commit limit"
+    );
     ensure_eq!(st(sys::object_signal(ev, 1 << 24, 0)), Some(S::Ok), "clear");
     let r = ok(
         sys::thread_spawn(me, &big),
@@ -80353,14 +80357,14 @@ fn two_thousand_threads_live() -> Outcome {
     };
     let started = sys::clock_get();
     let mut ts: Vec<u64> = Vec::new();
+    // (a refused spawn ends the loop, not the test: what was started is ended first, so that one failure stays one)
+    let mut refused = 0;
     for _ in 0..2000 {
         let r = sys::thread_spawn(me, &rec);
-        ensure!(
-            r.status == 0,
-            "thread_spawn: status {} after {} threads",
-            r.status,
-            ts.len()
-        );
+        if r.status != 0 {
+            refused = r.status;
+            break;
+        }
         ts.push(r.a1 as u64);
         if ts.len().is_multiple_of(250) {
             progress(
@@ -80393,6 +80397,11 @@ fn two_thousand_threads_live() -> Outcome {
         sys::handle_close(t);
     }
     sys::handle_close(ev);
+    ensure!(
+        refused == 0,
+        "thread_spawn: status {refused} after {} threads",
+        ts.len()
+    );
     Ok(())
 }
 

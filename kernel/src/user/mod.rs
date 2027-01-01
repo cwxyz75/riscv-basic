@@ -626,7 +626,7 @@ pub fn report_processes() {
         // (every live kernel object by kind, and each process object with the process it names and whether it ended: which process
         // handle is what keeps a process alive)
         let mut live = [0usize; KIND_NAMES.len()];
-        let mut process_objs = alloc::vec::Vec::new();
+        let mut process_objs = thread::Capped::new(STALL_LINES);
         // (a report on a machine with no memory left says so, and does not panic the kernel it reports on)
         let Some(ids) = reg.try_live_ids() else {
             return alloc::vec![alloc::string::String::from(
@@ -651,13 +651,16 @@ pub fn report_processes() {
             .map(|(&k, n)| (k, n))
             .collect();
         let summary = alloc::format!(
-            "leak: live objects {live:?}; process objects (object, pid, ended) {process_objs:?}"
+            "leak: live objects {live:?}; process objects (object, pid, ended) {:?} and {} more",
+            process_objs.kept,
+            process_objs.left
         );
         // (T278: every process on its way out, in the table or not: how long it has been ending and where its teardown is)
         let dying = dying::report(|pid| procs.contains_key(&pid));
         core::iter::once(summary)
             .chain(dying)
             .chain(procs.iter()
+            .take(STALL_LINES)
             .map(|(pid, p)| {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
                 // (counted under the table's lock, with no list of them: a table of thousands of handles would be one block past the heap's order)
@@ -684,14 +687,14 @@ pub fn report_processes() {
                 let g = p.lock();
                 alloc::format!(
                     "leak: proc {pid} named {name:?}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
-                     handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
+                     (the first {STALL_LIVE_TIDS}) handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
                     p.state(),
                     p.detached,
                     p.killed(),
                     p.exit_code(),
                     p.stopped(),
                     p.threads_alive(),
-                    g.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
+                    g.live_tids.iter().take(STALL_LIVE_TIDS).collect::<alloc::vec::Vec<_>>(),
                     named,
                     g.vmos.len(),
                     p.job,
@@ -700,6 +703,9 @@ pub fn report_processes() {
                     g.exc_channel,
                     p.entry()
                 )
+            }))
+            .chain((procs.len() > STALL_LINES).then(|| {
+                alloc::format!("leak: {} more processes not listed", procs.len().saturating_sub(STALL_LINES))
             }))
             .collect()
     });
@@ -733,13 +739,39 @@ pub fn report_stall() {
     );
 }
 
+/// The most lines of one kind (waiters, user threads, processes) the reports list, and the most live threads of one process; the rest are counted. A list
+/// that grew with the system would be one block past the heap's stated order, and the report would stop the kernel it reports on.
+const STALL_LINES: usize = 128;
+const STALL_LIVE_TIDS: usize = 16;
+
+/// The registrations `stall_waits` lists (a frame of its own, KT13).
+#[inline(never)]
+fn stall_listed_waits(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+) -> thread::Capped<(
+    kcore::sched::Tid,
+    kcore::object::ObjId,
+    kcore::observe::ObsKind,
+    kcore::observe::Via,
+)> {
+    let mut waits = thread::Capped::new(STALL_LINES);
+    for w in reg.obs_each() {
+        waits.push(w);
+    }
+    waits
+}
+
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
 #[inline(never)]
 fn stall_waits(
     reg: &kcore::object::Registry<kcore::ipc::KObj>,
     v: &mut alloc::vec::Vec<alloc::string::String>,
 ) {
-    for (t, o, k, via) in reg.obs_registrations() {
+    let waits = stall_listed_waits(reg);
+    if waits.left > 0 {
+        v.push(alloc::format!("{} more waiters not listed", waits.left));
+    }
+    for &(t, o, k, via) in &waits.kept {
         let kind = ipc::kind_index_of(reg, o)
             .map_or("gone", |k| KIND_NAMES.get(k).copied().unwrap_or("?"));
         let sig = ipc::signals_of_object(reg, o);
@@ -791,11 +823,17 @@ struct StalledThread {
 /// The names are read after the walk (a frame of its own, KT13).
 #[inline(never)]
 fn stall_threads(v: &mut alloc::vec::Vec<alloc::string::String>) {
-    let mut found = alloc::vec::Vec::new();
+    let mut found = thread::Capped::new(STALL_LINES);
     for shard in 0..thread::shards() {
         thread::each_user_part_in(shard, |tid, p| stall_read(tid, p, &mut found));
     }
-    for t in found {
+    if found.left > 0 {
+        v.push(alloc::format!(
+            "{} more user threads not listed",
+            found.left
+        ));
+    }
+    for t in found.kept {
         v.push(stall_line(t));
     }
 }
@@ -804,7 +842,7 @@ fn stall_threads(v: &mut alloc::vec::Vec<alloc::string::String>) {
 fn stall_read(
     tid: kcore::sched::Tid,
     p: &ksys::UserPart,
-    found: &mut alloc::vec::Vec<StalledThread>,
+    found: &mut thread::Capped<StalledThread>,
 ) {
     let state = match p.try_lock() {
         None => None,

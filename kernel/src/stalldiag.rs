@@ -151,6 +151,12 @@ fn idle_and_held(h: usize, started: usize, now: u64) -> bool {
     now.saturating_sub(since) >= HOLD_NS
 }
 
+/// The report on request (`debug_stat` 476, test kernels).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn report_now() {
+    report(crate::smp::started(), crate::timer::now_ns(), false);
+}
+
 #[inline(never)]
 #[cold]
 fn report(started: usize, now: u64, long: bool) {
@@ -171,7 +177,7 @@ fn report(started: usize, now: u64, long: bool) {
         hart_line(h, now);
     }
     // (the lines below allocate, and an allocation that fails panics: beside busy harts with frames tight, a quiet test must not be ended by its report)
-    if long && crate::kmem::frames_tight() {
+    if crate::kmem::frames_tight() {
         let _ = writeln!(
             out,
             "stalldiag: frames are tight: threads and processes not listed"
