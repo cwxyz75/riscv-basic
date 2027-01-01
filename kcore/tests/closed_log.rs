@@ -184,7 +184,6 @@ mod plain {
 ///   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-dead-peers-store --test closed_log
 #[cfg(any(loom, shuttle))]
 mod concurrent {
-    use kcore::ipc::Kobjs;
     use kcore::object::CLOSE_JOB_EXC;
     use kcore::sync::{AtomicBool, Ordering};
     use std::sync::Arc;

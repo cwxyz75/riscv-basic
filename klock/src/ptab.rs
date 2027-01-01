@@ -401,6 +401,7 @@ impl<H: Send + Sync, M: Machine, R: Retire + Clone> ProcTab<H, M, R> {
         // first one that is above it, found from the head: a process made later has a larger id, so it is the tail's neighbour and the walk is the
         // bucket's length. The shard's lock is the only writer's, so no link changes under it; a reader that is standing on a record before the place
         // goes on to the new one or to the old successor, and either way meets every record above its place in order)
+        #[cfg_attr(feature = "fault-ptab-insert-head", allow(unused_mut))]
         let mut link: &AtomicUsize = bucket;
         loop {
             // (the negative control: the head, as before the walk was ordered; the model check of the walk must catch it)

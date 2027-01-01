@@ -600,6 +600,7 @@ impl Ledger {
     /// After a charge raised stocked counter `k` of `c` to `s`: if a lowering of its limit raced the charge (the charge read the old limit), mark the
     /// record, so the lowering's clear, which may have looked before the charge landed, does not leave the counter above its limit unmarked (the
     /// charge's add, a fence, the look at the limit; the lowering's limit, its fence, its clear's look at the counter: a store-load pair).
+    #[cfg_attr(feature = "fault-ledger-check-then-add", allow(dead_code))]
     fn remark(&self, c: u32, k: usize, limit: &AtomicU64, s: u64) {
         if cfg!(feature = "fault-ledger-charge-no-remark")
             || !(0..STOCKED).any(|x| stock_counter(x) == k)

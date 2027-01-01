@@ -267,6 +267,7 @@ impl Commit {
         }
         let cell = self.harts.cell(hart);
         if let (Some(cell), true) = (cell, n < self.batch) {
+            #[cfg_attr(feature = "fault-commit-take-store", allow(unused_mut))]
             let mut v = cell.load(Ordering::Acquire);
             loop {
                 if amount(v) < n {
@@ -295,6 +296,7 @@ impl Commit {
 
     /// Add `n` to `charged` if the sum is at most `limit`: one compare-and-swap that refuses to pass it (a sum past `u64::MAX` is refused).
     fn add(&self, n: u64, limit: u64) -> Result<(), Refused> {
+        #[cfg_attr(feature = "fault-commit-check-then-add", allow(unused_mut))]
         let mut c = self.charged.load(Ordering::SeqCst);
         loop {
             let sum = c.checked_add(n).ok_or(Refused)?;

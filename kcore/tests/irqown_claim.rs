@@ -86,7 +86,7 @@ fn a_burial_that_finds_the_word_clear_does_not_end_a_new_route() {
 fn run(old_named: bool) {
     let mut b = loom::model::Builder::new();
     b.preemption_bound = Some(3);
-    b.check(|| {
+    b.check(move || {
         let w = Arc::new(World {
             owners: IrqOwners::new(4),
             gens: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
@@ -96,7 +96,12 @@ fn run(old_named: bool) {
         });
         // (the source's old, dead owner: slot 0)
         w.owners.claim_with(&|_| None, IRQ, |_| false).unwrap();
-        w.owners.set(IRQ, ObjId::from_words([0, 1]).unwrap());
+        if old_named {
+            w.owners.set(IRQ, ObjId::from_words([0, 1]).unwrap());
+        } else {
+            // (the create over the dead owner failed: its claim is given up and the word is 0)
+            w.owners.unclaim(IRQ);
+        }
         let ts: Vec<_> = [1u32, 2]
             .into_iter()
             .map(|slot| {

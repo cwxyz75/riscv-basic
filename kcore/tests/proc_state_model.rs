@@ -3,11 +3,12 @@
 //! `fault-spawn-unlocked` (a spawn that looks at the state without the process's lock). OLF3: a process that never ran is torn down by a worker, so
 //! the side that owes the teardown pushes it; the negative control `fault-teardown-pushed-twice` pushes on the killer's and on the start's side.
 
-use kcore::procstate::{Killed, Life, CREATED, DEAD, ENDING, RUNNING, STARTING};
+use kcore::procstate::{Killed, Life, DEAD, ENDING, RUNNING};
 
 #[cfg(not(any(loom, shuttle)))]
 mod model {
     use super::*;
+    use kcore::procstate::{CREATED, STARTING};
 
     struct Rng(u64);
     impl Rng {

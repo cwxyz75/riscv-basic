@@ -30,7 +30,7 @@ use abi::Handle;
 use kcore::aspace::VmoRef;
 use kcore::handle::HandleTable;
 use kcore::ipc::hot::{self, CreateRoom};
-use kcore::ipc::{event_create, KObj, Kobjs};
+use kcore::ipc::{event_create, KObj};
 use kcore::job::{JobId, Jobs, JobsAt, Limits, Payer, Resource};
 use kcore::object::{ObjId, Shared, SlotTickets};
 use kcore::observe::{Answer, View};
@@ -326,7 +326,7 @@ fn close_job_and_make_another(
     }
     // (KLIM1: a freed job's slot is used again only after the collector's unlink took it out of its parent's list: the collector's step is made here, as the
     // kernel's collector makes it after the close's call, so that the job made next can take the old job's slot, the reuse the control needs)
-    let mut j = jobs.lock().unwrap();
+    let j = jobs.lock().unwrap();
     j.unlink_pending(usize::MAX);
     j.create(JobId::ROOT, Limits::UNLIMITED).unwrap()
 }
@@ -648,7 +648,7 @@ fn collector(reg: Arc<Mutex<kcore::ipc::KOwned>>, table: Arc<Mutex<HandleTable>>
 }
 
 fn sweep_model() {
-    let mut reg = kcore::ipc::KOwned::new();
+    let reg = kcore::ipc::KOwned::new();
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
