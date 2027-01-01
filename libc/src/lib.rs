@@ -29,6 +29,7 @@ mod fd;
 mod fdkinds;
 mod file;
 mod fork;
+mod forkframes;
 mod glob;
 mod jobctl;
 mod lowat;

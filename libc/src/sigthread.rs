@@ -1351,7 +1351,18 @@ fn make_frame(
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
     let frame = unsafe { frame_of(area) };
     let bytes = sigframe::frame_size(vlenb()) as u64;
-    if !sigframe::write(frame, base, info, context, g, f, v, vlenb(), &trailer) {
+    if !sigframe::write(
+        frame,
+        base,
+        info,
+        context,
+        g,
+        f,
+        v,
+        vlenb(),
+        crate::forkframes::here(),
+        &trailer,
+    ) {
         return None;
     }
     crate::words::write(target, &now);
@@ -1611,6 +1622,12 @@ extern "C" fn restore(frame: *const u8) -> ! {
     let a = unsafe { &*area };
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
+    // (in a `fork` child, a frame its parent's thread was given in the library)
+    // SAFETY: the frame is on this thread's stack, whole, and its handler has returned.
+    if let Some(moved) = unsafe { crate::forkframes::frame(frame.cast_mut()) } {
+        // (and the entries, which a return compares the context with)
+        crate::words::relocate(moved);
+    }
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
     let mut mask = unsafe {
         frame

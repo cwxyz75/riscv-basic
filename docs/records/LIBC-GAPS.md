@@ -220,3 +220,16 @@ are in the thread's block. What is left:
 * A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
   leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
 - A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. What the others counted (a parked place, that the thread is in a call, a clock watched) and the streams they hold stay until the thread ends; with four parked places so taken it runs no more handlers until one ends.
+
+## `fork` from a signal handler (fork-frames)
+
+* A server call whose request the server had read when the signal came is the parent's: in the child it ends with `EINTR`, also
+  under `SA_RESTART` (Linux restarts it), and sends nothing. So does one whose request was still queued: it may carry the end of a
+  reply channel that the parent's wait has too.
+* A wait with a reply channel of its own (`flock` and `F_SETLKW`) is asked again by the child under `SA_RESTART`, and ends with
+  `EINTR` there without it. A handler that forks while the library's cancel of such a wait, or the request for it, is under way
+  leaves the child `EINTR`.
+* Waits that sent nothing (a pipe, a mutex, a sleep) go on in both as on Linux.
+* The handler, in the child, is shown the `ucontext` as the signal made it: a `pc` or a register that says an address of the
+  system library says the parent's, and is moved as the handler returns. An integer of the program's that lay in the parent's
+  library pages as the signal came is moved too.

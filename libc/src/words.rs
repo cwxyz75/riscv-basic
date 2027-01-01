@@ -439,6 +439,27 @@ pub(crate) fn of_direct(r: &Record) -> Option<Words> {
     (r[MAGIC] == DIRECT).then(|| unpack(&r[SAVED..SAVED + PACKED]))
 }
 
+/// The calling thread, a `fork` child's, found the library elsewhere than where a frame of its parent's was made: the `pc` of
+/// each entry of a handler on a frame of the signal thread's is moved as that frame's registers are, all at once (a handler may load
+/// the context of one further down). A handler the thread runs itself is compared with the capture it took, which is not moved.
+pub(crate) fn relocate(moved: crate::forkframes::Moved) {
+    let t = crate::sig::me();
+    off(t, || {
+        // SAFETY: handlers are off.
+        let handlers = unsafe { &mut tables(t).handlers };
+        for i in 0..handlers.len() {
+            let Some((id, _, _)) = handlers.entry(i) else {
+                continue;
+            };
+            if let Some(h) = handlers.entry_mut(id) {
+                if h.framed && h.pc.wrapping_sub(moved.was) < moved.len {
+                    h.pc = h.pc - moved.was + moved.here;
+                }
+            }
+        }
+    });
+}
+
 /// Whether `t` has a handler's entry (a test hook; read as `t` runs).
 pub(crate) fn recorded(t: &SignalState) -> bool {
     !look(t).handlers.is_empty()

@@ -85,6 +85,7 @@ fn every_field_is_where_linux_reads_it() {
         &float,
         &vector,
         vlenb,
+        0,
         &[0u64; sigframe::TRAILER_WORDS]
     ));
     let at = |o: usize| u64::from_le_bytes(f[o..o + 8].try_into().unwrap());
@@ -170,6 +171,7 @@ fn random_states_survive_a_write_and_a_read() {
             &float,
             &vector,
             vlenb,
+            next(&mut s),
             &trailer
         ));
         let (mut g, mut fl, mut v) = ([0; 32], [0; 33], vec![0u8; vector.len()]);
@@ -189,7 +191,7 @@ fn a_broken_record_is_refused_and_short_buffers_are() {
         Context::default(),
         [0u64; sigframe::TRAILER_WORDS],
     );
-    assert!(write(&mut f, 0, &d.0, &d.1, &g, &fl, &v, 16, &d.2));
+    assert!(write(&mut f, 0, &d.0, &d.1, &g, &fl, &v, 16, 1, &d.2));
     let read_it = |f: &[u8]| {
         let (mut g, mut fl, mut v) = ([0; 32], [0; 33], vec![0u8; vector_state_len(16)]);
         read(f, &mut g, &mut fl, &mut v, 16).is_some()
@@ -201,5 +203,52 @@ fn a_broken_record_is_refused_and_short_buffers_are() {
         assert!(!read_it(&bad), "{at}");
     }
     assert!(!read_it(&f[..f.len() - 1]));
-    assert!(!write(&mut f[1..], 0, &d.0, &d.1, &g, &fl, &v, 16, &d.2));
+    assert!(!write(&mut f[1..], 0, &d.0, &d.1, &g, &fl, &v, 16, 1, &d.2));
+}
+
+#[test]
+fn relocate_moves_the_context_alone() {
+    let vlenb = 16;
+    let mut general: General = core::array::from_fn(|i| 0x100 + i as u64);
+    general[31] = 0x5000; // the pc
+    general[4] = 0x5008;
+    general[5] = 0x6000; // (the first address past the range)
+    let words = [0x5000; sigframe::TRAILER_WORDS];
+    let mut frame = vec![0u8; frame_size(vlenb)];
+    let vector = vec![0u8; vector_state_len(vlenb)];
+    assert!(write(
+        &mut frame,
+        0x8000,
+        &Info::default(),
+        &Context::default(),
+        &general,
+        &[0; 33],
+        &vector,
+        vlenb,
+        0x5000,
+        &words
+    ));
+    let made = frame.clone();
+    // (made where the library is)
+    assert_eq!(relocate(&mut frame, vlenb, 0x5000, 0x1000), None);
+    assert_eq!(frame, made);
+    assert_eq!(relocate(&mut frame, vlenb, 0x15000, 0x1000), Some(0x5000));
+    let (mut g, mut f, mut v) = ([0; 32], [0; 33], vector.clone());
+    let (_, after) = read(&frame, &mut g, &mut f, &mut v, vlenb).unwrap();
+    general[31] = 0x15000;
+    general[4] = 0x15008;
+    assert_eq!(g, general);
+    // (the trailer's words are the library's own, and hold no address of it)
+    assert_eq!(after, words);
+    // (a handler that pushed over the frame's top moves nothing by what it left where the library's address is)
+    let mut pushed = made.clone();
+    let at = frame_size(vlenb) - sigframe::TRAILER_SIZE + 8;
+    pushed[at..].fill(0x5a);
+    let was = pushed.clone();
+    assert_eq!(relocate(&mut pushed, vlenb, 0x15000, 0x1000), None);
+    assert_eq!(pushed, was);
+    // (and a frame with no trailer is left alone)
+    let mut broken = vec![0u8; frame_size(vlenb)];
+    assert_eq!(relocate(&mut broken, vlenb, 0x15000, 0x1000), None);
+    assert!(broken.iter().all(|&b| b == 0));
 }
