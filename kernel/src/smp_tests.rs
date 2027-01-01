@@ -384,7 +384,7 @@ fn drain_past_a_slice(_: usize) {
     });
 }
 
-/// X7 (T284, OD-panic "an exited thread was scheduled again"): a tick taken while a drain keeps the thread on its hart moves the designation; the switch is
+/// X7 (T284): a tick taken while a drain keeps the thread on its hart moves the designation; the switch is
 /// made before the drain returns. Fails with the switch left standing: the caller's exit, block or yield would then act on the other thread.
 fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), String> {
     let hart = usize::from(smp::started() > 1); // (the two need one hart between them, any hart)
