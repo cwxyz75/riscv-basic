@@ -634,7 +634,11 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
             break;
         }
         // (what the slice retired goes back, a part to a section with a preemption point between them, B1: a payment of many slices reaches no other safe point)
-        while klock::kdomain::reclaim_slots() > 0 {
+        // (bounded, CONCURRENCY.md: what retires on this hart meanwhile is the next drain's; 128 parts are a full bag of 4096)
+        for _ in 0..4096 / klock::kdomain::SAFE_POINT_ITEMS {
+            if klock::kdomain::reclaim_slots() == 0 {
+                break;
+            }
             super::calls::slice_point();
         }
         // (KW1: a preemption point between two slices; a switch point on a page fault's path, X7: a pager wait's tick that closed a dead pager's end)
