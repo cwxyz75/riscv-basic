@@ -789,6 +789,19 @@ impl Answer {
         Ok(())
     }
 
+    /// Room for the references a call gives back, **alone**: for a call that goes on after its notes and buffers went to a section (`user::hot`'s
+    /// `finish_full`, HR2), where what is still to come can release and cannot be refused. The notes' room is not asked for: it is more than a frame,
+    /// and whatever takes handles next refits first, refusably. At most a frame (the assertion below), so it may be made where nothing is refused.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room.
+    pub fn fit_releases(&mut self) -> Result<(), NoMem> {
+        const _: () = assert!(MAX_MSG_HANDLES * core::mem::size_of::<ObjId>() <= 4096);
+        self.release
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.release.len()))?;
+        Ok(())
+    }
+
     /// Has the answer any buffer?
     pub fn has_bufs(&self) -> bool {
         self.gone.capacity() != 0 || self.release.capacity() != 0

@@ -509,6 +509,41 @@ fn finish_without_cx(ans: &mut Answer) {
     });
 }
 
+/// `debug_stat` 461 (debug builds): the thread whose next `finish_full` finds its hart's spare buffers gone once it has paid, as when the payment
+/// switched and another thread on that hart took them; and how many times one has.
+#[cfg(debug_assertions)]
+static LOSE_BUFS_OF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(debug_assertions)]
+static BUFS_LOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn lose_hart_bufs(arm: u64) -> u64 {
+    #[cfg(debug_assertions)]
+    {
+        if arm == 0 {
+            return BUFS_LOST.load(Ordering::Relaxed);
+        }
+        LOSE_BUFS_OF.store(thread::current(), Ordering::Relaxed);
+        1
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = arm;
+        0
+    }
+}
+
+#[cfg(debug_assertions)]
+fn lose_bufs_if_armed() {
+    let me = thread::current();
+    if LOSE_BUFS_OF
+        .compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        drop(crate::percpu::this().hot_bufs.take());
+        BUFS_LOST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The notes and references of a hot answer onto the context `cx`, and the answer's buffers back to this hart. Interrupts off. (The notes move to the
 /// call's own answer, which stays the registry's own kind: the hart's section is kept for the next call.)
 fn hand_over(cx: &mut super::call::CallCx, ans: &mut Answer) {
@@ -554,11 +589,14 @@ fn finish_full(ans: &mut Answer) {
     match made {
         Ok(cx) => {
             super::call::call_end(cx);
-            // (the call may go on over its answer: its room again, which the section's end gave back to the hart or a new one)
+            #[cfg(debug_assertions)]
+            lose_bufs_if_armed();
+            // (the call may go on over its answer, and what is left of it may release a reference, which cannot be refused: the hart's buffers if it
+            // still has them, and room for the releases, a frame at most. Another thread may have taken the hart's while this one paid. The room for a
+            // reply's handles is not made here: it is more than a frame, and the read that takes one refits first, refusably)
             take_bufs_back(ans);
-            // (refused only when the emergency reserve has none. A reference this call had to give back after that would find no room: a debug panic, one
-            // reference leaked in release. A reply that was taken leaves the call's record none; a later reply goes to the full path, by its own refit)
-            let _ = crate::heap::nofail(|| ans.refit());
+            // (refused only when the emergency reserve has none: a debug panic at the release, one reference leaked in release)
+            let _ = crate::heap::nofail(|| ans.fit_releases());
             thread::note_hot_bufs(|| ans.has_bufs());
         }
         Err(_) => finish_without_cx(ans),

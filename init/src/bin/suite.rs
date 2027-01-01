@@ -39445,8 +39445,17 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     )?;
     let r = sys::port_wait(p, 0);
     ensure_eq!(r.status, 0, "both bindings are ready");
-    // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again
+    // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again. (HR2: this close is finished on the
+    // full path, over a section of its own; its end may switch, and another thread then takes the buffers this hart kept for the answer. The knob
+    // takes them every time: a debug kernel stops if the answer's room is then asked of the heap that must not refuse in more than a frame)
+    let armed = sys::debug_stat2(461, 1);
+    let lost = sys::debug_stat(461);
     ok(sys::handle_close(ev), "close the first handle")?;
+    ensure_eq!(
+        sys::debug_stat(461),
+        lost + armed,
+        "the hart's buffers were taken while the close was finished"
+    );
     for _ in 0..4 {
         let r = sys::port_wait(p, 0);
         ensure!(
