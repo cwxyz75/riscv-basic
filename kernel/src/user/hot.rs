@@ -421,7 +421,7 @@ fn take_answer() -> Option<kcore::fbox::FBox<Answer>> {
     Some(a)
 }
 
-/// This hart's spare buffers into `a`, if `a` has none. Allocates nothing.
+/// This hart's spare buffers into `a`, if `a` has none. Allocates nothing. The caller notes what `a` then holds (`thread::note_hot_bufs`).
 fn take_bufs_back(a: &mut Answer) {
     let cell = &crate::percpu::this().hot_bufs;
     if let Some(r) = cell.take() {
@@ -429,7 +429,6 @@ fn take_bufs_back(a: &mut Answer) {
             drop(cell.put(r));
         }
     }
-    thread::note_hot_bufs(|| a.has_bufs());
 }
 
 /// The answer's buffers to this hart for a sleep: a sleeper holds none of them (`kcore::observe::NoteBufs`, some 12 KiB). A second set on the
@@ -1505,6 +1504,7 @@ fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
         thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.listed_now(rec), deadline);
     }
     take_bufs_back(ans);
+    thread::note_hot_bufs(|| ans.has_bufs());
 }
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
