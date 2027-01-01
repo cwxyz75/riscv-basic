@@ -11,9 +11,9 @@ pub(super) fn user_thread_main(_arg: usize) {
     // publication below kicks this hart.
     let _ = irq::save_and_disable();
     let (ts, killed) = take_start();
-    // Killed before it ever ran: it never runs user code.
+    // Killed before it ever ran: it never runs user code. It leaves as a kill met at a trap does, with interrupts off: `leave` restores the state it
+    // finds, and a teardown this thread makes, as its process's last, must not be preempted (T428).
     if let Some(code) = killed {
-        irq::enable();
         leave(code, true);
     }
     // (the return to user mode is a defined point for a switch a wake asked for, X7: taken before the look, so that there is no switch point between the
@@ -203,6 +203,12 @@ pub(crate) fn teardown(pid: u64) -> i32 {
 /// [`teardown`], by the process's last thread when `leaving` is it: its charge goes back and its object is TERMINATED in the stretch that announces the
 /// process's end, and interrupts stay off from there to its `thread::exit` (HR2).
 fn teardown_as(pid: u64, leaving: Option<&Leaving>) -> i32 {
+    // (T428: a thread that ends its own process keeps interrupts off but in its windows, so it cannot be preempted and moved between a retire into one
+    // hart's epoch bag and the drain of it, `drain_epoch_bag`)
+    debug_assert!(
+        leaving.is_none() || !irq::enabled(),
+        "a process's last thread tears it down with interrupts on"
+    );
     // Back to the kernel's own page table before the process's root is freed.
     kmem::use_kernel_table();
     let Some(process) = teardown_take(pid) else {

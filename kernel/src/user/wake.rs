@@ -338,6 +338,9 @@ pub(super) static USER_MAX: core::sync::atomic::AtomicUsize =
 /// A hart is about to return to user mode.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: USER_NOW counts events, far below u64::MAX
 pub fn user_mode_entered() {
+    // (interrupts are off: every return to user mode is a defined point, X7)
+    #[cfg(debug_assertions)]
+    crate::thread::assert_no_switch_owed("the return to user mode");
     crate::latency::interrupts_on(); // (the return to user mode turns interrupts on: the span ends)
     crate::percpu::this().in_user.store(true, Ordering::SeqCst);
     let now = USER_NOW.fetch_add(1, Ordering::SeqCst) + 1;
