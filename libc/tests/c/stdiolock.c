@@ -1537,13 +1537,16 @@ static void *says(void *arg) {
     return 0;
 }
 
-/* An `atexit` function of the last thread's `exit` may make a thread and join it. */
+#ifndef STANDALONE
+/* An `atexit` function of the last thread's `exit` may make a thread and join it. This OS only: glibc (2.43) never returns from the
+ * join, as the joined thread, the last one to end, calls `exit` again and waits for the exit that joins it. */
 static void a_thread_at_the_end(void) {
     pthread_t t;
     CHECK(pthread_create(&t, 0, says, "t") == 0);
     CHECK(pthread_join(t, 0) == 0);
     tell("j");
 }
+#endif
 
 static void main_leaves(int how) {
     pthread_key_t key;
@@ -1565,9 +1568,12 @@ static void main_leaves(int how) {
             CHECK(pthread_create(&t, 0, outlives_longer, (void *)(intptr_t)(50 + 100 * i)) == 0);
             CHECK(pthread_detach(t) == 0);
         }
-    } else {
+    }
+#ifndef STANDALONE
+    else {
         CHECK(atexit(a_thread_at_the_end) == 0);
     }
+#endif
     pthread_cleanup_push(main_cleanup, 0);
     pthread_exit((void *)42);
     pthread_cleanup_pop(0);
@@ -1658,7 +1664,11 @@ static int stdiolock_test(void) {
     exit_while_writing();
     the_main_thread_ends(0, "cdrwxf");
     the_main_thread_ends(1, "cdttx");
+#ifdef STANDALONE
+    the_main_thread_ends(2, "cdx");
+#else
     the_main_thread_ends(2, "cdtjx");
+#endif
 #ifndef STANDALONE
     a_vfork_child_ends_its_thread();
 #endif
