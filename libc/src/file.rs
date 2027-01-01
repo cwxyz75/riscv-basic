@@ -1055,8 +1055,16 @@ unsafe fn quick<R>(
     if lock.release_free(tid) {
         (r, None)
     } else {
-        (r, Some(crate::sig::enter()))
+        (r, Some(waiters_entry()))
     }
+}
+
+/// [`quick`]'s entry, for the rare call that has waiters to hand the lock to. Out of line: inlined, it made `quick` and its caller
+/// too big to be inlined into the byte calls, which then paid for a call.
+#[cold]
+#[inline(never)]
+fn waiters_entry() -> crate::sig::Entry {
+    crate::sig::enter()
 }
 
 /// [`quick`], and the hand-over it may owe. `None`: nothing was done.
