@@ -47,7 +47,9 @@
 use crate::job::{
     IoResource, JobDir, JobError, JobId, Limits, Resource, Usage, JOB_DEPTH_MAX, UNLIMITED,
 };
-use crate::sync::{fence, spin_loop, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{
+    fence, spin_loop, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use alloc::vec::Vec;
 
 /// The resources kept in stock (OD313): the four charged on hot paths. Their index here is the cell's resource field.
@@ -271,6 +273,27 @@ struct Line([AtomicU64; 8]);
 const LINES: usize = STOCK_CELLS / 8;
 const _: () = assert!(STOCK_CELLS.is_multiple_of(8));
 
+/// Entries of a hart's hint table ([`Stock`]): eight job rows of [`STOCKED`] resources.
+pub const HINTS: usize = 32;
+const _: () = assert!(HINTS.is_multiple_of(STOCKED) && (HINTS / STOCKED).is_power_of_two());
+
+/// The hint entry of job slot `i` and stock index `s`. The slot's higher bits are folded into the row, so that jobs a multiple of eight slots apart
+/// (which the low bits alone would put together) have rows of their own **within one aligned block of 64 slots**; across blocks they may share
+/// (slots 8 and 64, or 0 and 72).
+const fn hint_of(i: u32, s: usize) -> usize {
+    let row = (i ^ (i >> 3) ^ (i >> 6)) as usize % (HINTS / STOCKED);
+    row.wrapping_mul(STOCKED).wrapping_add(s) % HINTS
+}
+
+// (OD515: the hints are on the header's line with `victim`, and cost a stock no line of its own)
+#[cfg(not(any(loom, shuttle)))]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<Stock>() == 192);
+    assert!(offset_of!(Stock, hint) / 64 == offset_of!(Stock, victim) / 64);
+    assert!((offset_of!(Stock, hint) % 64).saturating_add(HINTS) <= 64);
+};
+
 /// One hart's stock (LGS3: public, so that the kernel keeps each hart's in its per-hart record, sized when the device tree's hart count is known,
 /// as the commit's cells are): its header on a cache line of its own, its cells on lines of their own (`Line`), so no two harts' cells share a line.
 /// A ledger uses the first `Config::cells` of its [`STOCK_CELLS`] cells.
@@ -279,6 +302,10 @@ pub struct Stock {
     lines: [Line; LINES],
     /// The next cell to evict (the hart's own).
     victim: AtomicUsize,
+    /// Where the hart last found the cell of each [`hint_of`] (OD515), so that a lookup costs the same wherever a boot left the cell. A **hint**: a
+    /// lookup believes it only when the cell it names holds that job and resource, and scans otherwise, so any value at all is correct. The hart's
+    /// own, on the header's line.
+    hint: [AtomicU8; HINTS],
     /// Walks of the shared counters this hart made (`touches`).
     touches: AtomicU64,
     /// Charges made on this hart through the job ledger (`Ledger::note_charge`, LGS3: a page fault's section counts what it charged, T311).
@@ -292,6 +319,7 @@ impl Stock {
         Stock {
             lines: [const { Line([const { AtomicU64::new(EMPTY) }; 8]) }; LINES],
             victim: AtomicUsize::new(0),
+            hint: [const { AtomicU8::new(0) }; HINTS],
             touches: AtomicU64::new(0),
             charges: AtomicU64::new(0),
         }
@@ -303,6 +331,7 @@ impl Stock {
         Stock {
             lines: core::array::from_fn(|_| Line(core::array::from_fn(|_| AtomicU64::new(EMPTY)))),
             victim: AtomicUsize::new(0),
+            hint: core::array::from_fn(|_| AtomicU8::new(0)),
             touches: AtomicU64::new(0),
             charges: AtomicU64::new(0),
         }
@@ -876,13 +905,92 @@ impl Ledger {
         }
     }
 
-    /// The hart's cell for job `i` and stock index `s`, and its word (at most one: only the hart fills its cells, and it merges into an existing one).
+    /// The hart's cell for job `i` and stock index `s`, and its word (at most one not busy: only the hart fills its cells, it merges into an
+    /// existing one, and a busy cell ends empty). The hinted cell first, then a scan (OD515).
     fn own_cell(&self, hart: usize, i: u32, s: usize) -> Option<(&AtomicU64, u64)> {
+        self.look(hart, i, s).map(|(cell, w, _)| (cell, w))
+    }
+
+    /// [`Ledger::own_cell`], with the cells it read.
+    fn look(&self, hart: usize, i: u32, s: usize) -> Option<(&AtomicU64, u64, usize)> {
         let stock = self.stocks.stock(hart)?;
-        stock.cells(self.cells).find_map(|c| {
+        let hint = stock.hint.get(hint_of(i, s))?;
+        let mine = |w: u64| {
+            // (the negative control: any job's cell is believed; an empty one names none and is not)
+            let job = if cfg!(feature = "fault-ledger-hint-unchecked") {
+                job_of(w) != NO_JOB
+            } else {
+                job_of(w) == u64::from(i)
+            };
+            w & BUSY == 0 && job && res_of(w) == s
+        };
+        // (`Relaxed`: the hart's own, and no more than a place to look first)
+        let first = usize::from(hint.load(Ordering::Relaxed));
+        if let Some(cell) = stock.cell(first, self.cells) {
+            let w = cell.load(Ordering::Acquire);
+            if mine(w) {
+                // (in the model builds and the host's debug builds, never the kernel's: what the hint gave is what a scan gives. Only this hart
+                // fills its cells, so no other may hold the pair, whatever drains run meanwhile)
+                #[cfg(all(
+                    any(loom, shuttle, all(debug_assertions, not(target_os = "none"))),
+                    not(feature = "fault-ledger-hint-unchecked")
+                ))]
+                assert!(
+                    (0..self.cells).filter(|&at| at != first).all(|at| stock
+                        .cell(at, self.cells)
+                        .is_none_or(|c| !mine(c.load(Ordering::Acquire)))),
+                    "the hinted cell is not the one a scan finds"
+                );
+                return Some((cell, w, 1));
+            }
+        }
+        for at in 0..self.cells {
+            let cell = stock.cell(at, self.cells)?;
+            let w = cell.load(Ordering::Acquire);
+            if w & BUSY == 0 && job_of(w) == u64::from(i) && res_of(w) == s {
+                // (a cell's index fits: `STOCK_CELLS` is the most there are)
+                hint.store(u8::try_from(at).unwrap_or(0), Ordering::Relaxed);
+                return Some((cell, w, at.saturating_add(2)));
+            }
+        }
+        None
+    }
+
+    /// For the model checks: the cells a lookup of `hart`'s cell for `id`, `r` reads (the hinted one counted), `None` when it has none.
+    #[doc(hidden)]
+    pub fn looks(&self, hart: usize, id: JobId, r: Resource) -> Option<usize> {
+        self.look(hart, id.index(), stock_index(r)?)
+            .map(|(_, _, n)| n)
+    }
+
+    /// For the model checks: whether a lookup on `hart` for `id`, `r` finds the cell a scan of every cell finds (none: none).
+    #[doc(hidden)]
+    pub fn hint_agrees(&self, hart: usize, id: JobId, r: Resource) -> bool {
+        let (Some(stock), Some(s)) = (self.stocks.stock(hart), stock_index(r)) else {
+            return true;
+        };
+        let scanned = stock.cells(self.cells).find(|c| {
             let w = c.load(Ordering::Acquire);
-            (w & BUSY == 0 && job_of(w) == u64::from(i) && res_of(w) == s).then_some((c, w))
-        })
+            w & BUSY == 0 && job_of(w) == u64::from(id.index()) && res_of(w) == s
+        });
+        let hinted = self.own_cell(hart, id.index(), s).map(|(c, _)| c);
+        match (scanned, hinted) {
+            (Some(a), Some(b)) => core::ptr::eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// For the model checks: put `value` in a hint entry of `hart`'s stock. No value may change what the ledger does.
+    #[doc(hidden)]
+    pub fn scramble_hint(&self, hart: usize, entry: usize, value: u8) {
+        if let Some(h) = self
+            .stocks
+            .stock(hart)
+            .and_then(|st| st.hint.get(entry % HINTS))
+        {
+            h.store(value, Ordering::Relaxed);
+        }
     }
 
     /// Take `n` from the hart's cell for `i`, `s`: true on a hit.

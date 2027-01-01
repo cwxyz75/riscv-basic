@@ -319,7 +319,27 @@ impl World {
         assert_eq!(self.ledger.set_limits(h, j, &limits), Ok(()));
     }
 
+    /// OD515: on every hart, a lookup through the hint finds the cell a scan finds, for every live job and stocked resource.
+    fn check_hints(&self, step: u64) {
+        for h in 0..HARTS {
+            for j in self.live() {
+                for r in STOCKED_RESOURCES {
+                    assert!(
+                        self.ledger.hint_agrees(h, j, r),
+                        "step {step}: hart {h}'s lookup of {r:?} for {j:?} is not what a scan finds"
+                    );
+                }
+            }
+        }
+    }
+
     fn step(&mut self) {
+        // OD515: a hint is only where to look first, so any value in it changes nothing: one entry is spoilt before most steps
+        if self.rng.chance(60) {
+            let h = self.hart();
+            let (entry, value) = (self.rng.below(64) as usize, self.rng.below(20) as u8);
+            self.ledger.scramble_hint(h, entry, value);
+        }
         match self.rng.below(100) {
             0..=8 => self.create(),
             9..=12 => self.free(),
@@ -420,6 +440,10 @@ fn run(config: Config) {
         for step in 0..STEPS * 2 {
             w.step();
             w.check(step);
+            // (not after every step: a lookup that scans rewrites the hint, and stale ones are what is to be met)
+            if step % 7 == 0 {
+                w.check_hints(step);
+            }
         }
         // everything credited and every job dead: nothing is left, stock included
         while !w.jobs.is_empty() {
@@ -592,6 +616,44 @@ fn a_freed_job_leaves_no_stock_and_resets_its_head() {
     assert_eq!(l.counted(JobId::ROOT, Resource::Objects), 0);
     assert_eq!(l.usage(JobId::ROOT).unwrap().jobs, 0);
     reference.release(j);
+}
+
+/// OD515: a lookup costs one look wherever the cell is, once it has been found; a spoilt hint costs one scan and is put right. Jobs eight slots apart
+/// (a client and its server) in one block of 64 slots do not share a hint entry.
+#[test]
+fn a_cell_is_found_at_one_look_wherever_it_is() {
+    let l = Ledger::new(1, Config::KERNEL);
+    let jobs: Vec<JobId> = [1, 2, 3, 9].map(JobId::from_index).to_vec();
+    for &j in &jobs {
+        l.create(0, j, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    }
+    // (four jobs' four resources fill the 16 cells: the last job's last resource is in the last cell)
+    for &j in &jobs {
+        for r in STOCKED_RESOURCES {
+            l.charge(0, j, r, 1).unwrap();
+        }
+    }
+    let (last, r) = (jobs[3], STOCKED_RESOURCES[3]);
+    // (the fill remembers nothing: the first lookup scans, and the next ones do not)
+    assert!(l.looks(0, last, r).unwrap() > 1);
+    assert_eq!(l.looks(0, last, r), Some(1));
+    for e in 0..64 {
+        l.scramble_hint(0, e, 0);
+    }
+    assert_eq!(
+        l.looks(0, last, r),
+        Some(17),
+        "one probe and the whole stock"
+    );
+    assert_eq!(l.looks(0, last, r), Some(1));
+    // jobs 1 and 9, in turn
+    for _ in 0..3 {
+        for j in [jobs[0], jobs[3]] {
+            l.looks(0, j, r);
+        }
+    }
+    assert_eq!(l.looks(0, jobs[0], r), Some(1));
+    assert_eq!(l.looks(0, jobs[3], r), Some(1));
 }
 
 /// The host count: 10,000 charges and credits of one job on one hart walk the shared counters at most 10,000 × unit / batch × 2 times, for each
