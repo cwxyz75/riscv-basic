@@ -258,12 +258,23 @@ impl<T: Copy> Table<T> {
     }
 
     pub fn entry_mut(&mut self, id: u64) -> Option<&mut T> {
-        let i = self.ids[..self.len].iter().position(|&x| x == id)?;
+        // (the newest first: a call looks for its own)
+        let i = self.ids[..self.len].iter().rposition(|&x| x == id)?;
         self.vals[i].as_mut()
     }
 
+    // (the newest is looked at in place: it is the one a call that returns asks for, and this is on every stream call's path)
+    #[inline]
     pub fn get(&self, id: u64) -> Option<T> {
-        let i = self.ids[..self.len].iter().position(|&x| x == id)?;
+        match self.len.checked_sub(1) {
+            Some(i) if i < CAP && self.ids[i] == id => self.vals[i],
+            _ => self.find(id),
+        }
+    }
+
+    #[inline(never)]
+    fn find(&self, id: u64) -> Option<T> {
+        let i = self.ids[..self.len].iter().rposition(|&x| x == id)?;
         self.vals[i]
     }
 
@@ -331,17 +342,21 @@ impl<T: Copy> Table<T> {
     }
 
     /// Take out the entry `id`: its call has returned.
+    #[inline]
     pub fn remove(&mut self, id: u64) {
         // (the newest, as it is for a call that returns)
         match self.len.checked_sub(1) {
-            Some(i) if self.ids[i] == id => {
+            Some(i) if i < CAP && self.ids[i] == id => {
                 (self.ids[i], self.keys[i], self.vals[i]) = (0, Key::default(), None);
                 self.len = i;
             }
-            _ => {
-                self.keep(|x, _| x != id);
-            }
+            _ => self.remove_under(id),
         }
+    }
+
+    #[inline(never)]
+    fn remove_under(&mut self, id: u64) {
+        self.keep(|x, _| x != id);
     }
 
     /// A seen exit back to when `upto` was the newest: what was made since is handed to `gone`, the newest first, and dropped.

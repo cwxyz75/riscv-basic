@@ -215,9 +215,12 @@ impl World {
         match event {
             Event::Call(_) | Event::Wait => {
                 let program = self.outermost();
-                // (a stream call is an entry of the library's, and the program's code calls in by it: an outermost look first;
-                // a wait's look is its own)
-                if program && matches!(event, Event::Call(_)) {
+                // (a stream call is an entry of the library's, and the program's code calls in by it: an outermost look first,
+                // if a handler's or a wait's entry may stand; a wait's look is its own)
+                if program
+                    && matches!(event, Event::Call(_))
+                    && !(self.table.handlers.is_empty() && self.table.waits.is_empty())
+                {
                     let sp = self.sp;
                     self.prune(sp, u64::MAX, true, slip);
                 }
@@ -232,7 +235,9 @@ impl World {
                 self.sp = sp;
                 for k in 0..u64::from(n) {
                     if matches!(event, Event::Call(_)) {
-                        self.prune(sp, sp + k, false, slip);
+                        if self.table.holds.is_full() {
+                            self.prune(sp, sp + k, false, slip);
+                        }
                     } else {
                         let (at, fault) = (sp + k, Self::fault(slip));
                         self.table

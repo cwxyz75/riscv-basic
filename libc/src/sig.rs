@@ -285,8 +285,11 @@ fn heal(me: &SignalState, sp: u64) {
 /// Enter the library. As the outermost entry is left, the signals that became deliverable inside it are delivered.
 #[inline]
 pub(crate) fn enter() -> Entry {
-    heal_here();
+    // ([`heal_here`], with the thread's state found once: every entry pays for it)
     let me = me();
+    if me.depth.load(Ordering::Relaxed) == 0 && words::any(me) {
+        heal(me, stack_pointer() as u64);
+    }
     if me.depth.fetch_add(1, Ordering::Relaxed) == 0 {
         me.effect.store(0, Ordering::Relaxed);
         // (what a call that is no cancellation point moved is over)

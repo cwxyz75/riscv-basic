@@ -262,7 +262,7 @@ pub(crate) fn put(w: &Words, upto: u64) {
 /// The caller as for [`tables`].
 #[inline]
 pub(crate) fn prune(t: &SignalState, sp: u64, at: u64, outermost: bool) {
-    if any(t) {
+    if any(t) || !look(t).holds.is_empty() {
         prune_some(t, sp, at, outermost);
     }
 }
@@ -278,12 +278,14 @@ fn prune_some(t: &SignalState, sp: u64, at: u64, outermost: bool) {
         write_under(t, &under);
     }
     // (said under the caller's contract: no entry can be made meanwhile)
-    if look(t).is_empty() {
+    let entries = look(t);
+    if entries.handlers.is_empty() && entries.waits.is_empty() {
         t.any_entry.store(0, Ordering::Relaxed);
     }
 }
 
-/// Whether `t` may have an entry: one load, which every entry of the library's pays.
+/// Whether `t` may have a handler's or a wait's entry, which is what can leave words in force: one load, which every entry of
+/// the library's pays. A stream's entry says nothing of the words and is not counted.
 #[inline]
 pub(crate) fn any(t: &SignalState) -> bool {
     t.any_entry.load(Ordering::Relaxed) != 0

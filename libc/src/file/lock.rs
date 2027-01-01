@@ -29,6 +29,7 @@ use crate::words;
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rt::sys;
+use rt::tls::SignalState;
 use waitcore::table::{self, Key};
 
 /// [`Hold::kind`]: a call's take of the stream that holds its lock, one made while the process had one thread (no lock), the holder's mark
@@ -56,8 +57,10 @@ pub(crate) struct Taken<'a> {
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
         let id = self.rec.id;
+        // (the thread's state, found once: this path is run for every call)
+        let me = crate::sig::me();
         // (no entry: the call was left, and what it held was given up; a call that returns still has its own)
-        let Some(info) = said(id, self.rec.info) else {
+        let Some(info) = said(me, id, self.rec.info) else {
             return;
         };
         let f = info.file as *mut File;
@@ -66,12 +69,15 @@ impl Drop for Taken<'_> {
             // (what a handler's call wrote to a stream its thread was reading is written before the wait goes on)
             // (as is what a handler left buffered when a read inside the wait ends and the wait around it goes on)
             let tried = info.was && matches!(info.kind, LOCKED | UNLOCKED | INPUT);
-            if tried {
+            let info = if tried {
                 write_out(f);
-            }
-            // (looked at again: a second thread made meanwhile has had the lock taken)
-            if let Some(info) = said(id, info) {
-                pop(id, info, tried);
+                // (looked at again: a second thread made meanwhile has had the lock taken)
+                said(me, id, info)
+            } else {
+                Some(info)
+            };
+            if let Some(info) = info {
+                pop(me, id, info, tried);
             }
         }
     }
@@ -81,18 +87,20 @@ impl Drop for Taken<'_> {
 ///
 /// # Safety
 /// As [`words::tables`].
-unsafe fn holds<'a>() -> &'a mut table::Table<table::Hold> {
+// (the tables are in a cell: the exclusive reference is `words::tables`'s contract)
+#[allow(clippy::mut_from_ref)]
+unsafe fn holds(me: &SignalState) -> &mut table::Table<table::Hold> {
     // SAFETY: the caller's.
-    unsafe { &mut words::tables(crate::sig::me()).holds }
+    unsafe { &mut words::tables(me).holds }
 }
 
 /// What the entry `id` says, `own` if it was never made. `None`: it is gone.
-fn said(id: u64, own: table::Hold) -> Option<table::Hold> {
+fn said(me: &SignalState, id: u64, own: table::Hold) -> Option<table::Hold> {
     if id == 0 {
         Some(own)
     } else {
         // SAFETY: inside the call's entry.
-        unsafe { holds() }.get(id)
+        unsafe { holds(me) }.get(id)
     }
 }
 
@@ -125,13 +133,15 @@ unsafe fn reading_of<'a>(f: *mut File) -> &'a AtomicBool {
 ///
 /// # Safety
 /// Inside an entry.
-unsafe fn enter_hold(at: u64, info: table::Hold) -> u64 {
-    let me = crate::sig::me();
-    words::prune(me, crate::sig::stack_pointer() as u64, at, false);
+unsafe fn enter_hold(me: &SignalState, at: u64, info: table::Hold) -> u64 {
+    // (a dead entry of a stream costs nothing but its place, so no look is made for one until there is no room)
+    // SAFETY: the caller's.
+    if unsafe { holds(me) }.is_full() {
+        words::prune(me, crate::sig::stack_pointer() as u64, at, false);
+    }
     let id = words::serial(me);
     // SAFETY: the caller's.
-    words::note_entry(me);
-    if unsafe { holds() }.push(id, Key { at, pinned: false }, info) {
+    if unsafe { holds(me) }.push(id, Key { at, pinned: false }, info) {
         id
     } else {
         0
@@ -145,7 +155,8 @@ unsafe fn enter_hold(at: u64, info: table::Hold) -> u64 {
 /// Inside an entry.
 unsafe fn lockless() -> bool {
     // SAFETY: the caller's.
-    !crate::thread::threaded() && !unsafe { holds() }.is_full()
+    // (the thread's state is looked for only where it is asked of: a threaded program's call takes the lock)
+    !crate::thread::threaded() && !unsafe { holds(crate::sig::me()) }.is_full()
 }
 
 impl Hold {
@@ -169,7 +180,13 @@ impl Hold {
             lifted,
         };
         // SAFETY: the caller's entry.
-        self.id = unsafe { enter_hold(core::ptr::from_mut(self) as u64, self.info) };
+        self.id = unsafe {
+            enter_hold(
+                crate::sig::me(),
+                core::ptr::from_mut(self) as u64,
+                self.info,
+            )
+        };
         Taken { rec: self }
     }
 
@@ -359,7 +376,7 @@ unsafe fn queue_for(f: *mut File) -> Result<bool, c_int> {
     // SAFETY: inside the walk's entry; `rec` is this frame's.
     unsafe {
         // (not the walk of a handler over a walk of this thread's, which is queued already)
-        let entries = holds();
+        let entries = holds(crate::sig::me());
         let mut i = 0;
         let mut was = true;
         while let Some((_, _, h)) = entries.entry(i) {
@@ -440,10 +457,10 @@ pub(crate) fn materialize() {
     let mut i = 0;
     // SAFETY: inside `pthread_create`'s entry; the records of this thread's calls under way.
     unsafe {
-        while let Some((id, _, h)) = holds().entry(i) {
+        while let Some((id, _, h)) = holds(crate::sig::me()).entry(i) {
             // (free, `flockfile`'s already, or left by a thread that ended holding it: nobody to wait for)
             if h.kind == UNLOCKED && lock_of(h.file as *mut File).lock(true).is_ok() {
-                if let Some(h) = holds().entry_mut(id) {
+                if let Some(h) = holds(crate::sig::me()).entry_mut(id) {
                     h.kind = LOCKED;
                 }
             }
@@ -485,7 +502,7 @@ unsafe fn release(f: *mut File) {
 /// Whether a take with no lock of the calling thread's records `f`.
 fn recorded(f: *mut File) -> bool {
     // SAFETY: inside an entry.
-    let entries = unsafe { holds() };
+    let entries = unsafe { holds(crate::sig::me()) };
     let mut i = 0;
     while let Some((_, _, h)) = entries.entry(i) {
         if h.file == f as usize && h.kind == UNLOCKED {
@@ -549,7 +566,7 @@ unsafe fn end_input(was: bool, lifted: u32, written: bool, f: *mut File) {
 /// write to a marked stream is written out, so nothing is lost.)
 unsafe fn give_back_around(f: *mut File) {
     // SAFETY: inside `funlockfile`'s entry.
-    let entries = unsafe { holds() };
+    let entries = unsafe { holds(crate::sig::me()) };
     for i in (0..entries.len()).rev() {
         let Some((id, _, h)) = entries.entry(i) else {
             continue;
@@ -570,12 +587,11 @@ unsafe fn give_back_around(f: *mut File) {
 /// `written` (tried: a write that fails must not keep a walk waiting), else only with none left, so that no walk passes what a call left
 /// by a jump had buffered. Then a walk waits for the next call on the stream, though the holder only waits for input: it takes a jump out
 /// of a handler that interrupted a stream call, after which POSIX says nothing of the stream.
-unsafe fn pop(id: u64, h: table::Hold, written: bool) {
-    let me = crate::sig::me();
+unsafe fn pop(me: &SignalState, id: u64, h: table::Hold, written: bool) {
     // SAFETY: a stream's record is never freed; the caller holds it.
     unsafe {
         // (taken out first: a handler run by what follows may jump, and finds it gone)
-        holds().remove(id);
+        holds(me).remove(id);
         let f = h.file as *mut File;
         match h.kind {
             QUEUED if h.was => unqueue(),
@@ -604,7 +620,7 @@ pub(super) fn after_fork_held(old: u64, new: u64) {
     let mut i = 0;
     // SAFETY: inside `fork`; the records of this thread's calls under way, and a stream's record is never freed.
     unsafe {
-        while let Some((_, _, h)) = holds().entry(i) {
+        while let Some((_, _, h)) = holds(crate::sig::me()).entry(i) {
             lock_of(h.file as *mut File).after_fork(old, new);
             i += 1;
         }
@@ -621,7 +637,7 @@ pub(crate) fn leave_holds(to: u64, upto: u64) {
     // SAFETY: the depth is raised.
     unsafe {
         while let Some((id, h)) = crate::words::tables(me).release(to, upto, table::Fault::None) {
-            pop(id, h, false);
+            pop(crate::sig::me(), id, h, false);
         }
     }
     me.depth.fetch_sub(1, Ordering::SeqCst);
