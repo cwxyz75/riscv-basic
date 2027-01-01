@@ -72759,7 +72759,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         len,
     };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
+    let j = job(root, u64::MAX, u64::MAX, image_own_pages(image)? + 2048)?;
     let s = Startup::with(&[b"ctest", b"trim"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
