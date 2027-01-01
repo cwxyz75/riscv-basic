@@ -376,8 +376,9 @@ fn sleep_wakes_on_time() -> Outcome {
 fn idle_runs_when_nothing_else_does() -> Outcome {
     let before = IDLE_SPINS.load(SeqCst);
     thread::sleep_ns(3 * MS);
+    // (a pause of the host right as main goes to sleep leaves its timer overdue before the idle thread has run: sleep on until it has)
     ensure(
-        IDLE_SPINS.load(SeqCst) > before,
+        settles(SETTLE_TICKS, || IDLE_SPINS.load(SeqCst) > before),
         "the idle thread did not run while everything slept",
     )
 }
@@ -782,27 +783,74 @@ fn hog(which: usize) {
     }
 }
 
+/// The hog that ran last (2: neither yet), how often that has changed, and the thread the hogs wake when it has changed often enough.
+static LAST_HOG: AtomicUsize = AtomicUsize::new(2);
+static HOG_TURNS: AtomicU64 = AtomicU64::new(0);
+static HOG_WAITER: AtomicU64 = AtomicU64::new(0);
+/// The turn that ends `equal_priority_hogs_share_the_cpu`: each hog has had eight whole slices when the seventeenth begins.
+const HOG_TURNS_END: u64 = 17;
+
+/// A `hog` that counts the turns the two have taken, and ends the test at `HOG_TURNS_END`.
+fn sharing_hog(which: usize) {
+    let counter = if which == 0 { &HOG_A } else { &HOG_B };
+    while !STOP.load(SeqCst) {
+        if LAST_HOG.swap(which, SeqCst) != which
+            && HOG_TURNS.fetch_add(1, SeqCst) + 1 == HOG_TURNS_END
+        {
+            STOP.store(true, SeqCst);
+            thread::wake(HOG_WAITER.load(SeqCst));
+        }
+        counter.fetch_add(1, SeqCst);
+    }
+}
+
+/// Judged on the turns the hogs take, not on a nap of fixed length: a pause of the host that covered the nap made main's timer overdue
+/// with the first hog's slice, and main preempted before the second hog had run. Main sleeps until the hogs wake it, so nothing but the
+/// end of a slice switches from one to the other (a thread that main preempted would go back to the front of its queue in any case); the
+/// deadline is only there to turn "no rotation" into a failure.
 fn equal_priority_hogs_share_the_cpu() -> Outcome {
     clean(|| {
-        STOP.store(false, SeqCst);
-        HOG_A.store(0, SeqCst);
-        HOG_B.store(0, SeqCst);
-        let a = thread::spawn("hog-a", NORMAL, hog, 0);
-        let b = thread::spawn("hog-b", NORMAL, hog, 1);
-        thread::sleep_ns(80 * MS); // eight time slices each, give or take
-        STOP.store(true, SeqCst);
-        thread::join(a);
-        thread::join(b);
-        let (x, y) = (HOG_A.load(SeqCst), HOG_B.load(SeqCst));
-        ensure(
-            x > 0 && y > 0,
-            &format!("a hog never ran (a={x}, b={y}): timer preemption is not working"),
-        )?;
-        ensure(
-            x < 10 * y && y < 10 * x,
-            &format!("unfair sharing: a={x}, b={y}"),
-        )
+        let turns = run_the_sharing_hogs();
+        judge_sharing(HOG_A.load(SeqCst), HOG_B.load(SeqCst), turns)
     })
+}
+
+/// Run the two hogs and say how many turns they had taken when main woke (a frame of its own, as is the judgement: together they are
+/// over the 1 KiB budget).
+#[inline(never)]
+fn run_the_sharing_hogs() -> u64 {
+    STOP.store(false, SeqCst);
+    HOG_A.store(0, SeqCst);
+    HOG_B.store(0, SeqCst);
+    LAST_HOG.store(2, SeqCst);
+    HOG_TURNS.store(0, SeqCst);
+    HOG_WAITER.store(thread::current(), SeqCst);
+    let a = thread::spawn("hog-a", NORMAL, sharing_hog, 0);
+    let b = thread::spawn("hog-b", NORMAL, sharing_hog, 1);
+    thread::wait_prepared(
+        || STOP.load(SeqCst),
+        || thread::Registered::Yes,
+        thread::now_ns() + SETTLE_TICKS * MS,
+    );
+    let turns = HOG_TURNS.load(SeqCst);
+    STOP.store(true, SeqCst);
+    thread::join(a);
+    thread::join(b);
+    turns
+}
+
+#[inline(never)]
+fn judge_sharing(x: u64, y: u64, turns: u64) -> Outcome {
+    let why = if x == 0 || y == 0 {
+        "a hog never ran: timer preemption is not working"
+    } else if turns < HOG_TURNS_END {
+        "slices stopped ending"
+    } else if x >= 10 * y || y >= 10 * x {
+        "unfair sharing"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{why} (a={x}, b={y}, {turns} turns)"))
 }
 
 /// Sleep a tick at a time until `ready` holds, for at most `ticks` (T287: a fixed nap assumes the host runs the hart through it; a pause
@@ -927,7 +975,11 @@ fn sleeper(_: usize) {
 fn stack_guard_damage_is_detected() -> Outcome {
     clean(|| {
         let t = thread::spawn("sleeper", NORMAL, sleeper, 0);
-        thread::sleep_ns((2 + LATE_TICKS) * MS); // it runs and blocks
+        // (until it has blocked: a wake before that would not be remembered, and the join would hang)
+        ensure(
+            settles(SETTLE_TICKS, || thread::is_blocked(t)),
+            "the sleeper never blocked",
+        )?;
         ensure(thread::stacks_intact(), "guards intact before the damage")?;
         thread::debug_set_guard(t, false);
         ensure(
@@ -1139,15 +1191,16 @@ mod priority {
                 },
                 0,
             );
-            thread::sleep_ns(30 * MS);
+            // (the higher-priority thread is waited for: a pause of the host could cover a nap before it had run at all)
+            ensure(
+                settles(SETTLE_TICKS, || HOG_A.load(SeqCst) > 0),
+                "the higher-priority thread did not run",
+            )?;
+            thread::sleep_ns(30 * MS); // (three of its slices)
             ensure_eq(
                 HOG_B.load(SeqCst),
                 0,
                 "progress of the lower-priority thread while a higher one spins",
-            )?;
-            ensure(
-                HOG_A.load(SeqCst) > 0,
-                "the higher-priority thread did not run",
             )?;
             STOP.store(true, SeqCst);
             thread::join(high);
