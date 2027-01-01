@@ -3055,7 +3055,8 @@ pub fn switch_owed() -> bool {
 
 /// Debug builds: no switch is owed on this hart (INVARIANTS X7). A designation moves without its switch only under an interrupt taken in a window
 /// ([`irq::window`], [`irq::kept`]), whose caller switches before it goes on; so the points that follow ask this (T428). A hart that holds the others
-/// stopped is left out: it keeps its thread until the hold ends. Interrupts off. One load.
+/// stopped is left out: it keeps its thread until the hold ends. So is the idle thread: its traps leave the switch to its loop, and it is never in
+/// transit itself, so a second move of the designation puts the first thread, which never ran, in transit with nothing asked. Interrupts off.
 #[cfg(debug_assertions)]
 #[track_caller]
 pub fn assert_no_switch_owed(what: &str) {
@@ -3063,6 +3064,9 @@ pub fn assert_no_switch_owed(what: &str) {
         return;
     }
     let h = hart();
+    if sched().idle(h) == running_here() {
+        return;
+    }
     if let Some(left) = sched().in_transit(h) {
         switch_still_owed(what, h, left);
     }
