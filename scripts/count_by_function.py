@@ -82,7 +82,7 @@ def main():
     ap.add_argument("--calls", type=int, default=200)
     ap.add_argument("--top", type=int, default=30)
     args = ap.parse_args()
-    os.environ.update(OS_SMP="1", OS_DISK="0", OS_ICOUNT="shift=0,sleep=off", OS_CENSUS="0", OS_BOOT_ARGS="kaslr=off")
+    os.environ.update(OS_SMP="1", OS_DISK="0", OS_ICOUNT="shift=0,sleep=off", OS_CENSUS="0", OS_BOOT_ARGS="kaslr=off", OS_BENCH_FULL="1")
     os.environ.setdefault("OS_BOOT_STALL", "900")
     sys.path.insert(0, HERE)
     os.chdir(ROOT)
