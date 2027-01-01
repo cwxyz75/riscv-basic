@@ -1451,10 +1451,14 @@ static void *outlives_main(void *arg) {
     CHECK(ftrylockfile(told_stream) == 0);
     funlockfile(told_stream);
 #endif
-    CHECK(kill(getpid(), SIGUSR1) == 0);
-    for (int i = 0; i < 2000 && !atomic_load(&usr1_seen); i++)
-        nap(1);
-    CHECK(atomic_load(&usr1_seen) == 1);
+#ifndef STANDALONE
+    CHECK(pthread_join(first_thread, &ret) == EINVAL);
+#endif
+    /* a signal from another process is for a thread that is left: this one, in one long sleep */
+    tell("r");
+    struct timespec long_sleep = {5, 0};
+    int slept = nanosleep(&long_sleep, 0);
+    CHECK(slept == -1 && errno == EINTR && atomic_load(&usr1_seen) == 1);
     /* left in the stream for the end of the process to write out */
     CHECK(fputs("f", told_stream) >= 0);
     tell("w");
@@ -1465,6 +1469,19 @@ static void *outlives_longer(void *arg) {
     nap((long)(intptr_t)arg);
     tell("t");
     return 0;
+}
+
+static void *says(void *arg) {
+    tell(arg);
+    return 0;
+}
+
+/* An `atexit` function of the last thread's `exit` may make a thread and join it. */
+static void a_thread_at_the_end(void) {
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, says, "t") == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    tell("j");
 }
 
 static void main_leaves(int how) {
@@ -1487,6 +1504,8 @@ static void main_leaves(int how) {
             CHECK(pthread_create(&t, 0, outlives_longer, (void *)(intptr_t)(50 + 100 * i)) == 0);
             CHECK(pthread_detach(t) == 0);
         }
+    } else {
+        CHECK(atexit(a_thread_at_the_end) == 0);
     }
     pthread_cleanup_push(main_cleanup, 0);
     pthread_exit((void *)42);
@@ -1506,8 +1525,15 @@ static void the_main_thread_ends(int how, const char *want) {
     char got[32] = {0};
     size_t n = 0;
     ssize_t r;
-    while (n < sizeof got - 1 && (r = read(told[0], got + n, sizeof got - 1 - n)) > 0)
+    int signalled = 0;
+    while (n < sizeof got - 1 && (r = read(told[0], got + n, sizeof got - 1 - n)) > 0) {
         n += (size_t)r;
+        if (!signalled && strchr(got, 'r')) {
+            nap(200);
+            CHECK(kill(child, SIGUSR1) == 0);
+            signalled = 1;
+        }
+    }
     int status = -1;
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -1515,6 +1541,23 @@ static void the_main_thread_ends(int how, const char *want) {
         printf("got %s, not %s\n", got, want);
     CHECK(strcmp(got, want) == 0);
     close(told[0]);
+}
+
+/* `pthread_exit` in a `vfork` child ends the child alone. */
+static void a_vfork_child_ends_its_thread(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        pid_t v = vfork();
+        if (v == 0)
+            pthread_exit(0);
+        int status = -1;
+        _exit(v > 0 && waitpid(v, &status, 0) == v && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 3 : 4);
+    }
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child);
+    if (status != 3 << 8) printf("vfork child's parent ended %#x\n", status);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
 }
 
 /* A thread on a stack of the program's own, which is the program's again once it is joined. */
@@ -1552,9 +1595,12 @@ static int stdiolock_test(void) {
     // (the forks first: this OS refuses one while a second thread lives)
     fork_holding();
     exit_while_writing();
-    the_main_thread_ends(0, "cdwxf");
+    the_main_thread_ends(0, "cdrwxf");
     the_main_thread_ends(1, "cdttx");
-    the_main_thread_ends(2, "cdx");
+    the_main_thread_ends(2, "cdtjx");
+#ifndef STANDALONE
+    a_vfork_child_ends_its_thread();
+#endif
     a_stack_of_the_programs();
 #ifndef STANDALONE
     fork_under_an_eventfd_write(1);

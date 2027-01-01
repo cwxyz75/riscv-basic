@@ -31,6 +31,11 @@ static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
 /// (`exit(0)`, as POSIX has it after the last thread; the library's own threads are not counted).
 static LIVE: AtomicU32 = AtomicU32::new(1);
 
+/// Whether no program thread is left: so only after a library thread's creation of one failed as the last of the others ended.
+pub(crate) fn none_live() -> bool {
+    LIVE.load(Ordering::SeqCst) == 0
+}
+
 /// A thread that was counted and will never run.
 fn uncount() {
     OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
@@ -179,8 +184,13 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
     destroy_specifics(t);
-    if LIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
-        // (still the whole thread: `atexit`'s functions run on it)
+    // (the last one stays counted: it runs the program's `atexit` functions, which may make threads and join them)
+    if LIVE
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n > 1).then(|| n - 1)
+        })
+        .is_err()
+    {
         crate::stdlib::exit(0);
     }
     // (never left: the thread ends)
@@ -666,7 +676,12 @@ pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
         return EINVAL; // already detached (a second detach, or a thread made detached): nothing to do
     }
     if (*t).posix.main {
-        return 0; // (the main thread has no handle, and its TCB lives as long as the process)
+        // (its TCB lives as long as the process; it has a handle for a joiner only once it has ended)
+        let h = (*t).posix.handle.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            rt::sys::handle_close(h);
+        }
+        return 0;
     }
     rt::sys::handle_close(handle_of(t));
     if old & EXITED != 0 {
@@ -685,8 +700,9 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
     crate::file::leave_holds(0);
     crate::cancel::run_cleanups();
     let t = tcb();
-    // (in a `vfork` child the thread is its parent's: the child ends)
-    if t.is_null() || crate::spawn::in_vfork_child() {
+    // (in a `vfork` child the thread is its parent's: the child ends, as by `_exit`)
+    crate::spawn::vfork_child_exit(0);
+    if t.is_null() {
         crate::stdlib::exit(0);
     }
     exit_thread(t, ret)
@@ -861,6 +877,10 @@ pub extern "C" fn pthread_attr_destroy(_a: *mut Attr) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setstacksize(a: *mut Attr, size: usize) -> c_int {
+    // (`PTHREAD_STACK_MIN`: with a stack of the program's, the thread starts `size` bytes above it)
+    if size < 16 * 1024 {
+        return EINVAL;
+    }
     (*a).stacksize = size as u64;
     0
 }

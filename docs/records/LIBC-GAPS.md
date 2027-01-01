@@ -207,3 +207,4 @@ Correction to the record above that `sem_wait` never returns `EINTR`: it does, a
 * A thread on a stack given with `pthread_attr_setstack` has no guard below it, and the signal frames of its handlers go on it.
   `pthread_create` with a `SIGEV_THREAD` attribute takes its stack size only.
 * The default stack stays 256 KiB (owner).
+* After the main thread has ended, `fork` from the thread that is left is refused (`ENOSYS`), as from any thread but the first.
