@@ -55,6 +55,22 @@ pub trait Source {
     }
     /// Fill `buf` with the bytes at `offset`; `false` if they are not all inside the image or cannot be read.
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool;
+    /// The memory a loader may **map** the image from instead of copying it (DL4). `Some` only where nobody can write those bytes, ever: a loader takes the
+    /// answer as that promise. The default is a source that is only read.
+    fn backing(&self) -> Option<Backing> {
+        None
+    }
+}
+
+/// An image that is memory nobody can write ([`Source::backing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backing {
+    /// The VMO handle.
+    pub vmo: u64,
+    /// Where the image's first byte is in it.
+    pub at: u64,
+    /// Whether the handle lets a mapping execute.
+    pub exec: bool,
 }
 
 impl Source for [u8] {

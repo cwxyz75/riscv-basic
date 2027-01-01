@@ -87,3 +87,10 @@ Nothing is shared between two instances. This is D21.
 Items 3 and 4 were changed the same day, so that a start waits on no client and a program loaded from the disk can `fork`.
 **The spec text is approved** (OD447): this ticket's PR appends the amendment "how a program's image is loaded" from
 `docs/records/spec-drafts-2026-12-21.md` to KERNEL-V1-SPEC, word for word, with its approval paragraph.
+
+**2026-12-31: the first piece is in (the owner: "Yes, first piece now").**
+- **In:** items 3 and 5 for a sealed image, which today is the boot image: text and plain read-only data are mapped from it, so init's services and the
+  suite's children share theirs (`svc::aload::shared_at`, `VmoSource`; the kernel seals the boot-image VMO). Test `two_instances_of_a_program_share_their_text`.
+- **Left:** everything through a File (items 1, 2, 3 for files, 6 to 8), so whatever the shell and the launcher start is still copied; the spec amendment; RELRO's
+  narrowed duplicate (item 3: a RELRO segment's ceiling still has write).
+- **D21 is not measured again:** `spawnmany` starts its children through the launcher from memfsd's File, which this piece does not change.

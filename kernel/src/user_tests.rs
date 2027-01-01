@@ -574,6 +574,15 @@ pub fn run_all() -> Report {
                 thread::STACK_BUDGET
             ),
         );
+        // (how close the boot came to running out of memory, for the gate to show: the machine's commit, which jobs and the kernel share)
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::console::Console,
+            format_args!(
+                "kernel: lowest commit room {} of {} pages\n",
+                crate::kmem::machine().lowest_room(),
+                crate::kmem::machine().commit_limit()
+            ),
+        );
         push(
             "kernel_stack_budget",
             match thread::stack_budget_violation() {

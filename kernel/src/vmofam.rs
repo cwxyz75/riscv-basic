@@ -1673,6 +1673,18 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
     Ok(id)
 }
 
+/// Seal VMO `id`, which the kernel has just made and filled and no handle names yet, against every change for the rest of its life: what a loader
+/// that maps it instead of copying it stands on (DL4).
+#[inline(never)]
+pub fn seal_for_good(id: VmoRef) -> Result<(), Status> {
+    use abi::vmo_seals::{GROW, SEAL, SHRINK, WRITE};
+    let mut mem = Session::call();
+    let f = mem.fam(id);
+    f.vmos
+        .seal(id.id, SEAL | WRITE | SHRINK | GROW)
+        .map_err(|_| Status::BadState)
+}
+
 /// Let a reference on VMO `id` go (an object's, when its last handle went; a VMO made for a call that failed after). A frame of its own (KT13).
 #[inline(never)]
 pub fn release_vmo(id: VmoRef) {

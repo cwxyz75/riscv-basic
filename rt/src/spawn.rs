@@ -8,8 +8,8 @@
 //! `svc::aload`, tested on the host.
 
 use crate::sys;
-use abi::rights::Rights;
-use kshared::elf::{self, Source};
+use abi::rights::{Rights, VmoRights};
+use kshared::elf::{self, Backing, Source};
 use svc::aload;
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
@@ -52,6 +52,29 @@ impl Source for VmoSource {
         }
         sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
     }
+    /// A VMO sealed against writes, which the kernel holds every holder to (the boot image is, from boot): anything else, a File and a handle that merely
+    /// lacks WRITE included, is copied.
+    fn backing(&self) -> Option<Backing> {
+        image_backing(self.vmo, self.base)
+    }
+}
+
+/// [`Source::backing`] of the image at `at` in `vmo`: what the kernel says of the VMO and of this handle to it. A kernel call that fails says no (the
+/// image is then copied).
+fn image_backing(vmo: u64, at: u64) -> Option<Backing> {
+    // (SHRINK too: a VMO sealed against writes alone can still be shrunk and grown again, and its bytes are then zeros)
+    let need = abi::info::vmo_info_flags::SEAL_WRITE | abi::info::vmo_info_flags::SEAL_SHRINK;
+    let sealed = sys::vmo_record(vmo).ok()?.flags & need == need;
+    let rights = sys::handle_basic(vmo).ok()?.rights;
+    let has = |r: u32| rights & u64::from(r) != 0;
+    if !sealed || !has(VmoRights::MAP.bits()) || !has(Rights::DUPLICATE.0) {
+        return None;
+    }
+    Some(Backing {
+        vmo,
+        at,
+        exec: has(VmoRights::EXECUTE.bits()),
+    })
 }
 
 /// The bytes a copy of an image's segment from its source to the segment's VMO moves at a time (KLIM4).
@@ -61,6 +84,7 @@ pub use svc::aload::{caller_rights, SpawnError};
 
 const PF_R: u64 = 1;
 const PF_W: u64 = 2;
+const PF_X: u64 = 4;
 
 /// The ABI version of the running kernel (`sys_abi_version`, `a1` the major and `a2` the minor), or `None` if the call failed or the numbers are not `u32`.
 fn running_abi() -> Option<(u32, u32)> {
@@ -380,6 +404,31 @@ impl aload::Env for SysEnv {
     }
     fn map(&mut self, proc: u64, vmo: u64, addr: u64, len: u64, flags: u64) -> i32 {
         sys::process_map(proc, vmo, addr, 0, len, flags).status
+    }
+    fn map_image(
+        &mut self,
+        proc: u64,
+        image: Backing,
+        offset: u64,
+        addr: u64,
+        len: u64,
+        exec: bool,
+    ) -> i32 {
+        // (a mapping's ceiling is its handle's rights: a handle narrowed to what the segment is, so that read-only data cannot be raised to execute)
+        let mut rights = Rights::READ.0 | VmoRights::MAP.bits();
+        let mut flags = PF_R;
+        if exec {
+            rights |= VmoRights::EXECUTE.bits();
+            flags |= PF_X;
+        }
+        let d = sys::handle_duplicate(image.vmo, rights);
+        if d.status != 0 {
+            return d.status;
+        }
+        let h = d.a1 as u64;
+        let m = sys::process_map(proc, h, addr, offset, len, flags).status;
+        sys::handle_close(h);
+        m
     }
     fn channel_create(&mut self) -> Result<(u64, u64), i32> {
         let c = sys::channel_create();

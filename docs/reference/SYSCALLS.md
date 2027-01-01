@@ -1111,6 +1111,8 @@ Make a copy-on-write child of the bytes `[offset, offset + bytes)` of a VMO (MM8
 
 Add **Linux's four seals** (`memfd`'s `F_SEAL_*`; DSC4, OD428, OD439, KERNEL-V1-SPEC amendments of 2026-12-20 (second) and 2026-12-21 (fourth)) to the ordinary VMO `vmo`, so that a receiver of a VMO can trust what the sender promised about it: only the kernel can hold such a promise, since a sender with a WRITE handle goes past anything a library does. `seals` is a set of bits of `abi::vmo_seals`; **seals add up and never come off**, and a seal is a state of the VMO, not of a handle: it binds every holder, the caller and a handle without WRITE included, and the VMO topic of `object_get_info` reports it (the flags word's bits 32 to 39, `abi::info::vmo_info_flags::SEAL_*`). Sealing needs WRITE, as on Linux; no new right is made. **The call's old meaning is gone** (ABI 39.0): it made a PRIVATE child read-only (DL3), which DL1's and DL4's loading no longer needs; a child made from a handle without WRITE is read-only as before (the VMO topic's READ_ONLY), and a seal against writes is **not** read-only (it is charged, swapped, faulted and exempted exactly as before: the kernel keeps its seals in a word of their own, not in `read_only`).
 
+**The boot-image VMO is sealed by the kernel** (all four seals, DL4) before any handle names it, so its `object_get_info` shows them, no seal can be added, and a loader may map a program's text from it for every process that runs it.
+
 | Seal | Bit | Refuses (ACCESS_DENIED, nothing changes) |
 |---|---|---|
 | `SHRINK` | 1 | a `vmo_set_size` or `vmo_set_content_size` that makes the VMO smaller |
