@@ -218,6 +218,11 @@ pub fn ktable_close(h: Handle) {
 pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
     kernel_call(|objs, kt| {
         let id = crate::vmofam::vmo_with_bytes(bytes, JobId::ROOT)?;
+        // (sealed before any object names it: nobody, the kernel's own callers included, writes it again, and `object_get_info` says so)
+        if let Err(e) = crate::vmofam::seal_for_good(id) {
+            crate::vmofam::release_vmo(id);
+            return Err(e);
+        }
         let made = ipc::vmo_object_create_in(
             objs,
             &mut kt.lock(),

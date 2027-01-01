@@ -1626,7 +1626,7 @@ static void unseen(const char *what, void (*run)(void)) {
     if (st != 0)
         printf("\n%s: ended %d\n", what, WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st));
 }
-// What a jump nobody saw left, judged by position (OD512's open faults). Each scenario is run in eight children; all must be right.
+// What a jump nobody saw left, judged by position (OD513's open faults). Each scenario is run in eight children; all must be right.
 static sigjmp_buf left_to;
 static int left_kind, next_kind, fill_byte;
 static FILE *busy;

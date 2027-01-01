@@ -3,7 +3,7 @@
 //! and a failing allocator: an insert that cannot get a leaf returns `NoMemory` and changes nothing.
 
 use abi::status::Status;
-use kcore::pagemap::{Entry, PageMap, LEAF_BYTES};
+use kcore::pagemap::{Entry, PageMap, PageState, LEAF_BYTES};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 
@@ -251,10 +251,10 @@ fn a_failing_allocator_means_no_memory_and_nothing_changed() {
     assert_eq!(m.get(64 * 1000), Some(70));
 }
 
-/// `frame_mask` (the fault-around's one walk of a window) says what `get` says of each page of the window, across leaf boundaries, holes, swap
+/// `frames_in` (the fault-around's one walk of a window) says what `get` and `state` say of each page of the window, across leaf boundaries, holes, swap
 /// slots and leaves that do not exist, for every window length up to 64.
 #[test]
-fn frame_mask_agrees_with_get_page_by_page() {
+fn frames_in_agrees_with_get_page_by_page() {
     let mut m = PageMap::new();
     let mut r = Rng(0x5eed_1234_5678_9abc);
     for p in 0..600u64 {
@@ -265,14 +265,36 @@ fn frame_mask_agrees_with_get_page_by_page() {
             _ => {}
         }
     }
+    for p in (0..600u64).step_by(7) {
+        if m.get(p).is_some() {
+            m.set_transit(p);
+        }
+    }
+    for p in (0..600u64).step_by(11) {
+        m.mark_dirty(p);
+    }
     // a gap of absent leaves, and a frame far out
     m.insert(100_000, 7).unwrap();
     for first in (0..700u64).chain(99_990..100_010) {
-        for n in [0u64, 1, 15, 16, 17, 63, 64, 100] {
-            let mask = m.frame_mask(first, n);
+        for n in [0usize, 1, 15, 16, 17, 63, 64] {
+            let mut out = [0u64; 64];
+            let (mask, transit, dirty) = m.frames_in(first, &mut out[..n]);
             for i in 0..64u64 {
-                let want = i < n.min(64) && m.get(first + i).is_some();
-                assert_eq!(mask >> i & 1 == 1, want, "first {first} n {n} bit {i}");
+                let page = first + i;
+                let frame = m.get(page).filter(|_| (i as usize) < n);
+                let state = frame.and_then(|_| m.state(page));
+                assert_eq!(
+                    mask >> i & 1 == 1,
+                    frame.is_some(),
+                    "first {first} n {n} bit {i}"
+                );
+                assert_eq!(
+                    out[i as usize],
+                    frame.unwrap_or(0),
+                    "first {first} n {n} page {i}"
+                );
+                assert_eq!(transit >> i & 1 == 1, state == Some(PageState::Transit));
+                assert_eq!(dirty >> i & 1 == 1, state == Some(PageState::Dirty));
             }
         }
     }

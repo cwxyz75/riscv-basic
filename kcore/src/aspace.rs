@@ -258,6 +258,34 @@ pub enum Lookup {
     Held(u32),
 }
 
+/// A fault's window of neighbours, and what it maps once the family's lock is let go. Kept in the fault's own frame, under the space's lock.
+#[derive(Clone, Copy, Debug)]
+struct Around {
+    /// The first page of the window (an address), `u64::MAX` before it was looked at.
+    lo: u64,
+    /// The pages of the window (bit `i` is `lo + i` pages) with no translation, asked before the family's lock.
+    absent: u64,
+    /// The pages of `absent`, and the faulting page, that have a reference taken and no entry yet.
+    owed: u64,
+    perms: Perms,
+    pfns: [Pfn; FAULT_AROUND_WINDOW_PAGES as usize],
+}
+
+impl Around {
+    const NONE: Around = Around {
+        lo: u64::MAX,
+        absent: 0,
+        owed: 0,
+        perms: Perms {
+            read: false,
+            write: false,
+            exec: false,
+            user: false,
+        },
+        pfns: [0; FAULT_AROUND_WINDOW_PAGES as usize],
+    };
+}
+
 /// The region and page a fault is about, with the region's generation: enough to fetch the page without holding the address space and to
 /// notice afterwards that the region went away.
 #[derive(Clone, PartialEq, Eq)]
@@ -5618,20 +5646,49 @@ impl Vmos {
         Some((pfn, own && self.writable_page(id, page)))
     }
 
-    /// The pages `first .. first + n` of VMO `id` that may have a frame to map, as a mask (bit `i` is page `first + i`), for a VMO that inherits nothing: its own
-    /// index is all there is to look at (`lookup_hit` would find a frame only in it), and one walk of the leaves says which pages have one. `None` for a VMO
-    /// that has a parent (a page may be an ancestor's) or is gone: the caller asks page by page.
+    /// The frames a fault-around may map of the pages `first .. first + out.len()` of VMO `id` that inherits nothing, all at once: which of them (bit `i` is
+    /// page `first + i`) and which may be mapped writable, as `neighbour_frame` says of each. `None` for a VMO that has a parent or is gone: the caller asks
+    /// page by page.
     #[inline(never)]
-    pub fn window_frames(&self, id: u64, first: u64, n: u64) -> Option<u64> {
+    pub fn window_lookup(&self, id: u64, first: u64, out: &mut [Pfn]) -> Option<(u64, u64)> {
         let v = self.vmo(id).filter(|v| v.parent.is_none())?;
-        let mask = v.committed.frame_mask(first, n);
-        // (STR3: a frame at or past the end of a file a pager made is no page of the file: a fault-around maps none)
+        let (mask, transit, dirty) = v.committed.frames_in(first, out);
+        // (STR3: a frame at or past the end of a file a pager made is no page of the file)
         let room = v.file_end().saturating_sub(first);
-        Some(
-            mask & 1u64
-                .checked_shl(room as u32)
-                .map_or(u64::MAX, |b| b.wrapping_sub(1)),
-        )
+        let mut mask = mask
+            & 1u64
+                .checked_shl(u32::try_from(room).unwrap_or(u32::MAX))
+                .map_or(u64::MAX, |b| b.wrapping_sub(1));
+        // (T324: a page in transit to swap is not mapped by a fault-around, PIN4)
+        if v.pager.is_none() {
+            mask &= !transit;
+        }
+        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence ends)
+        if v.pend == Pend::Child && v.holder.walk & WALK_SNAPSHOT != 0 {
+            mask = 0;
+        }
+        let writable = if v.pager.is_some() {
+            dirty
+        } else if v.read_only || Self::source_fenced(v) {
+            0
+        } else {
+            u64::MAX
+        };
+        Some((mask, writable & mask))
+    }
+
+    /// Are the bytes of VMO `id` fixed for good, in frames of its own: sealed against writes and shrinking, with no parent and no pager? Nothing writes,
+    /// decommits, resizes, copies or reclaims such a page; swap-out alone may take its frame, and a reference on the frame stops that.
+    #[inline(never)]
+    pub fn frozen(&self, id: u64) -> bool {
+        const FIXED: u64 = abi::vmo_seals::WRITE | abi::vmo_seals::SHRINK;
+        self.vmo(id).is_some_and(|v| {
+            v.kind == VmoKind::Plain
+                && v.parent.is_none()
+                && v.pager.is_none()
+                && !v.large
+                && v.seals() & FIXED == FIXED
+        })
     }
 
     /// `frame_info` for a neighbour of a fault (the fault-around), in one walk up the family: `None` also when the frame is in transit to swap (T324) in the
@@ -15688,8 +15745,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
         access: Access,
         rs: &mut Resume,
     ) -> Result<Option<MappedPages>, FaultError> {
+        let mut around = Around::NONE;
+        self.fault_slice(mm, vmos, jobs, va, access, (rs, &mut around))
+    }
+
+    /// `handle_fault_sliced` with the window the fault looked at before the family's lock (`around`). A frame of its own (KT13).
+    #[inline(never)]
+    fn fault_slice<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmos: &mut Vmos,
+        jobs: &mut dyn JobsAt,
+        va: u64,
+        access: Access,
+        (rs, around): (&mut Resume, &mut Around),
+    ) -> Result<Option<MappedPages>, FaultError> {
         loop {
-            match self.fault_round(mm, vmos, jobs, va, access, rs)? {
+            match self.fault_round(mm, vmos, jobs, va, access, (rs, around))? {
                 Round::Mapped(m) => return Ok(Some(m)),
                 Round::Again => {}
                 Round::More => return Ok(None),
@@ -15707,7 +15779,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         jobs: &mut dyn JobsAt,
         va: u64,
         access: Access,
-        rs: &mut Resume,
+        (rs, around): (&mut Resume, &mut Around),
     ) -> Result<Round, FaultError> {
         let plan = match self.fault_lookup(mm, va, access)? {
             Lookup::Mapped(m) => return Ok(Round::Mapped(m)),
@@ -15719,7 +15791,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 return Err(FaultError::Fenced);
             }
         };
-        self.fault_fetch_map(mm, vmos, jobs, &plan, rs)
+        self.fault_fetch_map(mm, vmos, jobs, &plan, (rs, around))
     }
 
     /// The use an aging pass waited for (T321): the leaf's accessed flag is set again, and the page goes to the young end (`Vmos::touch`: the sweep leaves
@@ -15781,25 +15853,174 @@ impl<F: PageTableFormat> AddressSpace<F> {
         flush: &mut dyn FnMut(&crate::unmapbatch::UnmapBatch),
     ) -> Result<MappedPages, FaultError> {
         let mut rs = Resume::NEW;
+        let mut around = Around::NONE;
+        self.flushed_rounds(mem, va, access, flush, (&mut rs, &mut around))
+    }
+
+    /// `handle_fault_flushed_in`'s rounds, with the fault's state in its caller's frame (KT13: a frame of its own).
+    #[inline(never)]
+    fn flushed_rounds<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        va: u64,
+        access: Access,
+        flush: &mut dyn FnMut(&crate::unmapbatch::UnmapBatch),
+        (rs, around): (&mut Resume, &mut Around),
+    ) -> Result<MappedPages, FaultError> {
         // (a grow-down plan is kept between the rounds of one fault only)
         self.grow_plan.clear();
+        self.look_before_lock(mem, va, around);
         loop {
-            let (vmo, key) = self
-                .family_at(va & !(PAGE_SIZE - 1))
-                .unwrap_or((VmoRef::NONE, 0));
-            let s = mem.fam_keyed(vmo, key);
-            s.vmos.set_bit(F_HOLDER_FLUSHES, true);
-            let r = self.handle_fault_sliced(s.mm, s.vmos, s.jobs, va, access, &mut rs);
-            s.vmos.set_bit(F_HOLDER_FLUSHES, false);
-            // (also after a fault that failed: what went before the map could not be made is owed its flush)
-            if self.take_replaced() > 0 {
-                flush(&self.take_batch());
-            }
-            match r {
-                Ok(Some(m)) => return Ok(m),
+            match self.flushed_round(mem, va, access, flush, (&mut *rs, &mut *around)) {
+                Ok(Some(m)) => {
+                    self.map_after_lock(mem, va & !(PAGE_SIZE - 1), around)?;
+                    return Ok(m);
+                }
                 Ok(None) => mem.end(),
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// One family section of `handle_fault_flushed_in`: the fault's slice, and the flush of what it replaced. A frame of its own (KT13).
+    #[inline(never)]
+    fn flushed_round<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        va: u64,
+        access: Access,
+        flush: &mut dyn FnMut(&crate::unmapbatch::UnmapBatch),
+        state: (&mut Resume, &mut Around),
+    ) -> Result<Option<MappedPages>, FaultError> {
+        let (vmo, key) = self
+            .family_at(va & !(PAGE_SIZE - 1))
+            .unwrap_or((VmoRef::NONE, 0));
+        let s = mem.fam_keyed(vmo, key);
+        s.vmos.set_bit(F_HOLDER_FLUSHES, true);
+        let r = self.fault_slice(s.mm, s.vmos, s.jobs, va, access, state);
+        s.vmos.set_bit(F_HOLDER_FLUSHES, false);
+        // (also after a fault that failed: what went before the map could not be made is owed its flush)
+        if self.take_replaced() > 0 {
+            flush(&self.take_batch());
+        }
+        r
+    }
+
+    /// Which neighbours of the fault at `va` have no translation yet, asked before the family's lock: the space's lock, held throughout, keeps them so.
+    /// Only where a fault can map after that lock: in a region that cannot be written. A frame of its own (KT13).
+    #[inline(never)]
+    fn look_before_lock<M: PhysMem>(
+        &self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        va: u64,
+        around: &mut Around,
+    ) {
+        let read_only = self
+            .regions
+            .range(..=va)
+            .next_back()
+            .is_some_and(|(_, r)| !r.perms.get().write);
+        if read_only {
+            self.look_around(mem.view_alone(), va & !(PAGE_SIZE - 1), around);
+        }
+    }
+
+    /// What the fault's family section left owed (`owe_window`) is mapped, with that section ended: the references keep the frames, and the entries go
+    /// in under the space's lock alone. A frame of its own (KT13).
+    #[inline(never)]
+    fn map_after_lock<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        page_va: u64,
+        around: &mut Around,
+    ) -> Result<(), FaultError> {
+        if around.owed != 0 {
+            mem.end();
+            // (a process's tables were built and charged with its regions; an unmetered space may build one here, under the ledger's gate)
+            let mm = if self.meter.is_some() {
+                mem.view_alone()
+            } else {
+                mem.mm()
+            };
+            self.map_owed(mm, page_va, around)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The window of the fault at `page_va` (the 64 KiB aligned one, clipped to its region) and which of its pages have no translation (`around`). Nothing
+    /// is noted for an address in no region.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the window arithmetic is on page-aligned addresses inside the region
+    #[inline(never)]
+    fn look_around<M: PhysMem>(&self, mm: &Mm<M>, page_va: u64, around: &mut Around) {
+        let Some((&start, region)) = self.regions.range(..=page_va).next_back() else {
+            return;
+        };
+        let end = start + region.pages * PAGE_SIZE;
+        if page_va >= end {
+            return;
+        }
+        let window = FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE;
+        let lo = (page_va & !(window - 1)).max(start);
+        let hi = ((page_va & !(window - 1)) + window).min(end);
+        let mut absent = 0u64;
+        for i in 0..(hi - lo) / PAGE_SIZE {
+            if self.table.translate(mm, lo + i * PAGE_SIZE).is_none() {
+                absent |= 1 << i;
+            }
+        }
+        around.lo = lo;
+        around.absent = absent;
+    }
+
+    /// The entries of the pages `around.owed` names, whose references were taken under the family's lock. The faulting page's failure is the fault's; a
+    /// neighbour that cannot be mapped gives its reference back, and the rest with it.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: a set bit of `owed` is a page of the window, below its length
+    #[inline(never)]
+    fn map_owed<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        page_va: u64,
+        around: &mut Around,
+    ) -> Result<(), FaultError> {
+        let (lo, perms) = (around.lo, around.perms);
+        let mut owed = core::mem::take(&mut around.owed);
+        let first = (page_va - lo) / PAGE_SIZE;
+        // (the faulting page first: its failure fails the fault)
+        let mut next = first;
+        let mut failed = None;
+        // (an unmetered space's fault may build a table: built and linked in one frame operation, T311)
+        let held = self.meter.is_none() && mm.db.frames_hold();
+        loop {
+            owed &= !(1 << next);
+            let pfn = around.pfns[next as usize];
+            if let Err(e) = self.table.map(mm, lo + next * PAGE_SIZE, pfn, perms) {
+                // (a reference on a frame its VMO still indexes: giving it back frees nothing)
+                owed |= 1 << next;
+                failed = (next == first).then_some(e);
+                break;
+            }
+            if owed == 0 {
+                break;
+            }
+            next = u64::from(owed.trailing_zeros());
+        }
+        mm.db.frames_release(held);
+        while owed != 0 {
+            let pfn = around.pfns[owed.trailing_zeros() as usize];
+            owed &= owed - 1;
+            if mm.db.is_managed(pfn) {
+                let dropped = mm.db.dec(pfn);
+                debug_assert!(
+                    dropped.is_ok(),
+                    "the reference just taken must be droppable"
+                );
+            }
+        }
+        match failed {
+            None => Ok(()),
+            Some(MapError::NoMemory) => Err(FaultError::NoMemory),
+            Some(other) => Err(FaultError::MapFailed(other)),
         }
     }
 
@@ -15812,7 +16033,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
-        rs: &mut Resume,
+        (rs, around): (&mut Resume, &mut Around),
     ) -> Result<Round, FaultError> {
         if plan.aged {
             return Ok(Round::Mapped(self.fault_aged(mm, vmos, plan)));
@@ -15820,7 +16041,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let Some((pfn, own, replaced)) = self.fault_fetch(mm, vmos, jobs, plan, rs)? else {
             return Ok(Round::More);
         };
-        match self.fault_map(mm, vmos, plan, pfn, own) {
+        match self.fault_map_with(mm, vmos, plan, (pfn, own), around) {
             Ok(mut m) => {
                 m.replaced = replaced;
                 Ok(Round::Mapped(m))
@@ -16151,6 +16372,20 @@ impl<F: PageTableFormat> AddressSpace<F> {
         pfn: Pfn,
         own: bool,
     ) -> Result<MappedPages, FaultMapError> {
+        let mut around = Around::NONE;
+        self.fault_map_with(mm, vmos, plan, (pfn, own), &mut around)
+    }
+
+    /// `fault_map` for a fault that looked at its window before the family's lock (`around`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `fault_map`
+    fn fault_map_with<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmos: &mut Vmos,
+        plan: &FaultPlan,
+        (pfn, own): (Pfn, bool),
+        around: &mut Around,
+    ) -> Result<MappedPages, FaultMapError> {
         self.fault_map_check(plan)?;
         // a page the VMO only inherits is mapped read-only: a write fault copies it first
         let perms = Perms {
@@ -16163,7 +16398,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 return Ok(m);
             }
         }
-        self.fault_map_page(mm, vmos, plan, (pfn, perms))
+        self.fault_map_page(mm, vmos, plan, (pfn, perms), around)
     }
 
     /// The last of `fault_map`: the frame's reference, then the leaf (and the neighbours) under the frames' hold. A frame of its own (KT13).
@@ -16175,6 +16410,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         plan: &FaultPlan,
         (pfn, perms): (Pfn, Perms),
+        around: &mut Around,
     ) -> Result<MappedPages, FaultMapError> {
         let page_va = plan.page_va;
         let managed = mm.db.is_managed(pfn);
@@ -16189,9 +16425,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.meter.is_none() || self.table.tables_missing(mm, page_va, 1) == 0,
             "a fault in a metered address space would build a page table nobody was charged for"
         );
+        if around.lo != u64::MAX && !perms.write && vmos.frozen(plan.vmo.id) {
+            if let Some(m) = self.owe_window(mm, vmos, plan, (pfn, perms), around) {
+                return Ok(m);
+            }
+        }
         // (an unmetered space's fault may build a table: built and linked in one frame operation, T311, and published as no family's frames)
         let held = self.meter.is_none() && mm.db.frames_hold();
-        let r = self.fault_map_held(mm, vmos, plan, (pfn, perms, managed));
+        let r = self.fault_map_held(mm, vmos, plan, (pfn, perms, managed), around);
         mm.db.frames_release(held);
         r
     }
@@ -16289,6 +16530,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         plan: &FaultPlan,
         (pfn, perms, managed): (Pfn, Perms, bool),
+        around: &mut Around,
     ) -> Result<MappedPages, FaultMapError> {
         let (page_va, vmo) = (plan.page_va, plan.vmo);
         if let Err(e) = self.table.map(mm, page_va, pfn, perms) {
@@ -16313,13 +16555,86 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if vmos.kind(vmo.id) == Some(VmoKind::Device) {
             return Ok(out);
         }
-        self.fault_around(mm, vmos, plan, &mut out);
+        self.fault_around(mm, vmos, plan, &mut out, around);
         Ok(out)
     }
 
+    /// A fault on bytes that are fixed for good (`Vmos::frozen`) maps nothing under the family's lock: it takes the neighbours' references (the faulting
+    /// page's is taken) and notes them in `around`, for `map_owed`. `None`, and nothing taken, when the window is not the one looked at.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: window arithmetic on page-aligned addresses inside the region
+    #[inline(never)]
+    fn owe_window<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmos: &Vmos,
+        plan: &FaultPlan,
+        (pfn, perms): (Pfn, Perms),
+        around: &mut Around,
+    ) -> Option<MappedPages> {
+        let (lo, page_va) = (around.lo, plan.page_va);
+        let at = page_va.checked_sub(lo)? / PAGE_SIZE;
+        if at >= FAULT_AROUND_WINDOW_PAGES {
+            return None;
+        }
+        // (the frames of the neighbours that have none yet, the window's pages all in one walk)
+        let n = 64 - u64::from(around.absent.leading_zeros());
+        let (mask, _) = vmos.window_lookup(
+            plan.vmo.id,
+            plan.vmo_page + (lo - plan.start) / PAGE_SIZE,
+            &mut around.pfns[..n as usize],
+        )?;
+        let mut out = MappedPages {
+            first: page_va,
+            last: page_va,
+            replaced: 0,
+            exec: u64::from(perms.exec),
+        };
+        let owed = 1u64 << at
+            | self.owe_neighbours(
+                mm,
+                mask & around.absent & !(1 << at),
+                perms,
+                &mut out,
+                around,
+            );
+        around.pfns[at as usize] = pfn;
+        around.perms = perms;
+        around.owed = owed;
+        Some(out)
+    }
+
+    /// A reference on each neighbour of `want` (`owe_window`), `out` growing to cover them: the pages that got one. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: a set bit of `want` is a page of the window, below its length
+    #[inline(never)]
+    fn owe_neighbours<M: PhysMem>(
+        &self,
+        mm: &mut Mm<M>,
+        mut want: u64,
+        perms: Perms,
+        out: &mut MappedPages,
+        around: &Around,
+    ) -> u64 {
+        let mut owed = 0;
+        while want != 0 {
+            let i = want.trailing_zeros();
+            want &= want - 1;
+            let q = around.pfns[i as usize];
+            if mm.db.is_managed(q) && mm.db.inc(q).is_err() {
+                break;
+            }
+            owed |= 1 << i;
+            let va = around.lo + u64::from(i) * PAGE_SIZE;
+            out.first = out.first.min(va);
+            out.last = out.last.max(va);
+            out.exec += u64::from(perms.exec);
+        }
+        owed
+    }
+
     /// Fault-around (`fault_map`): the pages the VMO has committed in the 64 KiB aligned window of `plan`'s page, clipped to the region, that
-    /// are not mapped yet are mapped, until one cannot be; `out` grows to cover them. A frame of its own (KT13).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the window arithmetic is on page-aligned addresses inside the region
+    /// are not mapped yet are mapped, until one cannot be; `out` grows to cover them. A VMO that inherits nothing is looked up once for the whole
+    /// window (`Vmos::window_lookup`); a child's pages one by one. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the window arithmetic is on page-aligned addresses inside the region
     #[inline(never)]
     fn fault_around<M: PhysMem>(
         &mut self,
@@ -16327,54 +16642,65 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &Vmos,
         plan: &FaultPlan,
         out: &mut MappedPages,
+        around: &mut Around,
     ) {
-        let (start, page_va, vmo, vmo_page0, region_pages) = (
-            plan.start,
-            plan.page_va,
-            plan.vmo.id,
-            plan.vmo_page,
-            plan.pages,
-        );
-        // fault-around: the 64 KiB aligned window, clipped to the region
+        let (start, page_va, vmo) = (plan.start, plan.page_va, plan.vmo.id);
         let window = FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE;
         let lo = (page_va & !(window - 1)).max(start);
-        let hi = ((page_va & !(window - 1)) + window).min(start + region_pages * PAGE_SIZE);
-        // (one walk of the window's leaves for a VMO that inherits nothing: a neighbour with no frame, the common case, costs nothing more)
-        let window_frames = vmos.window_frames(
-            vmo,
-            vmo_page0 + (lo - start) / PAGE_SIZE,
-            (hi - lo) / PAGE_SIZE,
-        );
-        let mut q = lo;
-        while q < hi {
-            if q != page_va
-                && window_frames.is_none_or(|m| m >> ((q - lo) / PAGE_SIZE) & 1 != 0)
-                && self.fault_around_page(mm, vmos, plan, q, out)
-            {
-                break;
-            }
-            q += PAGE_SIZE;
+        let hi = ((page_va & !(window - 1)) + window).min(start + plan.pages * PAGE_SIZE);
+        let first = plan.vmo_page + (lo - start) / PAGE_SIZE;
+        let n = ((hi - lo) / PAGE_SIZE) as usize;
+        // (the frames go into the space's scratch, not the stack: KT13)
+        let found = vmos.window_lookup(vmo, first, &mut around.pfns[..n]);
+        // (every page of the window but the faulting one; with an index to ask, those with a frame in it)
+        let mut want = found.map_or(u64::MAX >> (64 - n), |(mask, _)| mask)
+            & !(1 << ((page_va - lo) / PAGE_SIZE));
+        // (those seen mapped before the family's lock need no frame)
+        if around.lo == lo {
+            want &= around.absent;
         }
+        let writable = found.map(|(_, writable)| writable);
+        self.fault_around_pages(mm, vmos, plan, (lo, first, want, writable), out, around);
     }
 
-    /// One neighbour `q` of a fault-around (`fault_around`): mapped if the VMO has a frame for it, it is not in transit to swap and it is not mapped yet. Whether
-    /// the fault-around is to stop (a reference or a table could not be had). A frame of its own (KT13).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `q` is a page of the region, so the page index sums stay inside the VMO
+    /// The pages `want` of the window at `lo` (`fault_around`), one after another: their frames from the window's lookup, `around.pfns` with
+    /// `writable`, or, with none, asked of the VMO page by page (`first`: the VMO's page at `lo`). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: a set bit of `want` is a page of the window, below its length
     #[inline(never)]
-    fn fault_around_page<M: PhysMem>(
+    fn fault_around_pages<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         vmos: &Vmos,
         plan: &FaultPlan,
+        (lo, first, mut want, writable): (u64, u64, u64, Option<u64>),
+        out: &mut MappedPages,
+        around: &Around,
+    ) {
+        while want != 0 {
+            let i = u64::from(want.trailing_zeros());
+            want &= want - 1;
+            let frame = match writable {
+                Some(w) => Some((around.pfns[i as usize], w >> i & 1 != 0)),
+                None => vmos.neighbour_frame(plan.vmo.id, first + i),
+            };
+            let q = lo + i * PAGE_SIZE;
+            if frame.is_some_and(|f| self.fault_around_page(mm, plan, q, f, out)) {
+                break;
+            }
+        }
+    }
+
+    /// One neighbour `q` of a fault-around (`fault_around`), whose frame the VMO gave: mapped if it is not mapped yet. Whether
+    /// the fault-around is to stop (a reference or a table could not be had). A frame of its own (KT13).
+    #[inline(never)]
+    fn fault_around_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        plan: &FaultPlan,
         q: u64,
+        (qpfn, qown): (Pfn, bool),
         out: &mut MappedPages,
     ) -> bool {
-        let (vmo, qpage) = (plan.vmo.id, plan.vmo_page + (q - plan.start) / PAGE_SIZE);
-        // (T324: a page in transit to swap, the VMO's own or inherited, is not mapped by fault-around (PIN4): `neighbour_frame` says no for it, in the one
-        // walk that finds the frame, since this is the fault path's hot loop)
-        let Some((qpfn, qown)) = vmos.neighbour_frame(vmo, qpage) else {
-            return false;
-        };
         // (as `fault_map`: a page the VMO only inherits is mapped read-only)
         let perms = Perms {
             write: plan.perms.write && qown,

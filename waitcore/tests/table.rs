@@ -1,4 +1,4 @@
-//! The thread's tables (`waitcore::table`, OD513) against what is really live. Every sequence of events to a depth is run, over
+//! The thread's tables (`sigwords::table`, OD514) against what is really live. Every sequence of events to a depth is run, over
 //! three stacks, with no memory contents at all: the tables are in the block and only addresses are compared. Checked after every
 //! event:
 //! - a stream that a live call holds is never let go;

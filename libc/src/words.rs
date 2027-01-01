@@ -1,7 +1,7 @@
 //! The thread's signal words, and its entries for handlers and waits, for the rules of `waitcore::levels`. **Nothing is
 //! counted**: each handler's entry and each `jmp_buf` hold whole values, which are put back.
 //!
-//! **All of it is in the thread's block** (`waitcore::table`, OD513): no frame of the program's can write over an entry, and
+//! **All of it is in the thread's block** (`sigwords::table`, OD514): no frame of the program's can write over an entry, and
 //! nothing on a stack is followed. A frame gives one thing, its address, which is compared. The library's signal thread makes a
 //! handler's entry for a thread it has stopped, in the block, and never touches the thread's stack (OD454).
 //!

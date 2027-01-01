@@ -199,7 +199,7 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
 
-## Signal handlers left for good (handler-levels, OD512, OD513)
+## Signal handlers left for good (handler-levels, OD513, OD514)
 
 A handler's entry and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. The entries
 are in the thread's block. What is left:

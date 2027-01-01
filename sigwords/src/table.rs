@@ -1,4 +1,4 @@
-//! The thread's records of its handlers, waits and stream holds, **in its block** (OD513): no frame of the program's can write
+//! The thread's records of its handlers, waits and stream holds, **in its block** (OD514): no frame of the program's can write
 //! over them, and nothing on a stack is ever followed. A stack gives one thing: an address, compared as a number.
 //!
 //! An entry is left by a **seen** exit (a return, a changed `pc`, `siglongjmp`), which [`cut`](Table::cut)s the table back to what
