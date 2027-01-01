@@ -27,6 +27,20 @@ pub const ETIMEDOUT: c_int = 110;
 const STACK_BYTES: u64 = 256 * 1024;
 /// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
 static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
+/// The program's threads that have not reached their end, the main thread among them: the one that takes it to 0 ends the process
+/// (`exit(0)`, as POSIX has it after the last thread; the library's own threads are not counted).
+static LIVE: AtomicU32 = AtomicU32::new(1);
+
+/// Whether no program thread is left: so only after a library thread's creation of one failed as the last of the others ended.
+pub(crate) fn none_live() -> bool {
+    LIVE.load(Ordering::SeqCst) == 0
+}
+
+/// A thread that was counted and will never run.
+fn uncount() {
+    OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+    LIVE.fetch_sub(1, Ordering::SeqCst);
+}
 /// Set before the process can have a second thread, and never cleared but in a `fork` child: from then on the one-byte stream calls take the
 /// stream's lock. Set on the program's only thread (`pthread_create`, and where the timers' notifier is made, which later creates threads of its
 /// own), which is then between stream calls or in one that holds the lock: no unlocked operation is under way when a second thread starts.
@@ -140,6 +154,8 @@ pub struct Attr {
     inherit: c_int,
     policy: c_int,
     priority: c_int,
+    /// The lowest address of a stack the program gives (`pthread_attr_setstack`: `stacksize` bytes of it); null: the library's.
+    stackaddr: *mut c_void,
 }
 
 const EXPLICIT_SCHED: c_int = 1;
@@ -168,9 +184,27 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
     destroy_specifics(t);
+    // (the last one stays counted: it runs the program's `atexit` functions, which may make threads and join them)
+    if LIVE
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n > 1).then(|| n - 1)
+        })
+        .is_err()
+    {
+        crate::stdlib::exit(0);
+    }
     // (never left: the thread ends)
     let _entry = crate::sig::enter();
     crate::spawn::abandon_waits();
+    let main = (*t).posix.main;
+    if main {
+        // (the first thread has no handle in its block but the signals' one, which goes with its registration: one for a joiner)
+        let h = (*t).signal.handle.load(Ordering::SeqCst);
+        let d = rt::sys::handle_duplicate(h, rt::abi::rights::Rights::SAME.0);
+        if h != 0 && d.status == 0 {
+            (*t).posix.handle.store(d.a1 as u64, Ordering::SeqCst);
+        }
+    }
     crate::sigsend::unregister(&(*t).signal, crate::thread::my_tid());
     crate::poll::retire_thread();
     // The thread leaves the list and gives back its slots of added modules (DL5), its cached blocks go back (LSC1), and `tp` lets go of the block before
@@ -183,7 +217,8 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     let fork_handle = (*t).posix.fork_handle;
     let old = (*t).posix.state.fetch_or(EXITED, Ordering::SeqCst);
     rt::sys::futex_wake(word, u32::MAX);
-    if old & DETACHED != 0 {
+    // (the first thread's block stays: the library names it for as long as the process lives)
+    if old & DETACHED != 0 && !main {
         rt::tls::free_thread(t);
     }
     // (counted until the last thing this thread does with the heap: `fork` is refused while it counts. The kernel's end of the thread, which frees its
@@ -201,7 +236,9 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
         // (room was made by `pthread_create`: this allocates nothing)
         l.push(fork_handle);
     }
-    OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+    if !main {
+        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
     rt::sys::thread_exit(0)
 }
 
@@ -241,6 +278,7 @@ pub(crate) fn start_detached(
         inherit: 0,
         policy: 0,
         priority: 0,
+        stackaddr: core::ptr::null_mut(),
     };
     let mut t: PthreadT = 0;
     // SAFETY: a local `pthread_t` and attribute object.
@@ -317,11 +355,21 @@ unsafe fn create(
         }
         Some(s)
     };
+    // (a stack of the program's own: the thread starts at its top, and the kernel provisions nothing)
+    let own_sp = if attr.is_null() || (*attr).stackaddr.is_null() {
+        0
+    } else {
+        ((*attr).stackaddr as u64).wrapping_add(size) & !15
+    };
     // (KLIM4, OD407 (4): a thread's stack has no maximum but the stack arena's size, and what it costs is the job's quota)
-    if size as u64 > rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE {
+    if own_sp == 0 && size > rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE {
         return EINVAL;
     }
-    let size = size.max(16 * 1024).next_multiple_of(4096);
+    let size = if own_sp == 0 {
+        size.max(16 * 1024).next_multiple_of(4096)
+    } else {
+        0
+    };
     // the thread's one allocation: its TCB, its static TLS and every module's loaded now (DL5); refused, the creation is EAGAIN
     let Ok(t) = rt::tls::new_thread() else {
         *out = 0;
@@ -349,7 +397,14 @@ unsafe fn create(
         tp: rt::tls::tp_of(t) as u64,
         stack_bytes: size,
         // (the kernel gives the new thread its creator's priority; the round-robin bit is the library's to pass on)
-        flags: rt::abi::spawn::SUSPENDED | crate::sched::inherited_flags(),
+        flags: rt::abi::spawn::SUSPENDED
+            | crate::sched::inherited_flags()
+            | if own_sp != 0 {
+                rt::abi::spawn::CALLER_STACK
+            } else {
+                0
+            },
+        sp: own_sp,
         ..Default::default()
     };
     // room for the thread's entry on `EXITING` (the entries and every thread that will still push), made before it exists
@@ -364,6 +419,7 @@ unsafe fn create(
             return EAGAIN;
         }
         OTHER_THREADS.fetch_add(1, Ordering::SeqCst);
+        LIVE.fetch_add(1, Ordering::SeqCst);
     }
     // (a library thread that creates one was made after the flag was set, or it could be set under a byte call that runs unlocked)
     debug_assert!(crate::sig::me().library.load(Ordering::Relaxed) == 0 || threaded());
@@ -372,10 +428,15 @@ unsafe fn create(
     let r = rt::sys::thread_spawn(me, &rec);
     rt::sys::handle_close(me);
     if r.status != 0 {
-        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        uncount();
         rt::tls::free_thread(t);
         *out = 0;
-        return EAGAIN;
+        // (the one argument of the program's own that the kernel refuses: a stack that is not its memory's addresses)
+        return if own_sp != 0 && r.status == Status::InvalidArgs.code() {
+            EINVAL
+        } else {
+            EAGAIN
+        };
     }
     let handle = r.a1 as u64;
     // (asked for and refused, the thread never runs a line of the program: `EPERM` for a priority its job does not allow)
@@ -424,7 +485,7 @@ unsafe fn create(
             (*t).posix.fork_handle
         };
         if rt::sys::thread_resume(h).status != 0 {
-            OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+            uncount();
             rt::sys::handle_close(h);
             rt::tls::free_thread(t);
         }
@@ -433,7 +494,7 @@ unsafe fn create(
     let resumed = rt::sys::thread_resume(handle).status;
     if resumed == rt::abi::status::Status::BadState as i32 {
         // (the thread has ended without running a line: its process is being killed; nothing else holds `t`)
-        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        uncount();
         crate::sigsend::unregister(&(*t).signal, r.a2 as u64);
         rt::sys::handle_close(handle);
         if !detached {
@@ -459,7 +520,7 @@ unsafe fn end_unstarted(t: *mut Tcb, handle: u64) {
     (*t).posix.state.store(DETACHED, Ordering::SeqCst);
     if rt::sys::thread_resume(handle).status != 0 {
         // (it ended without running a line: its process is being killed; nothing else holds `t`)
-        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        uncount();
         rt::sys::handle_close(handle);
         rt::tls::free_thread(t);
     }
@@ -474,7 +535,7 @@ unsafe fn end_refused(t: *mut Tcb, handle: u64) {
     (*t).posix.fork_handle = 0;
     if rt::sys::thread_resume(handle).status != 0 {
         // (it ended without running a line: its process is being killed)
-        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        uncount();
     } else {
         loop {
             let w = rt::sys::object_wait(handle, signals::TERMINATED, u64::MAX);
@@ -564,8 +625,17 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
         }
     }
     // it announced its exit; wait until the thread object is really finished (its stack is freed by the kernel then)
-    let handle = handle_of(t);
+    let main = (*t).posix.main;
+    // (the first thread may have ended before it had a handle to give)
+    let handle = if main {
+        (*t).posix.handle.load(Ordering::SeqCst)
+    } else {
+        handle_of(t)
+    };
     loop {
+        if handle == 0 {
+            break;
+        }
         let w = heard(rt::sys::object_wait_c(
             crate::sig::poke(),
             handle,
@@ -582,8 +652,17 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
     if !retval.is_null() {
         *retval = (*t).posix.retval;
     }
-    rt::sys::handle_close(handle);
-    rt::tls::free_thread(t);
+    if main {
+        // (its block stays, so what says it was joined does too)
+        (*t).posix.state.fetch_or(DETACHED, Ordering::SeqCst);
+        (*t).posix.handle.store(0, Ordering::SeqCst);
+        if handle != 0 {
+            rt::sys::handle_close(handle);
+        }
+    } else {
+        rt::sys::handle_close(handle);
+        rt::tls::free_thread(t);
+    }
     0
 }
 
@@ -597,7 +676,12 @@ pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
         return EINVAL; // already detached (a second detach, or a thread made detached): nothing to do
     }
     if (*t).posix.main {
-        return 0; // (the main thread has no handle, and its TCB lives as long as the process)
+        // (its TCB lives as long as the process; it has a handle for a joiner only once it has ended)
+        let h = (*t).posix.handle.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            rt::sys::handle_close(h);
+        }
+        return 0;
     }
     rt::sys::handle_close(handle_of(t));
     if old & EXITED != 0 {
@@ -616,8 +700,13 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
     crate::file::leave_holds(0);
     crate::cancel::run_cleanups();
     let t = tcb();
-    if t.is_null() || (*t).posix.main {
-        crate::stdlib::exit(0); // the last thread out ends the process
+    // (in a `vfork` child the thread is its parent's: the child ends, as by `_exit`)
+    {
+        let _entry = crate::sig::enter();
+        crate::spawn::vfork_child_exit(0);
+    }
+    if t.is_null() {
+        crate::stdlib::exit(0);
     }
     exit_thread(t, ret)
 }
@@ -713,6 +802,7 @@ pub unsafe extern "C" fn pthread_attr_init(a: *mut Attr) -> c_int {
         inherit: 0,
         policy: 0,
         priority: 0,
+        stackaddr: core::ptr::null_mut(),
     };
     0
 }
@@ -790,7 +880,36 @@ pub extern "C" fn pthread_attr_destroy(_a: *mut Attr) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setstacksize(a: *mut Attr, size: usize) -> c_int {
+    // (`PTHREAD_STACK_MIN`: with a stack of the program's, the thread starts `size` bytes above it)
+    if size < 16 * 1024 {
+        return EINVAL;
+    }
     (*a).stacksize = size as u64;
+    0
+}
+/// The `size` bytes at `addr` are the stack of a thread made with `a`: the program's, with no guard, and its to free once the thread
+/// has been joined.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_setstack(
+    a: *mut Attr,
+    addr: *mut c_void,
+    size: usize,
+) -> c_int {
+    if addr.is_null() || size < 16 * 1024 || (addr as usize).checked_add(size).is_none() {
+        return EINVAL;
+    }
+    (*a).stackaddr = addr;
+    (*a).stacksize = size as u64;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_attr_getstack(
+    a: *const Attr,
+    addr: *mut *mut c_void,
+    size: *mut usize,
+) -> c_int {
+    *addr = (*a).stackaddr;
+    *size = (*a).stacksize as usize;
     0
 }
 #[no_mangle]

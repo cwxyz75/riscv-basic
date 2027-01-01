@@ -175,6 +175,10 @@ fn owner(f: &File, make: bool) -> Result<Option<Arc<Owner>>, c_int> {
     Ok(Some(made))
 }
 
+/// What [`take`] answers in the child of a `fork` that a handler made during the wait, if the call is to be made again there (no
+/// errno is negative).
+const AGAIN_IN_CHILD: c_int = -1;
+
 /// Ask for `start..end` on `fs` (a lock owner for a record lock, a file connection for `flock`) and, if `wait`, wait for it. `Err` is an errno.
 fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(), c_int> {
     if !wait {
@@ -182,13 +186,23 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
             .lock(shared, start, end)
             .map_err(|e| lock_errno(e.status()));
     }
+    // (a handler may `fork` during the wait: the ticket and the channel are then the parent's, and the child neither cancels the
+    // one nor reads the other)
+    let born = crate::poll::forks();
+    let forked = || crate::poll::forks() != born;
     let c = rt::sys::channel_create();
     if c.status != 0 {
         return Err(ENOLCK);
     }
     let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
     // (`theirs` is the server's whatever the answer: it closes it)
-    let ticket = match fs.lock_wait(shared, start, end, theirs) {
+    let asked = fs.lock_wait(shared, start, end, theirs);
+    if forked() {
+        // (the child's answer to a call that was the parent's)
+        rt::sys::handle_close(mine);
+        return Err(4);
+    }
+    let ticket = match asked {
         Ok(0) => {
             rt::sys::handle_close(mine);
             return Ok(());
@@ -200,7 +214,15 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
         }
     };
     let r = loop {
-        match crate::sig::wait_any(&[(mine, READABLE | PEER_CLOSED)], u64::MAX, true) {
+        let woke = crate::sig::wait_own(&[(mine, READABLE | PEER_CLOSED)], born);
+        if forked() {
+            break Err(if matches!(woke, crate::sig::Wait::Interrupted) {
+                4
+            } else {
+                AGAIN_IN_CHILD
+            });
+        }
+        match woke {
             crate::sig::Wait::Ready(_) => {
                 let mut b = [0u8; 8];
                 // (one message is the grant; a channel that closed with none is a server that dropped the wait)
@@ -209,8 +231,8 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
                 break if got.status == 0 { Ok(()) } else { Err(ENOLCK) };
             }
             crate::sig::Wait::Timeout => continue,
-            crate::sig::Wait::Interrupted => break ended(fs, ticket, mine, 4),
-            crate::sig::Wait::NoRoom => break ended(fs, ticket, mine, 12),
+            crate::sig::Wait::Interrupted => break ended(fs, ticket, mine, 4, born),
+            crate::sig::Wait::NoRoom => break ended(fs, ticket, mine, 12, born),
         }
     };
     rt::sys::handle_close(mine);
@@ -230,7 +252,7 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
 /// the grant, if it was written before this thread reads the channel, is found there and counts as a success. Only a grant written between that read and the
 /// close of `mine` is missed (the server then holds a lock its caller was told it did not get, until the owner goes): that needs the call to fail for want of memory
 /// *and* the grant to land inside the two instructions; it is the one residual window, and it ends with the process's next `close` of the file or its exit.
-fn ended(fs: &mut Fs, ticket: u64, mine: u64, errno: c_int) -> Result<(), c_int> {
+fn ended(fs: &mut Fs, ticket: u64, mine: u64, errno: c_int, born: u64) -> Result<(), c_int> {
     let mut r = fs.lock_cancel(ticket);
     for _ in 0..8 {
         let Err(e) = r else {
@@ -252,6 +274,10 @@ fn ended(fs: &mut Fs, ticket: u64, mine: u64, errno: c_int) -> Result<(), c_int>
         } else {
             break;
         }
+    }
+    // (a handler run during the cancel `fork`ed, and this is the child: what was answered, and the channel, are the parent's)
+    if crate::poll::forks() != born {
+        return Err(errno);
     }
     match r {
         Ok(true) => Err(errno),
@@ -289,15 +315,18 @@ pub(crate) fn flock(fd: c_int, op: c_int) -> c_int {
     if f.vmo != 0 {
         return 0; // (a memfd has no file server: granted, nothing held, as `fcntl` locks are)
     }
-    let mut fs = conn(f.ch);
-    let r = if kind == LOCK_UN {
-        fs.unlock(0, proto::file::lock::END)
-            .map_err(|e| lock_errno(e.status()))
-    } else {
-        take(&mut fs, kind == LOCK_SH, 0, proto::file::lock::END, !nb)
+    let r = {
+        let mut fs = conn(f.ch);
+        if kind == LOCK_UN {
+            fs.unlock(0, proto::file::lock::END)
+                .map_err(|e| lock_errno(e.status()))
+        } else {
+            take(&mut fs, kind == LOCK_SH, 0, proto::file::lock::END, !nb)
+        }
     };
     match r {
         Ok(()) => 0,
+        Err(AGAIN_IN_CHILD) => flock(fd, op),
         Err(e) => {
             errno::set(e);
             -1
@@ -380,7 +409,8 @@ pub(crate) fn fcntl_lock(fd: c_int, cmd: c_int, arg: usize) -> c_int {
                 errno::set(e);
                 return -1;
             }
-            match take(&mut conn(o.ch), ty == F_RDLCK, start, end, cmd == F_SETLKW) {
+            let r = take(&mut conn(o.ch), ty == F_RDLCK, start, end, cmd == F_SETLKW);
+            match r {
                 Ok(()) => {
                     // (a lock granted after the descriptor it was asked through was closed by another thread, which kept the owner for this call: Linux gives it back and says
                     // EBADF, so that no process holds a lock on a file it has no descriptor of)
@@ -391,6 +421,8 @@ pub(crate) fn fcntl_lock(fd: c_int, cmd: c_int, arg: usize) -> c_int {
                     }
                     0
                 }
+                // (the child has locks of its own to take: it asks as a new call)
+                Err(AGAIN_IN_CHILD) => fcntl_lock(fd, cmd, arg),
                 Err(e) => {
                     errno::set(e);
                     -1
