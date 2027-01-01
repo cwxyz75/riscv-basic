@@ -298,9 +298,10 @@ static PIN_HELD: AtomicBool = AtomicBool::new(false);
 /// When the drain test's sleeper is due (0: it is not asleep yet), and whether it has run since.
 static SLEEPER_DUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SLEEPER_RAN: AtomicBool = AtomicBool::new(false);
-/// The sleeper was due before the drainer had its interrupts off, or no interrupt was pending half a second after it was due: nothing was tested.
+/// In every try the sleeper ran before the drainer had its interrupts off; or no interrupt was pending half a second after it was due: nothing was tested.
 static DRAIN_LATE: AtomicBool = AtomicBool::new(false);
 static DRAIN_NO_TICK: AtomicBool = AtomicBool::new(false);
+const DRAIN_TRIES: usize = 20;
 static DRAIN_OWED: AtomicBool = AtomicBool::new(false);
 static DRAIN_SWITCHED: AtomicBool = AtomicBool::new(false);
 static DRAIN_DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -372,32 +373,44 @@ fn drain_sleeper(_: usize) {
 
 /// With the sleeper asleep: retire a bag of several parts, sit with interrupts off until the sleeper is due and the timer's interrupt is pending, and
 /// drain. What the drain returned with is recorded, not asserted here: a switch owed would make this thread's own end stop the kernel.
+///
+/// A host that holds the hart for long enough lets the sleeper come due and run before the drainer has its interrupts off. Then the set-up is made again, with a
+/// new sleeper, up to [`DRAIN_TRIES`] times. Only the set-up is repeated, before anything is retired or drained, never the check: no fault is hidden by it.
 fn drain_past_a_wake(hart: usize) {
-    let sleeper = thread::spawn_on("drain_sleeper", 21, drain_sleeper, 0, hart);
-    while SLEEPER_DUE.load(Ordering::SeqCst) == 0 {
-        thread::yield_now();
-    }
-    let due = SLEEPER_DUE.load(Ordering::SeqCst);
-    crate::irq::off(|| {
-        retirer(DRAIN_ITEMS);
-        DRAIN_LATE.store(
-            thread::now_ns() >= due || SLEEPER_RAN.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
-        // (the interrupt, not the clock: an emulator raises it some milliseconds after the time it is armed for)
-        while !(thread::now_ns() >= due && crate::irq::timer_pending()) {
-            if thread::now_ns() >= due + 500 * MS {
-                DRAIN_NO_TICK.store(true, Ordering::SeqCst);
-                break;
-            }
-            core::hint::spin_loop();
+    for _ in 0..DRAIN_TRIES {
+        SLEEPER_DUE.store(0, Ordering::SeqCst);
+        SLEEPER_RAN.store(false, Ordering::SeqCst);
+        let sleeper = thread::spawn_on("drain_sleeper", 21, drain_sleeper, 0, hart);
+        while SLEEPER_DUE.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
         }
-        crate::user::drain_epoch_bag();
-        DRAIN_OWED.store(thread::switch_owed(), Ordering::SeqCst);
-        DRAIN_SWITCHED.store(SLEEPER_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
-        DRAIN_DROPPED.store(RETIRED_DROPPED.load(Ordering::SeqCst), Ordering::SeqCst);
-    });
-    thread::join(sleeper);
+        let due = SLEEPER_DUE.load(Ordering::SeqCst);
+        let drained = crate::irq::off(|| {
+            // (interrupts are off: a sleeper that has not run yet cannot before the drain lets its interrupt in, whatever the clock says)
+            if SLEEPER_RAN.load(Ordering::SeqCst) {
+                return false;
+            }
+            retirer(DRAIN_ITEMS);
+            // (the interrupt, not the clock: an emulator raises it some milliseconds after the time it is armed for)
+            while !(thread::now_ns() >= due && crate::irq::timer_pending()) {
+                if thread::now_ns() >= due + 500 * MS {
+                    DRAIN_NO_TICK.store(true, Ordering::SeqCst);
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            crate::user::drain_epoch_bag();
+            DRAIN_OWED.store(thread::switch_owed(), Ordering::SeqCst);
+            DRAIN_SWITCHED.store(SLEEPER_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
+            DRAIN_DROPPED.store(RETIRED_DROPPED.load(Ordering::SeqCst), Ordering::SeqCst);
+            true
+        });
+        thread::join(sleeper);
+        if drained {
+            return;
+        }
+    }
+    DRAIN_LATE.store(true, Ordering::SeqCst);
 }
 
 /// X7 (T284): a timer interrupt taken while a drain keeps the thread on its hart wakes a higher-priority thread and moves the designation; the switch is made
@@ -405,8 +418,7 @@ fn drain_past_a_wake(hart: usize) {
 fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), String> {
     let hart = usize::from(smp::started() > 1); // (the two need one hart between them, any hart)
     RETIRED_DROPPED.store(0, Ordering::SeqCst);
-    SLEEPER_DUE.store(0, Ordering::SeqCst);
-    SLEEPER_RAN.store(false, Ordering::SeqCst);
+    DRAIN_LATE.store(false, Ordering::SeqCst);
     DRAIN_NO_TICK.store(false, Ordering::SeqCst);
     thread::join(thread::spawn_on(
         "drainer",
@@ -416,7 +428,9 @@ fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), S
         hart,
     ));
     if DRAIN_LATE.load(Ordering::SeqCst) {
-        return Err("the sleeper was due before the drain began: the test proved nothing".into());
+        return Err(
+            "the sleeper ran before the drain began in every try: the test proved nothing".into(),
+        );
     }
     if DRAIN_NO_TICK.load(Ordering::SeqCst) {
         return Err(
