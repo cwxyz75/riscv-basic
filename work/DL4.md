@@ -93,4 +93,8 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
   suite's children share theirs (`svc::aload::shared_at`, `VmoSource`; the kernel seals the boot-image VMO). Test `two_instances_of_a_program_share_their_text`.
 - **Left:** everything through a File (items 1, 2, 3 for files, 6 to 8), so whatever the shell and the launcher start is still copied; the spec amendment; RELRO's
   narrowed duplicate (item 3: a RELRO segment's ceiling still has write).
+- **A limit to close with the File mappings:** a fault on shared text takes the family's lock only to find the frames and take references (one walk of the
+  window; the entries go in after it). That is for a VMO with no parent, today the boot image. memfsd's per-file VMOs are children of it, so their pages
+  are still looked up one by one up the chain, and their entries written under the lock, in one family shared by every program. About 30 lines: a
+  read-only child with no pages of its own reads its parent's window at its offset (`window_lookup`), and `frozen` accepts it.
 - **D21 is not measured again:** `spawnmany` starts its children through the launcher from memfsd's File, which this piece does not change.
