@@ -299,6 +299,11 @@ fn epoch_work() {
 /// Bounded (CONCURRENCY.md): twice the parts of a full bag. The rounds beyond one bag's are for another hart pinned at the time, which holds the items back
 /// for the length of one lookup; one pinned past the bound leaves the rest to this hart's next safe point.
 ///
+/// **The bag is the one the caller retired into.** A teardown retires its table's blocks and drains with no window between, and it runs either on a
+/// user process's last thread with interrupts off, or on a kernel thread with them on that is pinned to its hart (the teardown worker, and the boot's
+/// and the tests' `user::finish`: `thread::spawn_boot`'s default affinity), so it cannot move between the two. A thread that could (a self-test's free
+/// one) would leave its items to that hart's next safe point.
+///
 /// On a page fault's path no interrupt is taken on top of the fault's frame (X7) and a switch could move the thread: the parts run in one interrupts-off
 /// stretch there (a pager's close that destroys many objects).
 pub(super) fn drain_epoch_bag() -> u64 {

@@ -562,7 +562,7 @@ pub fn forget_hart(hart: usize) {
 /// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
-/// The items in the tearing hart's epoch bag when the last process ended (the suite reads it: a teardown leaves none).
+/// What the last teardown's drain left in the epoch bag it drained (`debug_stat` 460: the suite reads it, a teardown leaves none).
 pub(super) static LEFT_AT_END: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: at most 64; B1: a chunk of 32 is under 100 thousand instructions in the

@@ -18002,7 +18002,8 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
 
 /// T284: a process's handle table of 100,000 handles has tens of directory blocks, retired after the teardown's last payment. They go back before the
 /// process is declared over: no other hart can empty the tearing hart's epoch bag, which may reach no safe point again for as long as it runs one
-/// compute-bound thread. `debug_stat` 460: the items left in that bag at TERMINATED. Without the teardown's drain: one per block.
+/// compute-bound thread. `debug_stat` 460: what the last teardown's drain left in the bag it drained, counted by the drain itself (without a drain there is no
+/// figure; a drain that reclaims nothing leaves one item per block). The process killed here never ran, so the teardown worker, pinned to one hart, ends it.
 fn a_dead_processs_handle_blocks_leave_the_bag_before_terminated() -> Outcome {
     const HANDLES: usize = 100_000;
     let (of, dups) = handles_of_a_few_objects(HANDLES)?;
