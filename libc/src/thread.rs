@@ -701,7 +701,10 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
     crate::cancel::run_cleanups();
     let t = tcb();
     // (in a `vfork` child the thread is its parent's: the child ends, as by `_exit`)
-    crate::spawn::vfork_child_exit(0);
+    {
+        let _entry = crate::sig::enter();
+        crate::spawn::vfork_child_exit(0);
+    }
     if t.is_null() {
         crate::stdlib::exit(0);
     }
