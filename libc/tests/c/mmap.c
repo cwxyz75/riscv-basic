@@ -437,9 +437,10 @@ static int leak_test(void) {
         if (x == MAP_FAILED || mprotect(x, PG, PROT_READ | PROT_WRITE) != 0) { leaks = 2; break; }
         munmap(x, PG);
         if (mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) != MAP_FAILED || errno != EACCES) { leaks = 3; break; }
-        /* (a line every 250 rounds: the suite reads this program's output with a wait of 10 s for each line, "the program stopped talking", and the 1500 rounds
-         * take 5 s on a developer's machine and over 10 on a CI runner: the program says it is alive, and the wait is for its silence and not for its length) */
-        if (i % 250 == 249) {
+        /* (a heartbeat, every 50 rounds: the suite reads this program's output with a wait of 10 s for each line, and gives up on a silent one, "the program stopped
+         * talking". The lines say only that the program is alive; nothing reads them. The 1500 rounds take 5 s on a developer's machine and over 10 on a loaded
+         * one, so the wait is for silence and not for the length of the run) */
+        if (i % 50 == 49) {
             printf("round %d\n", i + 1);
             fflush(stdout);
         }

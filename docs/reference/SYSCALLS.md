@@ -435,9 +435,11 @@ switch point for the switch the wakes asked for (X7). It takes no interrupt: it 
 (`vmo_create_dma_in` and `iodomain_create`, whose contiguous allocations may keep the leaf frame allocator's lock). Every other call is steady state: it takes
 locks with one instance only in a per-hart cache's refill or drain, or where LOCK-ALLOW.md has a row saying why.
 
-**Preemption points.** There are two: `irq::window()` (T206: between two sections, with no lock held, interrupts are taken for a moment; a trap taken
-there only records `need_resched`, and the window's own switch point makes the switch, X7) and the return to user mode. `debug_stat` 300 reads how many
-windows the calling thread's last call passed (AC6).
+**Preemption points.** There are two kinds: `irq::window()` (T206: between two sections, with no lock held, interrupts are taken for a moment; a trap taken
+there only records `need_resched`, and the window's own switch point makes the switch, X7) and the return to user mode. The drain of the hart's epoch bag
+(after a payment's slices, the last too, and in a process's teardown: `irq::kept`) takes interrupts between its parts as a window does, with the thread kept on
+its hart, and makes the switch they asked for once, when it is done: one more point inside a call that destroyed objects, also one of a single slice.
+`debug_stat` 300 reads how many windows the calling thread's last call passed (AC6), the drain's among them.
 
 **The hot calls (OSP4 part 3, OD321, INVARIANTS HOT1).** `channel_write`, `channel_read`, `channel_reply`, `channel_call`, `channel_reply_wait`, `socket_write`,
 `socket_read`, `socket_shutdown`, `object_signal`, `object_signal_peer`, `port_queue`, `port_wait_many` and `object_wait` are taken by the trap's quiet path with no lock over the whole kernel: the caller's handle table under its own `HT`, each object under its own `OBJ` (and a port's `PORTQ`), the bytes copied in before and out

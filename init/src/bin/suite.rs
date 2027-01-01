@@ -14435,6 +14435,44 @@ fn launch_image_with(
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    start_child(arg, job, before_start, &|proc| {
+        rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(map_failed)
+    })
+}
+
+fn map_failed(e: rt::spawn::SpawnError) -> Detail {
+    let mut d = Detail::new();
+    let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
+    d
+}
+
+/// What a launch gives: the process and our end of its bootstrap channel.
+type Launched = Result<(u64, u64), Detail>;
+
+/// A launcher of the `crash` program from the sealed boot-image VMO, for the tests that start many of it: every child maps the one copy of the text
+/// and read-only data (DL4), where a start from `IMAGE`, the suite's own unsealed copy, copies them into each child's job. Returns `launch_image_in`
+/// with `(arg, job)`.
+fn boot_crash() -> Result<impl Fn(u64, u64) -> Launched, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/crash")?;
+    let source = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
+    let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the image"))?;
+    let parsed =
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    Ok(move |arg, job| {
+        start_child(arg, job, &|_| Ok(()), &|proc| {
+            rt::spawn::map_image_src(proc, &parsed, &source, job).map_err(map_failed)
+        })
+    })
+}
+
+/// Make a process in `job` (0: our own), have `map` load its program (returning the entry point and stack top) and start it with `arg`.
+fn start_child(
+    arg: u64,
+    job: u64,
+    before_start: &dyn Fn(u64) -> Result<(), Detail>,
+    map: &dyn Fn(u64) -> Result<(u64, u64), Detail>,
+) -> Result<(u64, u64), Detail> {
     let proc = if job == 0 {
         proc_create()?
     } else {
@@ -14443,11 +14481,7 @@ fn launch_image_with(
     // (a launch that fails after the process is made closes it, so that the never-started process is torn down and its job is not left holding
     // it: T308, a job's NO_PROCESSES)
     let started = (|| {
-        let (entry, stack_top) = rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
-            d
-        })?;
+        let (entry, stack_top) = map(proc)?;
         before_start(proc)?;
         let (mine, theirs) = channel()?;
         if let Err(d) = ok(
@@ -32739,9 +32773,11 @@ fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guard = KillOnDrop(j);
     let mut kids = Vec::new();
+    // (from the sealed boot image, which is one copy of the text for the 200: from `IMAGE` each had its own, and this was the fullest moment of its boot)
+    let crash = boot_crash()?;
     for _ in 0..KIDS {
         // (crash mode 16: the only thread blocks in a wait for ever)
-        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
+        let (p, m) = crash(16, j)?;
         sys::handle_close(m);
         kids.push(p);
     }
@@ -35594,9 +35630,11 @@ fn a_thread_hog_cannot_exhaust_the_kernel() -> Outcome {
 fn hog_children() -> Outcome {
     let mut ps = [0u64; 40];
     let mut n = 0;
+    // (from the sealed boot image: the limit tested is on threads, not on the memory forty copies of the text would take)
+    let crash = boot_crash()?;
     while n < ps.len() {
         // once the system-wide thread limit is reached a start is refused with NO_MEMORY
-        match launch(21) {
+        match crash(21, 0) {
             Ok((h, _m)) => ps[n] = h,
             Err(_) => break,
         }
