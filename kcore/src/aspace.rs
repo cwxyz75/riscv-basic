@@ -5646,27 +5646,18 @@ impl Vmos {
         Some((pfn, own && self.writable_page(id, page)))
     }
 
-    /// The frames a fault-around may map of the pages `first .. first + out.len()` of VMO `id` that inherits nothing, all at once: which of them (bit `i` is
-    /// page `first + i`) and which may be mapped writable, as `neighbour_frame` says of each. `None` for a VMO that has a parent or is gone: the caller asks
-    /// page by page.
+    /// The frames a fault-around may map of the pages `first .. first + out.len()` of VMO `id`, all at once: which of them (bit `i` is page `first + i`) and
+    /// which may be mapped writable, as `neighbour_frame` says of each. Answered for a VMO that inherits nothing, and for one that only shows a root
+    /// (`shown_root`). `None` for any other and for one that is gone: the caller asks page by page.
     #[inline(never)]
     pub fn window_lookup(&self, id: u64, first: u64, out: &mut [Pfn]) -> Option<(u64, u64)> {
-        let v = self.vmo(id).filter(|v| v.parent.is_none())?;
-        let (mask, transit, dirty) = v.committed.frames_in(first, out);
+        let v = self.vmo(id)?;
+        if v.parent.is_some() {
+            return self.shown_window(v, first, out);
+        }
+        let (mask, dirty) = Self::root_frames(v, first, out);
         // (STR3: a frame at or past the end of a file a pager made is no page of the file)
-        let room = v.file_end().saturating_sub(first);
-        let mut mask = mask
-            & 1u64
-                .checked_shl(u32::try_from(room).unwrap_or(u32::MAX))
-                .map_or(u64::MAX, |b| b.wrapping_sub(1));
-        // (T324: a page in transit to swap is not mapped by a fault-around, PIN4)
-        if v.pager.is_none() {
-            mask &= !transit;
-        }
-        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence ends)
-        if v.pend == Pend::Child && v.holder.walk & WALK_SNAPSHOT != 0 {
-            mask = 0;
-        }
+        let mask = mask & Self::low_pages(v.file_end().saturating_sub(first));
         let writable = if v.pager.is_some() {
             dirty
         } else if v.read_only || Self::source_fenced(v) {
@@ -5677,12 +5668,77 @@ impl Vmos {
         Some((mask, writable & mask))
     }
 
-    /// Are the bytes of VMO `id` fixed for good, in frames of its own: sealed against writes and shrinking, with no parent and no pager? Nothing writes,
-    /// decommits, resizes, copies or reclaims such a page; swap-out alone may take its frame, and a reference on the frame stops that.
+    /// The frames the root `v` holds in the window at `first` that a fault-around may map, and which of them are dirty. A frame of its own (KT13).
+    #[inline(never)]
+    fn root_frames(v: &Vmo, first: u64, out: &mut [Pfn]) -> (u64, u64) {
+        let (mut mask, transit, dirty) = v.committed.frames_in(first, out);
+        // (T324: a page in transit to swap is not mapped by a fault-around, PIN4)
+        if v.pager.is_none() {
+            mask &= !transit;
+        }
+        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence ends)
+        if v.pend == Pend::Child && v.holder.walk & WALK_SNAPSHOT != 0 {
+            mask = 0;
+        }
+        (mask, dirty)
+    }
+
+    /// The bits of the first `n` pages of a window.
+    fn low_pages(n: u64) -> u64 {
+        1u64.checked_shl(u32::try_from(n).unwrap_or(u32::MAX))
+            .map_or(u64::MAX, |b| b.wrapping_sub(1))
+    }
+
+    /// **A VMO that only shows a root** (DL4): a read-only child (never written, committed, decommitted or resized) that holds no entry of its own, of a
+    /// node with no parent. Each of its pages is the parent's at the link's offset, up to what it inherits: the parent and that offset.
+    fn shown_root<'a>(&'a self, v: &Vmo) -> Option<(&'a Vmo, u64)> {
+        let link = v.parent?;
+        let own_nothing = v.read_only && v.committed.next_entry_at_or_after(0).is_none();
+        if !own_nothing || v.kind != VmoKind::Plain || v.large || v.has_pager() {
+            return None;
+        }
+        let p = self.vmo(link.id.get()).filter(|p| p.parent.is_none())?;
+        Some((p, link.offset))
+    }
+
+    /// `window_lookup` of a child that only shows a root: the parent's window at the child's offset, never writable. A frame of its own (KT13).
+    #[inline(never)]
+    fn shown_window(&self, v: &Vmo, first: u64, out: &mut [Pfn]) -> Option<(u64, u64)> {
+        let (p, offset) = self.shown_root(v)?;
+        let at = first.checked_add(offset)?;
+        let (mask, _) = Self::root_frames(p, at, out);
+        // (STR3, STR24, as `found_past_end` judges the climb's answer: the end of the file is that of the pager's node, else of the child if a File was
+        // made from it, else of the parent; one a pager did not make ends the window only for a private copy of a File)
+        let copy = v.fbits & FB_COPY != 0;
+        let end = if p.has_pager() {
+            p.file_end().saturating_sub(at)
+        } else if v.fbits & FB_FILED != 0 {
+            if copy {
+                v.file_end().saturating_sub(first)
+            } else {
+                u64::MAX
+            }
+        } else if p.fbits & FB_FILED != 0 && copy {
+            p.file_end().saturating_sub(at)
+        } else {
+            u64::MAX
+        };
+        // (past what the child inherits its pages read as zeros: no frame of the parent's)
+        let room = end.min(v.inherit.saturating_sub(first));
+        Some((mask & Self::low_pages(room), 0))
+    }
+
+    /// Are the bytes VMO `id` shows fixed for good, in frames `window_lookup` can name: its own, sealed against writes and shrinking, with no parent and no
+    /// pager, or those of such a parent that it only shows (`shown_root`)? Nothing writes, decommits, resizes, copies or reclaims such a page; swap-out
+    /// alone may take its frame, and a reference on the frame stops that.
     #[inline(never)]
     pub fn frozen(&self, id: u64) -> bool {
         const FIXED: u64 = abi::vmo_seals::WRITE | abi::vmo_seals::SHRINK;
-        self.vmo(id).is_some_and(|v| {
+        let holder = self.vmo(id).and_then(|v| match v.parent {
+            None => Some(v),
+            Some(_) => self.shown_root(v).map(|(p, _)| p),
+        });
+        holder.is_some_and(|v| {
             v.kind == VmoKind::Plain
                 && v.parent.is_none()
                 && v.pager.is_none()
@@ -16632,8 +16688,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Fault-around (`fault_map`): the pages the VMO has committed in the 64 KiB aligned window of `plan`'s page, clipped to the region, that
-    /// are not mapped yet are mapped, until one cannot be; `out` grows to cover them. A VMO that inherits nothing is looked up once for the whole
-    /// window (`Vmos::window_lookup`); a child's pages one by one. A frame of its own (KT13).
+    /// are not mapped yet are mapped, until one cannot be; `out` grows to cover them. A VMO that inherits nothing, or only shows a root, is looked up once
+    /// for the whole window (`Vmos::window_lookup`); any other's pages one by one. A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the window arithmetic is on page-aligned addresses inside the region
     #[inline(never)]
     fn fault_around<M: PhysMem>(
