@@ -87,6 +87,8 @@ pub fn window() {
     if let_interrupts_in() {
         // (the switch the trap asked for, with no lock: OSP7)
         crate::thread::preempt_point();
+        #[cfg(debug_assertions)]
+        crate::thread::assert_no_switch_owed("the return from irq::window");
     }
 }
 
@@ -102,6 +104,8 @@ pub fn kept<R>(f: impl FnOnce(&mut Kept) -> R) -> R {
     if k.took {
         crate::thread::preempt_point();
     }
+    #[cfg(debug_assertions)]
+    crate::thread::assert_no_switch_owed("the return from irq::kept");
     restore(was);
     r
 }

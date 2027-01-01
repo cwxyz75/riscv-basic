@@ -2308,6 +2308,14 @@ pub fn preempt_point() {
         }
         // (the hart makes its own designation right, then switches: the settle a wake deferred)
         reschedule_this_hart();
+    } else {
+        // (nothing asked for: then nothing is owed either, or the flag was lost)
+        #[cfg(debug_assertions)]
+        {
+            let was = irq::save_and_disable();
+            assert_no_switch_owed("a preemption point with no switch asked for");
+            irq::restore(was);
+        }
     }
     // (IPF2: a change of a waiting thread's priority made under a lock is refiled here, with none held)
     drain_port_work();
@@ -3043,6 +3051,37 @@ fn my_hart() -> usize {
 /// Is a switch owed on this hart: its designation has moved from the running thread and the switch is not made (X7; a boot test's look). Interrupts off.
 pub fn switch_owed() -> bool {
     sched().in_transit(hart()).is_some()
+}
+
+/// Debug builds: no switch is owed on this hart (INVARIANTS X7). A designation moves without its switch only under an interrupt taken in a window
+/// ([`irq::window`], [`irq::kept`]), whose caller switches before it goes on; so the points that follow ask this (T428). A hart that holds the others
+/// stopped is left out: it keeps its thread until the hold ends. So is the idle thread: its traps leave the switch to its loop, and it is never in
+/// transit itself, so a second move of the designation puts the first thread, which never ran, in transit with nothing asked. Interrupts off.
+#[cfg(debug_assertions)]
+#[track_caller]
+pub fn assert_no_switch_owed(what: &str) {
+    if !scheduler_ready() || crate::percpu::this().stopping.load(Ordering::Relaxed) {
+        return;
+    }
+    let h = hart();
+    if sched().idle(h) == running_here() {
+        return;
+    }
+    if let Some(left) = sched().in_transit(h) {
+        switch_still_owed(what, h, left);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: X7
+fn switch_still_owed(what: &str, h: usize, left: Tid) -> ! {
+    panic!(
+        "X7: a switch is still owed at {what}: hart {h} designates {} while thread {left} runs",
+        sched().current_on(h)
+    );
 }
 
 /// Give up the rest of the time slice.
