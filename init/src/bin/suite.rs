@@ -72684,6 +72684,7 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
             b"exit",
             b"killed",
             b"identity",
+            b"forkwait",
         ],
     )
 }
@@ -72777,6 +72778,11 @@ fn sigrestart_case(case: &[u8]) -> Outcome {
     }
     ensure_eq!(code, 0, "ctest sigrestart");
     Ok(())
+}
+
+/// A handler that forks over a call the server has read: the parent takes the reply, the child is `EINTR`.
+fn a_fork_over_a_kept_call_leaves_it_to_the_parent() -> Outcome {
+    sigrestart_case(b"forkkept")
 }
 
 /// SGN2 (OD454): `MakeRoom` interrupted before and after the server read it, with and without `SA_RESTART`: the handler runs while the server has
@@ -85477,6 +85483,7 @@ pub fn app_main() -> i32 {
         ("a_fault_in_one_thread_leaves_the_others_running", a_fault_in_one_thread_leaves_the_others_running),
         ("fork_works_with_a_signal_thread", fork_works_with_a_signal_thread),
         ("a_fork_inside_a_handler_returns_in_both", a_fork_inside_a_handler_returns_in_both),
+        ("a_fork_over_a_kept_call_leaves_it_to_the_parent", a_fork_over_a_kept_call_leaves_it_to_the_parent),
         ("a_second_signal_during_the_return_is_handled", a_second_signal_during_the_return_is_handled),
         ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
@@ -88122,7 +88129,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 99] = [
+    const SHARD_M: [&str; 100] = [
         "a_handler_is_given_the_interrupted_calls_context",
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
@@ -88214,6 +88221,7 @@ pub fn app_main() -> i32 {
         "a_fault_in_one_thread_leaves_the_others_running",
         "fork_works_with_a_signal_thread",
         "a_fork_inside_a_handler_returns_in_both",
+        "a_fork_over_a_kept_call_leaves_it_to_the_parent",
         "a_second_signal_during_the_return_is_handled",
         "a_program_that_catches_nothing_has_no_signal_thread",
         "a_fault_in_the_signal_thread_ends_the_process",

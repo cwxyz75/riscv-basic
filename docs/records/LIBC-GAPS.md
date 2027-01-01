@@ -208,3 +208,16 @@ Correction to the record above that `sem_wait` never returns `EINTR`: it does, a
   `pthread_create` with a `SIGEV_THREAD` attribute takes its stack size only.
 * The default stack stays 256 KiB (owner).
 * After the main thread has ended, `fork` from the thread that is left is refused (`ENOSYS`), as from any thread but the first.
+
+## `fork` from a signal handler (fork-frames)
+
+* A server call whose request the server had read when the signal came is the parent's: in the child it ends with `EINTR`, also
+  under `SA_RESTART` (Linux restarts it), and sends nothing. So does one whose request was still queued: it may carry the end of a
+  reply channel that the parent's wait has too.
+* A wait with a reply channel of its own (`flock` and `F_SETLKW`) is asked again by the child under `SA_RESTART`, and ends with
+  `EINTR` there without it. A handler that forks while the library's cancel of such a wait, or the request for it, is under way
+  leaves the child `EINTR`.
+* Waits that sent nothing (a pipe, a mutex, a sleep) go on in both as on Linux.
+* The handler, in the child, is shown the `ucontext` as the signal made it: a `pc` or a register that says an address of the
+  system library says the parent's, and is moved as the handler returns. An integer of the program's that lay in the parent's
+  library pages as the signal came is moved too.

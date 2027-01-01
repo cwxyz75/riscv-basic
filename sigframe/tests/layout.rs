@@ -167,6 +167,7 @@ fn random_states_survive_a_write_and_a_read() {
             base: next(&mut s) as u32,
             arriving: next(&mut s),
             pc: next(&mut s),
+            library: next(&mut s),
         };
         let mut f = vec![0xffu8; frame_size(vlenb) + 3];
         assert!(write(
@@ -206,4 +207,58 @@ fn a_broken_record_is_refused_and_short_buffers_are() {
     }
     assert!(!read_it(&f[..f.len() - 1]));
     assert!(!write(&mut f[1..], 0, &d.0, &d.1, &g, &fl, &v, 16, &d.2));
+}
+
+#[test]
+fn relocate_moves_the_context_and_the_trailers_pc_alone() {
+    let vlenb = 16;
+    let mut general: General = core::array::from_fn(|i| 0x100 + i as u64);
+    general[31] = 0x5000; // the pc
+    general[4] = 0x5008;
+    general[5] = 0x6000; // (the first address past the range)
+    let trailer = Trailer {
+        pc: 0x5000,
+        call: 0x5010,
+        arriving: 0x5018,
+        library: 0x5000,
+        ..Trailer::default()
+    };
+    let mut frame = vec![0u8; frame_size(vlenb)];
+    let vector = vec![0u8; vector_state_len(vlenb)];
+    assert!(write(
+        &mut frame,
+        0x8000,
+        &Info::default(),
+        &Context::default(),
+        &general,
+        &[0; 33],
+        &vector,
+        vlenb,
+        &trailer
+    ));
+    let made = frame.clone();
+    relocate(&mut frame, vlenb, 0x5000, 0x1000);
+    assert_eq!(frame, made); // (made where the library is)
+    relocate(&mut frame, vlenb, 0x15000, 0x1000);
+    let (mut g, mut f, mut v) = ([0; 32], [0; 33], vector.clone());
+    let (_, after) = read(&frame, &mut g, &mut f, &mut v, vlenb).unwrap();
+    general[31] = 0x15000;
+    general[4] = 0x15008;
+    assert_eq!(g, general);
+    assert_eq!((after.pc, after.library), (0x15000, 0x15000));
+    // (what the trailer says of the stack is not an address in the library, whatever it looks like)
+    assert_eq!((after.call, after.arriving), (0x5010, 0x5018));
+    // (a handler that pushed over the frame's top moves nothing by what it left where the library's address is)
+    let mut pushed = made.clone();
+    let top = pushed.len();
+    pushed[top - 64..].fill(0x5a);
+    let mut magic_kept = pushed.clone();
+    magic_kept[top - 64..top - 56].copy_from_slice(&made[top - 64..top - 56]);
+    let was = magic_kept.clone();
+    relocate(&mut magic_kept, vlenb, 0x15000, 0x1000);
+    assert_eq!(magic_kept, was);
+    // (and a frame with no trailer is left alone)
+    let mut broken = vec![0u8; frame_size(vlenb)];
+    relocate(&mut broken, vlenb, 0x15000, 0x1000);
+    assert!(broken.iter().all(|&b| b == 0));
 }

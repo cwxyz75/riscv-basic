@@ -1315,6 +1315,7 @@ fn push(
     target.arriving.store(now, Ordering::SeqCst);
     let arriving = under as u64;
     let trailer = sigframe::Trailer {
+        library: crate::forkframes::here(),
         arriving,
         depth: target.depth.load(Ordering::Relaxed),
         ran: target.ran.load(Ordering::Relaxed) | mark,
@@ -1626,6 +1627,9 @@ extern "C" fn restore(frame: *const u8) -> ! {
     let a = unsafe { &*area };
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
+    // (in a `fork` child, a frame its parent's thread was given in the library)
+    // SAFETY: the frame is on this thread's stack, whole, and its handler has returned.
+    unsafe { crate::forkframes::frame(frame.cast_mut()) };
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
     let mask = unsafe {
         frame
