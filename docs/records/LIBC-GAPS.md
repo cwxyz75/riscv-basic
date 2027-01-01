@@ -211,7 +211,8 @@ are in the thread's block. What is left:
 * **A stream held by a call that such a jump left** stays the thread's until the thread ends: its other calls go on using it, other threads wait for
   it, and `exit` and `fflush(NULL)` from another thread wait for it if it has output buffered. `siglongjmp` and a changed `pc` give it back at once.
 * **Stacks of the program's own making** (user-level threads): nothing on one is inferred dead. An entry taken inside a library function that is no
-  wait (a fault in `memcpy`) is never inferred dead on any stack. Stacks carved out of a thread's first stack (a local array) are not told from it.
+  wait (a fault in `memcpy`) is never inferred dead on any stack. Stacks carved out of a thread's first stack (a local array) are not told from it. A stack given by
+  `pthread_attr_setstack` is its thread's own, by the bounds given: what else lies in that mapping is not.
 * **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
   stays pending; a fault ends the process with `SIGSEGV`). A thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers. With 8 streams held at once a further take is not recorded, and a `siglongjmp` out of
   its call does not give that stream back.
@@ -227,6 +228,16 @@ are in the thread's block. What is left:
 * A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
   leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
 * A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. The streams the others hold stay the thread's until it ends. What else they counted (a parked place, that the thread is in a call, a clock watched) goes at the next look that finds their entries dead by position; on a stack of the program's own making it stays, and with four parked places so taken the thread runs no more handlers. `main` does not follow it either (a frame's return there puts back the mask and the registers alone), so nothing that worked is lost.
+
+## The main thread's end and a program's own stack (T52)
+
+* `pthread_exit` from the main thread ends that thread alone; the last of the program's threads to end calls `exit(0)`. The
+  library's own threads are not counted; a `SIGEV_THREAD` notification that is running is a thread of the program's, an armed
+  timer with none running is not, so it does not keep the process alive (glibc's helper thread does).
+* A thread on a stack given with `pthread_attr_setstack` has no guard below it, and the signal frames of its handlers go on it.
+  `pthread_create` with a `SIGEV_THREAD` attribute takes its stack size only.
+* The default stack stays 256 KiB (owner).
+* After the main thread has ended, `fork` from the thread that is left is refused (`ENOSYS`), as from any thread but the first.
 
 ## `fork` from a signal handler (fork-frames)
 

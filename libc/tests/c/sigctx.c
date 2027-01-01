@@ -1264,6 +1264,56 @@ static void unseen_then_wait(void) {
     CHECK(pthread_join(t, &end) == 0);
     printf(": cancelled %d\n", end == PTHREAD_CANCELED);
 }
+// A thread on a stack given by `pthread_attr_setstack` that lies inside a larger mapping: what a jump nobody saw leaves on it is
+// judged by position, and nothing is on the rest of the mapping, where a stack of the program's own has a suspended call.
+static char region[(64 + 256) * 1024] __attribute__((aligned(16)));
+static quiet_buf on_the_other, back_on_the_given;
+static volatile int kept_entry = -1;
+static void comes_back_quietly(int sig, siginfo_t *si, void *p) {
+    (void)sig, (void)si, (void)p;
+    quiet_jump(back_on_the_given);
+}
+static void reads_on_the_other_stack(void) {
+    char c;
+    read(quiet_pipe[0], &c, 1);
+    _exit(7);
+}
+static void *switches_stacks(void *a) {
+    if (!quiet_set(back_on_the_given)) {
+        on_the_other[0] = (unsigned long)reads_on_the_other_stack;
+        on_the_other[1] = (unsigned long)(region + 64 * 1024);
+        quiet_jump(on_the_other);
+    }
+    getpid();
+    fflush(stdout);
+    kept_entry = __os_thread_records(pthread_self());
+    return a;
+}
+static pthread_t on_given(void *(*run)(void *)) {
+    pthread_attr_t attr;
+    pthread_t t;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstack(&attr, region + 64 * 1024, 256 * 1024) == 0);
+    CHECK(pthread_create(&t, &attr, run, 0) == 0);
+    return t;
+}
+static void unseen_on_a_given_stack(void) {
+    set_for(SIGUSR1, reads_from, 0);
+    pthread_t t = on_given(leaves_a_read);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    CHECK(until(&settled, 1));
+    usleep(30000);
+    void *end = 0;
+    CHECK(pthread_cancel(t) == 0);
+    CHECK(pthread_join(t, &end) == 0);
+    set_for(SIGUSR2, comes_back_quietly, 0);
+    t = on_given(switches_stacks);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    CHECK(pthread_join(t, 0) == 0);
+    printf(": cancelled %d, the other stack's entry kept %d\n", end == PTHREAD_CANCELED, kept_entry);
+}
 // Two handlers over a stream call: the upper one jumps back into the lower, which goes on to use much stack, or to be signalled,
 // and calls the library. The stream stays held.
 static volatile int back_signals, upper_runs;
@@ -1951,6 +2001,7 @@ static int gaps(void) {
     plain_handler_left();
     unseen("an unseen jump, then an asynchronous cancellation", unseen_then_async);
     unseen("an unseen jump, then a semaphore wait, cancelled", unseen_then_wait);
+    unseen("an unseen jump on a stack from setstack", unseen_on_a_given_stack);
     unseen("an unseen jump back into the handler under it, then deep stack", unseen_back_deep);
     unseen("an unseen jump back into the handler under it, then a signal", unseen_back_signal);
     unseen("an unseen jump, a signal, and a cancellation in its handler", unseen_then_handler);

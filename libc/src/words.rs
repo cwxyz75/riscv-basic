@@ -38,13 +38,13 @@ pub(crate) const GENERATIONS: u32 = 0x7ff;
 #[allow(clippy::mut_from_ref)]
 pub(crate) unsafe fn tables(t: &SignalState) -> &mut Tables {
     // SAFETY: the caller's.
-    unsafe { &mut *t.records.0.get() }
+    unsafe { &mut *(*t.records.load(Ordering::Relaxed)).0.get() }
 }
 
 /// The calling thread's, to be read by code that a handler may interrupt: the handler leaves them as it found them.
 fn look(t: &SignalState) -> &Tables {
     // SAFETY: a shared look; see above.
-    unsafe { &*t.records.0.get() }
+    unsafe { &*(*t.records.load(Ordering::Relaxed)).0.get() }
 }
 
 /// A new entry's id. The caller as for [`tables`].
@@ -277,13 +277,22 @@ fn prune_some(t: &SignalState, sp: u64, at: u64, outermost: bool) {
         let under = levels::left_under(&Entries { t }, &h);
         write_under(t, &under);
     }
+    // (said under the caller's contract: no entry can be made meanwhile)
+    if look(t).is_empty() {
+        t.any_entry.store(0, Ordering::Relaxed);
+    }
 }
 
-/// Whether `t` has an entry of any kind.
+/// Whether `t` may have an entry: one load, which every entry of the library's pays.
 #[inline]
 pub(crate) fn any(t: &SignalState) -> bool {
-    let entries = look(t);
-    !entries.is_empty()
+    t.any_entry.load(Ordering::Relaxed) != 0
+}
+
+/// An entry has been made for `t`.
+#[inline]
+pub(crate) fn note_entry(t: &SignalState) {
+    t.any_entry.store(1, Ordering::Relaxed);
 }
 
 /// Whether `t` has no room for another handler's or wait's entry: no handler is then run on it, as with every place to park a
@@ -319,6 +328,7 @@ pub(crate) fn wait_begin(around: u64, at: u64) -> u64 {
             call: waits.get(around).map_or(id, |w| w.call),
             if_left,
         };
+        note_entry(t);
         if waits.push(id, Key { at, pinned: false }, wait) {
             id
         } else {
@@ -375,6 +385,7 @@ fn enter_handler(
         // (a fault inside a library function: it is left by a seen exit or not at all)
         pinned: h.saved.place.depth > 0 && h.in_call.call == 0,
     };
+    note_entry(t);
     // SAFETY: the caller's.
     unsafe { tables(t) }.handlers.push(h.serial, key, h)
 }

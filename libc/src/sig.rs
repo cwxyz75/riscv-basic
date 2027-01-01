@@ -265,17 +265,25 @@ pub(crate) fn heal_here() {
 }
 
 /// The program's code runs, or is about to be returned to, at `sp`: what was recorded below it is gone.
+#[inline]
 pub(crate) fn heal_from(sp: u64) {
     let me = me();
     if me.depth.load(Ordering::Relaxed) == 0 && words::any(me) {
-        me.depth.store(1, Ordering::SeqCst);
-        words::prune(me, sp, u64::MAX, me.in_call.load(Ordering::Relaxed) == 0);
-        me.depth.store(0, Ordering::SeqCst);
-        look_again(me);
+        heal(me, sp);
     }
 }
 
+#[cold]
+#[inline(never)]
+fn heal(me: &SignalState, sp: u64) {
+    me.depth.store(1, Ordering::SeqCst);
+    words::prune(me, sp, u64::MAX, me.in_call.load(Ordering::Relaxed) == 0);
+    me.depth.store(0, Ordering::SeqCst);
+    look_again(me);
+}
+
 /// Enter the library. As the outermost entry is left, the signals that became deliverable inside it are delivered.
+#[inline]
 pub(crate) fn enter() -> Entry {
     heal_here();
     let me = me();

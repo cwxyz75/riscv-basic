@@ -79,6 +79,7 @@ a plain handler over a read left 40 times, then cancelled 1
 a plain handler left: ended 0
 an unseen jump, then an asynchronous cancellation: cancelled 1
 an unseen jump, then a semaphore wait, cancelled: cancelled 1
+an unseen jump on a stack from setstack: cancelled 1, the other stack's entry kept 1
 an unseen jump back into the handler under it, then deep stack: held 1
 an unseen jump back into the handler under it, then a signal: held 1
 an unseen jump, a signal, and a cancellation in its handler: cancelled 1

@@ -17,7 +17,6 @@
 
 use crate::{set_thread_pointer, sys, thread_pointer};
 use core::alloc::GlobalAlloc as _;
-#[cfg(feature = "heap")]
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kshared::tls::{self, Module, ThreadLayout};
@@ -73,8 +72,6 @@ pub struct Walker {
 /// handler runs on the thread in the middle of the code that uses them, and SGN4 writes `pending` from other threads.
 #[repr(C)]
 pub struct SignalState {
-    /// The thread's place among the walks queued for busy streams (`libc`'s `file/lock.rs`, under its list's lock).
-    pub walker: Walker,
     /// The blocked set.
     pub mask: AtomicU64,
     /// The signals sent to this thread.
@@ -86,8 +83,6 @@ pub struct SignalState {
     pub altstack_size: AtomicUsize,
     /// The save area the C library's signal thread made for this thread's frames (0: none; SGN3).
     pub save: AtomicUsize,
-    /// The C library's entries for the thread's handlers, waits and stream holds (`libc`'s `words.rs`).
-    pub records: Records,
     /// Which `fork` child the process is, which tells its parked places from its parent's.
     pub forks: AtomicU32,
     /// Entries made so far: an entry's id, which rises.
@@ -151,6 +146,14 @@ pub struct SignalState {
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
+    // (the two large or seldom used ones are last: what a byte call reads stays near the block's start)
+    /// The thread's place among the walks queued for busy streams (`libc`'s `file/lock.rs`, under its list's lock).
+    pub walker: Walker,
+    /// The C library's entries for the thread's handlers, waits and stream holds (`libc`'s `words.rs`). They lie below the [`Tcb`]
+    /// in the block, not in it: they are large, and its size is in every look for it.
+    pub records: AtomicPtr<Records>,
+    /// An entry may have been made: 0 says there is none, at the price of one load for a call that only asks.
+    pub any_entry: AtomicU32,
 }
 
 /// The C library's tables. Changed by the thread itself while no handler can run on it, or by the library's signal thread while
@@ -160,6 +163,13 @@ pub struct Records(pub UnsafeCell<sigwords::table::Tables>);
 
 // SAFETY: the two never change it at once (above).
 unsafe impl Sync for Records {}
+
+/// The tables of a [`SignalState`] that is in no thread's block: nothing is put in them.
+static NONE: Records = Records(UnsafeCell::new(sigwords::table::Tables::NEW));
+
+/// What lies below the TCB in a thread's block, and is of its size class: the records.
+const RECORDS: usize =
+    core::mem::size_of::<Records>().next_multiple_of(core::mem::align_of::<Tcb>());
 
 /// The calls a thread may keep parked (the kernel's limit).
 pub const PARKED: usize = 4;
@@ -173,7 +183,8 @@ impl SignalState {
             altstack_sp: AtomicUsize::new(0),
             altstack_size: AtomicUsize::new(0),
             save: AtomicUsize::new(0),
-            records: Records(UnsafeCell::new(sigwords::table::Tables::NEW)),
+            records: AtomicPtr::new(core::ptr::addr_of!(NONE).cast_mut()),
+            any_entry: AtomicU32::new(0),
             forks: AtomicU32::new(0),
             serial: AtomicU64::new(0),
             running: AtomicU32::new(0),
@@ -365,7 +376,7 @@ impl Registry {
 
 fn layout_of(modules: impl Iterator<Item = Image> + Clone) -> Option<ThreadLayout> {
     tls::thread_layout(
-        core::mem::size_of::<Tcb>(),
+        RECORDS + core::mem::size_of::<Tcb>(),
         core::mem::align_of::<Tcb>(),
         modules.map(|i| i.module),
     )
@@ -413,6 +424,12 @@ unsafe fn init_block(
             falloc::FVec::new(),
         );
     }
+    let records = t.cast::<u8>().sub(RECORDS).cast::<Records>();
+    core::ptr::write(
+        records,
+        Records(UnsafeCell::new(sigwords::table::Tables::NEW)),
+    );
+    (*t).signal.records = AtomicPtr::new(records);
     core::ptr::write(core::ptr::addr_of_mut!((*t).posix.start), None);
     core::ptr::write(core::ptr::addr_of_mut!((*t).run), None);
     (*t).magic = MAGIC;

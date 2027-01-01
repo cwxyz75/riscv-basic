@@ -130,6 +130,7 @@ unsafe fn enter_hold(at: u64, info: table::Hold) -> u64 {
     words::prune(me, crate::sig::stack_pointer() as u64, at, false);
     let id = words::serial(me);
     // SAFETY: the caller's.
+    words::note_entry(me);
     if unsafe { holds() }.push(id, Key { at, pinned: false }, info) {
         id
     } else {
