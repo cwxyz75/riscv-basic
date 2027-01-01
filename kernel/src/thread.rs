@@ -3063,11 +3063,12 @@ pub fn assert_no_switch_owed(what: &str) {
     if !scheduler_ready() || crate::percpu::this().stopping.load(Ordering::Relaxed) {
         return;
     }
+    // (the lock-free look first: these sites are on every system call's path, and `idle` takes the hart's run-queue lock)
     let h = hart();
-    if sched().idle(h) == running_here() {
+    let Some(left) = sched().in_transit(h) else {
         return;
-    }
-    if let Some(left) = sched().in_transit(h) {
+    };
+    if sched().idle(h) != running_here() {
         switch_still_owed(what, h, left);
     }
 }
