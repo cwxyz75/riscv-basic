@@ -59,6 +59,92 @@ static int rec(int fd, int cmd, int type, long start, long len, struct flock *ou
     return r;
 }
 
+static int makefile(const char *name);
+static int openagain(const char *name);
+
+/* A handler that forks over a wait for a lock: parent and child both go on waiting (SA_RESTART), or both are told EINTR; neither is
+ * told it has a lock that it has not. */
+static volatile pid_t forked_in_wait;
+
+static void fork_in_wait(int sig) {
+    (void)sig;
+    forked_in_wait = fork();
+}
+
+/* Whether another process can take the lock now. */
+static int lock_free(int flocked) {
+    pid_t p = fork();
+    if (p == 0) {
+        int fd = openagain("forkwait");
+        _exit(fd >= 0 && (flocked ? flock(fd, LOCK_EX | LOCK_NB) : rec(fd, F_SETLK, F_WRLCK, 0, 10, NULL)) == 0 ? 1 : 0);
+    }
+    int st = 0;
+    return waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 1;
+}
+
+/* The child's exit status, waited for a bounded time (-1: it has not ended). */
+static int ended_within(pid_t p, int ms) {
+    for (int i = 0; i <= ms / 10; i++) {
+        int st = 0;
+        if (waitpid(p, &st, WNOHANG) == p) return WIFEXITED(st) ? WEXITSTATUS(st) : 100;
+        struct timespec ts = {0, 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return -1;
+}
+
+static void fork_over_a_lock_wait(int flocked, int restart) {
+    int fd = makefile("forkwait"), ready[2];
+    CHECK(fd >= 0 && pipe(ready) == 0, "forkwait: a file");
+    pid_t holder = fork();
+    if (holder == 0) {
+        int h = openagain("forkwait");
+        if ((flocked ? flock(h, LOCK_EX) : rec(h, F_SETLK, F_WRLCK, 0, 10, NULL)) != 0) _exit(1);
+        if (write(ready[1], "r", 1) != 1) _exit(1);
+        struct timespec ts = {2, 500 * 1000000L};
+        nanosleep(&ts, NULL);
+        _exit(0);
+    }
+    char c = 0;
+    CHECK(read(ready[0], &c, 1) == 1, "forkwait: another process holds the lock");
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fork_in_wait;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = restart ? SA_RESTART : 0;
+    sigaction(SIGALRM, &sa, NULL);
+    forked_in_wait = -1;
+    alarm(1);
+    errno = 0;
+    int r = flocked ? flock(fd, LOCK_EX) : rec(fd, F_SETLKW, F_WRLCK, 0, 10, NULL);
+    int e = errno;
+    if (forked_in_wait == 0) _exit(restart ? (r == 0 ? 0 : 1) : (r == -1 && e == EINTR ? 0 : 2));
+    CHECK(forked_in_wait > 0, "forkwait: the handler forked during the wait");
+    if (restart) {
+        CHECK(r == 0, "forkwait: the parent's wait goes on and is granted");
+        CHECK(!lock_free(flocked), "forkwait: and it holds the lock");
+        if (!flocked) {
+            CHECK(ended_within(forked_in_wait, 500) == -1, "forkwait: the child waits for a record lock of its own");
+            CHECK(rec(fd, F_SETLK, F_UNLCK, 0, 10, NULL) == 0, "forkwait: the parent unlocks");
+        }
+        CHECK(ended_within(forked_in_wait, 5000) == 0, "forkwait: the child is granted the lock");
+    } else {
+        CHECK(r == -1 && e == EINTR, "forkwait: the parent's wait is interrupted");
+        CHECK(ended_within(forked_in_wait, 5000) == 0, "forkwait: so is the child's");
+        CHECK(ended_within(holder, 5000) == 0, "forkwait: the holder ends");
+        CHECK(lock_free(flocked), "forkwait: nobody was left holding or queued for the lock");
+    }
+    if (restart) CHECK(ended_within(holder, 5000) == 0, "forkwait: the holder ends");
+    close(fd);
+    close(ready[0]);
+    close(ready[1]);
+}
+
+static void forkwait(void) {
+    for (int flocked = 1; flocked >= 0; flocked--)
+        for (int restart = 1; restart >= 0; restart--) fork_over_a_lock_wait(flocked, restart);
+}
+
 static int makefile(const char *name) {
     char path[300];
     snprintf(path, sizeof path, "%s/%s", dirname_, name);
@@ -787,8 +873,12 @@ int locks_test(const char *which, const char *dir) {
     if (all || !strcmp(which, "dup2")) dup2ed();
     if (all || !strcmp(which, "rights")) rights();
     if (all || !strcmp(which, "limit")) limit();
+#if !(defined(STANDALONE) && defined(__APPLE__))
+    /* (macOS kills the child of such a fork with SIGTRAP: no oracle there) */
+    if (all || !strcmp(which, "forkwait")) forkwait();
+#endif
     int known = all;
-    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "closerace", "closeown", "restart", "dup2", "rights", "limit", "sqliteopen"};
+    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "closerace", "closeown", "restart", "dup2", "rights", "limit", "forkwait", "sqliteopen"};
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) known |= !strcmp(which, names[i]);
     if (!known) {
         printf("FAIL: no case called %s\n", which);
