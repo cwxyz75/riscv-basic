@@ -2067,8 +2067,14 @@ pub fn netd_out_of_memory_refuses_and_lives() -> Outcome {
             .open_udp(7302, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
         let (base, _) = job_use(sj, R::Pages)?;
+        // (its kernel memory is limited from its own figure too: left to be derived from the page limit, an eighth of it, it would follow how many
+        // pages the job is charged, which a program's shared text is not, while the kernel memory it uses stays the same: the job would start over its
+        // limit, and no port could ever be made again)
+        let (kernel, _) = job_use(sj, R::KernelBytes)?;
+        let room = 4 * rt::heap::CHUNK_PAGES as u64;
         let mut limits = OPEN_LIMITS;
-        limits[2] = base + 4 * rt::heap::CHUNK_PAGES as u64;
+        limits[2] = base + room;
+        limits[6] = kernel + room * 4096 / 8;
         ensure_eq!(
             st(sys::job_set_limits(sj, &limits)),
             Some(S::Ok),
@@ -2583,12 +2589,16 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             "the pairs that fit are the pool over a pair's cost, within one: {} against {expected}",
             cs.len()
         );
-        ensure!(
-            other
-                .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(2500))
-                .is_err(),
-            "a second client shares the pool: its stream is refused too"
-        );
+        // (the second client gets no pair either: its connect is refused, or, as in the loop above, its end alone still fits in what is left of the pool
+        // and the server's does not, so nothing comes to be accepted; which of the two is the remainder's arithmetic, and the pool is a share of what
+        // netd's job has free)
+        if let Ok(_end) = other.connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(2500)) {
+            ensure_eq!(
+                l.accept(t(1500)).err(),
+                Some(rt::net::NetError::TimedOut),
+                "a second client shares the pool: no pair of streams for it either"
+            );
+        }
         // everything comes back: close it all, the orphans finish, and a fresh pair works again
         drop((cs, ss, l));
         ensure_eq!(

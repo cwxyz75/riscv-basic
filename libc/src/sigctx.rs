@@ -1,9 +1,9 @@
 //! The `ucontext` of a handler that its own thread runs: at a library call's return and in a blocking call (the signal thread makes the
 //! others: `sigthread.rs`). The frame is the same, `sigframe`'s, on the handler's stack.
 //!
-//! **What the context is of.** The thread as a call of [`__os_context_call`] leaves it: `pc` and `ra` are its return point, `s0` a frame record
-//! over the call's own return address, `sp` below the interrupted call's caller. Every register a call does not keep is dead there; the
-//! ones it keeps are the program's, or the library's frames' own.
+//! **What the context is of.** The thread as a call of [`__os_context_call`] has returned: `pc` and `ra` are its return address, `sp`
+//! and `s0` the caller's. Every register a call does not keep is dead there; the ones it keeps are the program's, or the library's
+//! frames' own.
 //!
 //! **What a handler may change.** Everything counts. `uc_sigmask` and `uc_stack` are applied as the handler returns, the floating-point and
 //! vector registers are loaded from the context. With the `pc` left alone the general registers are loaded here (but `t5` and `t6`, dead at
@@ -12,7 +12,7 @@
 //! **Coming back.** All of the library's bookkeeping is done before the registers are loaded. At a call's end, code that was sent elsewhere
 //! and comes back to the old `pc` goes on with the call's return. In a wait, a changed `pc` leaves the call for good (as `siglongjmp`
 //! does), and coming back ends the process ([`came_back`]); the same for a frame of the signal thread's taken inside a server call
-//! (`sig::leave_server_call`). What says so is a flag in the left call's own frame, set before any register is loaded: a come-back after
+//! (`words.rs`). What says so is a flag in the left call's own frame, set before any register is loaded: a come-back after
 //! the program has used that stack again returns through overwritten frames, with or without the flag, as on Linux.
 
 use core::ffi::{c_int, c_void};
@@ -37,8 +37,6 @@ extern "C" {
     /// Capture the thread's registers on its stack, call `f(arg, capture)`, and return: with the floating-point and vector state of the
     /// capture, and if `f` answered 1, with its general registers too (its `pc` is then [`__os_context_resume`]).
     fn __os_context_call(f: extern "C" fn(*mut c_void, *mut u8) -> u64, arg: *mut c_void);
-    /// The capture's `pc` and `ra`: the return out of [`__os_context_call`], which needs `s0` alone.
-    fn __os_context_resume();
     /// `f(arg, base)` with `sp` just under `base`, `size` bytes below `top` (0: below here), aligned to 16.
     fn __os_call_below(
         top: usize,
@@ -74,8 +72,11 @@ core::arch::global_asm!(
     ".irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "  sd x\\n, (\\n*8-8)(sp)",
     ".endr",
-    "  la t0, __os_context_resume",
-    "  sd t0, 248(sp)",
+    // (the context is of the thread as this call has returned: `pc` as `ra`, and the caller's `sp` and `s0`)
+    "  sd s0, 8(sp)",
+    "  ld t0, -16(s0)",
+    "  sd t0, 56(sp)",
+    "  sd ra, 248(sp)",
     ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "  fsd f\\n, (256+\\n*8)(sp)",
     ".endr",
@@ -121,8 +122,6 @@ core::arch::global_asm!(
     "  fld f\\n, (256+\\n*8)(sp)",
     ".endr",
     "  bnez a0, 1f",
-    ".globl __os_context_resume",
-    "__os_context_resume:",
     "  ld ra, -8(s0)",
     "  ld t0, -16(s0)",
     "  mv sp, s0",
@@ -229,10 +228,22 @@ pub(crate) struct Left {
     pub context: sigframe::Context,
     /// The handler changed a general register.
     pub changed: bool,
-    /// The handler changed `s0`, the frame the return point returns through: the context is another delivery's.
+    /// The handler changed `sp`: with the `pc` it had, the context is another delivery's at the same place.
     pub switched: bool,
     /// The handler changed the `pc`: the capture is to be gone to ([`leave_for`]).
     pub jumps: bool,
+    /// Where the context says to go on.
+    pub pc: u64,
+    pub sp: u64,
+}
+
+/// The `pc` and `sp` of the context that [`call`] writes of `capture`.
+pub(crate) fn taken(capture: *mut u8) -> (u64, u64) {
+    // SAFETY: the capture's general registers, `x2` second and the `pc` last.
+    unsafe {
+        let general = capture.cast::<u64>();
+        (general.add(31).read(), general.add(1).read())
+    }
 }
 
 /// Write the frame of `info` on the handler's stack from `capture`, call `handler` with it, and read it back into `capture`. A frame that
@@ -253,6 +264,8 @@ pub(crate) fn call(
         changed: bool,
         switched: bool,
         jumps: bool,
+        pc: u64,
+        sp: u64,
     }
     extern "C" fn on_frame(arg: *mut c_void, base: *mut u8) {
         // SAFETY: the pointer `call` made of its own local.
@@ -266,11 +279,8 @@ pub(crate) fn call(
         let frame = unsafe { core::slice::from_raw_parts_mut(base, sigframe::frame_size(vlenb)) };
         // SAFETY: this delivery's capture, this call's alone.
         let (general, float, vector) = unsafe { parts(state.capture, vlenb) };
-        // (the context is of the return out of the capture: `ra` is that point too, so that a function jumped to returns there)
-        let point = __os_context_resume as *const () as u64;
-        (general[0], general[31]) = (point, point);
         let taken = *general;
-        let trailer = sigframe::Trailer::default();
+        let trailer = [0; sigframe::TRAILER_WORDS];
         if !sigframe::write(
             frame,
             base as u64,
@@ -280,6 +290,7 @@ pub(crate) fn call(
             float,
             vector,
             vlenb,
+            crate::forkframes::here(),
             &trailer,
         ) {
             crate::sig::terminate(11);
@@ -296,9 +307,10 @@ pub(crate) fn call(
             None => crate::sig::terminate(11),
         }
         state.changed = *general != taken;
-        // (x8: every delivery's return point is the same `pc`, and its frame tells them apart)
-        state.switched = general[7] != taken[7];
-        state.jumps = general[31] != point;
+        // (`x2`: two deliveries at one place in the code are told apart by their stacks)
+        state.switched = general[1] != taken[1];
+        state.jumps = general[31] != taken[31];
+        (state.pc, state.sp) = (general[31], general[1]);
     }
     let mut state = State {
         capture,
@@ -320,6 +332,8 @@ pub(crate) fn call(
         changed: false,
         switched: false,
         jumps: false,
+        pc: 0,
+        sp: 0,
     };
     let top = if stacks.switch {
         stacks.ss + stacks.size
@@ -340,6 +354,8 @@ pub(crate) fn call(
         changed: state.changed,
         switched: state.switched,
         jumps: state.jumps,
+        pc: state.pc,
+        sp: state.sp,
     }
 }
 
@@ -375,6 +391,7 @@ pub(crate) fn leave_for(
             float,
             vector,
             vlenb,
+            crate::forkframes::here(),
             state.trailer,
         ) {
             crate::sig::terminate(11);

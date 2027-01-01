@@ -142,6 +142,7 @@ pub fn init_main_thread() {
     }
     // SAFETY: the calling thread's own block.
     unsafe { (*t).posix.main = true };
+    note_stack();
 }
 
 // ---- thread creation ----
@@ -165,6 +166,7 @@ const SCOPE_PROCESS: c_int = 1;
 pub type PthreadT = usize;
 
 extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
+    note_stack();
     let t = tcb_addr as *mut Tcb;
     // SAFETY: `t` was filled by `pthread_create` before the thread started, and the kernel set `tp` past it from the spawn record. (A new thread's `a1` is
     // its kernel thread id.)
@@ -195,6 +197,9 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     }
     // (never left: the thread ends)
     let _entry = crate::sig::enter();
+    crate::file::leave_queue();
+    // (a thread that ends holding a stream passes it on)
+    crate::file::release_owned();
     crate::spawn::abandon_waits();
     let main = (*t).posix.main;
     if main {
@@ -407,6 +412,15 @@ unsafe fn create(
         sp: own_sp,
         ..Default::default()
     };
+    // (a stack of the program's own is bounded by what the program said: the mapping it lies in may hold other stacks)
+    if own_sp != 0 {
+        let lo = (*attr).stackaddr as u64;
+        (*t).signal.own_lo.store(lo as usize, Ordering::Relaxed);
+        (*t).signal.own_hi.store(
+            lo.wrapping_add((*attr).stacksize as u64) as usize,
+            Ordering::Release,
+        );
+    }
     // room for the thread's entry on `EXITING` (the entries and every thread that will still push), made before it exists
     {
         let mut l = EXITING.lock();
@@ -697,7 +711,7 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
     // (the streams the calls under this one hold are let go first: a cleanup handler may use them; `flockfile`'s stay)
-    crate::file::leave_holds(0);
+    crate::file::leave_holds(0, u64::MAX);
     crate::cancel::run_cleanups();
     let t = tcb();
     // (in a `vfork` child the thread is its parent's: the child ends, as by `_exit`)
@@ -1336,6 +1350,19 @@ impl StreamLock {
     #[inline]
     pub(crate) fn mine(&self, tid: u64) -> bool {
         self.word().load(Ordering::Relaxed) & OWNER_MASK == tid
+    }
+
+    /// How often the calling thread holds it (0: it does not).
+    ///
+    /// # Safety
+    /// Inside an entry, or with nothing else of this thread's running.
+    pub(crate) unsafe fn takes(&self) -> u32 {
+        let tid = my_tid();
+        if tid == 0 || !self.mine(tid) {
+            return 0;
+        }
+        // SAFETY: `count` is the holder's, which is this thread.
+        unsafe { (*self.0.get()).count }
     }
 
     /// Take a free lock for a few words' work under `sig::unseen`: no count, no nested take.
@@ -2388,4 +2415,15 @@ pub extern "C" fn usleep(us: u32) -> c_int {
         return -1;
     }
     0
+}
+
+/// Note where the calling thread's own stack is: its mapping is looked up when first needed (`words.rs`).
+pub(crate) fn note_stack() {
+    let here = 0u8;
+    let me = crate::sig::me();
+    // (a stack the program gave has its bounds already)
+    if me.own_hi.load(Ordering::Acquire) == 0 {
+        me.own_lo
+            .store(core::ptr::addr_of!(here) as usize, Ordering::Relaxed);
+    }
 }

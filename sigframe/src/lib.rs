@@ -37,10 +37,14 @@ pub const END_MAGIC: u32 = 0;
 /// `sizeof(struct rt_sigframe)`.
 pub const FIXED_SIZE: usize = SIGINFO_SIZE + UC_SIZE;
 /// The trailer's room.
-pub const TRAILER_SIZE: usize = 64;
-const TRAILER_BASE: usize = 36;
-// The trailer is the top of the frame, and a handler may push on the interrupted stack (a runtime's injected call), over the last of
-// it: what is read by value and could move the program's registers, the library's address, is at the bottom, with its complement.
+/// The trailer is the top of the frame, and a handler may push on the interrupted stack (a runtime's injected call, or two words
+/// written just under the `sp` of the code it interrupted), over the last of it: its last 16 bytes are nothing, and what is read by
+/// value and could move the program's registers, the library's address, is at the bottom, with its complement.
+pub const TRAILER_SIZE: usize = TRAILER_WORDS_OFFSET + 8 * TRAILER_WORDS + 16;
+/// The words of the trailer, which are the C library's.
+pub const TRAILER_WORDS: usize = 8;
+const TRAILER_LIBRARY: usize = 8;
+const TRAILER_WORDS_OFFSET: usize = 24;
 const TRAILER_MAGIC: u64 = 0x6d61_7266_6769_7373;
 
 /// Where the signal stack's ucontext is, from the frame's start: `a2` of a handler.
@@ -92,21 +96,13 @@ pub struct Context {
     pub sigmask: u64,
 }
 
-/// The C library's own words behind the frame: what of the thread's state the return puts back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Trailer {
-    pub depth: u32,
-    pub ran: u32,
-    pub effect: u32,
-    /// The record of the server call the frame was taken in (0: none), and the `pc` it was taken at.
-    pub call: u64,
-    /// The library's record of what lay under the handler around this one.
-    pub base: u32,
-    pub pc: u64,
-    /// The library's record of a frame under this one whose handler has not started (0: none).
-    pub arriving: u64,
-    /// Where the system library's code was mapped as the frame was made (0: not said). A `fork` child has it elsewhere.
-    pub library: u64,
+/// The C library's own words behind the frame: what of the thread's state the return puts back. What they say is its own
+/// (`libc`'s `words.rs`).
+pub type Trailer = [u64; TRAILER_WORDS];
+
+/// Where the trailer's words lie in a frame.
+pub const fn trailer_words_at(vlenb: usize) -> usize {
+    trailer_at(vlenb) + TRAILER_WORDS_OFFSET
 }
 
 /// The registers, in `thread_read_state`'s layouts: GENERAL is x1 to x31 then pc, FP is f0 to f31 then fcsr.
@@ -145,6 +141,7 @@ pub fn write(
     float: &Float,
     vector: &[u8],
     vlenb: usize,
+    library: u64,
     trailer: &Trailer,
 ) -> bool {
     let size = frame_size(vlenb);
@@ -192,67 +189,60 @@ pub fn write(
     put32(f, end + 4, 0);
     let t = trailer_at(vlenb);
     put(f, t, TRAILER_MAGIC);
-    put(f, t + 8, trailer.library);
-    put(f, t + 16, !trailer.library);
-    put32(f, t + 24, trailer.depth);
-    put32(f, t + 28, trailer.ran);
-    put32(f, t + 32, trailer.effect);
-    put32(f, t + TRAILER_BASE, trailer.base);
-    put(f, t + 40, trailer.call);
-    put(f, t + 48, trailer.pc);
-    put(f, t + 56, trailer.arriving);
+    put(f, t + TRAILER_LIBRARY, library);
+    put(f, t + TRAILER_LIBRARY + 8, !library);
+    for (i, &x) in trailer.iter().enumerate() {
+        put(f, t + TRAILER_WORDS_OFFSET + 8 * i, x);
+    }
     true
 }
 
-/// Change [`Trailer::base`] in a frame that [`write`] made.
-pub fn set_base(frame: &mut [u8], vlenb: usize, base: u32) {
-    put32(frame, trailer_at(vlenb) + TRAILER_BASE, base);
+/// Change the trailer's words in a frame that [`write`] made.
+pub fn set_trailer(frame: &mut [u8], vlenb: usize, trailer: &Trailer) {
+    for (i, &x) in trailer.iter().enumerate() {
+        put(frame, trailer_words_at(vlenb) + 8 * i, x);
+    }
 }
 
 /// Move what a frame made where the system library was elsewhere (a `fork` child's, made in its parent) says of it: each of the
-/// context's `pc` and `x1` to `x31`, and the trailer's `pc`, which a return compares with the context's, that lie in the `len` bytes
-/// from the trailer's `library` is moved as far as `here` is from there. A frame made where the library is, one that does not say,
-/// or one with no trailer is left alone.
-pub fn relocate(frame: &mut [u8], vlenb: usize, here: u64, len: u64) {
+/// context's `pc` and `x1` to `x31` that lie in the `len` bytes from the library's address in the frame is moved as far as `here`
+/// is from there; the answer is that address. A frame made where the library is, one that does not say (0), or one with no trailer
+/// is left alone (`None`).
+pub fn relocate(frame: &mut [u8], vlenb: usize, here: u64, len: u64) -> Option<u64> {
     let t = trailer_at(vlenb);
     if frame.len() < frame_size(vlenb) || get(frame, t) != TRAILER_MAGIC {
-        return;
+        return None;
     }
-    let was = get(frame, t + 8);
-    if was == 0 || was == here || get(frame, t + 16) != !was {
-        return;
+    let was = get(frame, t + TRAILER_LIBRARY);
+    if was == 0 || was == here || get(frame, t + TRAILER_LIBRARY + 8) != !was {
+        return None;
     }
-    let registers = (0..32).map(|i| UC + UC_REGS + 8 * i);
-    for at in registers.chain([t + 48]) {
+    for at in (0..32).map(|i| UC + UC_REGS + 8 * i) {
         let v = get(frame, at);
         if v.wrapping_sub(was) < len {
             put(frame, at, v - was + here);
         }
     }
-    put(frame, t + 8, here);
-    put(frame, t + 16, !here);
+    put(frame, t + TRAILER_LIBRARY, here);
+    put(frame, t + TRAILER_LIBRARY + 8, !here);
+    Some(was)
 }
 
-/// The trailer of a frame and the `pc` its context now says, or `None` if `frame` is short or its trailer is not one.
-pub fn left_at(frame: &[u8], vlenb: usize) -> Option<(Trailer, u64)> {
+/// The trailer of a frame and the `pc` and `sp` its context now says, or `None` if `frame` is short or its trailer is not one.
+pub fn left_at(frame: &[u8], vlenb: usize) -> Option<(Trailer, u64, u64)> {
     let t = trailer_at(vlenb);
     if frame.len() < frame_size(vlenb) || get(frame, t) != TRAILER_MAGIC {
         return None;
     }
-    Some((trailer_of(frame, t), get(frame, UC + UC_REGS)))
+    Some((
+        trailer_of(frame, t),
+        get(frame, UC + UC_REGS),
+        get(frame, UC + UC_REGS + 8 * 2),
+    ))
 }
 
 fn trailer_of(f: &[u8], t: usize) -> Trailer {
-    Trailer {
-        depth: get32(f, t + 24),
-        ran: get32(f, t + 28),
-        effect: get32(f, t + 32),
-        base: get32(f, t + TRAILER_BASE),
-        call: get(f, t + 40),
-        pc: get(f, t + 48),
-        arriving: get(f, t + 56),
-        library: get(f, t + 8),
-    }
+    core::array::from_fn(|i| get(f, t + TRAILER_WORDS_OFFSET + 8 * i))
 }
 
 /// Read a frame back, with whatever a handler changed in it: the registers into `general`, `float` and `vector` (as [`write`] takes them),

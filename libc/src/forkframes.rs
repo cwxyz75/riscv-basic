@@ -17,14 +17,23 @@ pub(crate) fn here() -> u64 {
     library().0
 }
 
-/// Move what the frame at `frame` says of an earlier library.
+/// Move what the frame at `frame` says of an earlier library. The answer, if it said one: how an address that the library's records
+/// hold of that one is moved ([`Moved`]).
 ///
 /// # Safety
 /// `frame` is a whole signal frame on a stack of the calling thread's, and no handler can run over it now.
-pub(crate) unsafe fn frame(frame: *mut u8) {
+pub(crate) unsafe fn frame(frame: *mut u8) -> Option<Moved> {
     let (here, len) = library();
     let vlenb = crate::sigthread::vlenb();
     // SAFETY: the caller's.
     let frame = unsafe { core::slice::from_raw_parts_mut(frame, sigframe::frame_size(vlenb)) };
-    sigframe::relocate(frame, vlenb, here, len);
+    sigframe::relocate(frame, vlenb, here, len).map(|was| Moved { was, here, len })
+}
+
+/// Where the library was and is.
+#[derive(Clone, Copy)]
+pub(crate) struct Moved {
+    pub was: u64,
+    pub here: u64,
+    pub len: u64,
 }
