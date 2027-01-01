@@ -77,6 +77,8 @@ struct World {
     jmp: Option<(usize, Stack, u64, u64, u64)>,
     /// A stream was let go where no exit was seen.
     let_go: bool,
+    /// The library's word that there may be something to look for.
+    any_entry: bool,
 }
 
 impl Default for World {
@@ -90,6 +92,7 @@ impl Default for World {
             made: 0,
             jmp: None,
             let_go: false,
+            any_entry: false,
         }
     }
 }
@@ -141,6 +144,9 @@ impl World {
         let before = self.table;
         self.table
             .prune(class, stack, sp, at, outermost, Self::fault(slip));
+        if self.table.nothing_to_look_for(Self::fault(slip)) {
+            self.any_entry = false;
+        }
         if slip == Slip::InferenceReleases {
             for i in 0..before.holds.len() {
                 let (id, _, take) = before.holds.entry(i).unwrap();
@@ -198,7 +204,10 @@ impl World {
             Some(What::Handler(_)) => e.push(Event::HandlerReturns),
             None => {}
         }
-        e.extend((0..self.live.len()).map(Event::Unseen));
+        // (the program's code cannot leave a call that it is inside: a jump out of one is a handler's)
+        if matches!(self.live.last().map(|f| f.what), Some(What::Handler(_))) {
+            e.extend((0..self.live.len()).map(Event::Unseen));
+        }
         e.push(Event::End);
         e
     }
@@ -216,11 +225,8 @@ impl World {
             Event::Call(_) | Event::Wait => {
                 let program = self.outermost();
                 // (a stream call is an entry of the library's, and the program's code calls in by it: an outermost look first,
-                // if a handler's or a wait's entry may stand; a wait's look is its own)
-                if program
-                    && matches!(event, Event::Call(_))
-                    && !(self.table.handlers.is_empty() && self.table.waits.is_empty())
-                {
+                // if the word says there may be something; a wait's look is its own)
+                if program && matches!(event, Event::Call(_)) && self.any_entry {
                     let sp = self.sp;
                     self.prune(sp, u64::MAX, true, slip);
                 }
@@ -235,10 +241,10 @@ impl World {
                 self.sp = sp;
                 for k in 0..u64::from(n) {
                     if matches!(event, Event::Call(_)) {
-                        if self.table.holds.is_full() {
-                            self.prune(sp, sp + k, false, slip);
-                        }
+                        self.table
+                            .prune_for_hold(class, stack, sp, sp + k, Self::fault(slip));
                     } else {
+                        self.any_entry = true;
                         let (at, fault) = (sp + k, Self::fault(slip));
                         self.table
                             .prune_for_wait(class, stack, sp, at, program, fault);
@@ -323,6 +329,7 @@ impl World {
                 if !skip {
                     self.prune(under, at, plain, slip);
                 }
+                self.any_entry |= !plain;
                 let holds = self.table.holds.newest();
                 if !plain
                     && !self
@@ -449,6 +456,20 @@ impl World {
                 }
             }
         }
+        // (dead entries of streams do not pile up in one place, and one that a look has yet to find brings the look about)
+        let holds = self.table.holds;
+        for i in 0..holds.len() {
+            let (_, key, take) = holds.entry(i).unwrap();
+            if (0..i).any(|j| holds.entry(j).unwrap().1.at == key.at) {
+                return Err(format!("two streams' entries in one place, {}", key.at));
+            }
+            let live = self.live.iter().any(|f| take / 2 == f.id);
+            if !live && !self.any_entry {
+                return Err(format!(
+                    "the dead stream entry {take} is looked for no more"
+                ));
+            }
+        }
         // (what is dead by place or by stack does not stay past the next outermost look)
         let mut next = self.table;
         next.prune(class, self.stack, self.sp, u64::MAX, true, Fault::None);
@@ -510,6 +531,8 @@ fn each_planted_fault_is_caught() {
         Slip::Table(Fault::PrunesAtEntry),
         Slip::Table(Fault::WriteCutsWaits),
         Slip::Table(Fault::WaitKeeps),
+        Slip::Table(Fault::HoldsLookWhenFull),
+        Slip::Table(Fault::ForgetsHolds),
     ] {
         match run(slip, DEPTH) {
             Err(m) => println!("{slip:?}: {m}"),

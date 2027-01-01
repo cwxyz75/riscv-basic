@@ -255,6 +255,16 @@ pub(crate) fn put(w: &Words, upto: u64) {
     write(me, w);
 }
 
+/// [`prune`] for a stream's entry about to be made at `at` (`Tables::prune_for_hold`). The caller as for [`tables`].
+pub(crate) fn prune_for_hold(t: &SignalState, sp: u64, at: u64) {
+    if !look(t).holds.is_empty() {
+        let stack = stack_of(t, sp);
+        let class = |x: u64| stack_of(t, x);
+        // SAFETY: the caller's.
+        unsafe { tables(t) }.prune_for_hold(class, stack, sp, at, table::Fault::None);
+    }
+}
+
 /// An entry is about to be made at `at` by code of `t` that stands at `sp`: what that shows to be dead goes (`table::dead`), and
 /// nothing is released. `outermost`: the code is in no library call and no wait, so what lay under the oldest dead handler is what
 /// lies under it, and is put back; elsewhere handlers' entries wait for such a look, but one whose very place is taken.
@@ -278,14 +288,13 @@ fn prune_some(t: &SignalState, sp: u64, at: u64, outermost: bool) {
         write_under(t, &under);
     }
     // (said under the caller's contract: no entry can be made meanwhile)
-    let entries = look(t);
-    if entries.handlers.is_empty() && entries.waits.is_empty() {
+    if look(t).nothing_to_look_for(table::Fault::None) {
         t.any_entry.store(0, Ordering::Relaxed);
     }
 }
 
-/// Whether `t` may have a handler's or a wait's entry, which is what can leave words in force: one load, which every entry of
-/// the library's pays. A stream's entry says nothing of the words and is not counted.
+/// Whether `t` may have something to look for: one load, which every entry of the library's pays. A handler's or a wait's entry
+/// sets it (a stream's says nothing of the words), and a look that leaves nothing entered clears it.
 #[inline]
 pub(crate) fn any(t: &SignalState) -> bool {
     t.any_entry.load(Ordering::Relaxed) != 0

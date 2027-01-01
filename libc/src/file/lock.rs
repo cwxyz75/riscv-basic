@@ -134,10 +134,10 @@ unsafe fn reading_of<'a>(f: *mut File) -> &'a AtomicBool {
 /// # Safety
 /// Inside an entry.
 unsafe fn enter_hold(me: &SignalState, at: u64, info: table::Hold) -> u64 {
-    // (a dead entry of a stream costs nothing but its place, so no look is made for one until there is no room)
+    // (with no stream entered, as for a call that is no handler's, there is nothing to look at)
     // SAFETY: the caller's.
-    if unsafe { holds(me) }.is_full() {
-        words::prune(me, crate::sig::stack_pointer() as u64, at, false);
+    if !unsafe { holds(me) }.is_empty() {
+        words::prune_for_hold(me, crate::sig::stack_pointer() as u64, at);
     }
     let id = words::serial(me);
     // SAFETY: the caller's.

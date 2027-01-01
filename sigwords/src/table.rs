@@ -41,6 +41,10 @@ pub enum Fault {
     ReleasesNewer,
     /// A wait begun from the program's own code takes no outermost look.
     WaitKeeps,
+    /// A stream call looks for dead entries only when there is no room.
+    HoldsLookWhenFull,
+    /// A thread is said to have nothing to look for while a stream's entry stands.
+    ForgetsHolds,
 }
 
 /// Whether `e`, on `on`, is dead for code that stands at `sp` on `stack` and puts an entry at `at`.
@@ -162,6 +166,31 @@ impl<H: Copy, W: Copy, S: Copy> Tables<H, W, S> {
     ) -> Option<H> {
         let outermost = program && fault != Fault::WaitKeeps;
         self.prune(class, stack, sp, at, outermost, fault)
+    }
+
+    /// An entry is about to be made at `at` for a stream: a look, if any stream's entry stands. Not only when there is no
+    /// room: dead ones would fill the table where nothing but their places shows them dead, and a live call after them would
+    /// then not be entered.
+    pub fn prune_for_hold(
+        &mut self,
+        class: impl Fn(u64) -> Stack + Copy,
+        stack: Stack,
+        sp: u64,
+        at: u64,
+        fault: Fault,
+    ) {
+        if self.holds.is_empty() || fault == Fault::HoldsLookWhenFull && !self.holds.is_full() {
+            return;
+        }
+        self.prune(class, stack, sp, at, false, fault);
+    }
+
+    /// Whether the thread need not look at all at its next call: nothing is entered, of any kind. (A handler's or a wait's
+    /// entry is what brings a look; a dead stream's entry left beside them must still be found.)
+    pub fn nothing_to_look_for(&self, fault: Fault) -> bool {
+        self.handlers.is_empty()
+            && self.waits.is_empty()
+            && (self.holds.is_empty() || fault == Fault::ForgetsHolds)
     }
 
     /// The newest hold that a seen exit lets go of, which goes back to words whose newest hold was `to` out of a handler that
