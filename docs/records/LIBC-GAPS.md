@@ -217,7 +217,9 @@ are in the thread's block. What is left:
   its call does not give that stream back.
 * **User-level threads switched from a handler** are followed only last-in, first-out. A handler's return, or its changed `pc`, lets go of no
   stream taken since that handler was delivered, whoever took it. A `siglongjmp` reads the innermost handler the words name, which after a switch the
-  library did not see may be another thread's: it can then let go of a stream of that thread's suspended call. A handler that loads another thread's
+  library did not see may be another thread's: it can then let go of a stream of that thread's suspended call (kept: releasing by position
+  instead would keep the stream of a coroutine that jumps out of its own stream call until its thread ends). The same can follow a changed `pc`
+  once a return out of order has cut the other thread's handler entry: a later changed `pc` out of a wait goes back past its stream. A handler that loads another thread's
   context taken under it leaves the calls of those between, as the contract says. A context taken in a wait and resumed after it was left ends the
   process with the named line. At most 8 can be preempted inside a library wait.
 * **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function ahead by at most 16 bytes, `sp`
