@@ -295,6 +295,10 @@ fn hart_window_report(a: &[[u64; 6]], b: &[[u64; 6]], elapsed_ns: u64) -> String
 }
 
 static PIN_HELD: AtomicBool = AtomicBool::new(false);
+static PEER_RUNS: AtomicUsize = AtomicUsize::new(0);
+static PEER_STOP: AtomicBool = AtomicBool::new(false);
+static DRAIN_OWED: AtomicBool = AtomicBool::new(false);
+static DRAIN_SWITCHED: AtomicBool = AtomicBool::new(false);
 static RETIRED_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn count_a_drop(_: usize) {
@@ -345,6 +349,54 @@ fn a_hart_going_offline_waits_for_its_bag() -> Result<(), String> {
             "hart 2 went offline with {} of {ITEMS} retired blocks in its bag",
             ITEMS - dropped
         ));
+    }
+    Ok(())
+}
+
+/// The peer of [`a_switch_asked_for_during_a_drain_is_made_before_it_returns`]: equal priority, same hart, counting while it runs.
+fn drain_peer(_: usize) {
+    while !PEER_STOP.load(Ordering::SeqCst) {
+        PEER_RUNS.fetch_add(1, Ordering::SeqCst);
+        core::hint::spin_loop();
+    }
+}
+
+/// With a peer queued behind it: retire a bag of several parts, sit past a slice with interrupts off so that a tick pends, and drain. What the drain returned
+/// with is recorded, not asserted here: a switch owed would make this thread's own end stop the kernel.
+fn drain_past_a_slice(_: usize) {
+    while PEER_RUNS.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    crate::irq::off(|| {
+        retirer(8 * klock::kdomain::SAFE_POINT_ITEMS);
+        let until = thread::now_ns() + 30 * MS;
+        while thread::now_ns() < until {
+            core::hint::spin_loop();
+        }
+        let before = PEER_RUNS.load(Ordering::SeqCst);
+        crate::user::drain_epoch_bag();
+        DRAIN_OWED.store(thread::switch_owed(), Ordering::SeqCst);
+        DRAIN_SWITCHED.store(PEER_RUNS.load(Ordering::SeqCst) != before, Ordering::SeqCst);
+    });
+}
+
+/// X7 (T284, OD-panic "an exited thread was scheduled again"): a tick taken while a drain keeps the thread on its hart moves the designation; the switch is
+/// made before the drain returns. Fails with the switch left standing: the caller's exit, block or yield would then act on the other thread.
+fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), String> {
+    if smp::started() < 2 {
+        return Ok(());
+    }
+    PEER_RUNS.store(0, Ordering::SeqCst);
+    PEER_STOP.store(false, Ordering::SeqCst);
+    let peer = thread::spawn_on("drain_peer", 20, drain_peer, 0, 1);
+    thread::join(thread::spawn_on("drainer", 20, drain_past_a_slice, 0, 1));
+    PEER_STOP.store(true, Ordering::SeqCst);
+    thread::join(peer);
+    if DRAIN_OWED.load(Ordering::SeqCst) {
+        return Err("the drain returned with a switch owed (X7)".into());
+    }
+    if !DRAIN_SWITCHED.load(Ordering::SeqCst) {
+        return Err("no switch was asked for during the drain: the test proved nothing".into());
     }
     Ok(())
 }
@@ -890,6 +942,10 @@ pub const TESTS: &[Test] = &[
     (
         "a_hart_going_offline_waits_for_its_bag",
         a_hart_going_offline_waits_for_its_bag,
+    ),
+    (
+        "a_switch_asked_for_during_a_drain_is_made_before_it_returns",
+        a_switch_asked_for_during_a_drain_is_made_before_it_returns,
     ),
     ("harts_come_online", harts_come_online),
     ("ipi_reaches_every_hart", ipi_reaches_every_hart),

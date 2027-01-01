@@ -2720,11 +2720,28 @@ pub fn current() -> Tid {
     t
 }
 
+/// This hart, for a call that acts on the thread the hart **designates** (`prepare_block`, block, sleep, yield, exit), which must be the caller: a designation
+/// moved by an interrupt is followed by its switch before the thread runs on (INVARIANTS X7). One load in debug builds (nothing displaced is in transit).
+#[inline]
+fn my_hart() -> usize {
+    let h = hart();
+    debug_assert!(
+        sched().in_transit(h).is_none(),
+        "X7: a switch is owed, and the calling thread is about to block, yield or end"
+    );
+    h
+}
+
+/// Is a switch owed on this hart: its designation has moved from the running thread and the switch is not made (X7; a boot test's look). Interrupts off.
+pub fn switch_owed() -> bool {
+    sched().in_transit(hart()).is_some()
+}
+
 /// Give up the rest of the time slice.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_now() {
     irq::off(|| {
-        sched().yield_on(hart()).expect("running thread");
+        sched().yield_on(my_hart()).expect("running thread");
         reschedule();
     });
 }
@@ -2734,7 +2751,7 @@ pub fn yield_now() {
 /// `switch_if_designated`). Interrupts off.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_fast() -> bool {
-    let h = hart();
+    let h = my_hart();
     let switch = {
         let sc = sched();
         sc.yield_on(h).expect("running thread");
@@ -2754,7 +2771,7 @@ pub fn yield_fast() -> bool {
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn prepare_block() {
     irq::off(|| {
-        sched().prepare_block_on(hart()).expect("running thread");
+        sched().prepare_block_on(my_hart()).expect("running thread");
     });
 }
 
@@ -2772,7 +2789,7 @@ pub fn block() -> bool {
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
     irq::off(|| {
-        let blocked = sched().block_on(hart()).expect("running thread");
+        let blocked = sched().block_on(my_hart()).expect("running thread");
         if blocked {
             reschedule();
         }
@@ -2810,7 +2827,7 @@ fn sleep_until(deadline: u64) {
                 return true;
             }
             if sched()
-                .sleep_until_on(hart(), deadline)
+                .sleep_until_on(my_hart(), deadline)
                 .expect("running thread")
             {
                 reschedule();
@@ -3243,7 +3260,7 @@ pub fn exit() -> ! {
     }
     drop(owed);
     irq::off(|| {
-        let h = hart();
+        let h = my_hart();
         {
             let sc = sched();
             sc.exit_on(h).expect("running thread");
@@ -3327,7 +3344,7 @@ pub fn join(tid: Tid) -> bool {
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             // (prepared before the look, as every wait: a wake that comes after it counts)
-            sched().prepare_block_on(hart()).expect("running thread");
+            sched().prepare_block_on(my_hart()).expect("running thread");
             // (the state is read first: a guard in the scrutinee would live through every arm)
             let state = sched().state(tid);
             match state {
@@ -3346,7 +3363,7 @@ pub fn join(tid: Tid) -> bool {
                     Some(reap_thread(tid, false))
                 }
                 Some(_) => {
-                    let blocked = sched().block_on(hart()).expect("running thread");
+                    let blocked = sched().block_on(my_hart()).expect("running thread");
                     if blocked {
                         reschedule();
                     }
@@ -3381,7 +3398,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
     assert_no_hart_section();
     let mut slept = false;
     loop {
-        let _ = sched().prepare_block_on(hart());
+        let _ = sched().prepare_block_on(my_hart());
         if ready() {
             let _ = sched().cancel_block_on(hart());
             return true;
@@ -3392,7 +3409,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
         }
         count_sleep(&mut slept);
         if sched()
-            .sleep_until_on(hart(), deadline)
+            .sleep_until_on(my_hart(), deadline)
             .expect("running thread")
         {
             reschedule();
@@ -3476,7 +3493,7 @@ fn wait_at(
         }
         let result = irq::off(|| {
             // (2) prepared, (3) then the look
-            let _ = sched().prepare_block_on(hart());
+            let _ = sched().prepare_block_on(my_hart());
             if at_head != AtHead::Never && own_part().is_some() && crate::user::suspend_unrecorded()
             {
                 // (suspended after the look at the head of this wait: go round, the head stops the thread; a wake of the suspender's would be lost on a thread not yet prepared)
@@ -3514,7 +3531,7 @@ fn wait_at(
                 deadline.min(now_ns().saturating_add(MS))
             };
             if sched()
-                .sleep_until_on(hart(), until)
+                .sleep_until_on(my_hart(), until)
                 .expect("running thread")
             {
                 reschedule();

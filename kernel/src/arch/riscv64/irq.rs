@@ -82,11 +82,39 @@ pub fn window() {
     }
 }
 
-/// [`window`] without the switch: pending interrupts are taken and the thread **stays on its hart**; a switch they asked for stays asked for, and is made at
-/// the next preemption point. For work on what no other hart can do (`user::drain_epoch_bag`: this hart's epoch bag). False, and nothing done, when the
-/// caller's interrupts are on.
+/// Run `f` with the thread **kept on its hart**: `f` may take pending interrupts ([`Kept::let_in`]) and no switch is made under it. Leaving makes the switch
+/// an interrupt asked for, so nothing that blocks, ends or returns afterwards runs with the hart's designation naming another thread (INVARIANTS X7: a tick
+/// taken in a window moves the designation at once; exit, block, sleep and yield act on the designated thread). For work on what no other hart can do
+/// (`user::drain_epoch_bag`: this hart's epoch bag). `f` runs with interrupts off. No lock held.
 #[track_caller]
-pub fn let_interrupts_in() -> bool {
+pub fn kept<R>(f: impl FnOnce(&mut Kept) -> R) -> R {
+    let was = save_and_disable();
+    let mut k = Kept { took: false };
+    let r = f(&mut k);
+    if k.took {
+        crate::thread::preempt_point();
+    }
+    restore(was);
+    r
+}
+
+/// What [`kept`] hands its closure: only it can take interrupts without switching, and [`kept`] switches afterwards.
+pub struct Kept {
+    took: bool,
+}
+
+impl Kept {
+    /// Take the pending interrupts; a switch they asked for is made when [`kept`] is left.
+    #[track_caller]
+    pub fn let_in(&mut self) {
+        self.took |= let_interrupts_in();
+    }
+}
+
+/// Pending interrupts are taken and the thread stays on its hart, a switch they asked for left standing: **the caller makes it** before anything else, so
+/// private to [`window`] and [`kept`], which do. False, and nothing done, when the caller's interrupts are on.
+#[track_caller]
+fn let_interrupts_in() -> bool {
     use core::sync::atomic::Ordering;
     // (the checks read this hart's records, which a hart's own thread may read with interrupts off alone: a kernel thread (the collector, a
     // process's exit teardown) calls with them on, and a tick between `this()` and the read can resume it on another hart, whose record belongs to
