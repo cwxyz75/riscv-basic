@@ -214,7 +214,7 @@ fn retire_off(d: &KDomain, item: Item) {
         Ok(Retired::Queued | Retired::ReclaimDue) => {}
         Err(Full(item)) => {
             // (nothing due needs a registry: free the due blocks, give the due slots to the sink, then try again)
-            d.reclaim(give_back);
+            d.reclaim_at_most(SAFE_POINT_ITEMS, give_back);
             if d.retire(item).is_err() {
                 panic!("the epoch bag is full: {:?}", d.bag_stats());
             }
@@ -246,8 +246,12 @@ pub fn reclaim_slots() -> usize {
     if !d.pending_anywhere() || !d.pending_here() {
         return 0;
     }
-    d.reclaim(give_back)
+    d.reclaim_at_most(SAFE_POINT_ITEMS, give_back)
 }
+
+/// What one safe point gives back at most, with interrupts off (B1). A bag that a burst filled empties over the next safe points: a payment takes one
+/// between its slices, the idle loop goes round while anything comes back, and a refused retire gives back this many, of which it needs one.
+pub const SAFE_POINT_ITEMS: usize = 512;
 
 /// Give back what is due on this hart's bag: blocks are freed, and a slot goes to `slot` (the tests' own; the kernel uses [`reclaim_slots`]).
 pub fn reclaim(mut slot: impl FnMut(u32)) -> usize {

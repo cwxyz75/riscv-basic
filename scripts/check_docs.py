@@ -1046,7 +1046,7 @@ WINDOWS = {
     "kernel/src/user/collector.rs": (2, "the collector: every unit's wakes are made in its own section"),
     "kernel/src/user/hot.rs": (3, "the copy loops: their callers make the take's wakes first (`wake_before_copy`)"),
     "kernel/src/user/jobcalls.rs": (3, "walks of the job tree, which collect no wake"),
-    "kernel/src/user/lifecycle.rs": (11, "teardown: every slice's wakes are made in its own section (`with_section`, `cpu_subject_gone`)"),
+    "kernel/src/user/lifecycle.rs": (13, "teardown: every slice's wakes are made in its own section (`with_section`, `cpu_subject_gone`)"),
     "kernel/src/user/pagers.rs": (2, "between two steps, each made in its own section"),
     "kernel/src/user/spaceop.rs": (3, "the space operation's waits: no call answer is live"),
     "kernel/src/user/stream.rs": (7, "the stream steps: no call answer is live between them"),

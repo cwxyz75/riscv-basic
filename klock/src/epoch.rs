@@ -18,7 +18,8 @@
 //!
 //! **Bounded memory.** (`reclaim` moves the epoch on itself, at most twice, until the newest item is due; a refused retire always attempts an advance.) Sections are short (KW1: no wait and no switch point inside one), so the epoch advances whenever each hart leaves its section
 //! for a moment, and a bag holds a few items **if its hart reaches a safe point and reclaims**. The contract is the caller's: a hart retires at most
-//! `bag_cap - trigger` items between two safe points that call [`Domain::reclaim`], and calls it when a retire says [`Retired::ReclaimDue`]. A hart that
+//! `bag_cap - trigger` items between two safe points that call [`Domain::reclaim`], and calls it when a retire says [`Retired::ReclaimDue`]. A safe point may take a part
+//! ([`Domain::reclaim_at_most`]): a bag a burst filled then empties over the next ones, and a refused retire, which needs one place, finds due items. A hart that
 //! holds `trigger` items tries to advance on every `stride`th retire (a sixty-fourth of the room above the trigger, at least 1); one that holds `bag_cap` of them is refused: `Err(`[`Full`]`(item))`, counted in
 //! [`BagStats::refused`]. A refusal means either a section held past its rules (some hart has been pinned for as long as the bag takes to fill) or a
 //! caller that did not reach a safe point; either is a kernel bug, and the item, which is already out of its table, must not be dropped (its slot would
@@ -407,7 +408,14 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
 
     /// Give back, through `f`, this hart's retired items that are two epochs old; returns how many. Called from the hart's own safe points with no
     /// lock held (`f` is the caller's: it returns a slot to the registry's free list, a chunk to the allocator). Nothing here allocates.
-    pub fn reclaim(&self, mut f: impl FnMut(T)) -> usize {
+    pub fn reclaim(&self, f: impl FnMut(T)) -> usize {
+        self.reclaim_at_most(usize::MAX, f)
+    }
+
+    /// [`Domain::reclaim`] of at most `max` items, the oldest first: the rest stay due for the next safe point. A safe point that holds interrupts off
+    /// bounds its section by this (a full bag is thousands of items); it keeps the bag bounded as long as `max` is no less than what a hart retires
+    /// between two of them.
+    pub fn reclaim_at_most(&self, max: usize, mut f: impl FnMut(T)) -> usize {
         let cap = self.cfg.bag_cap;
         // a safe point moves the epoch itself (at most twice: one look at every hart each) until the newest item is due, so that a hart that follows
         // the contract finds its whole bag due whenever nobody is pinned, whatever the stride of the retires' own attempts
@@ -424,7 +432,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         }
         let g = self.global.load(Ordering::Acquire);
         let mut n = 0usize;
-        loop {
+        while n < max {
             // one item at a time, so that a handler's retire between two of them finds the ring consistent
             let next = self.with_part(|part, o| {
                 if o.len == 0 {
@@ -452,9 +460,10 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
                     f(item);
                     n = n.saturating_add(1);
                 }
-                None => return n,
+                None => break,
             }
         }
+        n
     }
 
     /// The calling hart's bag, as it stands.

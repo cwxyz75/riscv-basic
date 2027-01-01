@@ -114,3 +114,14 @@ pub fn window() {
     // (the switch the trap asked for, with no lock: OSP7)
     crate::thread::preempt_point();
 }
+
+/// The latency trace's mark (`latency-marks`, `scripts/irqoff.py`): the hint `sltiu x0, a0, M`, with `a` and `b` in `a0` and `a1` for the plugin that
+/// counts between the marks.
+#[cfg(feature = "latency-marks")]
+#[inline(always)]
+pub fn latency_mark<const M: u32>(a: u64, b: u64) {
+    // SAFETY: an instruction that writes `x0` and reads two registers: it has no effect on memory, the stack or the flags.
+    unsafe {
+        asm!("sltiu zero, a0, {m}", m = const M, in("a0") a, in("a1") b, options(nostack, nomem));
+    }
+}
