@@ -10,8 +10,10 @@
 //!
 //!   RUSTFLAGS="--cfg loom" cargo test -p klock --release --test waitlist --target-dir target/loom
 //!   cargo +nightly miri test -p klock --test waitlist
-use kcore::pager::{self, PagerIndex, WaitHead, WaitNode, BATCH};
-use klock::waitlist::{WaitIndex, WaitList};
+use kcore::pager::{self, PagerIndex, WaitNode, BATCH};
+use klock::waitlist::WaitIndex;
+#[cfg(not(loom))]
+use {kcore::pager::WaitHead, klock::waitlist::WaitList};
 
 #[cfg(loom)]
 use loom::{
@@ -49,6 +51,7 @@ impl Park {
     }
 }
 
+#[cfg(not(loom))]
 fn vmo(u: u64) -> kcore::aspace::VmoRef {
     kcore::aspace::VmoRef { id: u, uid: u }
 }

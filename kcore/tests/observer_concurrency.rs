@@ -18,7 +18,7 @@
 use abi::rights::Rights;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, hot, object_signal, Kobjs};
+use kcore::ipc::{event_create, hot, object_signal};
 use kcore::object::ObjId;
 use kcore::observe::{Answer, ObsKind, Via, View};
 use kcore::park::Park;
@@ -339,11 +339,11 @@ fn deciding_the_wake_outside_the_section_is_caught() {
 // ---- ORG2 (K22, pair P14): admission is one compare-and-swap on a stack of free records, with no lock and no map ----
 
 /// Four threads admit and retire in a loop over a table of three records (so the stack is empty now and then and the same record is popped and pushed
-/// back while another pop is under way: the ABA the stack's tag stops). No record is held by two threads at once, the count of admitted threads ends at 0, and
-/// every record is back on the stack.
+/// back while another pop is under way: the ABA the stack's tag stops). No record is held by two threads at once, no record names a thread at the
+/// end, and every record is back on the stack.
 #[cfg(shuttle)]
 fn admit_model() {
-    let mut reg = kcore::ipc::KOwned::new();
+    let reg = kcore::ipc::KOwned::new();
     let shared = reg.shared().clone();
     // (the table the checker sees: the first three records only, the others held out of play by the test)
     let spare: Vec<u32> = (3..shared.recs().capacity() as u32)
@@ -380,11 +380,12 @@ fn admit_model() {
     for r in spare {
         shared.recs().push_free(r);
     }
-    assert_eq!(
-        shared.obs_counters().room().0,
-        0,
-        "every thread was retired"
-    );
+    for r in 0..shared.recs().capacity() as u32 {
+        assert!(
+            shared.recs().thread(r).is_none_or(|t| t == u64::MAX),
+            "record {r} still names a thread: it was not retired"
+        );
+    }
     assert_eq!(
         shared.recs().free_len(),
         shared.recs().capacity(),

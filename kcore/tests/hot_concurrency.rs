@@ -1612,6 +1612,7 @@ const REARM_DISARMED_SEEDS: &[u64] = &[
 const PUTBACK_SEEDS: &[u64] = &[];
 const ORDER_SEEDS: &[u64] = &[];
 /// The fixed PCT search's schedules (a few times what seed 0 needed to show `fault-putback-told-apart` when it was chosen).
+#[cfg(shuttle)]
 const PCT_ITERATIONS: usize = 200;
 const UNBIND_SEEDS: &[u64] = &[
     13650129468185897891,

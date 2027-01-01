@@ -27,7 +27,7 @@ use iommucore::PhysMem64;
 use kcore::handle::HandleTable;
 use kcore::iodomain::*;
 use kcore::iovec::{Harts, Moved, RState, Vectors};
-use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
+use kcore::ipc::{self, KObj, Quota, VectorRef};
 use kcore::job::{IoResource, JobId, Jobs};
 use kcore::msiid::{MsiIds, Place, Route, Slot};
 use kcore::object::{ObjId, Shared};
@@ -1023,7 +1023,7 @@ fn shuttle_leak_against_an_acknowledgement() {
             let mut m = spawn_machine(&s);
             m.push(spawn_acker(&s));
             thread::yield_now();
-            s.k.with_obj_iommu(1, |o, i, _| o.vecs.domain_leaked(s.k.mem, s.d));
+            s.k.with_obj_iommu(1, |o, _, _| o.vecs.domain_leaked(s.k.mem, s.d));
             s.k.stop.store(true, Ordering::Release);
             for t in m {
                 t.join().unwrap();

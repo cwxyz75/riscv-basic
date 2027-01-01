@@ -52,7 +52,7 @@ fn send_pokes(w: &World, pokes: kcore::harts::HartSet, me: usize) {
 
 /// A hart's trap-handler work: make its designation right, switch to what it picks, "run" it.
 fn look(w: &World, h: usize, idle: u64) {
-    let mut s = w.sched.lock().unwrap();
+    let s = w.sched.lock().unwrap();
     s.reschedule_on(h);
     let pokes = s.take_pokes();
     send_pokes(w, pokes, h);
@@ -72,7 +72,7 @@ fn hart_main(w: Arc<World>, h: usize) {
     // join: the boot context becomes the hart's idle thread, pinned to it
     let idle;
     {
-        let mut s = w.sched.lock().unwrap();
+        let s = w.sched.lock().unwrap();
         idle = s.idle(h);
         // "online" (it may receive IPIs) comes before "in the scheduler" (its handler acts on them, and the scheduler
         // marks it)
@@ -105,7 +105,7 @@ fn model(v: Variant) {
     let w = Arc::new(World {
         sched: Mutex::new({
             // the boot hart is part of the scheduler from the start; the second joins in `hart_main`
-            let mut s = Sched2::new(2, FixedPrio::new);
+            let s = Sched2::new(2, FixedPrio::new);
             s.set_online(1, false);
             s
         }),
@@ -129,7 +129,7 @@ fn model(v: Variant) {
     // relative to hart 1 coming up
     thread::yield_now();
     {
-        let mut s = w.sched.lock().unwrap();
+        let s = w.sched.lock().unwrap();
         s.spawn_on(
             0,
             SchedAttr {

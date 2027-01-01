@@ -198,7 +198,7 @@ fn model() {
     collector.join().unwrap();
     reader.join().unwrap();
     writer.join().unwrap();
-    let mut reg = reg.lock().unwrap();
+    let reg = reg.lock().unwrap();
     for t in [&setup, &rtable, &wtable] {
         for o in t.lock().unwrap().objects() {
             assert!(

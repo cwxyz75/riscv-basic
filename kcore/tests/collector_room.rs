@@ -52,6 +52,3 @@ fn a_call_that_sees_the_pass_ended_sees_what_it_freed() {
     shuttle::check_pct(model, 3000, 3);
     shuttle::check_random(model, 3000);
 }
-
-/// T346 (OD160): schedules known to show the control, each a "failing seed" a run with the fault printed.
-const KNOWN: &[u64] = &[];

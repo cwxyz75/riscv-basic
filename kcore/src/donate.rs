@@ -768,6 +768,7 @@ pub fn publish<G: Graph>(
             if let Some(c) = m.told {
                 sink(c);
             }
+            #[cfg_attr(feature = "fault-donate-check-first", allow(unused_mut))]
             let mut walk = Walk::carry(to, m.next);
             // (the negative control checked before and publishes unchecked)
             #[cfg(not(feature = "fault-donate-check-first"))]
@@ -811,6 +812,7 @@ struct Made {
     gen: u64,
     next: Option<(Tid, u64)>,
     told: Option<Change>,
+    #[cfg_attr(feature = "fault-donate-check-first", allow(dead_code))]
     budget: u8,
 }
 
