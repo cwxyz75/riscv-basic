@@ -7439,64 +7439,155 @@ fn a_spawn_round_makes_its_wakes_before_its_preemption_point() -> Outcome {
     Ok(())
 }
 
-/// HR1 (acceptance): a call that destroys a pager when no section can be had for the close of its channel's kernel end, the heap full, returns: the close
-/// is left to the memory worker and nothing is waited for. Many closes queued at once, each made once; a new pager and the end of the job that paid for
-/// the queued ones while they are queued. (On a `fault-alloc` kernel; without one the closes are made at once.)
-fn a_pager_close_with_no_section_is_left_to_the_memory_worker() -> Outcome {
-    const PAGERS: usize = 16;
-    let refusing = sweep_stat(203, 0) != 0;
-    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
-    let mut pagers = [(0u64, 0u64); PAGERS];
-    for p in &mut pagers {
-        let r = ok(sys::pager_create_in(j), "pager_create_in")?;
-        *p = (r.a1 as u64, r.a2 as u64);
+static HR2_WOKEN: AtomicU32 = AtomicU32::new(0);
+/// Threads that wait on the user end in [`a_pager_close_needs_no_memory`]: many more than the four notes of a thread's own section.
+const HR2_WAITERS: u32 = 40;
+
+/// Waits for the close of the pager's channel, and counts itself if it was told.
+extern "C" fn hr2_channel_waiter(chan: usize) -> ! {
+    let r = sys::object_wait(chan as u64, sig::PEER_CLOSED, sys::clock_get() + 20_000);
+    if r.status == 0 {
+        HR2_WOKEN.fetch_add(1, Ordering::SeqCst);
     }
-    // (453: the queued closes are held, so that what follows happens with every one of them still queued; the knobs are let go on every way out, or the
-    // memory worker would wait for the rest of the boot)
+    sys::thread_exit(0)
+}
+
+/// HR2 (acceptance): the close of a destroyed pager's channel needs no memory. With every section and every class-R allocation refused to the closing thread,
+/// `handle_close` of the last handle to a pager has closed the kernel's end **when it returns**, however many wait on the other end; a thread waiting for a page
+/// is answered PEER_CLOSED, a process faulting on one ends, and the job that paid for the pager has its kernel bytes back. (On a `fault-alloc` kernel the
+/// refusals are made; on the others the same is checked with memory to be had.)
+fn a_pager_close_needs_no_memory() -> Outcome {
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let before = job_use(j, R::KernelBytes)?.0;
+    let r = ok(sys::pager_create_in(j), "pager_create_in")?;
+    let (pager, chan) = (r.a1 as u64, r.a2 as u64);
+    ensure!(
+        job_use(j, R::KernelBytes)?.0 > before,
+        "the pager is paid for"
+    );
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    ok(
+        sys::pager_grant(pager, v, 0, PG_PAGES * 4096),
+        "grant the whole range",
+    )?;
+    // a process that faults on a page, and a thread that waits for one in a call
+    let (reader, m) = pager_reader(v)?;
+    pager_request(chan)?;
+    PGF_VMO.store(v, Ordering::SeqCst);
+    for c in [&PGF_OK, &PGF_PEER, &PGF_OTHER, &HR2_WOKEN] {
+        c.store(0, Ordering::SeqCst);
+    }
+    let page_waiter = new_thread(pgf_waiter, 1)?;
+    pager_request(chan)?;
+    let mut waiters = Vec::new();
+    for _ in 0..HR2_WAITERS {
+        waiters.push(new_thread(hr2_channel_waiter, chan as usize)?);
+    }
+    nap_ticks(10); // they block
+                   // (messages nobody reads at the kernel's end, a handle in each: they go with the end, on the same payment)
+    for _ in 0..4 {
+        let held = event()?;
+        ensure_eq!(
+            st(sys::channel_write(chan, b"q".as_ptr(), 1, &held, 1)),
+            Some(S::Ok),
+            "a message queued at the kernel's end"
+        );
+    }
     struct Release;
     impl Drop for Release {
         fn drop(&mut self) {
             sweep_stat(447, 0);
             sweep_stat(201, 0);
-            sweep_stat(453, 0);
+            sweep_stat(444, 0);
         }
     }
-    let _release = Release;
-    sweep_stat(453, 1);
-    sweep_stat(447, 1);
-    sweep_stat(208, 1);
-    for &(pager, _) in &pagers {
+    {
+        let _release = Release;
+        // (444: the call takes the full path, where 447 finds it no section: it runs, and pays, on the thread's own, which has room for four notes)
+        sweep_stat(444, 1);
+        sweep_stat(447, 1);
+        sweep_stat(208, 1);
         sys::handle_close(pager);
     }
-    sweep_stat(201, 0);
-    sweep_stat(447, 0);
-    if refusing {
-        for &(_, chan) in &pagers {
-            let r = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
-            ensure_eq!(
-                r.status(),
-                Some(S::TimedOut),
-                "a queued close is not made yet"
-            );
-        }
+    let w = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
+    ensure_eq!(
+        w.status,
+        0,
+        "the kernel's end is closed when the call returns"
+    );
+    ensure_eq!(sweep_stat(448, 0), 0, "no note found no room");
+    for t in waiters.into_iter().chain([page_waiter]) {
+        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        ensure_eq!(w.status, 0, "a waiter ended");
+        sys::handle_close(t);
     }
-    // (another pager beside the queued ones, closed with its context in hand)
-    let r = ok(sys::pager_create(), "pager_create")?;
-    sys::handle_close(r.a1 as u64);
-    let w = sys::object_wait(r.a2 as u64, sig::PEER_CLOSED, sys::clock_get() + 10_000);
-    ensure_eq!(w.status, 0, "a close made at once beside queued ones");
-    sys::handle_close(r.a2 as u64);
-    // (the job goes while its closes are queued: each holds what it paid)
+    ensure_eq!(
+        HR2_WOKEN.load(Ordering::SeqCst),
+        HR2_WAITERS,
+        "every waiter on the channel was told of the close"
+    );
+    ensure_eq!(
+        PGF_PEER.load(Ordering::SeqCst),
+        1,
+        "the wait for a page is answered PEER_CLOSED"
+    );
+    wait_ended(reader, 1000)?;
+    ensure_eq!(
+        sys::process_exit_code(reader).a1 as i64,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "the process that faulted ended with a PAGER fault"
+    );
+    for h in [v, chan, m, reader] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        before,
+        "the job's kernel bytes are back"
+    );
     sys::handle_close(j);
-    sweep_stat(453, 0);
+    Ok(())
+}
+
+/// Pagers in the chain of [`a_chain_of_pagers_is_destroyed_by_one_call`]: far more than a kernel stack would take if each destruction ran inside the one before.
+const HR2_CHAIN: usize = 400;
+
+/// HR2: a pager whose last handle is in a message queued at another pager's kernel end goes with that end, and so on down a chain. One `handle_close` destroys
+/// every pager of it (the kernel's payment is a loop over its list of destructions, a slice and a preemption point for each), and every channel is closed
+/// when it returns.
+fn a_chain_of_pagers_is_destroyed_by_one_call() -> Outcome {
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let mut pagers = Vec::new();
+    for _ in 0..HR2_CHAIN {
+        let r = ok(sys::pager_create_in(j), "pager_create_in")?;
+        pagers.push((r.a1 as u64, r.a2 as u64));
+    }
+    // (from the far end: each pager's only handle goes into the queue of the one before)
+    for i in (1..HR2_CHAIN).rev() {
+        let h = pagers[i].0;
+        ensure_eq!(
+            st(sys::channel_write(pagers[i - 1].1, b"p".as_ptr(), 1, &h, 1)),
+            Some(S::Ok),
+            "queue the next pager"
+        );
+    }
+    let last = pagers[HR2_CHAIN - 1].1;
+    let w = sys::object_wait(last, sig::PEER_CLOSED, sys::clock_get());
+    ensure_eq!(w.status(), Some(S::TimedOut), "the far pager lives");
+    let start = sys::clock_ns();
+    sys::handle_close(pagers[0].0);
+    let ns = sys::clock_ns() - start;
     for &(_, chan) in &pagers {
-        let w = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get() + 10_000);
-        ensure_eq!(w.status, 0, "the queued close is made");
+        let w = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
+        ensure_eq!(w.status, 0, "every channel of the chain is closed");
         sys::handle_close(chan);
     }
-    if refusing {
-        println!("suite: pager closes were left to the memory worker");
-    }
+    println!("suite: a chain of {HR2_CHAIN} pagers destroyed by one close in {ns} ns");
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -17913,7 +18004,8 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
 
 /// T284: a process's handle table of 100,000 handles has tens of directory blocks, retired after the teardown's last payment. They go back before the
 /// process is declared over: no other hart can empty the tearing hart's epoch bag, which may reach no safe point again for as long as it runs one
-/// compute-bound thread. `debug_stat` 460: the items left in that bag at TERMINATED. Without the teardown's drain: one per block.
+/// compute-bound thread. `debug_stat` 460: what the last teardown's drain left in the bag it drained, counted by the drain itself (without a drain there is no
+/// figure; a drain that reclaims nothing leaves one item per block). The process killed here never ran, so the teardown worker, pinned to one hart, ends it.
 fn a_dead_processs_handle_blocks_leave_the_bag_before_terminated() -> Outcome {
     const HANDLES: usize = 100_000;
     let (of, dups) = handles_of_a_few_objects(HANDLES)?;
@@ -36461,6 +36553,14 @@ fn closing_handles_early_and_kill_on_close() -> Outcome {
     let r = sys::object_wait(mine, sig::PEER_CLOSED, sys::clock_get() + 1000);
     ensure_eq!(r.status, 0, "the child is gone");
     for &t in &ts[4..] {
+        // (the channel closes early in the teardown, and the last thread is TERMINATED with the process, after it: HR2. The process's handle is gone, so
+        // the thread's own end is what there is to wait for)
+        wait_signal(
+            t,
+            sig::TERMINATED,
+            1000,
+            "a thread of the killed child ended",
+        )?;
         thread_ended_with(t, -2000)?;
     }
     Ok(())
@@ -39348,8 +39448,26 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     )?;
     let r = sys::port_wait(p, 0);
     ensure_eq!(r.status, 0, "both bindings are ready");
-    // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again
-    ok(sys::handle_close(ev), "close the first handle")?;
+    // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again. (HR2: this close is finished on the
+    // full path, over a section of its own; see `with_the_harts_buffers_taken`)
+    let ev = core::cell::Cell::new(ev);
+    with_the_harts_buffers_taken(
+        &mut || ok(sys::handle_close(ev.get()), "close the first handle").map(drop),
+        &mut || {
+            ev.set(
+                ok(
+                    sys::handle_duplicate(dup, Rights::SAME.0),
+                    "duplicate again",
+                )?
+                .a1 as u64,
+            );
+            ok(
+                sys::port_bind(p, ev.get(), 1 << 24, 1),
+                "bind through the new handle",
+            )?;
+            Ok(())
+        },
+    )?;
     for _ in 0..4 {
         let r = sys::port_wait(p, 0);
         ensure!(
@@ -39362,6 +39480,109 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     ok(sys::handle_close(dup), "close the duplicate")?;
     let r = sys::port_wait(p, sys::clock_get() + 20);
     ensure_eq!(st(r), Some(S::TimedOut), "no binding is left");
+    a_call_goes_on_after_its_send_was_finished_in_full(p)
+}
+
+/// HR2: `send` is a hot call that its own end hands to the full path, over a section of its own. That end may switch, and another thread then takes
+/// the buffers this hart kept for the call's answer: `debug_stat` 461 takes them every time, once for an armed thread (debug kernels: else it does
+/// nothing and `send` runs once). A call that fell back before it was sent hot (memory pressure, a moved attention word, a pending interrupt:
+/// `debug_stat` 339 moved) does not get there: `again` sets the same state up afresh and it is sent once more, a few times at most.
+fn with_the_harts_buffers_taken(
+    send: &mut dyn FnMut() -> Result<(), Detail>,
+    again: &mut dyn FnMut() -> Result<(), Detail>,
+) -> Result<(), Detail> {
+    for _ in 0..8 {
+        let lost = sys::debug_stat(461);
+        let fell = sys::debug_stat(339);
+        let armed = sys::debug_stat2(461, 1);
+        let sent = send();
+        sys::debug_stat2(461, 2);
+        sent?;
+        if sys::debug_stat(461) == lost + armed {
+            return Ok(());
+        }
+        ensure!(
+            sys::debug_stat(339) != fell,
+            "the call ran hot and was not finished on the full path"
+        );
+        again()?;
+    }
+    ensure!(false, "no close or call stayed on the hot path in 8 tries");
+    Ok(())
+}
+
+/// The server of [`a_call_goes_on_after_its_send_was_finished_in_full`], on the channel end in [`ACT_B`]: each request's handle is closed and the
+/// request answered with the event in [`INTR_H`] duplicated.
+extern "C" fn takes_one_handle_answers_one(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let event = INTR_H.load(Ordering::SeqCst);
+    let mut request = [0u8; 8];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut got = [0u64; 1];
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1);
+        if read.status != 0 {
+            break;
+        }
+        sys::handle_close(got[0]);
+        let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
+        sys::channel_reply(b, read.a3 as u64, request.as_ptr(), read.a1, h.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2: a `channel_call` that moves a handle a binding was made through is finished on the full path as it sends, and the call goes on: it waits for
+/// its reply, which carries a handle, and ends its record, over buffers its hart no longer had (`port`: any port of the caller's).
+fn a_call_goes_on_after_its_send_was_finished_in_full(port: u64) -> Outcome {
+    let (a, b) = channel()?;
+    let answer = event()?;
+    ACT_B.store(b, Ordering::SeqCst);
+    INTR_H.store(answer, Ordering::SeqCst);
+    let t = new_thread(takes_one_handle_answers_one, 0)?;
+    let moved = core::cell::Cell::new(0u64);
+    let bind = || -> Result<(), Detail> {
+        let e = event()?;
+        ok(
+            sys::port_bind(port, e, 1 << 26, 3),
+            "bind the handle to send",
+        )?;
+        moved.set(e);
+        Ok(())
+    };
+    bind()?;
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    with_the_harts_buffers_taken(
+        &mut || {
+            let req = 7u32.to_le_bytes();
+            let h = [moved.get()];
+            let args = CallArgs {
+                req_bytes: req.as_ptr() as u64,
+                req_handles: h.as_ptr() as u64,
+                req_nbytes: 4,
+                req_nhandles: 1,
+                rep_bytes: reply.as_mut_ptr() as u64,
+                rep_handles: got.as_mut_ptr() as u64,
+                rep_max_bytes: 8,
+                rep_max_handles: 1,
+                deadline: sys::clock_get() + 5000,
+            };
+            let r = sys::channel_call(a, &args);
+            ensure_eq!(st(r), Some(S::Ok), "the call is answered");
+            ensure_eq!((r.a1, reply[..4] == req), (4, true), "the reply's bytes");
+            ok(sys::handle_close(got[0]), "the reply's handle arrived")?;
+            Ok(())
+        },
+        &mut || bind(),
+    )?;
+    ok(sys::handle_close(a), "close the caller's end")?;
+    ok(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000),
+        "the server ends",
+    )?;
+    sys::handle_close(t);
+    sys::handle_close(b);
+    sys::handle_close(answer);
     Ok(())
 }
 
@@ -50772,7 +50993,31 @@ fn collector_phases(before: u64) -> Outcome {
         rounds >= 1 && after <= before + 48,
         "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
     );
-    // B: no room, garbage in it. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+    // B: no room, garbage in it
+    short_of_room_with_garbage(before)?;
+    // C: live objects fill the cap
+    let mut held = Closing(Vec::new());
+    while let Ok(e) = event() {
+        held.0.push(e);
+    }
+    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
+    let r = sys::channel_create();
+    ensure!(
+        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
+        "a creation at a cap full of live objects answered {}",
+        r.status
+    );
+    ensure!(
+        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
+        "a refusal took {} passes",
+        sys::debug_stat(324) - e0
+    );
+    Ok(())
+}
+
+/// Fill the object cap (`before` + 600) with cycles of channels and make a creation that is short of room: it lends a slice of the collector's pass and is
+/// served. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+fn short_of_room_with_garbage(before: u64) -> Outcome {
     let mut attempts = 0;
     let (live, c321, c323, c324, made) = loop {
         attempts += 1;
@@ -50831,24 +51076,114 @@ fn collector_phases(before: u64) -> Outcome {
         "the garbage {made} rounds made was not freed ({} live from {live})",
         sys::debug_stat(325)
     );
-    // C: live objects fill the cap
-    let mut held = Closing(Vec::new());
-    while let Ok(e) = event() {
-        held.0.push(e);
-    }
-    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
-    let r = sys::channel_create();
+    Ok(())
+}
+
+/// HR2 (OD516): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// is charged for one: a debug kernel stops at a take of a second.
+fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
+    settle_collector()?;
+    let old_cap = sys::debug_stat2(327, 0);
+    let before = sys::debug_stat(325);
     ensure!(
-        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
-        "a creation at a cap full of live objects answered {}",
-        r.status
+        sys::debug_stat2(327, before + 600) == old_cap,
+        "the object cap was not lowered"
     );
+    // (323: the slices the creations ran. The collector's thread may do a round's work first: several rounds)
+    let slices = sys::debug_stat(323);
+    let mut r = Ok(());
+    for _ in 0..8 {
+        r = short_of_room_with_garbage(before);
+        if r.is_err() {
+            break;
+        }
+    }
+    sys::debug_stat2(327, old_cap);
+    r?;
     ensure!(
-        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
-        "a refusal took {} passes",
-        sys::debug_stat(324) - e0
+        sys::debug_stat(323) > slices,
+        "no creation ran a slice of the pass itself"
     );
     Ok(())
+}
+
+static HR2_SERVED: AtomicU32 = AtomicU32::new(0);
+
+/// Answers one request on the channel end `arg` with an event, after the caller has gone to sleep.
+extern "C" fn hr2_reply_server(arg: usize) -> ! {
+    let ch = arg as u64;
+    let mut buf = [0u8; 8];
+    if sys::object_wait(ch, sig::READABLE, u64::MAX).status == 0 {
+        let request = sys::channel_read(ch, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        nap_ticks(8);
+        if let Ok(e) = event() {
+            if sys::channel_reply(ch, request.a3 as u64, b"yes!".as_ptr(), 4, &e, 1).status == 0 {
+                HR2_SERVED.store(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2 (OD516): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
+/// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
+/// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 456 leaves the reap to that place, `fault-alloc` kernels; 444 sends
+/// the call by the full path.)
+fn call_meets_a_reap(nth: u64) -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        println!("suite: skipped, no reap left to a call without a fault-alloc kernel");
+        return Ok(());
+    }
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let (client, server) = channel()?;
+    HR2_SERVED.store(0, Ordering::SeqCst);
+    let t = new_thread(hr2_reply_server, server as usize)?;
+    let exc = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+    // (a VMO's only handle: its release leaves the reaping thread something to pay, as an event's does not)
+    let held = vmo(1)?;
+    ensure_eq!(
+        st(sys::channel_write(exc, b"q".as_ptr(), 1, &held, 1)),
+        Some(S::Ok),
+        "a handle queued at the kernel's end"
+    );
+    let full_path = sys::debug_stat2(444, 1) == 0;
+    let armed = sys::debug_stat2(456, nth);
+    sys::handle_close(exc);
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: b"ping".as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5_000_000_000,
+    };
+    let r = sys::channel_call(client, &args);
+    let made = sys::debug_stat2(456, 0);
+    sys::debug_stat2(444, 0);
+    ensure_eq!(st(r), Some(S::Ok), "the call");
+    wait_signal(t, sig::TERMINATED, SLOW_MS, "the server ended")?;
+    ensure_eq!(HR2_SERVED.load(Ordering::SeqCst), 1, "the reply was sent");
+    if full_path && armed != u64::MAX {
+        ensure_eq!(made, 1, "the call met the reap while it held a section");
+    }
+    for h in [t, got[0], client, server, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+fn a_call_that_reaps_at_its_send_takes_no_second_section() -> Outcome {
+    call_meets_a_reap(1)
+}
+
+fn a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section() -> Outcome {
+    call_meets_a_reap(2)
 }
 
 /// Wait (bounded) for the collector to have no pass running or asked for and for the dying lists to owe nothing: the leak oracle of ORG1 (`debug_stat` 326, the
@@ -70391,6 +70726,109 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     Ok(())
 }
 
+/// HR2 (INVARIANTS J15): a thread's charge is back when a waiter on its TERMINATED wakes. A program at its job's thread limit makes a thread, waits for
+/// it and makes the next, 2,000 times, and none is refused.
+fn a_thread_joined_at_its_jobs_limit_can_be_made_again() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, 2, u64::MAX)?;
+    let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 177, j)?;
+    wait_ended(p, SLOW_MS)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "the round a create was refused in, after a join"
+    );
+    job_settled(j, R::Threads, 0)?;
+    for h in [p, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// HR2 (INVARIANTS J15): the threads that have given their charge back and not ended are at most one a hart, however many end at once (a debug kernel
+/// also stops if one is switched out; `debug_stat` 457 is the most there have been).
+fn threads_that_end_together_are_uncharged_one_a_hart_at_most() -> Outcome {
+    const N: usize = 64;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    let gate = event()?;
+    let mut ts = Vec::new();
+    for _ in 0..N {
+        ts.push(new_thread(worker_wait_event, gate as usize)?);
+    }
+    ok(sys::object_signal(gate, 0, 1 << 24), "open the gate")?;
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "a thread ended")?;
+        sys::handle_close(t);
+    }
+    sys::handle_close(gate);
+    let peak = sys::debug_stat(457);
+    if peak == 0 {
+        println!("suite: skipped, no count of uncharged threads in a release kernel");
+        return Ok(());
+    }
+    ensure!(peak <= harts, "more uncharged threads at once than harts");
+    Ok(())
+}
+
+/// HR2 (OF2, the subject-gone rule): a thread is gone for its CPU clock from before its end pays and tears down, though it is TERMINATED only after: a
+/// timer set on it meanwhile fires in the call, not never.
+fn a_cpu_timer_set_on_an_ending_thread_fires() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    let (p, mine) = launch(178)?;
+    wait_signal(mine, sig::READABLE, SLOW_MS, "the child's thread handle")?;
+    let mut word = [0u8; 1];
+    let mut th = [0u64; 1];
+    let read = sys::channel_read(mine, word.as_mut_ptr(), 1, th.as_mut_ptr(), 1);
+    ensure_eq!(read.status, 0, "read the child's handle");
+    // (the child's end of this channel closes in the teardown's first slice)
+    wait_signal(mine, sig::PEER_CLOSED, SLOW_MS, "the teardown has begun")?;
+    let far = thread_cpu(th[0])? + 3_600_000_000_000;
+    let t = cpu_timer(CLOCK_THREAD_CPU, th[0], far)?;
+    wait_signal(
+        t,
+        sig::SIGNALED,
+        20_000,
+        "a timer on an ending thread's CPU clock fired",
+    )?;
+    wait_ended(p, SLOW_MS)?;
+    for h in [t, th[0], p, mine] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// HR2 (SYSCALLS.md `object_get_info`, THREAD): a thread's CPU time, read over and over while it ends, never goes down: the figure read of a live thread
+/// is never above the final one.
+fn a_threads_cpu_time_never_steps_back_as_it_ends() -> Outcome {
+    for round in 0..300 {
+        let t = new_thread(cpu_clock_ends_at_once, 0)?;
+        let mut last = 0;
+        loop {
+            let now = thread_cpu(t)?;
+            ensure!(
+                now >= last,
+                "round {round}: the CPU time went from {last} to {now}"
+            );
+            last = now;
+            if ex1_signals(t) & sig::TERMINATED != 0 {
+                break;
+            }
+        }
+        let end = thread_cpu(t)?;
+        ensure!(
+            end >= last,
+            "round {round}: the final CPU time {end} is below {last}"
+        );
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
+extern "C" fn cpu_clock_ends_at_once(_: usize) -> ! {
+    sys::thread_exit(0)
+}
+
 fn job_limits_stop_a_thread_bomb() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, 2, u64::MAX)?;
@@ -77327,7 +77765,7 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
     // 192 pages (the crash image is about 73 pages since it reads its startup message, AC1: 128 no longer held the image and its stack), and
-    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for the child's
+    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 82 KiB since HR2) and room for the child's
     // objects beyond them
     let j = job_kb(root, u64::MAX, u64::MAX, 192, 192 * 1024)?;
     let before = sys::debug_stat(109);
@@ -77363,8 +77801,10 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     );
     ensure!(used <= limit + 4096, "and not past it ({used} of {limit})");
     let held = before.wrapping_sub(sys::debug_stat(109)) as i64;
+    // (less the sections of its threads, HR2: charged, and held only while a thread is preempted in a call)
+    let sections = job_use(j, R::Threads)?.0 * kcore::job::THREAD_SECTION_BYTES;
     ensure!(
-        held <= used as i64 + SLACK,
+        held <= (used - sections.min(used)) as i64 + SLACK,
         "the child holds {held} heap bytes for {used} charged: more than {SLACK} uncharged"
     );
     sys::process_kill(p, 1);
@@ -77584,7 +78024,10 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
             "{what}: the child ended on its own (exit code {})",
             sys::process_exit_code(p).a1 as i64
         );
-        let paid = kb - frames * 4096;
+        // (less the sections of its threads, HR2: charged when a thread is made and held only while it is preempted in a call; counted against the heap they
+        // would hide a record that pays too little. `kcore/tests/section_size.rs` holds their size against their own heap)
+        let sections = job_use(j, R::Threads)?.0 * kcore::job::THREAD_SECTION_BYTES;
+        let paid = kb - frames * 4096 - sections as i64;
         if mode == 108 {
             base = (held, paid);
             room = (last.1, last.0);
@@ -84586,8 +85029,12 @@ pub fn app_main() -> i32 {
             a_binding_ends_with_a_handle_sent_by_channel_call,
         ),
         (
-            "a_pager_close_with_no_section_is_left_to_the_memory_worker",
-            a_pager_close_with_no_section_is_left_to_the_memory_worker,
+            "a_pager_close_needs_no_memory",
+            a_pager_close_needs_no_memory,
+        ),
+        (
+            "a_chain_of_pagers_is_destroyed_by_one_call",
+            a_chain_of_pagers_is_destroyed_by_one_call,
         ),
         (
             "a_spawn_round_makes_its_wakes_before_its_preemption_point",
@@ -85067,6 +85514,34 @@ pub fn app_main() -> i32 {
         ("stack_grows_lazily", stack_grows_lazily),
         ("syscall_layer_bounds", syscall_layer_bounds),
         ("cycles_do_not_grow_memory", cycles_do_not_grow_memory),
+        (
+            "a_creation_short_of_room_takes_no_second_section",
+            a_creation_short_of_room_takes_no_second_section,
+        ),
+        (
+            "a_call_that_reaps_at_its_send_takes_no_second_section",
+            a_call_that_reaps_at_its_send_takes_no_second_section,
+        ),
+        (
+            "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
+            a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section,
+        ),
+        (
+            "a_thread_joined_at_its_jobs_limit_can_be_made_again",
+            a_thread_joined_at_its_jobs_limit_can_be_made_again,
+        ),
+        (
+            "threads_that_end_together_are_uncharged_one_a_hart_at_most",
+            threads_that_end_together_are_uncharged_one_a_hart_at_most,
+        ),
+        (
+            "a_cpu_timer_set_on_an_ending_thread_fires",
+            a_cpu_timer_set_on_an_ending_thread_fires,
+        ),
+        (
+            "a_threads_cpu_time_never_steps_back_as_it_ends",
+            a_threads_cpu_time_never_steps_back_as_it_ends,
+        ),
         (
             "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
             a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
@@ -87983,7 +88458,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 349] = [
+    const SHARD_J: [&str; 356] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88133,6 +88608,13 @@ pub fn app_main() -> i32 {
         "memfsd_holds_each_client_account_to_a_file_bytes_quota",
         "memfsd_exits_when_every_client_is_gone",
         "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
+        "a_creation_short_of_room_takes_no_second_section",
+        "a_call_that_reaps_at_its_send_takes_no_second_section",
+        "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
+        "a_thread_joined_at_its_jobs_limit_can_be_made_again",
+        "threads_that_end_together_are_uncharged_one_a_hart_at_most",
+        "a_cpu_timer_set_on_an_ending_thread_fires",
+        "a_threads_cpu_time_never_steps_back_as_it_ends",
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",

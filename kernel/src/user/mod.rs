@@ -299,14 +299,20 @@ fn epoch_work() {
 /// Bounded (CONCURRENCY.md): twice the parts of a full bag. The rounds beyond one bag's are for another hart pinned at the time, which holds the items back
 /// for the length of one lookup; one pinned past the bound leaves the rest to this hart's next safe point.
 ///
+/// **The bag is the one the caller retired into.** A teardown retires its table's blocks and drains with no window between, and it runs either on a
+/// user process's last thread with interrupts off, or on a kernel thread with them on that is pinned to its hart (the teardown worker, and the boot's
+/// and the tests' `user::finish`: `thread::spawn_boot`'s default affinity), so it cannot move between the two. A thread that could (a self-test's free
+/// one) would leave its items to that hart's next safe point.
+///
 /// On a page fault's path no interrupt is taken on top of the fault's frame (X7) and a switch could move the thread: the parts run in one interrupts-off
 /// stretch there (a pager's close that destroys many objects).
-pub(super) fn drain_epoch_bag() {
+pub(super) fn drain_epoch_bag() -> u64 {
     if !klock::kdomain::pending() {
-        return;
+        return 0;
     }
     let let_in = !calls::on_fault_path();
     let rounds = 2 * klock::epoch::Config::KERNEL.bag_cap / klock::kdomain::SAFE_POINT_ITEMS;
+    // (what is left is counted with interrupts still off, on the hart whose bag was drained: the thread may switch, and move, as this returns)
     irq::kept(|k| {
         for _ in 0..rounds {
             let n = klock::kdomain::reclaim_slots();
@@ -320,7 +326,8 @@ pub(super) fn drain_epoch_bag() {
                 k.let_in();
             }
         }
-    });
+        klock::kdomain::queued_here()
+    })
 }
 
 /// `kdomain`'s slot sink (OSP5): a slot the epoch reclaimed goes to the calling hart's cache of the kernel's one store of object slots.

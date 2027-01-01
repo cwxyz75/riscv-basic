@@ -1066,6 +1066,9 @@ pub struct Shared<T: Object> {
     pager_dead: crate::sync::AtomicU32,
     /// ORG1 (K6): adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first). A statistic.
     short_binds: core::sync::atomic::AtomicU32,
+    /// HR2 (INVARIANTS J15): the dying lists handed to the collector by threads that may not pay them (`Dying::orphan`): the top of the slots that hold
+    /// references and of those that wait for a cleanup, and the watched peers' bits. Pushed with a whole list by compare-and-swap, taken whole by a swap.
+    orphans: [crate::sync::AtomicU32; 3],
     /// ORG1 (K9): the slices of owed references paid since boot (`Dying::pay` over a non-empty list), a statistic (`debug_stat` 333).
     slices_paid: AtomicU64,
     /// ORG1 (the leak oracle, `debug_stat` 326): the references the destructions begun put on dying lists (`pushed`) and those paid, and the shells begun and
@@ -1216,6 +1219,11 @@ impl<T: Object> Shared<T> {
             dead_peers: [crate::sync::AtomicU64::new(0)],
             pager_dead: crate::sync::AtomicU32::new(0),
             short_binds: core::sync::atomic::AtomicU32::new(0),
+            orphans: [
+                crate::sync::AtomicU32::new(NIL),
+                crate::sync::AtomicU32::new(NIL),
+                crate::sync::AtomicU32::new(0),
+            ],
             slices_paid: AtomicU64::new(0),
             dy: [const { AtomicU64::new(0) }; 4],
             pass: crate::collect::Words::new(SWEEP_MIN),
@@ -1236,6 +1244,58 @@ impl<T: Object> Shared<T> {
         core::array::from_fn(|_| {
             crate::sync::AtomicU64::new(peers.next().map_or(0, |p| p.load(SeqCst)))
         })
+    }
+
+    /// The handed-over lists' heads, copied (a frame of its own, as `copy_dy`).
+    #[inline(never)]
+    fn copy_orphans(&self) -> [crate::sync::AtomicU32; 3] {
+        let [a, b, c] = &self.orphans;
+        [a, b, c].map(|x| crate::sync::AtomicU32::new(x.load(SeqCst)))
+    }
+
+    /// Put the list of slots that begins at `first` (linked by `dlink`, the caller's alone) on the handed-over list `ready` names.
+    pub(crate) fn orphan_push(&self, ready: bool, first: u32) {
+        if first == NIL {
+            return;
+        }
+        let [refs, cleanups, _] = &self.orphans;
+        let top = if ready { cleanups } else { refs };
+        let mut last = first;
+        while self.link(last, Link::Dying) != NIL {
+            last = self.link(last, Link::Dying);
+        }
+        let mut old = top.load(SeqCst);
+        loop {
+            self.set_link(last, Link::Dying, old);
+            match top.compare_exchange(old, first, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(now) => old = now,
+            }
+        }
+    }
+
+    /// Take a handed-over list whole: its first slot (`NIL` for none), the caller's alone from here.
+    pub(crate) fn orphan_take(&self, ready: bool) -> u32 {
+        let [refs, cleanups, _] = &self.orphans;
+        if ready { cleanups } else { refs }.swap(NIL, SeqCst)
+    }
+
+    /// The watched peers' bits of the lists handed over (`Dying::orphan`), and their take.
+    pub(crate) fn orphan_note_dead(&self, bits: u8) {
+        let [_, _, dead] = &self.orphans;
+        dead.fetch_or(u32::from(bits), SeqCst);
+    }
+
+    /// The bits `orphan_note_dead` collected, taken.
+    pub(crate) fn orphan_take_dead(&self) -> u8 {
+        let [_, _, dead] = &self.orphans;
+        u8::try_from(dead.swap(0, SeqCst)).unwrap_or(0)
+    }
+
+    /// Is a dying list handed over and not taken?
+    pub fn orphans_pending(&self) -> bool {
+        let [refs, cleanups, dead] = &self.orphans;
+        refs.load(SeqCst) != NIL || cleanups.load(SeqCst) != NIL || dead.load(SeqCst) != 0
     }
 
     /// The oracle's counters, copied (a frame of its own: `with_recs` builds the whole shared part on its stack).
@@ -1271,6 +1331,7 @@ impl<T: Object> Shared<T> {
             dead_peers: self.copy_dead_peers(),
             pager_dead: crate::sync::AtomicU32::new(self.pager_dead.load(SeqCst)),
             short_binds: core::sync::atomic::AtomicU32::new(self.short_binds.load(Relaxed)),
+            orphans: self.copy_orphans(),
             slices_paid: AtomicU64::new(self.slices_paid.load(Relaxed)),
             dy: self.copy_dy(),
             pass: self.pass.copy(),

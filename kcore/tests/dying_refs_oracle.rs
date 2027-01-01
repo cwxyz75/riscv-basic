@@ -206,6 +206,22 @@ fn run_two(seed: u64) {
                     "{ctx}: a payment touched the other caller's list"
                 );
             }
+            9 => {
+                // (HR2) a caller that may not pay hands its whole list over, twice running so that a second is put on a first, and the other adopts
+                // both: nothing is lost or paid twice (the audits below)
+                lists[who].orphan(reg.shared());
+                assert!(lists[who].is_quiet(), "{ctx}: a handed list is not empty");
+                if rng.below(2) == 0 {
+                    lists[1 - who].orphan(reg.shared());
+                }
+                let mut taken = lists[1 - who];
+                taken.adopt(reg.shared());
+                lists[1 - who] = taken;
+                assert!(
+                    !reg.shared().orphans_pending(),
+                    "{ctx}: a list handed over was left"
+                );
+            }
             _ => {}
         }
         if step % 11 == 0 {

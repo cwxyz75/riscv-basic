@@ -186,6 +186,11 @@ pub struct ThreadRec {
     /// by the thread itself.
     #[cfg(debug_assertions)]
     hart_section: core::sync::atomic::AtomicBool,
+    /// Debug builds: what the thread has in hand of what it is charged for once (HR2), in one byte so that a check is one load: the full sections taken
+    /// and not given back (`SECTIONS`), a hot answer's buffers (`HOT_BUFS`), and that the charge has been given back (`UNCHARGED_BIT`). Written and
+    /// read by the thread itself.
+    #[cfg(debug_assertions)]
+    holds: core::sync::atomic::AtomicU8,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -286,6 +291,8 @@ impl ThreadRec {
             own_sec: UnsafeCell::new(None),
             #[cfg(debug_assertions)]
             hart_section: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            holds: core::sync::atomic::AtomicU8::new(0),
             paying: core::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
             last_in: AtomicU64::new(0),
@@ -342,8 +349,6 @@ const _: () = assert!(
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
-        // (ORG4: the section of the call the thread sleeps in, its room for wakes given back while it sleeps: one per thread, as a thread is in one call)
-        + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         // (WN2: what is made with the thread: its own section, the two rooms of `OWN_NOTES` entries, and its set of kept calls)
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         + kcore::job::charged_bytes(
@@ -355,6 +360,12 @@ const _: () = assert!(
         )
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::parkedset::ParkedSet>() as u64)
         <= kcore::job::KERNEL_THREAD_BYTES
+);
+// (HR2: the section of the call a thread is in, with its room, or a hot call's buffers, which are no bigger: one or the other wherever the thread can
+// leave its hart (`assert_holds_one`), charged apart from the records; `kcore/tests/section_size.rs` measures its heap)
+const _: () = assert!(
+    kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
+        <= kcore::job::THREAD_SECTION_BYTES
 );
 
 /// The thread table, set once by `init` (a leaked box: the table lives for good).
@@ -1743,10 +1754,155 @@ pub fn hold_hart_section(held: bool) {
     let _ = held;
 }
 
+/// `ThreadRec::holds`: a hot answer's buffers are held.
+#[cfg(debug_assertions)]
+const HOT_BUFS: u8 = 0x80;
+/// `ThreadRec::holds`: the thread has given its charge back and not yet ended.
+#[cfg(debug_assertions)]
+const UNCHARGED_BIT: u8 = 0x40;
+/// `ThreadRec::holds`: the full sections held.
+#[cfg(debug_assertions)]
+const SECTIONS: u8 = 0x3f;
+
+/// Change the calling thread's `holds` and give what it was before (`None`: no thread yet). The thread's own record, which it alone writes, so a load
+/// and a store; interrupts off only to stay on the hart while the record is found.
+#[cfg(debug_assertions)]
+fn change_holds(f: impl FnOnce(u8) -> u8) -> Option<u8> {
+    let was = irq::save_and_disable();
+    let held = running_rec_opt().map(|r| {
+        let held = r.holds.load(Ordering::Relaxed);
+        r.holds.store(f(held), Ordering::Relaxed);
+        held
+    });
+    irq::restore(was);
+    held
+}
+
+/// A take that the rule refuses. What is counted is cleared first, because the panic's own path turns interrupts on and switches.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
+fn refuse_holds(held: u8, what: &str) -> ! {
+    let _ = change_holds(|_| 0);
+    let (sections, bufs) = (held & SECTIONS, held & HOT_BUFS != 0);
+    if held & UNCHARGED_BIT != 0 {
+        panic!("a thread that has given its charge back is at {what}");
+    }
+    panic!("{sections} full sections and {bufs} hot buffers held at {what}");
+}
+
+/// Note that the calling thread took (`true`) or gave back a full section (not its own). **A take is wrong in a thread that already holds one, or a hot
+/// answer's buffers**, whether or not a switch follows: the takes that are legal beside another say so ([`note_section_beside`]). Debug builds only.
+#[inline]
+#[track_caller]
+pub fn note_full_section(taken: bool) {
+    #[cfg(debug_assertions)]
+    if !taken {
+        let _ = change_holds(|h| {
+            if h & SECTIONS == 0 {
+                h
+            } else {
+                h.saturating_sub(1)
+            }
+        });
+    } else if let Some(held) = change_holds(|h| h.saturating_add(1)) {
+        if held != 0 {
+            refuse_holds(held, "a take of a full section");
+        }
+    }
+    let _ = taken;
+}
+
+/// A take beside what the thread holds (HR2), by a caller that keeps interrupts off from the take to the give back: no window and no block is in between
+/// (`call::with_section`, `CallCx::new_with`). One closure opens a window inside it, `lifecycle::cpu_subject_gone`, on paths where the thread holds nothing
+/// else; the check at the window is what would catch another. Debug builds only.
+#[inline]
+#[track_caller]
+pub fn note_section_beside() {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(
+            !irq::enabled(),
+            "a section taken beside another with interrupts on"
+        );
+        let _ = change_holds(|h| h.saturating_add(1));
+    }
+}
+
+/// Does the calling thread hold a full section? Debug builds know; a release `fault-alloc` kernel answers yes (`faultalloc::reap_left`).
+#[cfg(feature = "fault-alloc")]
+pub fn holds_full_section() -> bool {
+    #[cfg(debug_assertions)]
+    return change_holds(|h| h).is_some_and(|h| h & SECTIONS != 0);
+    #[cfg(not(debug_assertions))]
+    true
+}
+
+/// Note that the calling thread holds (`true`) or no longer holds the buffers of a hot call's answer; taken while it holds a section is wrong, as
+/// [`note_full_section`]. Debug builds only: `held` is not asked otherwise (a release kernel pays nothing for the note).
+#[inline]
+#[track_caller]
+pub fn note_hot_bufs(held: impl FnOnce() -> bool) {
+    #[cfg(debug_assertions)]
+    if !held() {
+        let _ = change_holds(|h| h & !HOT_BUFS);
+    } else if let Some(was) = change_holds(|h| h | HOT_BUFS) {
+        if was & !HOT_BUFS != 0 {
+            refuse_holds(was, "a take of a hot answer's buffers");
+        }
+    }
+    let _ = held;
+}
+
+/// **A thread has one full section or one set of a hot answer's buffers, never two of these, wherever it can leave its hart** (HR2): what lets the
+/// charge made at its creation be for one section. And a thread that has given its charge back does not leave its hart before it ends. Asked where a
+/// debug kernel's thread can leave its hart: at a block, at a window, at a preemption point that switches, and (`calls::switch_point`) on a fault's
+/// path. One load. Interrupts off.
+#[cfg(debug_assertions)]
+#[track_caller]
+pub fn assert_holds_one(what: &str) {
+    let Some(r) = running_rec_opt() else { return };
+    let held = r.holds.load(Ordering::Relaxed);
+    if held > 1 && held != HOT_BUFS {
+        refuse_holds(held, what);
+    }
+}
+
+/// The threads between giving their charge back and ending, and the most there have been at once (debug builds; `debug_stat` 457).
+#[cfg(debug_assertions)]
+static UNCHARGED: AtomicU64 = AtomicU64::new(0);
+#[cfg(debug_assertions)]
+static UNCHARGED_PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread has given its charge back (HR2, `lifecycle::thread_over`): from here to its end it is not switched out, so there is at most one such
+/// thread a hart. Debug builds only (`assert_holds_one`).
+pub fn note_uncharged() {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(!crate::irq::enabled(), "uncharged with interrupts on");
+        if change_holds(|h| h | UNCHARGED_BIT).is_some() {
+            let now = UNCHARGED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            UNCHARGED_PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The most threads there have been at once with their charge given back (0 in a release build).
+pub fn uncharged_peak() -> u64 {
+    #[cfg(debug_assertions)]
+    return UNCHARGED_PEAK.load(Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    0
+}
+
 /// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
 /// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
 #[track_caller]
 fn assert_no_hart_section() {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| assert_holds_one("a block"));
     // (two negative controls keep the hart's section through a sleep on purpose, for their own test to catch)
     #[cfg(debug_assertions)]
     if !cfg!(any(
@@ -2143,6 +2299,13 @@ pub fn preempt_point() {
     let me = crate::percpu::this();
     // (a hart that holds the others stopped keeps its thread: the switch is made at the first point after the hold, `need_resched` stays set)
     if me.need_resched.load(Ordering::Relaxed) && !me.stopping.load(Ordering::Relaxed) {
+        // (HR2: the thread leaves its hart here; a point that switches nothing asks nothing)
+        #[cfg(debug_assertions)]
+        {
+            let was = irq::save_and_disable();
+            assert_holds_one("a switch at a preemption point");
+            irq::restore(was);
+        }
         // (the hart makes its own designation right, then switches: the settle a wake deferred)
         reschedule_this_hart();
     }
@@ -3407,6 +3570,10 @@ pub fn exit() -> ! {
     irq::off(|| {
         let h = my_hart();
         let transit_at_exit = sched().in_transit(h);
+        #[cfg(debug_assertions)]
+        if change_holds(|h| h & !UNCHARGED_BIT).is_some_and(|h| h & UNCHARGED_BIT != 0) {
+            UNCHARGED.fetch_sub(1, Ordering::Relaxed);
+        }
         {
             let sc = sched();
             sc.exit_on(h).expect("running thread");

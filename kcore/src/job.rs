@@ -41,7 +41,13 @@ pub const UNLIMITED: u64 = u64::MAX;
 /// as long as the thread lives (T294). The heap is counted as the allocator charges it (`charged_bytes`), amortised over the tables' growth.
 /// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5852 each since TTB2) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
-pub const THREAD_RECORD_BYTES: u64 = 7296;
+pub const THREAD_RECORD_BYTES: u64 = THREAD_BASE_BYTES + THREAD_SECTION_BYTES;
+/// The records' part of [`THREAD_RECORD_BYTES`].
+pub const THREAD_BASE_BYTES: u64 = 7296;
+/// The section a thread's call can hold, made or taken from its hart while the call runs or is preempted (HR2): the heap of a section fitted for a call,
+/// as the allocator charges it. One per thread: a thread holds at most one full section, or a hot call's buffers (which are part of this size), wherever it can
+/// leave its hart. Held by `kcore/tests/section_size.rs` against the measured heap.
+pub const THREAD_SECTION_BYTES: u64 = 12_544;
 /// What a thread's FP and vector register state costs (`fp::FP_STATE_BYTES` and `fp::vec_state_bytes(vlenb)`), charged with the thread when it is made and given back
 /// when it ends, so that a thread's first use of either unit never meets a limit (T388): a job at its limit refuses the thread (QUOTA) and does not kill a thread that
 /// is already running. The machine's vector register length is known only at boot: the kernel sets this once, before the first user thread (`set_thread_state_bytes`);

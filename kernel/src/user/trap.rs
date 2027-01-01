@@ -1270,6 +1270,11 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
+        // (HR2) 457: the most threads there have been at once with their charge given back and not ended (debug builds; else 0)
+        457 => Some(crate::thread::uncharged_peak()),
+        // (HR2) 461: `a2` = 1 has the calling thread's next `finish_full` find its hart's spare buffers gone once it has paid (1 if armed, 0 in a
+        // build with no debug assertions), `a2` = 2 disarms; `a2` = 0: how many times that has happened
+        461 => Some(super::hot::lose_hart_bufs(a[2])),
         460 => Some(super::lifecycle::LEFT_AT_END.load(Ordering::Relaxed)),
         // (STR14) 413: the hold nodes of the donation graph made and not retired (a file's append hold, a stream's seek hold: one each, made with the record and retired after it)
         413 => Some(crate::thread::hold_nodes_live() as u64),
@@ -1614,11 +1619,15 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
             crate::heap::faultalloc::arm_at_parked_wait();
             return Some(0);
         }
-        // (HR1) 453: the memory worker holds back the queued pager closes (`a2` = 1) or runs them (0); a larger `a2` is a handle for the next spawn's stale
-        // round (`faultalloc::test_knob`)
+        // (HR1) 453: `a2` is a handle for the calling thread's next spawn's stale round, or 0 (`faultalloc::test_knob`)
         453 => {
             crate::heap::faultalloc::test_knob(a[2]);
             return Some(0);
+        }
+        // (HR2) 456: `a2` = n leaves a pending reap to the calling thread's nth meeting of it with a section held; 0 disarms, 1 if it was made
+        // (`faultalloc::set_reap`)
+        456 => {
+            return Some(u64::from(crate::heap::faultalloc::set_reap(a[2])));
         }
         // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
         449 => {
@@ -3262,9 +3271,8 @@ fn room_restart(
     if !core::mem::take(&mut cx.room.wait) {
         return false;
     }
-    super::collector::help();
-    // (what the slice destroyed: the pages of a VMO, a peer's waiters)
-    notify();
+    // (what the slice destroyed, the pages of a VMO and a peer's waiters, is paid on the call's own section, HR2)
+    cx.help_collector();
     // (KW1: a preemption point between two rounds; a thread that was killed meanwhile does not make the call again)
     crate::irq::window();
     super::lifecycle::killed_now().is_none()

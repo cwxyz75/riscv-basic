@@ -206,16 +206,23 @@ impl KernelMachine {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.reg, obj).filter(|t| {
-            s.procs
-                .get(&pid)
-                .is_some_and(|p| p.lock().live_tids.contains(t))
+        let tid = ipc::thread_object_tid(&s.reg, obj);
+        if tid.is_some() && !self.room(1) {
+            return;
+        }
+        // (the figure is read in the hold of `PROC` that finds the thread live: its final one is stored in the hold that takes it out, so no later read
+        // is lower, HR2)
+        let tid = tid.filter(|t| {
+            s.procs.get(&pid).is_some_and(|p| {
+                let g = p.lock();
+                let live = g.live_tids.contains(t);
+                if live {
+                    self.cpu.try_push((*t, thread::cpu_ns(*t))).reserved();
+                }
+                live
+            })
         });
         if let Some(t) = tid {
-            if !self.room(1) {
-                return;
-            }
-            self.cpu.try_push((t, thread::cpu_ns(t))).reserved();
             (self.sched, self.sched_live) =
                 sched_of(s, t).map_or_else(Default::default, |r| ((t, r), true));
         }
@@ -903,6 +910,9 @@ fn switch_point() {
         crate::percpu::this().held.with(|h| h.is_empty()),
         "a switch point on a fault's path with a lock held"
     );
+    // (HR2: asked whether or not a switch is wanted just now)
+    #[cfg(debug_assertions)]
+    thread::assert_holds_one("a switch point on a fault's path");
     thread::preempt_point();
 }
 
@@ -1843,12 +1853,6 @@ pub(super) fn stream_word_call(cx: &mut super::call::CallCx, seek: bool, a: [u64
 /// pager's object made the hot way.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    // (HR1: the room to leave the close of the kernel's end to the memory worker, made while a refusal is still a plain failure)
-    let mut close = crate::deferred::PagerCloseNode::try_new()
-        .and_then(|node| ksys::pager::close_room(Some(node)).ok().flatten());
-    if close.is_none() {
-        return Err((Status::NoMemory, None, None));
-    }
     let was = irq::save_and_disable();
     let r = {
         let (mut objs, caller) = cx.split();
@@ -1858,7 +1862,7 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
             (caller.handles, caller.job),
             super::ktable(),
             &mut kmem::lazy_jobs(),
-            (a, &mut close),
+            a,
         )
     };
     irq::restore(was);
