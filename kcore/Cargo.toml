@@ -273,6 +273,9 @@ fault-ledger-report-no-stock = []
 fault-ledger-check-then-add = []
 fault-ledger-take-store = []
 fault-ledger-take-no-busy = []
+# OD515's negative control: a hinted cell believed without looking at which job it holds (another job's stock taken as this one's; `ledger_model` and
+# `ledger_concurrency` must fail with it, loom and shuttle).
+fault-ledger-hint-unchecked = []
 # LGS1's review: a fill of a cell that does not look again after it (`recheck`: a credit stocked under a lowering racing it) and a clear of a lowered limit's
 # mark that ignores a marking since its look (the mark lost); `ledger_concurrency` must fail with each under shuttle.
 fault-ledger-no-recheck = []

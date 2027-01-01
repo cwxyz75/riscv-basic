@@ -125,7 +125,7 @@ fn check(h: usize, now: u64) {
         return;
     }
     if REPORTED_TAKES.swap(takes, Ordering::SeqCst) != takes {
-        report(started, now, long);
+        report(started, now, Some(long));
         REPORTED_TAKES.store(crate::console::output_takes(), Ordering::SeqCst);
     }
 }
@@ -151,27 +151,53 @@ fn idle_and_held(h: usize, started: usize, now: u64) -> bool {
     now.saturating_sub(since) >= HOLD_NS
 }
 
+/// The report on request (`debug_stat` 476, test kernels).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn report_now() {
+    report(crate::smp::started(), crate::timer::now_ns(), None);
+}
+
+/// The report's first line (a frame of its own: KT13). `stalled`: `Some(long)` from the watch, `None` for a report a test asked for, which says so and not that the system was quiet.
 #[inline(never)]
 #[cold]
-fn report(started: usize, now: u64, long: bool) {
+fn header(started: usize, now: u64, stalled: Option<bool>) {
     use core::fmt::Write as _;
     let mut out = crate::console::Console;
-    let (quiet, harts) = if long {
-        (BUSY_QUIET_NS, "whatever the harts do")
-    } else {
-        (QUIET_NS, "every hart idle")
-    };
-    let _ = writeln!(
-        out,
-        "stalldiag: no output for {} s, {harts}, of {started} (now {} ms)",
-        quiet / 1_000_000_000,
-        now / 1_000_000
-    );
+    match stalled {
+        Some(long) => {
+            let (quiet, harts) = if long {
+                (BUSY_QUIET_NS, "whatever the harts do")
+            } else {
+                (QUIET_NS, "every hart idle")
+            };
+            let _ = writeln!(
+                out,
+                "stalldiag: no output for {} s, {harts}, of {started} (now {} ms)",
+                quiet / 1_000_000_000,
+                now / 1_000_000
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "stalldiag: asked for by a test, no stall, of {started} (now {} ms)",
+                now / 1_000_000
+            );
+        }
+    }
+}
+
+#[inline(never)]
+#[cold]
+fn report(started: usize, now: u64, stalled: Option<bool>) {
+    use core::fmt::Write as _;
+    let mut out = crate::console::Console;
+    header(started, now, stalled);
     for h in 0..started {
         hart_line(h, now);
     }
     // (the lines below allocate, and an allocation that fails panics: beside busy harts with frames tight, a quiet test must not be ended by its report)
-    if long && crate::kmem::frames_tight() {
+    if crate::kmem::frames_tight() {
         let _ = writeln!(
             out,
             "stalldiag: frames are tight: threads and processes not listed"

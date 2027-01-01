@@ -636,8 +636,12 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-shuttle
 
-# The second part of the ledger's job (from `fault-ledger-no-recheck` on), a CI job of its own (`models (ledger, 2)`): the one job took 527 of its 600 s on the sockets epic's gate, run 52423673952 (TESTING.md, Budgets).
+# The second part of the ledger's job (from the `fault-ledger-hint-unchecked` controls on: OD515's, against the model and against the stale-hint
+# test under loom and shuttle; then `fault-ledger-no-recheck` on), a CI job of its own (`models (ledger, 2)`): the one job took 527 of its 600 s on the sockets epic's gate, run 52423673952 (TESTING.md, Budgets).
 os-models-ledger-2:
+	@scripts/neg_control.sh 'fault-ledger-hint-unchecked was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-hint-unchecked --test ledger_model --target-dir target/neg-ledger
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-hint-unchecked was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-hint-unchecked --test ledger_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-hint-unchecked was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-hint-unchecked --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-no-recheck was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-no-recheck --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-clear-unversioned was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-clear-unversioned --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-charge-no-remark was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-charge-no-remark --test ledger_concurrency --target-dir target/neg-shuttle

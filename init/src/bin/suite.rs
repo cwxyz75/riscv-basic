@@ -2104,6 +2104,8 @@ fn fill_threads(root: u64, limit: u64) -> Outcome {
         made += 1;
     };
     let used = job_use(root, R::Threads)?.0;
+    // (the stall report of a system this large allocates a bounded amount: it stopped the kernel before it did)
+    sweep_stat(476, 0);
     ok(sys::process_kill(p, 5), "kill the child")?;
     wait_ended(p, 20_000)?;
     sys::handle_close(m);
@@ -51077,7 +51079,7 @@ fn short_of_room_with_garbage(before: u64) -> Outcome {
     Ok(())
 }
 
-/// HR2 (OD515): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// HR2 (OD516): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
 /// is charged for one: a debug kernel stops at a take of a second.
 fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
     settle_collector()?;
@@ -51123,7 +51125,7 @@ extern "C" fn hr2_reply_server(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// HR2 (OD515): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// HR2 (OD516): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
 /// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
 /// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
 /// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 456 leaves the reap to that place, `fault-alloc` kernels; 444 sends
@@ -80602,20 +80604,17 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
         ..spawn_rec(spawn_wait_event)
     };
     let mut ts: Vec<u64> = Vec::new();
-    loop {
+    // (what is wrong is judged once the threads made are ended: one failure stays one)
+    let mut refused = None;
+    while ts.len() <= 512 {
         let r = sys::thread_spawn(me, &big);
         if r.status != 0 {
-            ensure_eq!(st(r), Some(S::NoMemory), "a full arena is NO_MEMORY");
+            refused = st(r);
             break;
         }
         ts.push(r.a1 as u64);
-        ensure!(ts.len() <= 512, "more stacks than the arena can hold");
     }
-    ensure!(
-        !ts.is_empty() && ts.len() < 100,
-        "{} 64 MiB stacks fit the machine's commit limit",
-        ts.len()
-    );
+    let made = ts.len();
     ensure_eq!(
         st(sys::object_signal(ev, 0, 1 << 24)),
         Some(S::Ok),
@@ -80626,6 +80625,11 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
         ensure_eq!(w.status, 0, "a thread ended");
         sys::handle_close(t);
     }
+    ensure_eq!(refused, Some(S::NoMemory), "a full arena is NO_MEMORY");
+    ensure!(
+        made != 0 && made < 100,
+        "{made} 64 MiB stacks fit the machine's commit limit"
+    );
     ensure_eq!(st(sys::object_signal(ev, 1 << 24, 0)), Some(S::Ok), "clear");
     let r = ok(
         sys::thread_spawn(me, &big),
@@ -80796,14 +80800,14 @@ fn two_thousand_threads_live() -> Outcome {
     };
     let started = sys::clock_get();
     let mut ts: Vec<u64> = Vec::new();
+    // (a refused spawn ends the loop, not the test: what was started is ended first, so that one failure stays one)
+    let mut refused = 0;
     for _ in 0..2000 {
         let r = sys::thread_spawn(me, &rec);
-        ensure!(
-            r.status == 0,
-            "thread_spawn: status {} after {} threads",
-            r.status,
-            ts.len()
-        );
+        if r.status != 0 {
+            refused = r.status;
+            break;
+        }
         ts.push(r.a1 as u64);
         if ts.len().is_multiple_of(250) {
             progress(
@@ -80836,6 +80840,11 @@ fn two_thousand_threads_live() -> Outcome {
         sys::handle_close(t);
     }
     sys::handle_close(ev);
+    ensure!(
+        refused == 0,
+        "thread_spawn: status {refused} after {} threads",
+        ts.len()
+    );
     Ok(())
 }
 
@@ -90056,14 +90065,17 @@ fn init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them() -> Outcom
     // (the teardown drains the table in slot order, 256 handles a slice, and pays the dying list after each: the pager's death meets a waiting request only if a request's slot is a
     // slice or more above the pager's. Free slots come off a stack, so the order is not the creation order: make requests until it holds, and fail if it never does)
     let slot = |h: u64| h & 0xff_ffff;
-    // (the layout is made, not hoped for: events are made and kept until one lies a slice above the pager (the free stack left by the tests before this one may hold any
-    // number of low slots, which they pop first), then closed lowest first, so the highest slot is on top of the stack and the first request takes it)
+    // (the layout is made, not hoped for: handles are made and kept until one lies a slice above the pager (the free stack left by the tests before this one may hold any
+    // number of low slots, which they pop first), then closed lowest first, so the highest slot is on top of the stack and the first request takes it. The handles are
+    // duplicates of one event and not events: how many it takes depends on the pager's slot, which the tests before this one decide (after the 100,000 handles of
+    // `a_dead_processs_handle_blocks_leave_the_bag_before_terminated` it is near 100,000), and that many events are past the object cap: `event_create` NO_MEMORY)
+    let one = event()?;
     let mut fill = Vec::new();
     // (a high slot comes within slot(pager) + 257 pops at the latest: every slot popped is a different one)
     while !fill.iter().any(|&e| slot(e) >= slot(pager) + 256)
         && (fill.len() as u64) <= slot(pager) + 257
     {
-        fill.push(event()?);
+        fill.push(ok(sys::handle_duplicate(one, Rights::SAME.0), "a duplicate")?.a1 as u64);
     }
     fill.sort_by_key(|&e| slot(e));
     for e in fill {
