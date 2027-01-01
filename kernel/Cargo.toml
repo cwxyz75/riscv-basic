@@ -67,6 +67,9 @@ fatal-trap-demo = []
 # The latency trace (slice B, SCHED-SMP-SPEC 3.12): per hart the longest interrupts-off span and its site, and per syscall
 # the calls and their time; printed at the end of the run (`make os-latency`). Off: no code at all.
 latency-trace = []
+# The latency trace's marks for `scripts/irqoff.py` (docs/reference/TEST-TOOLS.md): a hint instruction at each end of an interrupts-off span and at a
+# contended lock take, which a QEMU plugin counts between. For a person's measurement; no gate builds it.
+latency-marks = ["latency-trace"]
 # Boot with the plain round-robin scheduling class instead of fixed-priority (OD32).
 # The priority-specific self-tests are skipped; the generic ones must still pass.
 sched-round-robin = []

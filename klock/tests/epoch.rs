@@ -110,6 +110,22 @@ fn the_quick_look_follows_the_bags_on_each_hart() {
 }
 
 #[test]
+fn a_bounded_reclaim_takes_the_oldest_and_leaves_the_rest_for_the_next() {
+    on_hart(0);
+    let d = domain(1);
+    for i in 0..6 {
+        d.retire(i).unwrap();
+    }
+    let mut got = vec![];
+    assert_eq!(d.reclaim_at_most(4, |x| got.push(x)), 4);
+    assert_eq!(got, [0, 1, 2, 3]);
+    assert!(d.pending_anywhere() && d.pending_here(), "two are left");
+    assert_eq!(d.reclaim_at_most(4, |x| got.push(x)), 2);
+    assert_eq!(got, [0, 1, 2, 3, 4, 5]);
+    assert!(!d.pending_anywhere());
+}
+
+#[test]
 fn items_come_back_in_the_order_they_were_retired() {
     on_hart(0);
     let d = domain(1);

@@ -17936,7 +17936,7 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
-/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (256) at a
+/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (32) at a
 /// time, a preemption point between two (T206, KW1): `debug_stat` 379 counts them.
 fn process_kill_takes_windows_in_slices() -> Outcome {
     const HANDLES: u64 = 4096;
@@ -17960,9 +17960,38 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
     ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
     wait_ended(p, 3000)?;
     let got = sys::debug_stat(379).wrapping_sub(before);
-    at_least_between_slices("process_kill (teardown)", got, HANDLES, 256)?;
+    at_least_between_slices("process_kill (teardown)", got, HANDLES, 32)?;
     sys::handle_close(p);
     sys::handle_close(e);
+    Ok(())
+}
+
+/// T284: a process's handle table of 100,000 handles has tens of directory blocks, retired after the teardown's last payment. They go back before the
+/// process is declared over: no other hart can empty the tearing hart's epoch bag, which may reach no safe point again for as long as it runs one
+/// compute-bound thread. `debug_stat` 460: the items left in that bag at TERMINATED. Without the teardown's drain: one per block.
+fn a_dead_processs_handle_blocks_leave_the_bag_before_terminated() -> Outcome {
+    const HANDLES: usize = 100_000;
+    let (of, dups) = handles_of_a_few_objects(HANDLES)?;
+    let p = proc_create()?;
+    let src = me()?;
+    let r = sys::process_clone_handles(src, p);
+    for d in dups {
+        sys::handle_close(d);
+    }
+    sys::handle_close(src);
+    for h in of {
+        sys::handle_close(h);
+    }
+    ok(r, "copy the table into the new process")?;
+    ensure_eq!(
+        st(sys::process_kill(p, 1)),
+        Some(S::Ok),
+        "kill the unstarted process"
+    );
+    wait_ended(p, 30_000)?;
+    let left = sys::debug_stat(460);
+    ensure!(left <= 8, "{left} items left in the bag at TERMINATED");
+    sys::handle_close(p);
     Ok(())
 }
 
@@ -73000,6 +73029,7 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
             b"exit",
             b"killed",
             b"identity",
+            b"forkwait",
         ],
     )
 }
@@ -73093,6 +73123,11 @@ fn sigrestart_case(case: &[u8]) -> Outcome {
     }
     ensure_eq!(code, 0, "ctest sigrestart");
     Ok(())
+}
+
+/// A handler that forks over a call the server has read: the parent takes the reply, the child is `EINTR`.
+fn a_fork_over_a_kept_call_leaves_it_to_the_parent() -> Outcome {
+    sigrestart_case(b"forkkept")
 }
 
 /// SGN2 (OD454): `MakeRoom` interrupted before and after the server read it, with and without `SA_RESTART`: the handler runs while the server has
@@ -85382,6 +85417,10 @@ pub fn app_main() -> i32 {
             process_kill_takes_windows_in_slices,
         ),
         (
+            "a_dead_processs_handle_blocks_leave_the_bag_before_terminated",
+            a_dead_processs_handle_blocks_leave_the_bag_before_terminated,
+        ),
+        (
             "process_clone_handles_takes_windows_in_slices",
             process_clone_handles_takes_windows_in_slices,
         ),
@@ -85830,6 +85869,7 @@ pub fn app_main() -> i32 {
         ("a_fault_in_one_thread_leaves_the_others_running", a_fault_in_one_thread_leaves_the_others_running),
         ("fork_works_with_a_signal_thread", fork_works_with_a_signal_thread),
         ("a_fork_inside_a_handler_returns_in_both", a_fork_inside_a_handler_returns_in_both),
+        ("a_fork_over_a_kept_call_leaves_it_to_the_parent", a_fork_over_a_kept_call_leaves_it_to_the_parent),
         ("a_second_signal_during_the_return_is_handled", a_second_signal_during_the_return_is_handled),
         ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
@@ -88103,7 +88143,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 355] = [
+    const SHARD_J: [&str; 356] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88277,6 +88317,7 @@ pub fn app_main() -> i32 {
         "process_unmap_takes_windows_in_slices",
         "handle_close_takes_windows_in_slices",
         "process_kill_takes_windows_in_slices",
+        "a_dead_processs_handle_blocks_leave_the_bag_before_terminated",
         "process_resume_takes_windows_in_slices",
         "job_set_sched_takes_windows_in_slices",
         "job_set_sched_caps_the_subtree_and_no_other_thread",
@@ -88482,7 +88523,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 99] = [
+    const SHARD_M: [&str; 100] = [
         "a_handler_is_given_the_interrupted_calls_context",
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
@@ -88574,6 +88615,7 @@ pub fn app_main() -> i32 {
         "a_fault_in_one_thread_leaves_the_others_running",
         "fork_works_with_a_signal_thread",
         "a_fork_inside_a_handler_returns_in_both",
+        "a_fork_over_a_kept_call_leaves_it_to_the_parent",
         "a_second_signal_during_the_return_is_handled",
         "a_program_that_catches_nothing_has_no_signal_thread",
         "a_fault_in_the_signal_thread_ends_the_process",

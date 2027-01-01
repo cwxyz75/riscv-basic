@@ -692,9 +692,13 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
         if !more && sec.dying().is_quiet() {
             break;
         }
+        // (what the slice retired goes back now: a payment of many slices reaches no other safe point)
+        super::drain_epoch_bag();
         // (KW1: a preemption point between two slices; a switch point on a page fault's path, X7: a pager wait's tick that closed a dead pager's end)
         super::calls::slice_point();
     }
+    // (the last slice's too)
+    super::drain_epoch_bag();
     thread::paying_leave();
     crate::census::set_path_off(was);
     // (AVR1, OD417: the payer whose destructions took the last reader of a pager's request channel (and only that payer: its list's mask, `StepOut::dead_peers`)

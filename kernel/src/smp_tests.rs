@@ -5,7 +5,7 @@ use crate::percpu;
 use crate::{smp, thread};
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kcore::sched2::MS;
 
 type Test = (&'static str, fn() -> Result<(), String>);
@@ -292,6 +292,61 @@ fn hart_window_report(a: &[[u64; 6]], b: &[[u64; 6]], elapsed_ns: u64) -> String
         let _ = write!(out, "{}, {})", y[4], y[5]);
     }
     out
+}
+
+static PIN_HELD: AtomicBool = AtomicBool::new(false);
+static RETIRED_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn count_a_drop(_: usize) {
+    RETIRED_DROPPED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// A read section held for 50 ms.
+fn pin_holder(_: usize) {
+    let was = crate::irq::save_and_disable();
+    {
+        let _section = klock::kdomain::pin();
+        PIN_HELD.store(true, Ordering::SeqCst);
+        let until = thread::now_ns() + 50 * MS;
+        while thread::now_ns() < until {
+            core::hint::spin_loop();
+        }
+    }
+    crate::irq::restore(was);
+}
+
+fn retirer(n: usize) {
+    for _ in 0..n {
+        klock::kdomain::retire_raw(1, count_a_drop);
+    }
+}
+
+/// T284: a hart that goes offline empties its epoch bag first, also when another hart is inside a read section and nothing is due yet: no other hart can
+/// empty it afterwards. Fails if the draining hart goes on once a reclaim gives back nothing.
+fn a_hart_going_offline_waits_for_its_bag() -> Result<(), String> {
+    const ITEMS: usize = 8;
+    if smp::started() < 3 {
+        return Ok(());
+    }
+    PIN_HELD.store(false, Ordering::SeqCst);
+    RETIRED_DROPPED.store(0, Ordering::SeqCst);
+    let holder = thread::spawn_on("pin_holder", 20, pin_holder, 0, 1);
+    while !PIN_HELD.load(Ordering::SeqCst) {
+        core::hint::spin_loop();
+    }
+    thread::join(thread::spawn_on("retirer", 20, retirer, ITEMS, 2));
+    let off = thread::hart_set_online(2, false);
+    let dropped = RETIRED_DROPPED.load(Ordering::SeqCst);
+    thread::join(holder);
+    off.map_err(|e| format!("hart 2 would not go offline: {e:?}"))?;
+    thread::hart_set_online(2, true).map_err(|e| format!("hart 2 would not come back: {e:?}"))?;
+    if dropped != ITEMS {
+        return Err(format!(
+            "hart 2 went offline with {} of {ITEMS} retired blocks in its bag",
+            ITEMS - dropped
+        ));
+    }
+    Ok(())
 }
 
 /// PM1 (KERNEL-V1-SPEC 5.3): harts go offline and come back in a random order while sleepers keep waking (their timers migrate), the last online hart refuses, and the
@@ -831,6 +886,10 @@ pub const TESTS: &[Test] = &[
     (
         "harts_go_offline_and_come_back",
         harts_go_offline_and_come_back,
+    ),
+    (
+        "a_hart_going_offline_waits_for_its_bag",
+        a_hart_going_offline_waits_for_its_bag,
     ),
     ("harts_come_online", harts_come_online),
     ("ipi_reaches_every_hart", ipi_reaches_every_hart),
