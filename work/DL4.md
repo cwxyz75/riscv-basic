@@ -97,4 +97,6 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
   window; the entries go in after it). That is for a VMO with no parent, today the boot image. memfsd's per-file VMOs are children of it, so their pages
   are still looked up one by one up the chain, and their entries written under the lock, in one family shared by every program. About 30 lines: a
   read-only child with no pages of its own reads its parent's window at its offset (`window_lookup`), and `frozen` accepts it.
+- **Look at this lock again with more harts, and when the File mappings bring every program to it** (figures: OD512): when four programs fault all their
+  text at once on four harts, a take of the one family's lock is still found held about 45% of the time. No wall time is lost to it today.
 - **D21 is not measured again:** `spawnmany` starts its children through the launcher from memfsd's File, which this piece does not change.
