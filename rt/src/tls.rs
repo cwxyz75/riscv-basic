@@ -16,9 +16,9 @@
 //! being made and for a thread that enters at the program's entry after modules were added.
 
 use crate::{set_thread_pointer, sys, thread_pointer};
-#[cfg(feature = "heap")]
 use core::alloc::GlobalAlloc as _;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kshared::tls::{self, Module, ThreadLayout};
 
 /// The thread-specific values a [`Tcb`] keeps inline (the C library's `pthread_key_t` hot path); keys past these are in [`Posix::more`].
@@ -60,6 +60,14 @@ pub struct Posix {
     pub sleep: usize,
 }
 
+/// A thread's place in the list of the walks of `exit` and `fflush(NULL)` that wait for a busy stream.
+pub struct Walker {
+    pub next: AtomicUsize,
+    pub linked: AtomicBool,
+    /// A holder has interrupted the thread for it.
+    pub woken: AtomicBool,
+}
+
 /// The per-thread signal state (SGN2): the C library's (`libc/src/sig.rs`). All zero is a thread that blocks and has nothing. Atomics because a signal
 /// handler runs on the thread in the middle of the code that uses them, and SGN4 writes `pending` from other threads.
 #[repr(C)]
@@ -75,8 +83,16 @@ pub struct SignalState {
     pub altstack_size: AtomicUsize,
     /// The save area the C library's signal thread made for this thread's frames (0: none; SGN3).
     pub save: AtomicUsize,
-    /// The signal frames live on the thread's stacks (SGN3).
-    pub frames: AtomicU32,
+    /// Which `fork` child the process is, which tells its parked places from its parent's.
+    pub forks: AtomicU32,
+    /// Entries made so far: an entry's id, which rises.
+    pub serial: AtomicU64,
+    /// Handlers running, and those of them on frames the signal thread made (a test hook). One left by a jump is still counted.
+    pub running: AtomicU32,
+    pub framed: AtomicU32,
+    /// The mapping of the stack the thread began on: until `own_hi` is set, `own_lo` is an address on it.
+    pub own_lo: AtomicUsize,
+    pub own_hi: AtomicUsize,
     /// The thread holds the lock of the C library's table of actions (SGN3): the signal thread then does not take it for a fault of this one.
     pub table: AtomicU32,
     /// How many C library entries the thread is inside (0: the program's own code, or a sleep): no handler runs on the way out of an inner one.
@@ -119,32 +135,41 @@ pub struct SignalState {
     /// Inside a call that waits under a mask of its own (`sigsuspend`, `ppoll`): the mask that was. The process server is told as
     /// blocked what both block, so that it is never told of less than the mask the call puts back.
     pub masked_was: AtomicU64,
-    /// The handlers running when the outermost such wait began (`frames` and `nest` together): a `longjmp` to as few leaves it.
-    pub masked_at: AtomicU32,
-    /// The mask that the innermost such wait puts back (a handler's `ucontext` says it, and may change it), and the handlers (frames and
-    /// nest) that ran when the wait began, plus one (0: no wait).
+    /// The mask that the wait whose code runs puts back (a handler's `ucontext` says it, and may change it), and whether there is
+    /// such a wait (1).
     pub under_mask: AtomicU64,
     pub under_at: AtomicU32,
-    /// What lies under the innermost handler the thread runs itself, which a jump out of a handler further in leaves standing: the calls
-    /// parked (low byte), whether a call's frames are there (bit 8), and whether that call is a cancellation point (bit 9). 0 outside a handler.
-    pub handler_base: AtomicU32,
-    /// The record of the server call the thread is making with handlers let in (`libc`'s `ServerCall`), 0 in the program's own code and
-    /// in every handler.
+    /// The record of the wait whose code runs (`libc`'s `WaitRecord`), 0 in the program's own code and in every handler.
     pub in_call: AtomicUsize,
-    /// The signal thread's frame whose handler is about to run, over a call left in its record: a signal delivered first is as one in
-    /// that call's wait. 0 otherwise.
-    pub arriving: AtomicUsize,
-    /// The handlers the library itself has called and not had back.
-    pub nest: AtomicU32,
     /// The signals the C library counts this thread as not blocking, in its count of who could take each (SGN7).
     pub counted: AtomicU64,
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
-    /// The C library's stream locks the calls now under way hold: the newest record (on the thread's stack). A `siglongjmp`,
-    /// a handler's changed `pc`, `pthread_exit` or `exit` lets go of the ones whose calls it leaves (`file::leave_holds`).
-    pub holds: AtomicUsize,
+    // (the two large or seldom used ones are last: what a byte call reads stays near the block's start)
+    /// The thread's place among the walks queued for busy streams (`libc`'s `file/lock.rs`, under its list's lock).
+    pub walker: Walker,
+    /// The C library's entries for the thread's handlers, waits and stream holds (`libc`'s `words.rs`). They lie below the [`Tcb`]
+    /// in the block, not in it: they are large, and its size is in every look for it.
+    pub records: AtomicPtr<Records>,
+    /// An entry may have been made: 0 says there is none, at the price of one load for a call that only asks.
+    pub any_entry: AtomicU32,
 }
+
+/// The C library's tables. Changed by the thread itself while no handler can run on it, or by the library's signal thread while
+/// the thread is stopped in the program's own code (`libc`'s `words.rs`).
+#[repr(transparent)]
+pub struct Records(pub UnsafeCell<sigwords::table::Tables>);
+
+// SAFETY: the two never change it at once (above).
+unsafe impl Sync for Records {}
+
+/// The tables of a [`SignalState`] that is in no thread's block: nothing is put in them.
+static NONE: Records = Records(UnsafeCell::new(sigwords::table::Tables::NEW));
+
+/// What lies below the TCB in a thread's block, and is of its size class: the records.
+const RECORDS: usize =
+    core::mem::size_of::<Records>().next_multiple_of(core::mem::align_of::<Tcb>());
 
 /// The calls a thread may keep parked (the kernel's limit).
 pub const PARKED: usize = 4;
@@ -158,7 +183,19 @@ impl SignalState {
             altstack_sp: AtomicUsize::new(0),
             altstack_size: AtomicUsize::new(0),
             save: AtomicUsize::new(0),
-            frames: AtomicU32::new(0),
+            records: AtomicPtr::new(core::ptr::addr_of!(NONE).cast_mut()),
+            any_entry: AtomicU32::new(0),
+            forks: AtomicU32::new(0),
+            serial: AtomicU64::new(0),
+            running: AtomicU32::new(0),
+            framed: AtomicU32::new(0),
+            walker: Walker {
+                next: AtomicUsize::new(0),
+                linked: AtomicBool::new(false),
+                woken: AtomicBool::new(false),
+            },
+            own_lo: AtomicUsize::new(0),
+            own_hi: AtomicUsize::new(0),
             table: AtomicU32::new(0),
             depth: AtomicU32::new(0),
             ran: AtomicU32::new(0),
@@ -166,7 +203,6 @@ impl SignalState {
             effect: AtomicU32::new(0),
             parked: [const { AtomicU64::new(0) }; PARKED],
             nparked: AtomicU32::new(0),
-            holds: AtomicUsize::new(0),
             poke: AtomicU32::new(0),
             used_up: AtomicU32::new(0),
             handled: AtomicU32::new(0),
@@ -183,13 +219,9 @@ impl SignalState {
             child_word: AtomicU32::new(0),
             child_waits: AtomicU32::new(0),
             masked_was: AtomicU64::new(0),
-            masked_at: AtomicU32::new(0),
             under_mask: AtomicU64::new(0),
             under_at: AtomicU32::new(0),
-            handler_base: AtomicU32::new(0),
             in_call: AtomicUsize::new(0),
-            arriving: AtomicUsize::new(0),
-            nest: AtomicU32::new(0),
         }
     }
 }
@@ -344,7 +376,7 @@ impl Registry {
 
 fn layout_of(modules: impl Iterator<Item = Image> + Clone) -> Option<ThreadLayout> {
     tls::thread_layout(
-        core::mem::size_of::<Tcb>(),
+        RECORDS + core::mem::size_of::<Tcb>(),
         core::mem::align_of::<Tcb>(),
         modules.map(|i| i.module),
     )
@@ -392,6 +424,12 @@ unsafe fn init_block(
             falloc::FVec::new(),
         );
     }
+    let records = t.cast::<u8>().sub(RECORDS).cast::<Records>();
+    core::ptr::write(
+        records,
+        Records(UnsafeCell::new(sigwords::table::Tables::NEW)),
+    );
+    (*t).signal.records = AtomicPtr::new(records);
     core::ptr::write(core::ptr::addr_of_mut!((*t).posix.start), None);
     core::ptr::write(core::ptr::addr_of_mut!((*t).run), None);
     (*t).magic = MAGIC;

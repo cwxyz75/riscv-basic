@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 
 mod lock;
 use lock::lock_of;
-pub(crate) use lock::{leave_holds, materialize, Hold};
+pub(crate) use lock::{leave_holds, leave_queue, materialize, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -49,6 +49,8 @@ pub struct File {
     lock: StreamLock,
     /// The holder waits for input: a hint for the walk of `exit`, read with no lock.
     reading: AtomicBool,
+    /// How many of the holder's takes are `flockfile`'s, which no record of a call names.
+    flocked: u32,
     /// The `flockfile` takes a handler made over its thread's input wait, which lifted the mark: the holder's.
     lifted: u32,
     /// Closed, and held still (`fclose` from a handler over a call of this stream): the last take given back retires the record.
@@ -72,6 +74,7 @@ impl File {
             seq: 0,
             lock: StreamLock::new(),
             reading: AtomicBool::new(false),
+            flocked: 0,
             lifted: 0,
             dead: false,
         }
@@ -552,7 +555,10 @@ struct OpenList {
     /// The records of closed streams, through `next`, for the next openings.
     free: *mut File,
     /// The walks queued for busy streams ([`lock`]).
-    walkers: *mut lock::Queued,
+    walkers: *const rt::tls::SignalState,
+    /// Closed streams still held (`fclose` from a handler over a call of theirs), through `next`: they are on no other list, and a
+    /// heal must still find them.
+    held: *mut File,
     /// The last number given to an opening.
     seq: u64,
 }
@@ -561,7 +567,8 @@ unsafe impl Send for OpenList {}
 static OPEN: Mutex<OpenList> = Mutex::new(OpenList {
     head: core::ptr::null_mut(),
     free: core::ptr::null_mut(),
-    walkers: core::ptr::null_mut(),
+    walkers: core::ptr::null(),
+    held: core::ptr::null_mut(),
     seq: 0,
 });
 
@@ -633,10 +640,11 @@ pub(crate) fn fork_child(old: u64, new: u64) {
         // SAFETY: the static streams.
         unsafe { lock_of(std_stream(i)).after_fork(old, new) };
     }
-    // (a stream closed by a handler over one of its calls is on neither list, and is held by a record)
+    // (a stream closed by a handler over one of its calls is on the list of those still held, and is held by a record)
     lock::after_fork_held(old, new);
-    let list = OPEN.lock();
-    for mut f in [list.head, list.free] {
+    let mut list = OPEN.lock();
+    lock::after_fork_walkers(&mut list);
+    for mut f in [list.head, list.free, list.held] {
         while !f.is_null() {
             // SAFETY: a record, open or closed: none is ever freed.
             unsafe {
@@ -647,14 +655,56 @@ pub(crate) fn fork_child(old: u64, new: u64) {
     }
 }
 
+/// The calling thread ends, or ends the process: every stream it owns is let go, with its input mark. The lock word says which
+/// those are, so it needs no entry of a call's.
+pub(crate) fn release_owned() {
+    let _entry = crate::sig::enter();
+    for i in 0..3 {
+        // SAFETY: the static streams; inside an entry.
+        unsafe { lock::release_if_owned(std_stream(i)) };
+    }
+    loop {
+        let found = {
+            let list = OPEN.lock();
+            let mut f = core::ptr::null_mut();
+            for head in [list.head, list.held] {
+                f = head;
+                // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
+                unsafe {
+                    while !f.is_null() && !lock::owned(f) {
+                        f = (*f).next;
+                    }
+                }
+                if !f.is_null() {
+                    break;
+                }
+            }
+            (!f.is_null()).then_some(f)
+        };
+        let Some(f) = found else { return };
+        // SAFETY: inside an entry, and `OPEN` is let go (a release may retire the record).
+        unsafe { lock::release_if_owned(f) };
+    }
+}
+
 /// Give a closed record to the next opening.
 ///
 /// # Safety
-/// `f` is a closed record on neither list; inside an entry.
+/// `f` is a closed record that no one holds; inside an entry.
 unsafe fn retire(f: *mut File) {
     let mut list = OPEN.lock();
-    // SAFETY: the caller's.
-    unsafe { (*f).next = list.free };
+    // SAFETY: the caller's; the records on `held` are linked through `next`, under the lock.
+    unsafe {
+        let mut at = core::ptr::addr_of_mut!(list.held);
+        while !(*at).is_null() {
+            if *at == f {
+                *at = (*f).next;
+                break;
+            }
+            at = core::ptr::addr_of_mut!((**at).next);
+        }
+        (*f).next = list.free;
+    }
     list.free = f;
 }
 
@@ -891,6 +941,8 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
                 (*next).prev = prev;
             }
             (*f).seq = 0;
+            (*f).next = list.held;
+            list.held = f;
         }
         (*f).wlen = 0;
         // (the record keeps its buffer, and is retired by the last take given back)
@@ -1003,8 +1055,16 @@ unsafe fn quick<R>(
     if lock.release_free(tid) {
         (r, None)
     } else {
-        (r, Some(crate::sig::enter()))
+        (r, Some(waiters_entry()))
     }
+}
+
+/// [`quick`]'s entry, for the rare call that has waiters to hand the lock to. Out of line: inlined, it made `quick` and its caller
+/// too big to be inlined into the byte calls, which then paid for a call.
+#[cold]
+#[inline(never)]
+fn waiters_entry() -> crate::sig::Entry {
+    crate::sig::enter()
 }
 
 /// [`quick`], and the hand-over it may owe. `None`: nothing was done.

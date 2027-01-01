@@ -199,6 +199,37 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
 
+## Signal handlers left for good (handler-levels, OD513, OD514)
+
+A handler's entry and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. The entries
+are in the thread's block. What is left:
+
+* **A jump the library cannot see out of a handler** (the program's own assembly, `__builtin_longjmp`): the handler's words stand until the next push
+  (a library call, or a signal) made where its entry is seen to be dead: above its frame on the same stack, off the alternate stack, or in its
+  place. Until then an asynchronous cancellation waits and a kept call's slot stays taken. A handler over the program's own code has no entry and
+  leaves nothing. `siglongjmp` is always seen: use it.
+* **A stream held by a call that such a jump left** stays the thread's until the thread ends: its other calls go on using it, other threads wait for
+  it, and `exit` and `fflush(NULL)` from another thread wait for it if it has output buffered. `siglongjmp` and a changed `pc` give it back at once.
+* **Stacks of the program's own making** (user-level threads): nothing on one is inferred dead. An entry taken inside a library function that is no
+  wait (a fault in `memcpy`) is never inferred dead on any stack. A stream's entry there goes when its very place is used again; eight left at eight places fill the thread's table, and a later call's stream is then not entered, so not even a seen exit lets it go before the thread ends. Stacks carved out of a thread's first stack (a local array) are not told from it. A stack given by
+  `pthread_attr_setstack` is its thread's own, by the bounds given: what else lies in that mapping is not.
+* **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
+  stays pending; a fault ends the process with `SIGSEGV`). A thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers. With 8 streams held at once a further take is not recorded, and a `siglongjmp` out of
+  its call does not give that stream back.
+* **User-level threads switched from a handler** are followed only last-in, first-out. A handler's return, or its changed `pc`, lets go of no
+  stream taken since that handler was delivered, whoever took it. A `siglongjmp` reads the innermost handler the words name, which after a switch the
+  library did not see may be another thread's: it can then let go of a stream of that thread's suspended call (kept: releasing by position
+  instead would keep the stream of a coroutine that jumps out of its own stream call until its thread ends). The same can follow a changed `pc`
+  once a return out of order has cut the other thread's handler entry: a later changed `pc` out of a wait goes back past its stream. A handler that loads another thread's
+  context taken under it leaves the calls of those between, as the contract says. A context taken in a wait and resumed after it was left ends the
+  process with the named line. At most 8 can be preempted inside a library wait.
+* **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function ahead by at most 16 bytes, `sp`
+  unchanged, stays in the function. A larger or backward move leaves it.
+* A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
+  leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
+* The case #1697 left open, a `siglongjmp` out of a handler that interrupted a stream call, back into a handler over an input wait on that stream: narrowed, not closed. The jump is seen, so the call's hold is released and the wait's mark is put back if the call left nothing buffered. With output left buffered the mark stays lifted, so that no walk passes over it: `exit` and `fflush(NULL)` from another thread wait for the input, and the output is written as that wait ends. (`stdiolock` drives the case with nothing buffered; the other half is read from the code, `leave_holds` and `pop`.)
+* A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. The streams the others hold stay the thread's until it ends. What else they counted (a parked place, that the thread is in a call, a clock watched) goes at the next look that finds their entries dead by position; on a stack of the program's own making it stays, and with four parked places so taken the thread runs no more handlers. `main` does not follow it either (a frame's return there puts back the mask and the registers alone), so nothing that worked is lost.
+
 ## The main thread's end and a program's own stack (T52)
 
 * `pthread_exit` from the main thread ends that thread alone; the last of the program's threads to end calls `exit(0)`. The
@@ -221,3 +252,5 @@ Correction to the record above that `sem_wait` never returns `EINTR`: it does, a
 * The handler, in the child, is shown the `ucontext` as the signal made it: a `pc` or a register that says an address of the
   system library says the parent's, and is moved as the handler returns. An integer of the program's that lay in the parent's
   library pages as the signal came is moved too.
+* In a `fork` child made from a nested handler, loading the context of a handler further down, taken inside the system library, before that
+  handler has returned, goes to the parent's address for the library and ends in `SIGSEGV`: only the returning frame's registers are moved.

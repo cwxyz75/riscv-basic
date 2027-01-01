@@ -10,10 +10,12 @@
 //! A program with one thread takes no lock in a stream call: the call only records the stream on its stack ([`Hold`]), and
 //! [`materialize`], at the first `pthread_create`, takes the locks of the calls then under way. `flockfile` always takes the lock.
 //!
-//! The records are chained from the thread's block, so that a `siglongjmp`, a handler's changed `pc`, `pthread_exit` or `exit` that leaves
-//! a call gives up what the call holds ([`leave_holds`]). Three things are recorded: a call's take of a stream, the mark that the holder
-//! waits for input, and a walk queued for a busy stream. `flockfile`'s takes are not recorded: they are the program's to give back, and a
-//! thread that ends holding one passes the stream on.
+//! The calls under way are entries in the thread's block (`waitcore::table`), so that a `siglongjmp`, a handler's changed `pc`,
+//! `pthread_exit` or `exit` that leaves a call gives up what the call holds ([`leave_holds`]). Three things are recorded: a call's
+//! take of a stream, the mark that the holder waits for input, and a walk queued for a busy stream. `flockfile`'s takes are not
+//! recorded: they are the program's to give back. A thread that ends passes on every stream it owns ([`release_if_owned`]). An
+//! entry that a jump the library cannot see left, and that is found dead by where it stood, releases nothing: the stream stays
+//! the thread's until it ends.
 //!
 //! **The walk and a reader.** `exit` and `fflush(NULL)` wait until a stream is free *or* its holder waits for input. The walk queues a
 //! record on a list under `OPEN` and waits on the stream's PI lock (the holder runs at its priority); a holder that marks itself waiting for
@@ -23,41 +25,25 @@
 use super::File;
 use crate::errno;
 use crate::thread::StreamLock;
+use crate::words;
 use core::ffi::c_int;
-use core::marker::PhantomData;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rt::sys;
+use rt::tls::SignalState;
+use waitcore::table::{self, Key};
 
 /// [`Hold::kind`]: a call's take of the stream that holds its lock, one made while the process had one thread (no lock), the holder's mark
-/// that it waits for input, and a walk queued for the stream ([`Queued`]).
+/// that it waits for input, and a walk queued for the stream.
 const LOCKED: u8 = 0;
 const UNLOCKED: u8 = 1;
 const INPUT: u8 = 2;
 const QUEUED: u8 = 3;
 
-/// One record of a call under way, on its stack.
-#[repr(C)]
+/// A call's own note of what it holds, in its frame: the frame's address names the call, and `id` its entry in the thread's
+/// table (0: there was no room, so no exit but the call's own return gives it up).
 pub(crate) struct Hold {
-    prev: usize,
-    file: *mut File,
-    /// The handlers running as it was made (`sig::level`).
-    level: u32,
-    kind: u8,
-    /// A take: it lifted the holder's mark, which it puts back. An input mark: what the stream's `reading` was before.
-    was: bool,
-    /// An input mark: the stream's `lifted` before it, which counts for the wait around this one.
-    lifted: u32,
-}
-
-/// A walk's place among those queued for busy streams.
-#[repr(C)]
-pub(super) struct Queued {
-    hold: Hold,
-    /// The next of [`super::OpenList::walkers`].
-    next: *mut Queued,
-    thread: *const rt::tls::SignalState,
-    /// A holder has interrupted this thread for this record.
-    woken: bool,
+    id: u64,
+    info: table::Hold,
 }
 
 /// How many walks are queued: a holder looks at the list only if one is.
@@ -65,25 +51,56 @@ static WALKS: AtomicUsize = AtomicUsize::new(0);
 
 /// The stream, recorded until this goes.
 pub(crate) struct Taken<'a> {
-    rec: usize,
-    _hold: PhantomData<&'a mut Hold>,
+    rec: &'a mut Hold,
 }
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        if crate::sig::me().holds.load(Ordering::Relaxed) == self.rec {
-            let rec = self.rec as *mut Hold;
-            // SAFETY: this call's record, the newest; inside the call's entry, which was made before the record and ends after this.
-            unsafe {
-                // (what a handler's call wrote to a stream its thread was reading is written before the wait goes on)
-                // (as is what a handler left buffered when a read inside the wait ends and the wait around it goes on)
-                let tried = (*rec).was && matches!((*rec).kind, LOCKED | UNLOCKED | INPUT);
-                if tried {
-                    write_out((*rec).file);
-                }
-                pop(tried);
+        let id = self.rec.id;
+        // (the thread's state, found once: this path is run for every call)
+        let me = crate::sig::me();
+        // (no entry: the call was left, and what it held was given up; a call that returns still has its own)
+        let Some(info) = said(me, id, self.rec.info) else {
+            return;
+        };
+        let f = info.file as *mut File;
+        // SAFETY: this call's; inside its entry, which was made before the record and ends after this.
+        unsafe {
+            // (what a handler's call wrote to a stream its thread was reading is written before the wait goes on)
+            // (as is what a handler left buffered when a read inside the wait ends and the wait around it goes on)
+            let tried = info.was && matches!(info.kind, LOCKED | UNLOCKED | INPUT);
+            let info = if tried {
+                write_out(f);
+                // (looked at again: a second thread made meanwhile has had the lock taken)
+                said(me, id, info)
+            } else {
+                Some(info)
+            };
+            if let Some(info) = info {
+                pop(me, id, info, tried);
             }
         }
+    }
+}
+
+/// The calling thread's table of holds.
+///
+/// # Safety
+/// As [`words::tables`].
+// (the tables are in a cell: the exclusive reference is `words::tables`'s contract)
+#[allow(clippy::mut_from_ref)]
+unsafe fn holds(me: &SignalState) -> &mut table::Table<table::Hold> {
+    // SAFETY: the caller's.
+    unsafe { &mut words::tables(me).holds }
+}
+
+/// What the entry `id` says, `own` if it was never made. `None`: it is gone.
+fn said(me: &SignalState, id: u64, own: table::Hold) -> Option<table::Hold> {
+    if id == 0 {
+        Some(own)
+    } else {
+        // SAFETY: inside the call's entry.
+        unsafe { holds(me) }.get(id)
     }
 }
 
@@ -112,38 +129,83 @@ unsafe fn reading_of<'a>(f: *mut File) -> &'a AtomicBool {
     unsafe { &*core::ptr::addr_of!((*f).reading) }
 }
 
+/// Enter what the call whose frame is at `at` holds. 0: no room.
+///
+/// # Safety
+/// Inside an entry.
+unsafe fn enter_hold(me: &SignalState, at: u64, info: table::Hold) -> u64 {
+    // (with no stream entered, as for a call that is no handler's, there is nothing to look at)
+    // SAFETY: the caller's.
+    let mut entries = unsafe { holds(me) };
+    if !entries.is_empty() {
+        words::prune_for_hold(me, crate::sig::stack_pointer() as u64, at);
+        // (the look wrote the table: the reference is had again)
+        // SAFETY: as above.
+        entries = unsafe { holds(me) };
+    }
+    let id = words::serial(me);
+    if entries.push(id, Key { at, pinned: false }, info) {
+        id
+    } else {
+        0
+    }
+}
+
+/// Whether a take may be made with no lock: the process has one thread, and there is room to record it, for a thread made later
+/// ([`materialize`]).
+///
+/// # Safety
+/// Inside an entry.
+unsafe fn lockless() -> bool {
+    // SAFETY: the caller's.
+    // (the thread's state is looked for only where it is asked of: a threaded program's call takes the lock)
+    !crate::thread::threaded() && !unsafe { holds(crate::sig::me()) }.is_full()
+}
+
 impl Hold {
     pub(crate) const fn new() -> Hold {
         Hold {
-            prev: 0,
-            file: core::ptr::null_mut(),
-            level: 0,
-            kind: LOCKED,
-            was: false,
-            lifted: 0,
+            id: 0,
+            info: table::Hold {
+                file: 0,
+                kind: LOCKED,
+                was: false,
+                lifted: 0,
+            },
         }
     }
 
-    unsafe fn push(&mut self, f: *mut File, kind: u8) -> Taken<'_> {
-        let me = crate::sig::me();
-        self.file = f;
-        self.level = crate::sig::level(me);
-        self.kind = kind;
-        // (a take over the holder's own input wait, by a handler: the stream is not only waited on while the call has it)
-        // SAFETY: the caller holds the stream.
-        self.was =
-            matches!(kind, LOCKED | UNLOCKED) && unsafe { reading_of(f).load(Ordering::Relaxed) };
-        if self.was {
-            // SAFETY: as above.
-            unsafe { reading_of(f).store(false, Ordering::SeqCst) };
-        }
-        self.prev = me.holds.load(Ordering::Relaxed);
-        let rec = self as *mut Hold as usize;
-        compiler_fence(Ordering::SeqCst);
-        me.holds.store(rec, Ordering::Relaxed);
-        Taken {
-            rec,
-            _hold: PhantomData,
+    unsafe fn push(&mut self, f: *mut File, kind: u8, was: bool, lifted: u32) -> Taken<'_> {
+        self.info = table::Hold {
+            file: f as usize,
+            kind,
+            was,
+            lifted,
+        };
+        // SAFETY: the caller's entry.
+        self.id = unsafe {
+            enter_hold(
+                crate::sig::me(),
+                core::ptr::from_mut(self) as u64,
+                self.info,
+            )
+        };
+        Taken { rec: self }
+    }
+
+    /// A take: a take over the holder's own input wait, by a handler, lifts the mark, the stream not being only waited on while the
+    /// call has it.
+    ///
+    /// # Safety
+    /// The caller holds the stream.
+    unsafe fn taken(&mut self, f: *mut File, kind: u8) -> Taken<'_> {
+        // SAFETY: the caller's.
+        unsafe {
+            let was = reading_of(f).load(Ordering::Relaxed);
+            if was {
+                reading_of(f).store(false, Ordering::SeqCst);
+            }
+            self.push(f, kind, was, 0)
         }
     }
 
@@ -156,18 +218,18 @@ impl Hold {
         // SAFETY: the caller's.
         unsafe {
             // (no handler runs between this look and the push: the entry. A thread made later finds the record: `materialize`)
-            if !crate::thread::threaded() {
+            if lockless() {
                 if super::closed(f) {
                     return Err(super::EBADF);
                 }
-                return Ok(self.push(f, UNLOCKED));
+                return Ok(self.taken(f, UNLOCKED));
             }
             lock_of(f).lock(true)?;
             if super::closed(f) {
                 release(f);
                 return Err(super::EBADF);
             }
-            Ok(self.push(f, LOCKED))
+            Ok(self.taken(f, LOCKED))
         }
     }
 
@@ -178,11 +240,11 @@ impl Hold {
     pub(super) unsafe fn try_take(&mut self, f: *mut File) -> Result<Taken<'_>, c_int> {
         // SAFETY: the caller's.
         unsafe {
-            if !crate::thread::threaded() {
-                return Ok(self.push(f, UNLOCKED));
+            if lockless() {
+                return Ok(self.taken(f, UNLOCKED));
             }
             lock_of(f).lock(false)?;
-            Ok(self.push(f, LOCKED))
+            Ok(self.taken(f, LOCKED))
         }
     }
 
@@ -194,13 +256,13 @@ impl Hold {
     pub(super) unsafe fn walk_take(&mut self, f: *mut File) -> Result<Option<Taken<'_>>, c_int> {
         // SAFETY: the caller's.
         unsafe {
-            if !crate::thread::threaded() {
-                return Ok(Some(self.push(f, UNLOCKED)));
+            if lockless() {
+                return Ok(Some(self.taken(f, UNLOCKED)));
             }
             match lock_of(f).lock(false) {
                 Ok(()) => {}
                 Err(crate::thread::EBUSY) => {
-                    if reading_of(f).load(Ordering::SeqCst) {
+                    if passes(f) {
                         return Ok(None);
                     }
                     crate::testhooks::at_walk_queue(false);
@@ -210,7 +272,7 @@ impl Hold {
                 }
                 Err(e) => return Err(e),
             }
-            Ok(Some(self.push(f, LOCKED)))
+            Ok(Some(self.taken(f, LOCKED)))
         }
     }
 
@@ -227,7 +289,7 @@ impl Hold {
             {
                 return None;
             }
-            Some(self.push(f, UNLOCKED))
+            Some(self.taken(f, UNLOCKED))
         }
     }
 
@@ -242,15 +304,28 @@ impl Hold {
             if crate::thread::threaded() && !lock_of(f).mine(crate::thread::my_tid()) {
                 return None;
             }
-            let taken = self.push(f, INPUT);
-            let rec = taken.rec as *mut Hold;
-            (*rec).was = reading_of(f).load(Ordering::Relaxed);
+            let was = reading_of(f).load(Ordering::Relaxed);
             // (a handler's `flockfile` over this wait lifts and restores this wait's mark; the count of one around it is kept)
-            (*rec).lifted = (*f).lifted;
+            let taken = self.push(f, INPUT, was, (*f).lifted);
             (*f).lifted = 0;
             mark(f);
             Some(taken)
         }
+    }
+}
+
+/// Whether the walk passes `f` as it is: its holder waits for input, and nothing is buffered that would be dropped.
+///
+/// # Safety
+/// As [`lock_of`].
+unsafe fn passes(f: *mut File) -> bool {
+    // SAFETY: the caller's; the other fields are another thread's to write, and are only looked at.
+    unsafe {
+        table::walk_passes(
+            reading_of(f).load(Ordering::SeqCst),
+            core::ptr::read_volatile(core::ptr::addr_of!((*f).wlen)) != 0,
+            core::ptr::read_volatile(core::ptr::addr_of!((*f).flags)) & super::F_ERR != 0,
+        )
     }
 }
 
@@ -259,31 +334,30 @@ impl Hold {
 unsafe fn mark(f: *mut File) {
     // SAFETY: the caller holds the stream.
     unsafe { reading_of(f).store(true, Ordering::SeqCst) };
-    tell(f);
+    tell();
 }
 
-/// Wake the walks queued for `f`, if any: they look at the mark again.
-fn tell(f: *mut File) {
+/// Wake the queued walks, if any: each looks at its stream's mark again. A walk's place in the list is its thread's ([`rt::tls::Walker`]),
+/// not on the walk's stack, which a jump nobody saw may leave and write over.
+fn tell() {
     if WALKS.load(Ordering::SeqCst) == 0 {
         return;
     }
     let list = super::OPEN.lock();
     let mut q = list.walkers;
     while !q.is_null() {
-        // SAFETY: a queued record stays on its walk's stack, and its thread alive, until it is unlinked under this lock.
+        // SAFETY: a queued thread stays alive until it is unlinked under this lock.
         unsafe {
-            if (*q).hold.file == f {
-                let t = &*(*q).thread;
-                let handle = t.handle.load(Ordering::SeqCst);
-                // (0 would name this thread: a `fork` child's record, queued by a walk the fork interrupted)
-                if handle != 0 {
-                    (*q).woken = true;
-                    // (the word, then the interrupt: a sleep that has not begun is not begun, one under way ends)
-                    t.poke.swap(1, Ordering::SeqCst);
-                    sys::thread_interrupt(handle);
-                }
+            let t = &*q;
+            let handle = t.handle.load(Ordering::SeqCst);
+            // (0 would name this thread: one not yet asked for)
+            if handle != 0 {
+                t.walker.woken.store(true, Ordering::Relaxed);
+                // (the word, then the interrupt: a sleep that has not begun is not begun, one under way ends)
+                t.poke.swap(1, Ordering::SeqCst);
+                sys::thread_interrupt(handle);
             }
-            q = (*q).next;
+            q = t.walker.next.load(Ordering::Relaxed) as *const rt::tls::SignalState;
         }
     }
 }
@@ -301,53 +375,68 @@ unsafe fn queue_for(f: *mut File) -> Result<bool, c_int> {
     if me.handle.load(Ordering::SeqCst) == 0 {
         return Err(crate::errno::ENOMEM);
     }
-    let mut q = Queued {
-        hold: Hold::new(),
-        next: core::ptr::null_mut(),
-        thread: me,
-        woken: false,
-    };
-    let at = core::ptr::addr_of_mut!(q);
-    // SAFETY: `q` lives until it is popped below, or by `leave_holds` as this frame is left.
+    let mut rec = Hold::new();
+    // SAFETY: inside the walk's entry; `rec` is this frame's.
     unsafe {
+        // (not the walk of a handler over a walk of this thread's, which is queued already)
+        let entries = holds(crate::sig::me());
+        let mut i = 0;
+        let mut was = true;
+        while let Some((_, _, h)) = entries.entry(i) {
+            was &= h.kind != QUEUED;
+            i += 1;
+        }
         let mut list = super::OPEN.lock();
-        (*at).next = list.walkers;
-        list.walkers = at;
-        WALKS.fetch_add(1, Ordering::SeqCst);
-        (*at).hold.file = f;
-        (*at).hold.level = crate::sig::level(me);
-        (*at).hold.kind = QUEUED;
-        (*at).hold.prev = me.holds.load(Ordering::Relaxed);
-        me.holds.store(at as usize, Ordering::Relaxed);
+        if !me.walker.linked.load(Ordering::Relaxed) {
+            me.walker
+                .next
+                .store(list.walkers as usize, Ordering::Relaxed);
+            me.walker.linked.store(true, Ordering::Relaxed);
+            list.walkers = me;
+            WALKS.fetch_add(1, Ordering::SeqCst);
+        }
         drop(list);
+        let taken = rec.push(f, QUEUED, was, 0);
         crate::testhooks::at_walk_queue(true);
-        let r = lock_of(f).lock_unless(|| reading_of(f).load(Ordering::SeqCst));
-        pop(false);
+        let r = lock_of(f).lock_unless(|| passes(f));
+        drop(taken);
         r
     }
 }
 
-/// Take the record `q` off the walks' list, and with it the interrupt a holder may have left pending for this thread: the next wait, about
+/// Take the calling thread off the walks' list, and with it the interrupt a holder may have left pending for it: the next wait, about
 /// something else, must not end for it. Nothing is lost with it: a signal is in the pending set, which the look below reads.
+///
+/// # Safety
+/// Inside an entry, with `OPEN` let go.
 #[inline(never)]
-unsafe fn unqueue(q: *mut Queued) {
+unsafe fn unqueue() {
+    let me = crate::sig::me();
+    let mine = core::ptr::from_ref(me);
     let mut list = super::OPEN.lock();
-    // SAFETY: linked, under the lock.
-    unsafe {
-        let mut at = core::ptr::addr_of_mut!(list.walkers);
-        while !(*at).is_null() {
-            if *at == q {
-                *at = (*q).next;
+    if list.walkers == mine {
+        list.walkers = me.walker.next.load(Ordering::Relaxed) as *const _;
+        WALKS.fetch_sub(1, Ordering::SeqCst);
+    } else {
+        let mut at = list.walkers;
+        while !at.is_null() {
+            // SAFETY: linked, under the lock.
+            let t = unsafe { &*at };
+            let next = t.walker.next.load(Ordering::Relaxed) as *const rt::tls::SignalState;
+            if next == mine {
+                t.walker
+                    .next
+                    .store(me.walker.next.load(Ordering::Relaxed), Ordering::Relaxed);
                 WALKS.fetch_sub(1, Ordering::SeqCst);
                 break;
             }
-            at = core::ptr::addr_of_mut!((**at).next);
+            at = next;
         }
     }
+    me.walker.linked.store(false, Ordering::Relaxed);
     drop(list);
     // (no holder reaches it now: `woken` is final)
-    // SAFETY: the caller's record.
-    if unsafe { (*q).woken } {
+    if me.walker.woken.swap(false, Ordering::Relaxed) {
         crate::testhooks::at_drain();
         let never = core::sync::atomic::AtomicU32::new(0);
         // (a wait that would sleep takes a pending interrupt; its time, 1 ms after boot, has passed, so it does not sleep. A poll, deadline
@@ -357,19 +446,28 @@ unsafe fn unqueue(q: *mut Queued) {
     }
 }
 
+/// In a `fork` child: the list of queued walks is the parent's threads'; only the calling thread's place, if it has one, is the child's.
+pub(super) fn after_fork_walkers(list: &mut super::OpenList) {
+    let me = crate::sig::me();
+    let linked = me.walker.linked.load(Ordering::Relaxed);
+    me.walker.next.store(0, Ordering::Relaxed);
+    list.walkers = if linked { me } else { core::ptr::null() };
+    WALKS.store(usize::from(linked), Ordering::SeqCst);
+}
+
 /// The process is about to have a second thread (the caller is its only one): the calls under way, which took no lock, take theirs.
 pub(crate) fn materialize() {
-    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *mut Hold;
-    while !rec.is_null() {
-        // SAFETY: the records of this thread's calls under way.
-        unsafe {
-            if (*rec).kind == UNLOCKED {
-                // (free, `flockfile`'s already, or left by a thread that ended holding it: nobody to wait for)
-                if lock_of((*rec).file).lock(true).is_ok() {
-                    (*rec).kind = LOCKED;
+    let mut i = 0;
+    // SAFETY: inside `pthread_create`'s entry; the records of this thread's calls under way.
+    unsafe {
+        while let Some((id, _, h)) = holds(crate::sig::me()).entry(i) {
+            // (free, `flockfile`'s already, or left by a thread that ended holding it: nobody to wait for)
+            if h.kind == UNLOCKED && lock_of(h.file as *mut File).lock(true).is_ok() {
+                if let Some(h) = holds(crate::sig::me()).entry_mut(id) {
+                    h.kind = LOCKED;
                 }
             }
-            rec = (*rec).prev as *mut Hold;
+            i += 1;
         }
     }
 }
@@ -393,6 +491,7 @@ unsafe fn release(f: *mut File) {
     // SAFETY: the caller's; `dead` is looked at only by the holder.
     unsafe {
         lock_of(f).unlock(|| {
+            (*f).flocked = 0;
             // (a call recorded with no lock may still be under the ones that had it: a `fork` child's)
             if (*f).dead && !recorded(f) {
                 // (still held: an opening that takes the record now writes none of what the lock keeps)
@@ -405,17 +504,49 @@ unsafe fn release(f: *mut File) {
 
 /// Whether a take with no lock of the calling thread's records `f`.
 fn recorded(f: *mut File) -> bool {
-    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *const Hold;
-    while !rec.is_null() {
-        // SAFETY: the records of this thread's calls under way.
-        unsafe {
-            if (*rec).file == f && (*rec).kind == UNLOCKED {
-                return true;
-            }
-            rec = (*rec).prev as *const Hold;
+    // SAFETY: inside an entry.
+    let entries = unsafe { holds(crate::sig::me()) };
+    let mut i = 0;
+    while let Some((_, _, h)) = entries.entry(i) {
+        if h.file == f as usize && h.kind == UNLOCKED {
+            return true;
         }
+        i += 1;
     }
     false
+}
+
+/// Whether the calling thread owns `f`'s lock.
+///
+/// # Safety
+/// As [`lock_of`].
+pub(super) unsafe fn owned(f: *mut File) -> bool {
+    // SAFETY: the caller's.
+    unsafe { lock_of(f).mine(crate::thread::my_tid()) }
+}
+
+/// The calling thread ends: let go of `f`, however often it holds it, with its input mark.
+///
+/// # Safety
+/// As [`lock_of`]; inside an entry, with `OPEN` let go.
+pub(super) unsafe fn release_if_owned(f: *mut File) {
+    // SAFETY: the caller's; the fields are the holder's.
+    unsafe {
+        while owned(f) {
+            (*f).flocked = 0;
+            (*f).lifted = 0;
+            reading_of(f).store(false, Ordering::SeqCst);
+            release(f);
+        }
+    }
+}
+
+/// The calling thread is ending: it is queued as a walk no more, whatever its entries say.
+pub(crate) fn leave_queue() {
+    if crate::sig::me().walker.linked.load(Ordering::Relaxed) {
+        // SAFETY: inside an entry, with `OPEN` let go.
+        unsafe { unqueue() };
+    }
 }
 
 /// An input wait is over: the stream is marked as it was before (a walk queued meanwhile is told), by `pop`'s rule for `written`.
@@ -437,42 +568,44 @@ unsafe fn end_input(was: bool, lifted: u32, written: bool, f: *mut File) {
 /// too and may give the count back early: the stream is then marked while `flockfile` holds it, its holder only waiting, and every
 /// write to a marked stream is written out, so nothing is lost.)
 unsafe fn give_back_around(f: *mut File) {
-    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *mut Hold;
-    while !rec.is_null() {
-        // SAFETY: the records of this thread's calls under way.
-        unsafe {
-            if (*rec).file == f && (*rec).kind == INPUT && (*rec).lifted != 0 {
-                (*rec).lifted -= 1;
-                if (*rec).lifted == 0 {
-                    (*rec).was = true;
+    // SAFETY: inside `funlockfile`'s entry.
+    let entries = unsafe { holds(crate::sig::me()) };
+    for i in (0..entries.len()).rev() {
+        let Some((id, _, h)) = entries.entry(i) else {
+            continue;
+        };
+        if h.file == f as usize && h.kind == INPUT && h.lifted != 0 {
+            if let Some(h) = entries.entry_mut(id) {
+                h.lifted -= 1;
+                if h.lifted == 0 {
+                    h.was = true;
                 }
-                return;
             }
-            rec = (*rec).prev as *mut Hold;
+            return;
         }
     }
 }
 
-/// Take off the newest record, and give up what it holds. A take that lifted the holder's mark puts it back: always if its output was
+/// Take the entry `id`, which says `h`, off the table, and give up what it holds. A take that lifted the holder's mark puts it back: always if its output was
 /// `written` (tried: a write that fails must not keep a walk waiting), else only with none left, so that no walk passes what a call left
 /// by a jump had buffered. Then a walk waits for the next call on the stream, though the holder only waits for input: it takes a jump out
 /// of a handler that interrupted a stream call, after which POSIX says nothing of the stream.
-unsafe fn pop(written: bool) {
-    let me = crate::sig::me();
-    let rec = me.holds.load(Ordering::Relaxed) as *mut Hold;
-    if rec.is_null() {
-        return;
-    }
-    // SAFETY: the record of a call under way, or of one being left, whose frame is still there.
+#[inline(always)]
+unsafe fn pop(me: &SignalState, id: u64, h: table::Hold, written: bool) {
+    // SAFETY: a stream's record is never freed; the caller holds it.
     unsafe {
-        // (unlinked first: a handler run by what follows may jump, and finds it gone)
-        me.holds.store((*rec).prev, Ordering::Relaxed);
-        let f = (*rec).file;
-        match (*rec).kind {
-            QUEUED => unqueue(rec.cast()),
-            INPUT => end_input((*rec).was, (*rec).lifted, written, f),
+        // (taken out first: a handler run by what follows may jump, and finds it gone)
+        holds(me).remove(id);
+        let f = h.file as *mut File;
+        match h.kind {
+            QUEUED if h.was => unqueue(),
+            // (the walk around this handler's one is still queued, and may have been woken in vain)
+            QUEUED => {
+                me.poke.swap(1, Ordering::SeqCst);
+            }
+            INPUT => end_input(h.was, h.lifted, written, f),
             kind => {
-                if (*rec).was && (written || (*f).wlen == 0) {
+                if h.was && (written || (*f).wlen == 0) {
                     mark(f);
                 }
                 if kind == LOCKED {
@@ -488,33 +621,28 @@ unsafe fn pop(written: bool) {
 
 /// In a `fork` child: [`super::fork_child`] for the streams the calls under way hold.
 pub(super) fn after_fork_held(old: u64, new: u64) {
-    let mut rec = crate::sig::me().holds.load(Ordering::Relaxed) as *const Hold;
-    while !rec.is_null() {
-        // SAFETY: the records of this thread's calls under way; a stream's record is never freed.
-        unsafe {
-            lock_of((*rec).file).after_fork(old, new);
-            rec = (*rec).prev as *const Hold;
+    let mut i = 0;
+    // SAFETY: inside `fork`; the records of this thread's calls under way, and a stream's record is never freed.
+    unsafe {
+        while let Some((_, _, h)) = holds(crate::sig::me()).entry(i) {
+            lock_of(h.file as *mut File).after_fork(old, new);
+            i += 1;
         }
     }
 }
 
-/// Let go of the streams of the calls made at `level` handlers or deeper (`sig::level`; 0: of all): the calls that a `siglongjmp`, a
-/// handler's changed `pc`, `pthread_exit` or `exit` leaves for good. This is the one place where a call that is left gives its holds up.
-pub(crate) fn leave_holds(level: u32) {
+/// Let go of the streams held by the entries newer than `to` (0: of all) and not newer than `upto` (`Tables::release`): the calls
+/// that a `siglongjmp`, a handler's changed `pc`, `pthread_exit` or `exit` leaves for good. Called from `words::put`,
+/// `pthread_exit` and `exit`.
+pub(crate) fn leave_holds(to: u64, upto: u64) {
     let me = crate::sig::me();
-    let due = || {
-        let rec = me.holds.load(Ordering::Relaxed) as *const Hold;
-        // SAFETY: the newest record, of a call under way or being left.
-        !rec.is_null() && unsafe { (*rec).level } >= level
-    };
-    if !due() {
-        return;
-    }
     // (no handler runs between the releases: a release never delivers, and at this depth nothing else does)
-    me.depth.fetch_add(1, Ordering::Relaxed);
-    while due() {
-        // SAFETY: the depth is raised.
-        unsafe { pop(false) };
+    me.depth.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: the depth is raised.
+    unsafe {
+        while let Some((id, h)) = crate::words::tables(me).release(to, upto, table::Fault::None) {
+            pop(crate::sig::me(), id, h, false);
+        }
     }
     me.depth.fetch_sub(1, Ordering::SeqCst);
 }
@@ -528,6 +656,8 @@ pub unsafe extern "C" fn flockfile(f: *mut File) {
         rt::println!("##ABORT flockfile: the stream's lock was refused (errno {e})");
         rt::sys::exit(134);
     }
+    // SAFETY: held by this thread.
+    unsafe { (*f).flocked = (*f).flocked.saturating_add(1) };
 }
 
 #[no_mangle]
@@ -535,9 +665,12 @@ pub unsafe extern "C" fn ftrylockfile(f: *mut File) -> c_int {
     let _entry = crate::sig::enter();
     // SAFETY: the program's stream.
     match unsafe { lock_of(f).lock(false) } {
-        // SAFETY: held now.
         Ok(()) => {
-            unsafe { lift_for_program(f) };
+            // SAFETY: held by this thread.
+            unsafe {
+                lift_for_program(f);
+                (*f).flocked = (*f).flocked.saturating_add(1);
+            }
             0
         }
         Err(e) => {
@@ -558,7 +691,7 @@ unsafe extern "C" fn __os_stream_owner(f: *mut File) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn funlockfile(f: *mut File) {
     let _entry = crate::sig::enter();
-    // SAFETY: the program's stream; `lifted` is the holder's.
+    // SAFETY: the program's stream; `lifted` and `flocked` are the holder's.
     unsafe {
         if lock_of(f).mine(crate::thread::my_tid()) {
             match (*f).lifted {
@@ -576,6 +709,10 @@ pub unsafe extern "C" fn funlockfile(f: *mut File) {
                 }
                 _ => (*f).lifted -= 1,
             }
+        }
+        // (last: until here a jump out leaves the take the program's)
+        if lock_of(f).takes() != 0 {
+            (*f).flocked = (*f).flocked.saturating_sub(1);
         }
         release(f);
     }

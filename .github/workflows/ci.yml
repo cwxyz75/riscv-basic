@@ -149,7 +149,7 @@ jobs:
         run: sh scripts/ci_deny_warnings.sh
       - run: cargo test -p kcore --test '[p-z]*'
       # (from `host (rest, 2)`, which was cancelled at its 10 minutes on a slow runner)
-      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
 
   # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets"). The epic gate only, like
   # every job that runs a test (OD405): the feature gate builds.
