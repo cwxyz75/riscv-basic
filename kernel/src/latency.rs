@@ -29,6 +29,17 @@ mod on {
 
     pub const SYSCALLS: usize = 128;
 
+    /// A hint the plugin of `scripts/irqoff.py` reads (`sltiu x0, a0, M`: it writes nothing), with `a` and `b` in `a0` and `a1`.
+    #[inline(always)]
+    fn mark<const M: u32>(_a: u64, _b: u64) {
+        #[cfg(feature = "latency-marks")]
+        crate::irq::latency_mark::<M>(_a, _b);
+    }
+    const MARK_BEGIN: u32 = 0x7b1;
+    const MARK_END: u32 = 0x7b2;
+    const MARK_LOCK: u32 = 0x7b3;
+    const MARK_CALL: u32 = 0x7b4;
+
     static OFF_MAX: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
     /// When the hart's current interrupts-off span began (0: none). A span ends when the code that began it
     /// returns *or when the hart switches threads* (a thread that blocks inside a critical section sleeps
@@ -52,6 +63,7 @@ mod on {
     /// The hart waited `waited` cycles for a lock of `class` (a contended take; interrupts are off).
     #[inline(always)]
     pub fn lock_waited(class: Class, waited: u64) {
+        mark::<MARK_LOCK>(class as u64, waited);
         LOCK_WAIT.get(hart()).record(class, waited);
     }
 
@@ -86,6 +98,7 @@ mod on {
     pub fn off_begin(was_enabled: bool) -> u64 {
         if was_enabled {
             OFF_START.get(hart()).store(crate::timer::now(), Relaxed);
+            mark::<MARK_BEGIN>(0, 0);
             1
         } else {
             0
@@ -96,6 +109,7 @@ mod on {
         if start == 0 {
             return;
         }
+        mark::<MARK_END>(site as *const _ as u64, 0);
         let span = crate::timer::now().saturating_sub(start);
         if span > OFF_MAX.get(h).load(Relaxed) {
             OFF_MAX.get(h).store(span, Relaxed);
@@ -131,12 +145,14 @@ mod on {
     /// A thread has just been resumed (or started) on this hart with interrupts still off: a span begins.
     pub fn switch_in() {
         OFF_START.get(hart()).store(crate::timer::now(), Relaxed);
+        mark::<MARK_BEGIN>(0, 0);
     }
 
     /// A syscall begins: the time to hand back to `syscall_end` (kept by the call itself, on its own stack, so a thread moved to another hart meanwhile
     /// still reports its own time).
     #[inline(always)]
-    pub fn syscall_begin() -> u64 {
+    pub fn syscall_begin(n: usize) -> u64 {
+        mark::<MARK_CALL>(n as u64, 0);
         crate::timer::now()
     }
 
@@ -280,7 +296,7 @@ mod off {
     #[inline(always)]
     pub fn interrupts_on() {}
     #[inline(always)]
-    pub fn syscall_begin() -> u64 {
+    pub fn syscall_begin(_n: usize) -> u64 {
         0
     }
     #[inline(always)]

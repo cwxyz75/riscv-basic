@@ -1187,11 +1187,21 @@ impl Gone {
 
     /// Give every reference held back to its VMO, each in its family's section: **after** the shootdown of the step that removed them.
     pub fn release<M: PhysMem>(&mut self, mem: &mut dyn crate::vmofam::MemAccess<M>) {
-        for &(vmo, fam) in self.items.get(..self.n).unwrap_or(&[]) {
+        while self.release_one(mem) {}
+    }
+
+    /// Give one of them back (`false`: none is left), for a caller that takes each in a section of its own (B1: a VMO's last reference frees its
+    /// pages there, `RANGE_STEP` of them at most, and a step holds `GONE_MAX` VMOs).
+    pub fn release_one<M: PhysMem>(&mut self, mem: &mut dyn crate::vmofam::MemAccess<M>) -> bool {
+        let Some(last) = self.n.checked_sub(1) else {
+            return false;
+        };
+        if let Some(&(vmo, fam)) = self.items.get(last) {
             let s = mem.fam_keyed(vmo, fam);
             let _ = s.vmos.release(s.mm, s.jobs, vmo.id);
         }
-        self.n = 0;
+        self.n = last;
+        true
     }
 }
 

@@ -5,6 +5,11 @@
 //! decision beside OD127 first. Rule for every later item: an interface item added to `arch/riscv64` is added here in the same PR.
 #![allow(dead_code, unused_variables, clippy::missing_safety_doc)]
 
+#[cfg(feature = "latency-marks")]
+compile_error!(
+    "`latency-marks` is riscv64 only: its marks are RISC-V hint instructions (scripts/irqoff.py)"
+);
+
 pub mod aia {
     pub const PAGE_COUNT: usize = 0;
     /// (OSP4 part 3) no interrupt vector waits to be placed on this port.
@@ -281,6 +286,9 @@ pub mod irq {
         unimplemented!()
     }
     pub fn window() {
+        unimplemented!()
+    }
+    pub fn let_interrupts_in() -> bool {
         unimplemented!()
     }
 }

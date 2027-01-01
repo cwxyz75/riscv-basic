@@ -66,7 +66,7 @@ REQUIRED = [
     "fault_outside_region_is_refused", "write_to_read_only_region_is_refused",
     "shared_vmo_is_one_memory", "churn_does_not_leak", "a_stale_uid_opens_the_void_in_the_kernels_session", "a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it",
     # S2: threads, timer, scheduler
-    "the_boot_thread_is_not_charged_for_boot", "timer_ticks_advance", "a_large_allocation_is_a_frame_run_that_comes_back_exactly", "a_large_table_asks_for_no_run_above_the_stated_order", "the_early_boot_arena_kept_its_margin", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "a_frame_is_taken_under_the_memory_locks_and_the_heap", "slabs_refill_inline_without_a_pool", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "a_pager_need_is_taken_only_by_its_thread", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "user_mode_ticks_take_no_timer_ticks", "user_clock_get_and_yield_take_no_timer_ticks", "threads_start_run_and_finish", "many_threads_do_not_leak",
+    "the_boot_thread_is_not_charged_for_boot", "timer_ticks_advance", "a_large_allocation_is_a_frame_run_that_comes_back_exactly", "a_large_table_asks_for_no_run_above_the_stated_order", "the_early_boot_arena_kept_its_margin", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "a_frame_is_taken_under_the_memory_locks_and_the_heap", "slabs_refill_inline_without_a_pool", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "a_pager_need_is_taken_only_by_its_thread", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "a_hart_going_offline_waits_for_its_bag", "user_mode_ticks_take_no_timer_ticks", "user_clock_get_and_yield_take_no_timer_ticks", "threads_start_run_and_finish", "many_threads_do_not_leak",
     "sleep_wakes_on_time", "idle_runs_when_nothing_else_does",
     "a_late_timer_interrupt_names_what_held_it", "wake_before_block_is_not_lost", "producer_consumer_loses_no_wakeup",
     "equal_priority_hogs_share_the_cpu", "two_waiters_on_one_queue_wake_in_order",
@@ -1650,7 +1650,7 @@ SHARD_J_TESTS = [
     "a_c_programs_mmap_is_enomem_at_its_jobs_limit", "job_limits_stop_a_process_bomb_and_usage_comes_back", "job_limits_stop_a_thread_bomb",
     "vmo_decommit_takes_windows_in_slices", "a_store_and_a_copy_during_a_snapshot_walk_wait_for_it", "a_snapshot_whose_source_changes_while_it_is_made_succeeds",
     "process_map_takes_windows_in_slices", "process_map_replace_takes_windows_in_slices", "process_protect_takes_windows_in_slices",
-    "process_unmap_takes_windows_in_slices", "handle_close_takes_windows_in_slices", "process_kill_takes_windows_in_slices", "process_resume_takes_windows_in_slices",
+    "process_unmap_takes_windows_in_slices", "handle_close_takes_windows_in_slices", "process_kill_takes_windows_in_slices", "a_dead_processs_handle_blocks_leave_the_bag_before_terminated", "process_resume_takes_windows_in_slices",
     "job_set_sched_takes_windows_in_slices", "job_set_sched_caps_the_subtree_and_no_other_thread", "a_decommit_under_way_holds_off_a_second_decommit",
     "a_decommit_under_way_holds_off_a_set_size", "a_decommit_under_way_holds_off_a_child", "the_main_stack_grows_to_8_mib",
     "stack_growth_past_the_quota_ends_the_process", "a_program_with_a_64_mib_data_segment_runs", "prot_none_is_a_guard_page", "partial_munmap_gives_the_pages_back",
