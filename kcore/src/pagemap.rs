@@ -1057,26 +1057,31 @@ impl PageMap {
         Some(was)
     }
 
-    /// The pages `first .. first + n` (`n` at most 64) that hold a frame, as a mask (bit `i` is page `first + i`): one lookup of each leaf the window touches,
-    /// not one of each page. What a fault-around asks before it looks at any page: most of the window's pages hold nothing.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n <= 64, so every shift is below 64; a slot index is below CHUNK
+    /// The frames of the pages `first .. first + out.len()` (at most 64 pages), each in its place in `out`, with which have one, which are in transit and which
+    /// are dirty (bit `i` is page `first + i`): one lookup of each leaf the window touches. A fault-around's whole window at once.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: at most 64 pages, so every shift is below 64; a slot index is below CHUNK
     #[inline(never)]
-    pub fn frame_mask(&self, first: u64, n: u64) -> u64 {
-        let end = first.saturating_add(n.min(64));
-        let (mut mask, mut p) = (0u64, first);
+    pub fn frames_in(&self, first: u64, out: &mut [Pfn]) -> (u64, u64, u64) {
+        let end = first.saturating_add((out.len() as u64).min(64));
+        let (mut mask, mut transit, mut dirty, mut p) = (0u64, 0u64, 0u64, first);
         while p < end {
             let base = p - p % CHUNK;
             let stop = end.min(base + CHUNK);
             if let Some(leaf) = self.leaves.get(&(base / CHUNK)) {
                 for pg in p..stop {
-                    if is_frame(leaf.slots[(pg - base) as usize]) {
-                        mask |= 1u64 << (pg - first);
+                    let (slot, i) = ((pg - base) as usize, pg - first);
+                    let v = leaf.slots[slot];
+                    if is_frame(v) {
+                        out[i as usize] = pfn_of(v);
+                        mask |= 1u64 << i;
+                        transit |= (leaf.transit >> slot & 1) << i;
+                        dirty |= (leaf.dirty >> slot & 1) << i;
                     }
                 }
             }
             p = stop;
         }
-        mask
+        (mask, transit, dirty)
     }
 
     /// Was the page used since the sweep last passed it (T321)? False for a page with no frame.

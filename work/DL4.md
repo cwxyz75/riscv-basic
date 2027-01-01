@@ -87,3 +87,16 @@ Nothing is shared between two instances. This is D21.
 Items 3 and 4 were changed the same day, so that a start waits on no client and a program loaded from the disk can `fork`.
 **The spec text is approved** (OD447): this ticket's PR appends the amendment "how a program's image is loaded" from
 `docs/records/spec-drafts-2026-12-21.md` to KERNEL-V1-SPEC, word for word, with its approval paragraph.
+
+**2026-12-31: the first piece is in (the owner: "Yes, first piece now").**
+- **In:** items 3 and 5 for a sealed image, which today is the boot image: text and plain read-only data are mapped from it, so init's services and the
+  suite's children share theirs (`svc::aload::shared_at`, `VmoSource`; the kernel seals the boot-image VMO). Test `two_instances_of_a_program_share_their_text`.
+- **Left:** everything through a File (items 1, 2, 3 for files, 6 to 8), so whatever the shell and the launcher start is still copied; the spec amendment; RELRO's
+  narrowed duplicate (item 3: a RELRO segment's ceiling still has write).
+- **A limit to close with the File mappings:** a fault on shared text takes the family's lock only to find the frames and take references (one walk of the
+  window; the entries go in after it). That is for a VMO with no parent, today the boot image. memfsd's per-file VMOs are children of it, so their pages
+  are still looked up one by one up the chain, and their entries written under the lock, in one family shared by every program. About 30 lines: a
+  read-only child with no pages of its own reads its parent's window at its offset (`window_lookup`), and `frozen` accepts it.
+- **Look at this lock again with more harts, and when the File mappings bring every program to it** (figures: OD512): when four programs fault all their
+  text at once on four harts, a take of the one family's lock is still found held about 45% of the time. No wall time is lost to it today.
+- **D21 is not measured again:** `spawnmany` starts its children through the launcher from memfsd's File, which this piece does not change.

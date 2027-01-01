@@ -4,7 +4,7 @@
 //! is refused with the same error; and a failure of any read, of any call, or an abort at any step, leaves nothing open.
 use abi::version::{note, MAJOR, MINOR};
 use falloc::FVec;
-use kshared::elf::{self, Source};
+use kshared::elf::{self, Backing, Source};
 use std::collections::BTreeMap;
 use svc::aload::{spawn_sync, Env, Fed, Machine, Sink, SpawnError, Step, Want};
 
@@ -37,6 +37,9 @@ struct Fake {
     /// how many calls were made that could fail
     abi: Option<(u32, u32)>,
     killed: Vec<u64>,
+    /// the bytes of the memory `map_image` maps from, and how many times it did
+    memory: Vec<u8>,
+    shared: usize,
     /// `process_create` answers QUOTA
     quota: bool,
     /// What `before_start` answers (SGN6).
@@ -178,6 +181,33 @@ impl Env for Fake {
                 len,
                 flags,
                 bytes: snapshot,
+            });
+        0
+    }
+    fn map_image(
+        &mut self,
+        p: u64,
+        image: Backing,
+        offset: u64,
+        addr: u64,
+        len: u64,
+        exec: bool,
+    ) -> i32 {
+        assert_eq!(image.vmo, IMAGE_VMO);
+        assert!(offset.is_multiple_of(4096) && len.is_multiple_of(4096) && len > 0);
+        if self.trip() {
+            return FAIL;
+        }
+        self.shared += 1;
+        let bytes = self.memory[offset as usize..(offset + len) as usize].to_vec();
+        self.procs
+            .get_mut(&p)
+            .expect("a map into a process")
+            .push(Mapping {
+                addr,
+                len,
+                flags: if exec { 5 } else { 4 },
+                bytes,
             });
         0
     }
@@ -1054,4 +1084,143 @@ fn a_header_region_the_size_of_the_image_is_too_big_after_a_bounded_read() {
     assert!(total <= svc::aload::MAX_RESIDENT, "{total} bytes read");
     assert!(reads.len() <= 20, "{} reads", reads.len());
     assert!(env.is_clean());
+}
+
+// ---- DL4: text and plain read-only data mapped from the image's own memory ----
+
+const IMAGE_VMO: u64 = 999;
+
+/// `bytes` as memory nobody can write, `at` bytes into a VMO.
+struct Sealed<'a> {
+    bytes: &'a [u8],
+    exec: bool,
+}
+
+const AT: u64 = 3 * 4096;
+
+impl Source for Sealed<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        Source::read(self.bytes, offset, buf)
+    }
+    fn backing(&self) -> Option<Backing> {
+        Some(Backing {
+            vmo: IMAGE_VMO,
+            at: AT,
+            exec: self.exec,
+        })
+    }
+}
+
+fn from_memory(
+    image: &[u8],
+    exec: bool,
+    fail_at: Option<usize>,
+) -> (Fake, Result<u64, SpawnError>) {
+    let mut env = Fake::new();
+    // (what is around the image in the VMO is not zero: a mapping that reached outside it would show)
+    env.memory = vec![0xa5; AT as usize];
+    env.memory.extend_from_slice(image);
+    env.memory.resize(env.memory.len() + 8192, 0xa5);
+    let hs = with_handles(&mut env);
+    env.fail_at = fail_at;
+    let src = Sealed { bytes: image, exec };
+    let r = spawn_sync(&mut env, &src, STARTUP, &hs, 7);
+    (env, r)
+}
+
+#[test]
+fn every_image_of_the_corpus_is_the_same_program_mapped_or_copied() {
+    for (name, img) in corpus() {
+        let parsed = elf::parse_source(img.as_slice()).unwrap();
+        // (what may be shared: every segment with no write of its own and all its bytes in the file)
+        let want = parsed
+            .segments
+            .iter()
+            .filter(|s| !s.perms.write && s.memsz == s.filesz)
+            .count();
+        assert!(want > 0, "{name}: the corpus has text");
+        let (e1, r1) = one_shot(&img, None);
+        for exec in [true, false] {
+            let (e2, r2) = from_memory(&img, exec, None);
+            let (a, b) = (outcome(&e1, r1), outcome(&e2, r2));
+            assert_eq!((a.result, a.started), (b.result, b.started), "{name}");
+            let shared = parsed
+                .segments
+                .iter()
+                .filter(|s| !s.perms.write && s.memsz == s.filesz && (exec || !s.perms.exec))
+                .count();
+            assert_eq!(e2.shared, shared, "{name}, exec {exec}");
+            assert_eq!(a.mappings.len(), b.mappings.len(), "{name}");
+            for (i, (x, y)) in a.mappings.iter().zip(&b.mappings).enumerate() {
+                assert_eq!((x.addr, x.len, x.flags), (y.addr, y.len, y.flags), "{name}");
+                // (the copy's bytes, where the segment has bytes: after them in the last page a mapping shows the file's next ones, a copy zeros; the
+                // mappings are the segments in order and then the stack)
+                let end = parsed
+                    .segments
+                    .get(i)
+                    .map_or(x.bytes.len(), |s| (s.vaddr % 4096 + s.filesz) as usize);
+                let end = end.min(x.bytes.len());
+                assert_eq!(x.bytes[..end], y.bytes[..end], "{name} at {:#x}", x.addr);
+                assert!(
+                    y.flags & 2 == 0 || y.bytes == x.bytes,
+                    "{name}: what can be written is a copy"
+                );
+                // (never a byte from outside the image)
+                assert!(
+                    !y.bytes.windows(64).any(|w| w.iter().all(|&c| c == 0xa5)),
+                    "{name} at {:#x}",
+                    y.addr
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_mapping_would_show_of_another_file_is_copied() {
+    let img = exec_image(1, 0x800, 0x300, 0);
+    let parsed = elf::parse_source(img.as_slice()).unwrap();
+    let text = parsed.segments[0];
+    let memory = Backing {
+        vmo: IMAGE_VMO,
+        at: AT,
+        exec: true,
+    };
+    let end = (text.offset + text.filesz).next_multiple_of(4096);
+    assert_eq!(
+        svc::aload::shared_at(&parsed, &text, memory, end),
+        Some(AT + text.offset)
+    );
+    // the image ends inside the segment's last page: the rest of that page is some other file's
+    assert_eq!(svc::aload::shared_at(&parsed, &text, memory, end - 1), None);
+    // an image that does not start a page
+    let odd = Backing {
+        at: AT + 8,
+        ..memory
+    };
+    assert_eq!(svc::aload::shared_at(&parsed, &text, odd, end), None);
+    // data, and bytes the loader has to zero
+    assert_eq!(
+        svc::aload::shared_at(&parsed, &parsed.segments[1], memory, 1 << 30),
+        None
+    );
+    let mut bss = text;
+    bss.memsz += 1;
+    assert_eq!(svc::aload::shared_at(&parsed, &bss, memory, 1 << 30), None);
+}
+
+#[test]
+fn a_failure_of_any_call_leaves_nothing_when_text_is_mapped() {
+    for (name, img) in corpus().into_iter().take(5) {
+        let (e0, r0) = from_memory(&img, true, None);
+        assert!(r0.is_ok() && e0.shared > 0);
+        for k in 0..e0.calls {
+            let (e, r) = from_memory(&img, true, Some(k));
+            assert!(r.is_err(), "{name}: call {k}");
+            assert!(e.is_clean(), "{name}: call {k}: {:?}", e.open);
+        }
+    }
 }

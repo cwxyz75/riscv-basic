@@ -70697,6 +70697,22 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(pages)
 }
 
+/// `image_footprint` less what a program started from the boot image shares (DL4: the whole pages of its segments with no write).
+fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
+    let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
+        .ok_or_else(|| detail("read the image"))?;
+    let parsed =
+        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    let mut shared = 0;
+    for seg in &parsed.segments {
+        if !seg.perms.write && seg.memsz == seg.filesz {
+            let (first, end) = seg.pages();
+            shared += end - first;
+        }
+    }
+    Ok(image_footprint(image)? - shared)
+}
+
 /// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
@@ -70888,6 +70904,13 @@ fn serve_spawns(
             ensure_eq!(st, 0, "the spawn reply");
         }
         served += 1;
+        if served == 200 {
+            // (DL4: how close 200 live children come to the machine's commit)
+            println!(
+                "children: {served} started, commit room {} pages",
+                sys::machine().map_or(0, |m| m.commit_room)
+            );
+        }
     }
 }
 
@@ -70934,6 +70957,121 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be started is refused, and is no child: 1\nit starts once its descriptors fit, and is waited for: 1\n",
         1,
     )
+}
+
+/// DL4 (first piece): a program started from the boot image is one copy of its text and plain read-only data for every process that runs it, by what
+/// each start charges its job; a start from memory anyone can write is a copy, and shares nothing; and nothing can make the shared pages writable, or the
+/// read-only data executable.
+fn two_instances_of_a_program_share_their_text() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let boot = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
+    // (the same bytes where this process could write them: an ordinary VMO)
+    let writable = vmo(len.div_ceil(4096))?;
+    let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the image"))?;
+    for (i, piece) in bytes.chunks(32 * 1024).enumerate() {
+        let w = sys::vmo_write(writable, i as u64 * 32 * 1024, piece.as_ptr(), piece.len());
+        ensure_eq!(w.status, 0, "the copy of the image");
+    }
+    let copy = rt::spawn::VmoSource::new(writable, 0, len).ok_or_else(|| detail("the copy"))?;
+    let parsed =
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    let shared: u64 = parsed
+        .segments
+        .iter()
+        .filter(|s| !s.perms.write && s.memsz == s.filesz)
+        .map(|s| s.pages().1 - s.pages().0)
+        .sum();
+    ensure!(shared > 100, "ctest has text to share: {shared} pages");
+    let root = root_job()?;
+    let mut charged = [0u64; 4];
+    for (i, source) in [&boot, &boot, &copy, &copy].into_iter().enumerate() {
+        if i == 3 {
+            // (sealed against writes alone it could still be shrunk and grown: a copy still)
+            ok(
+                sys::vmo_seal(writable, rt::abi::vmo_seals::WRITE),
+                "seal the copy against writes",
+            )?;
+        }
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let proc = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
+        rt::spawn::map_image_src(proc, &parsed, source, j)
+            .map_err(|e| detail(&format!("load {i}: {e:?}")))?;
+        charged[i] = job_use(j, R::Pages)?.0;
+        let (mut at, mut mapped) = (0u64, 0u64);
+        loop {
+            let mut rec = [0u64; 8];
+            let r = ok(sys::process_map_info(proc, at, &mut rec), "map_info")?;
+            if rec[1] == 0 {
+                break;
+            }
+            let (base, bytes, perms, ceiling) = (rec[0], rec[1], rec[2], rec[3]);
+            // (what has no write and never can; the RELRO segment keeps write in its ceiling and is a copy of the process's own)
+            if i < 2 && perms & 2 == 0 && perms != 0 && ceiling & 2 == 0 {
+                mapped += bytes / 4096;
+                ensure!(
+                    perms & 4 != 0 || ceiling & 4 == 0,
+                    "read-only data at {base:#x} cannot be raised to execute"
+                );
+                ensure_eq!(
+                    st(sys::process_protect(proc, base, bytes, PF_R | PF_W)),
+                    Some(S::AccessDenied),
+                    "a shared page is not made writable"
+                );
+            }
+            at = r.a1 as u64;
+            if at == 0 {
+                break;
+            }
+        }
+        if i < 2 {
+            ensure_eq!(mapped, shared, "the pages with no write in their ceiling");
+        }
+        sys::process_kill(proc, 0);
+        sys::handle_close(proc);
+        sys::handle_close(j);
+    }
+    println!(
+        "share: a load charges {} pages from the boot image, {} and then a copy; {shared} pages are shared",
+        charged[0], charged[2]
+    );
+    // (the page tables differ by where each load's base fell, a page or two)
+    for (i, &own) in charged[..2].iter().enumerate() {
+        let saved = charged[2].saturating_sub(own);
+        ensure!(
+            saved + 4 >= shared && saved <= shared + 4,
+            "load {i} charged {own} pages against the copy's {}: {shared} are shared",
+            charged[2]
+        );
+    }
+    ensure!(
+        charged[3] + 4 >= charged[2],
+        "a VMO sealed against writes alone is copied: charged {} against {}",
+        charged[3],
+        charged[2]
+    );
+    sys::handle_close(writable);
+    // (LN1: a fault on committed memory through a mapping with no write, which looks at its window with no family's lock, does not enter the ledger's
+    // gate; of 16 untouched windows one at least is not spoilt by another thread's fault)
+    let me = me()?;
+    let v = vmo(16 * 16)?;
+    ok(sys::vmo_commit(v, 0, 16 * 16 * 4096), "commit")?;
+    let at = map_anywhere(me, v, 16 * 16 * 4096, PF_R, "read only")?;
+    let quiet = (0..16u64)
+        .filter(|w| {
+            let takes = sys::debug_stat(264);
+            // SAFETY: inside the mapping just made, readable.
+            unsafe { core::ptr::read_volatile((at + w * 16 * 4096) as *const u8) };
+            sys::debug_stat(264) == takes
+        })
+        .count();
+    ensure!(
+        quiet > 0,
+        "every read-only fault on committed memory entered the ledger's gate"
+    );
+    let _ = sys::process_unmap(me, at);
+    sys::handle_close(v);
+    Ok(())
 }
 
 /// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
@@ -72650,7 +72788,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         len,
     };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
+    let j = job(root, u64::MAX, u64::MAX, image_own_pages(image)? + 2048)?;
     let s = Startup::with(&[b"ctest", b"trim"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
@@ -76727,7 +76865,7 @@ fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome 
 /// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
 /// memory is given back the fork works.
 fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
-    // (the child's copy of the image is charged whole, its code included, so the room beyond the program's own pages grows with the image)
+    // (the child's copy is charged whole, so the room beyond the program's own pages grows with them; text and read-only data are shared and charged to neither)
     let bi = boot_image_vmo()?;
     let (offset, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -76735,7 +76873,7 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
         offset,
         len,
     };
-    let pages = image_footprint(image)?;
+    let pages = image_own_pages(image)?;
     let code = ctest_fork_case(b"limit", pages + 1024)?;
     ensure_eq!(
         code,
@@ -83698,6 +83836,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_waits_for_200_children_by_events",
             a_c_program_waits_for_200_children_by_events,
+        ),
+        (
+            "two_instances_of_a_program_share_their_text",
+            two_instances_of_a_program_share_their_text,
         ),
         (
             "a_fork_bomb_stops_at_the_allowance",

@@ -99,6 +99,11 @@ pub trait MemAccess<M: PhysMem> {
     fn end(&mut self);
     /// The frame database (`FRAME`), with what is held now.
     fn mm(&mut self) -> &mut Mm<M>;
+    /// The frame database for reading page tables and writing entries whose tables and references are already had: nothing is charged, so the ledger is
+    /// not entered (LN1: a fault on committed memory needs neither).
+    fn view_alone(&mut self) -> &mut Mm<M> {
+        self.mm()
+    }
     /// Both.
     fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>);
     /// Frames in transit between two families (`pager_supply`'s phases): `delta` frames left a family (positive) or reached one (negative). The
@@ -158,6 +163,9 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
     fn mm(&mut self) -> &mut Mm<M> {
         (**self).mm()
+    }
+    fn view_alone(&mut self) -> &mut Mm<M> {
+        (**self).view_alone()
     }
     fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
         (**self).jobs_mm()

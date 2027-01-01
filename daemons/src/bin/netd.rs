@@ -1345,17 +1345,20 @@ impl Netd {
             Some(Sys::Ok) | Some(Sys::PeerClosed) => {}
             _ => return Err(pn::status::BAD_HANDLE),
         }
+        // (a port and a binding are charged to netd's job: one refused for want of room says nothing about the socket)
+        let refused = |status: Option<Sys>| match status {
+            Some(Sys::NoMemory | Sys::Quota) => pn::status::NO_MEMORY,
+            _ => pn::status::BAD_HANDLE,
+        };
         let port = sys::port_create();
         if port.status != 0 {
-            return Err(pn::status::BAD_HANDLE);
+            return Err(refused(port.status()));
         }
         let p = port.a1 as u64;
-        let bindable =
-            sys::port_bind_flags(p, h, signals::READABLE, 0, rt::abi::port_flags::ONESHOT).status
-                == 0;
+        let bound = sys::port_bind_flags(p, h, signals::READABLE, 0, rt::abi::port_flags::ONESHOT);
         sys::handle_close(p);
-        if !bindable {
-            return Err(pn::status::BAD_HANDLE);
+        if bound.status != 0 {
+            return Err(refused(bound.status()));
         }
         // (a pair made to carry rights is refused (OD464): the stack never meets a rights record. A socket whose kind cannot be read, with no INSPECT, cannot be shown
         // to be a plain pair, so it is refused too)
