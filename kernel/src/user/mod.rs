@@ -293,8 +293,8 @@ fn epoch_work() {
 
 /// Give back all that is due on this hart's bag, [`klock::kdomain::SAFE_POINT_ITEMS`] to a section with interrupts let in between two (B1). For work that
 /// has just retired a burst (`pay`, a process's teardown): **no other hart can empty the bag**, and this one may reach no safe point for as long as it runs
-/// one compute-bound thread, so what is left would stay, credited to its job and not free. The thread stays on this hart throughout (`let_interrupts_in`
-/// makes no switch). No lock held, no read section open.
+/// one compute-bound thread, so what is left would stay, credited to its job and not free. The thread stays on this hart throughout (`irq::kept`),
+/// and the switch a tick or a wake asked for meanwhile is made on leaving (X7): the caller may move to another hart there. No lock held, no read section open.
 ///
 /// Bounded (CONCURRENCY.md): twice the parts of a full bag. The rounds beyond one bag's are for another hart pinned at the time, which holds the items back
 /// for the length of one lookup; one pinned past the bound leaves the rest to this hart's next safe point.
@@ -305,22 +305,22 @@ pub(super) fn drain_epoch_bag() {
     if !klock::kdomain::pending() {
         return;
     }
-    let was = irq::save_and_disable();
     let let_in = !calls::on_fault_path();
     let rounds = 2 * klock::epoch::Config::KERNEL.bag_cap / klock::kdomain::SAFE_POINT_ITEMS;
-    for _ in 0..rounds {
-        let n = klock::kdomain::reclaim_slots();
-        if !klock::kdomain::pending() {
-            break;
+    irq::kept(|k| {
+        for _ in 0..rounds {
+            let n = klock::kdomain::reclaim_slots();
+            if !klock::kdomain::pending() {
+                break;
+            }
+            if n == 0 {
+                core::hint::spin_loop();
+            }
+            if let_in {
+                k.let_in();
+            }
         }
-        if n == 0 {
-            core::hint::spin_loop();
-        }
-        if let_in {
-            irq::let_interrupts_in();
-        }
-    }
-    irq::restore(was);
+    });
 }
 
 /// `kdomain`'s slot sink (OSP5): a slot the epoch reclaimed goes to the calling hart's cache of the kernel's one store of object slots.

@@ -190,6 +190,9 @@ pub struct ThreadRec {
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
     dying: [AtomicU32; 3],
+    /// Debug builds: the last switch to this thread, for `exited_thread_runs_again`: the hart (plus one) in the high half, the thread it left in the low 48 bits.
+    #[cfg(debug_assertions)]
+    last_in: AtomicU64,
     /// The thread is inside `user::wake::pay_dying` (its cleanups run with no lock: one that pays again is a no-op, and the outer loop pays what it left).
     paying: core::sync::atomic::AtomicBool,
     /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
@@ -284,6 +287,8 @@ impl ThreadRec {
             #[cfg(debug_assertions)]
             hart_section: core::sync::atomic::AtomicBool::new(false),
             paying: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            last_in: AtomicU64::new(0),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
                 AtomicU32::new(kcore::object::NIL),
@@ -2180,6 +2185,11 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
     me.running_rec
         .store(incoming as *const ThreadRec as usize, Ordering::Relaxed);
     me.prev.store(running, Ordering::Relaxed);
+    #[cfg(debug_assertions)]
+    incoming.last_in.store(
+        ((h as u64).wrapping_add(1) << 48) | (running & 0xffff_ffff_ffff),
+        Ordering::Relaxed,
+    );
     // (the lock-free FP return's copy of where the incoming thread's saved state is, B3: the record's, as `set_fp_bufs` stored it, for a thread that was parked)
     publish_run_fp_bufs(
         me,
@@ -2195,9 +2205,9 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 }
 
 /// Switch to whichever thread the core says should run, if it is not this one.
-/// Interrupts must be off.
+/// Interrupts must be off. Returns whether it switched away (and has now been switched back to); `false`: the designation is the running thread.
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
-fn reschedule() {
+fn reschedule() -> bool {
     crate::lockcheck::switch_point("schedule");
     debug_assert!(
         !crate::percpu::this().stopping.load(Ordering::Relaxed),
@@ -2218,7 +2228,7 @@ fn reschedule() {
     let leaving = crate::percpu::this().running.load(Ordering::Relaxed);
     let Some((old, new)) = pick_next() else {
         finish_switch();
-        return;
+        return false;
     };
     // A hart must never keep a user process's page table in `satp` across a switch: another hart
     // may tear that process down and free (and reuse) the root while this one is idle or running
@@ -2266,6 +2276,89 @@ fn reschedule() {
     }
     reap_prev();
     crate::latency::switch_in();
+    true
+}
+
+/// What `exit` knows when its `reschedule` comes back, formatted a few words at a time (KT13: no large frame).
+struct ScheduledAgain {
+    /// The hart, and the thread in transit there, read just before `exit_on`: one in transit means that `exit_on` acted on another thread.
+    exit_hart: usize,
+    transit_at_exit: Option<Tid>,
+    /// Whether that `reschedule` switched away.
+    switched: bool,
+}
+
+impl core::fmt::Display for ScheduledAgain {
+    /// Takes no lock that the scheduler's own lookups do not (the kernel is broken here, and no lock is held).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.exit(f)?;
+        ScheduledAgain::hart_now(f)?;
+        ScheduledAgain::thread_now(f)?;
+        ScheduledAgain::last_switch(f)
+    }
+}
+
+impl ScheduledAgain {
+    #[inline(never)]
+    fn exit(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (running, h) = (running_here(), hart());
+        write!(
+            f,
+            "thread {running} on hart {h} (exit on hart {}",
+            self.exit_hart
+        )?;
+        write!(
+            f,
+            ", in transit there before it: {:?})",
+            self.transit_at_exit
+        )?;
+        f.write_str(if self.switched {
+            "; the pick switched away, and the thread was switched back to"
+        } else {
+            "; the pick was the running thread: no switch"
+        })
+    }
+
+    #[inline(never)]
+    fn hart_now(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let h = hart();
+        let (designated, transit) = (sched().current_on(h), sched().in_transit(h));
+        let need = crate::percpu::this().need_resched.load(Ordering::Relaxed);
+        write!(f, "; designated {designated} in transit {transit:?}")?;
+        write!(f, " need_resched {need}")
+    }
+
+    #[inline(never)]
+    fn thread_now(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let running = running_here();
+        let state = sched().state(running);
+        write!(f, "; the thread's state {state:?}")?;
+        let home = sched().home(running);
+        let there = home.map(|g| sched().current_on(g));
+        write!(f, ", home hart {home:?}")?;
+        write!(f, " (which has {there:?} designated)")
+    }
+
+    /// Debug builds: who switched to the thread last.
+    #[inline(never)]
+    fn last_switch(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        #[cfg(debug_assertions)]
+        {
+            let last = running_rec().last_in.load(Ordering::Relaxed);
+            let (on, from) = ((last >> 48).wrapping_sub(1), last & 0xffff_ffff_ffff);
+            write!(f, "; last switched to on hart {on}")?;
+            write!(f, " from thread {from}")?;
+        }
+        let _ = f;
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::unreachable)] // INVARIANT: an exited thread is never scheduled again
+fn exited_thread_runs_again(report: ScheduledAgain) -> ! {
+    unreachable!("an exited thread was scheduled again: {report}");
 }
 
 /// Switch threads if the scheduler core has designated another one for this hart (no lock held, OSP7).
@@ -2720,11 +2813,28 @@ pub fn current() -> Tid {
     t
 }
 
+/// This hart, for a call that acts on the thread the hart **designates** (`prepare_block`, block, sleep, yield, exit), which must be the caller: a designation
+/// moved by an interrupt is followed by its switch before the thread runs on (INVARIANTS X7). One load in debug builds (nothing displaced is in transit).
+#[inline]
+fn my_hart() -> usize {
+    let h = hart();
+    debug_assert!(
+        sched().in_transit(h).is_none(),
+        "X7: a switch is owed, and the calling thread is about to block, yield or end"
+    );
+    h
+}
+
+/// Is a switch owed on this hart: its designation has moved from the running thread and the switch is not made (X7; a boot test's look). Interrupts off.
+pub fn switch_owed() -> bool {
+    sched().in_transit(hart()).is_some()
+}
+
 /// Give up the rest of the time slice.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_now() {
     irq::off(|| {
-        sched().yield_on(hart()).expect("running thread");
+        sched().yield_on(my_hart()).expect("running thread");
         reschedule();
     });
 }
@@ -2734,7 +2844,7 @@ pub fn yield_now() {
 /// `switch_if_designated`). Interrupts off.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_fast() -> bool {
-    let h = hart();
+    let h = my_hart();
     let switch = {
         let sc = sched();
         sc.yield_on(h).expect("running thread");
@@ -2754,7 +2864,7 @@ pub fn yield_fast() -> bool {
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn prepare_block() {
     irq::off(|| {
-        sched().prepare_block_on(hart()).expect("running thread");
+        sched().prepare_block_on(my_hart()).expect("running thread");
     });
 }
 
@@ -2772,7 +2882,7 @@ pub fn block() -> bool {
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
     irq::off(|| {
-        let blocked = sched().block_on(hart()).expect("running thread");
+        let blocked = sched().block_on(my_hart()).expect("running thread");
         if blocked {
             reschedule();
         }
@@ -2810,7 +2920,7 @@ fn sleep_until(deadline: u64) {
                 return true;
             }
             if sched()
-                .sleep_until_on(hart(), deadline)
+                .sleep_until_on(my_hart(), deadline)
                 .expect("running thread")
             {
                 reschedule();
@@ -3243,7 +3353,8 @@ pub fn exit() -> ! {
     }
     drop(owed);
     irq::off(|| {
-        let h = hart();
+        let h = my_hart();
+        let transit_at_exit = sched().in_transit(h);
         {
             let sc = sched();
             sc.exit_on(h).expect("running thread");
@@ -3278,9 +3389,14 @@ pub fn exit() -> ! {
             // the kernel would die of a wild fault instead of the report)
             drop(crate::kstack::alloc());
         }
-        reschedule();
+        let switched = reschedule();
+        exited_thread_runs_again(ScheduledAgain {
+            exit_hart: h,
+            transit_at_exit,
+            switched,
+        });
     });
-    unreachable!("an exited thread was scheduled again");
+    unreachable!();
 }
 
 /// The `fault-early-reap` control's frames on a freed stack: `n + 1` frames of 256 bytes and more.
@@ -3327,7 +3443,7 @@ pub fn join(tid: Tid) -> bool {
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             // (prepared before the look, as every wait: a wake that comes after it counts)
-            sched().prepare_block_on(hart()).expect("running thread");
+            sched().prepare_block_on(my_hart()).expect("running thread");
             // (the state is read first: a guard in the scrutinee would live through every arm)
             let state = sched().state(tid);
             match state {
@@ -3346,7 +3462,7 @@ pub fn join(tid: Tid) -> bool {
                     Some(reap_thread(tid, false))
                 }
                 Some(_) => {
-                    let blocked = sched().block_on(hart()).expect("running thread");
+                    let blocked = sched().block_on(my_hart()).expect("running thread");
                     if blocked {
                         reschedule();
                     }
@@ -3381,7 +3497,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
     assert_no_hart_section();
     let mut slept = false;
     loop {
-        let _ = sched().prepare_block_on(hart());
+        let _ = sched().prepare_block_on(my_hart());
         if ready() {
             let _ = sched().cancel_block_on(hart());
             return true;
@@ -3392,7 +3508,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
         }
         count_sleep(&mut slept);
         if sched()
-            .sleep_until_on(hart(), deadline)
+            .sleep_until_on(my_hart(), deadline)
             .expect("running thread")
         {
             reschedule();
@@ -3476,7 +3592,7 @@ fn wait_at(
         }
         let result = irq::off(|| {
             // (2) prepared, (3) then the look
-            let _ = sched().prepare_block_on(hart());
+            let _ = sched().prepare_block_on(my_hart());
             if at_head != AtHead::Never && own_part().is_some() && crate::user::suspend_unrecorded()
             {
                 // (suspended after the look at the head of this wait: go round, the head stops the thread; a wake of the suspender's would be lost on a thread not yet prepared)
@@ -3514,7 +3630,7 @@ fn wait_at(
                 deadline.min(now_ns().saturating_add(MS))
             };
             if sched()
-                .sleep_until_on(hart(), until)
+                .sleep_until_on(my_hart(), until)
                 .expect("running thread")
             {
                 reschedule();
