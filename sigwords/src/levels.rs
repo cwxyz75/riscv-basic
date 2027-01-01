@@ -1,8 +1,9 @@
-//! What a signal handler's run and its ways out do to a thread's signal words. **Nothing is counted and there is no table**: each
-//! handler's record (in its frame) and each `jmp_buf` hold whole values, and those are put back.
+//! What a signal handler's run and its ways out do to a thread's signal words. **Nothing is counted**: each handler's entry in
+//! the thread's block (`table`) and each `jmp_buf` hold whole values, and those are put back.
 //!
-//! The words are [`Words`]. The records are the [`Handler`]s, each naming the one under it (`saved.top`), so that the thread's chain
-//! of them lies on its stacks; a wait's record holds what the words are to be if the call is left.
+//! The words are [`Words`]. The entries are the [`Handler`]s, each naming the one under it (`saved.top`); a wait's entry holds
+//! what the words are to be if the call is left. A handler over a context that has nothing of the library's under it ([`plain`])
+//! has no entry.
 //!
 //! The rules:
 //! 1. **A handler returns to its context** (`pc` and `sp` as taken): the words are those the context was taken with, plus the
@@ -10,26 +11,20 @@
 //!    one back.
 //! 2. **A handler returns elsewhere** ([`handler_returns`]), in this order: to the context of a handler further down the chain (a
 //!    switch: that context's words, with both handlers' marks, and the calls passed are left); else, if the context was taken in a
-//!    wait, past that call, which is left for good, with the words its record holds; else, if it was taken inside a library function,
-//!    `sp` is unchanged and the new `pc` is at most [`STEP`] bytes ahead, on in that function; else the program's code, with what was
-//!    under the context. Where it goes past a call or to the program's code, what is gone below is healed at once, while the records
-//!    are all there to read.
+//!    wait, past that call, which is left for good, with the words its entry holds; else, if it was taken inside a library
+//!    function, `sp` is unchanged and the new `pc` is at most [`STEP`] bytes ahead, on in that function; else the program's code,
+//!    with what was under the context.
 //! 3. **A wait that returns** puts back the words it found, but the call's history; its code, however control came to it, first
 //!    looks whether the call was left.
 //! 4. **A `longjmp`** puts back the words `setjmp` found.
-//! 5. **A jump that nobody saw** (the program's own assembly) leaves a handler's words in force. [`heal`], at the start of an
-//!    outermost library entry, pops the records below the running stack pointer on
-//!    the thread's own stack, and those on the alternate stack while the code is not. A record on the chain that is no longer there
-//!    to read was written over: it is gone. The thread's block names two records further down ([`Kept`]), and the heal goes on
-//!    from one of them that is still there; with neither, what lay under the lost record is forgotten. The signal thread reads no
-//!    record: it knows the innermost one is gone by its address ([`looks`]) and has the thread heal.
+//! 5. **A jump that nobody saw** (the program's own assembly) leaves a handler's words in force, until a later push finds its
+//!    entry dead by where it stands (`table::dead`) and puts back what lay under it ([`left_under`]).
 //!
 //! **A handler whose first instruction has not run** is looked through: a context taken then was, to the program, taken where that
 //! handler's was ([`deliver`]).
 //!
-//! The library's part, which the model takes as given: `started` is a word of the record, written with one store by the handler's
-//! own code; a record reached through a pointer is checked (a mark and its serial) before it is believed; and the words are written
-//! with the library depth raised.
+//! The library's part, which the model takes as given: `started` is set by the handler's own code, and the words and entries are
+//! written with the library depth raised.
 
 /// How far ahead a changed `pc` may be for it to be a step over an instruction and not a way out.
 pub const STEP: u64 = 16;
@@ -87,7 +82,7 @@ pub enum Stack {
     #[default]
     Own,
     Alternate,
-    /// Any stack of the program's own making: nothing is ever found gone on it.
+    /// Any stack of the program's own making: nothing on it is ever inferred dead.
     Other,
 }
 
@@ -119,9 +114,8 @@ pub struct Handler {
     pub sp: u64,
     /// The thread's mask when the context was taken (in a wait under a mask of its own, that wait's).
     pub then: u64,
-    /// Where the record lies.
-    pub stack: Stack,
-    pub at: u64,
+    /// The signal thread made its frame (a test hook).
+    pub framed: bool,
 }
 
 /// What the rules ask of the thread's records.
@@ -130,36 +124,6 @@ pub trait Records {
     fn handler(&self, serial: u64) -> Option<Handler>;
     /// The call whose outermost wait is `call` is left for good: its code must not go on.
     fn leave(&mut self, call: u64);
-    /// What [`Kept`] holds.
-    fn kept(&self) -> Kept;
-}
-
-/// Two records that the thread's block names beside the innermost, for a heal that finds the innermost written over: the one
-/// under it, and the outermost. Neither is believed for being named: a record is read, by its serial, or it is not there.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Kept {
-    pub parent: u64,
-    pub first: u64,
-}
-
-impl Kept {
-    /// The handler `h` begins.
-    pub fn began(&mut self, h: &Handler) {
-        self.parent = h.saved.top;
-        if h.saved.top == 0 {
-            self.first = h.serial;
-        }
-    }
-
-    /// The innermost handler is now `top`: a handler has ended, or the program has jumped.
-    /// `under` is the record under that one (0: none, or it cannot be read).
-    pub fn at(&mut self, top: u64, under: u64) {
-        if top == 0 {
-            *self = Kept::default();
-        } else {
-            self.parent = under;
-        }
-    }
 }
 
 /// A fault planted by the model's test, to see that it is caught. The library passes [`Fault::None`].
@@ -196,32 +160,18 @@ pub enum Fault {
     StepLeaves,
     /// Any changed `pc` with `sp` unchanged stays in the library function.
     FarStays,
-    /// Nothing is healed.
-    NoHeal,
-    /// Records on the alternate stack stay though the code is off it.
-    KeepsAlternate,
-    /// Records on a stack of the program's own making are healed by their address alone.
-    HealsAnyStack,
     /// A handler's run adds nothing to the history.
     NoMark,
     /// A wait that returns leaves what it added under the code.
     WaitForgets,
     /// A handler's change to the mask a wait puts back is lost: as it returns, or as a wait inside that call does.
     LosesEdit,
-    /// What a changed `pc` leaves behind is healed only later.
-    HealsLate,
-    /// A record that was written over stops the healing.
-    KeepsUnread,
-    /// The records that the block names are not looked for.
-    LosesChain,
-    /// The signal thread does not see that the innermost record is gone.
-    NeverLooks,
     /// A switch to a context taken in a wait under a mask of its own goes on under the mask of the handler that switched.
     WrongWaitMask,
     /// A `fork` child is given back the parked calls that its parent's records count.
     PutsBackParentsSlots,
-    /// A frame's record is not named as the one under the innermost.
-    NeverNamed,
+    /// A handler is taken to need no entry though a recorded one lies below it.
+    UnrecordedIgnoresBelow,
 }
 
 /// The words of the program's code that runs over the chain `top`: what the innermost handler began with. (A wait's `if_left`.)
@@ -352,7 +302,6 @@ pub fn handler_returns(
     h: &Handler,
     pc: u64,
     sp: u64,
-    stack: Stack,
     mask: u64,
     fault: Fault,
 ) -> u64 {
@@ -414,9 +363,6 @@ pub fn handler_returns(
             records.leave(h.in_call.call);
         }
         put_back_all(now, h.in_call.if_left, fault);
-        if fault != Fault::HealsLate {
-            heal(records, now, stack, sp, fault);
-        }
         return mask;
     }
     let near = pc.wrapping_sub(h.pc).wrapping_sub(1) < STEP || fault == Fault::FarStays;
@@ -434,84 +380,52 @@ pub fn handler_returns(
         w.under = program(records, h.saved.top).under;
     }
     put_back_all(now, w, fault);
-    if fault != Fault::HealsLate {
-        heal(records, now, stack, sp, fault);
-    }
     mask
 }
 
-/// Whether what lies at `at` on `on` is gone while the code runs at `sp` on `stack`.
-pub fn gone(at: u64, on: Stack, stack: Stack, sp: u64, fault: Fault) -> bool {
-    let below = on == stack && at < sp && (stack != Stack::Other || fault == Fault::HealsAnyStack);
-    let off = on == Stack::Alternate && stack != Stack::Alternate && fault != Fault::KeepsAlternate;
-    below || off
-}
-
-/// What the signal thread can tell without reading a record: the innermost one, at `at` on `on`, is gone while the thread runs at
-/// `sp` on `stack`, and the thread must heal before its words are acted on.
-pub fn looks(now: &Words, at: u64, on: Stack, stack: Stack, sp: u64, fault: Fault) -> bool {
-    now.top != 0 && fault != Fault::NeverLooks && gone(at, on, stack, sp, fault)
-}
-
-/// Rule 5: the program's code runs at `sp` on `stack`. (The library calls it at an outermost entry only: the signal thread reads no
-/// thread's stack.)
-pub fn heal(records: &impl Records, now: &mut Words, stack: Stack, sp: u64, fault: Fault) {
-    if fault == Fault::NoHeal {
-        return;
+/// What lies under the code that the handler `h` interrupted, once that code, and the call it was in, are gone.
+pub fn left_under(records: &impl Records, h: &Handler) -> Under {
+    if h.in_call.call != 0 {
+        return h.in_call.if_left.under;
     }
-    // (each of the two is gone on from once at most: one of them may lie above the record that is written over, and lead back)
-    let kept = records.kept();
-    let mut further = [kept.parent, kept.first];
-    while now.top != 0 {
-        let Some(h) = records.handler(now.top) else {
-            if fault == Fault::KeepsUnread {
-                break;
-            }
-            let next = further.iter_mut().find(|id| {
-                **id != 0
-                    && **id != now.top
-                    && fault != Fault::LosesChain
-                    && records.handler(**id).is_some()
-            });
-            match next.map(core::mem::take) {
-                // (what the program's code runs over, over that record)
-                Some(id) => {
-                    let w = program(records, id);
-                    let slots = now.under.slots;
-                    (now.under, now.top) = (w.under, w.top);
-                    now.under.slots = places(w.under.slots, slots);
-                    continue;
-                }
-                None => {
-                    let slots = places(0, now.under.slots);
-                    now.under = Under {
-                        slots,
-                        ..Under::default()
-                    };
-                    now.top = 0;
-                    break;
-                }
-            }
-        };
-        if !gone(h.at, h.stack, stack, sp, fault) {
-            break;
-        }
-        // (program code runs over a wait only under one of its handlers: with this one gone, the wait it was over is gone too,
-        // wherever the code has gone down to since)
-        let under = if h.in_call.call != 0 {
-            h.in_call.if_left
-        } else {
-            let mut w = h.saved;
-            if h.saved.place.depth > 0 {
-                w.under = program(records, h.saved.top).under;
-            }
-            w
-        };
-        let slots = now.under.slots;
-        now.under = under.under;
-        if fault != Fault::PutsBackParentsSlots {
-            now.under.slots = places(under.under.slots, slots);
-        }
-        now.top = under.top;
+    let mut under = h.saved.under;
+    if h.saved.place.depth > 0 {
+        under = program(records, h.saved.top).under;
+    }
+    under
+}
+
+/// Whether nothing of the library's lies under a context with the words `w`: a handler over it leaves nothing to put back, and
+/// none of it is recorded.
+pub fn plain(w: &Words) -> bool {
+    let u = &w.under;
+    w.place == Place::default()
+        && !u.calling
+        && u.slots & 0xffff == 0
+        && u.masked == 0
+        && u.clocks == 0
+        && u.holds == 0
+}
+
+/// Whether the handler `h`, as [`deliver`] made it, needs no entry: nothing of the library's lies under its context, and no
+/// recorded handler lies below. (One below means a context that may be switched to, or, not yet begun, a call that this context
+/// counts as one in.)
+pub fn unrecorded(h: &Handler, fault: Fault) -> bool {
+    plain(&h.saved) && (h.saved.top == 0 || fault == Fault::UnrecordedIgnoresBelow)
+}
+
+/// The words for code that goes on after a handler that had no entry, with another `pc` or from a frame whose words are gone:
+/// nothing of the library's under the program, but what streams are held. Those stay held (no release where what holds them is not
+/// known to be left: until the thread ends).
+pub fn goes_on_unrecorded(now: Words, handler: u64, hold: u64) -> Words {
+    Words {
+        under: Under {
+            slots: places(0, now.under.slots),
+            holds: hold,
+            ..Under::default()
+        },
+        place: Place::default(),
+        top: handler,
+        ..now
     }
 }

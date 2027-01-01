@@ -38,7 +38,7 @@ help:
 # CI's two halves stay inside a job's budget (TESTING.md, "Budgets"): `kcore` and the crates whose tests build it (`host`), and every other crate
 # (`build (release)`). A crate of `test` goes in exactly one of the two lists (`scripts/check_job_coverage.py`).
 COMPILE_PKGS_KCORE := -p kcore -p ksys -p klock -p unixshim
-COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 compile-tests: compile-tests-kcore compile-tests-rest
 
@@ -49,7 +49,7 @@ compile-tests-rest:
 	cargo test --no-run $(COMPILE_PKGS_REST)
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
 	cargo test -p falloc --release --test insert_reserved
 	python3 home/scripts/verify_demo_images.py
@@ -65,7 +65,7 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings

@@ -6,6 +6,7 @@ description = "OS track: the pure parts of the C library's waiting (poll binding
 
 [dependencies]
 falloc = { path = "../falloc" }
+sigwords = { path = "../sigwords" }
 
 [dev-dependencies]
 

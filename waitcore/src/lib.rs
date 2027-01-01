@@ -10,14 +10,12 @@ extern crate alloc;
 pub mod bindset;
 pub mod choose;
 pub mod evcount;
-pub mod giveback;
-pub mod levels;
-pub mod record;
 pub mod shared;
 pub mod sigfd;
 pub mod sigpoke;
-pub mod table;
 pub mod wake;
+
+pub use sigwords::{levels, table};
 
 /// How binding an object to the port went.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

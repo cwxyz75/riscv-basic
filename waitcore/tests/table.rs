@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use waitcore::levels::Stack;
-use waitcore::table::{walk_passes, Fault, Key, Table, CAP};
+use waitcore::table::{walk_passes, Fault, Key, Table, Tables, CAP};
 
 /// A fault of the library's, not of the table's rules.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,12 +32,21 @@ const BASE: [u64; 3] = [1000, 2000, 3000];
 /// The size of a frame of the library's: two records of streams lie in it, at its two lowest addresses.
 const FRAME: u64 = 4;
 
+/// Which stack a place is on: the three are a thousand apart (the frames go down from each base).
+fn class(at: u64) -> Stack {
+    match at.div_ceil(1000) {
+        1 => Stack::Own,
+        2 => Stack::Alternate,
+        _ => Stack::Other,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum What {
     /// A stream call that holds `takes` streams.
     Call(u8),
-    /// A wait.
-    Wait,
+    /// A wait, and whether the words name it: not yet as it begins, and no more as it ends.
+    Wait(bool),
     /// A handler, and whether it made an entry.
     Handler(bool),
 }
@@ -56,15 +65,15 @@ struct Frame {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct World {
-    /// The entries: a hold's value is its take's number, others' the frame's.
-    table: Table<u64>,
+    /// The entries, as the library has them: a hold's value is its take's number, a handler's the newest hold at its delivery.
+    table: Tables<u64, u64, u64>,
     /// The streams held, by take.
     held: Vec<u64>,
     live: Vec<Frame>,
     stack: Stack,
     sp: u64,
     made: u64,
-    /// A `jmp_buf`: how many frames were live, where, and the newest entry then.
+    /// A `jmp_buf`: how many frames were live, where, and the newest handler and hold then.
     jmp: Option<(usize, Stack, u64, u64, u64)>,
     /// A stream was let go where no exit was seen.
     let_go: bool,
@@ -73,7 +82,7 @@ struct World {
 impl Default for World {
     fn default() -> Self {
         World {
-            table: Table::default(),
+            table: Tables::default(),
             held: Vec::new(),
             live: Vec::new(),
             stack: Stack::Own,
@@ -90,6 +99,8 @@ enum Event {
     /// A stream call that holds one or two streams.
     Call(u8),
     Wait,
+    /// The wait's code stores, or puts back, what the words name.
+    Name,
     Return,
     /// A signal: by a frame of the signal thread's or by the library itself, on the alternate stack or not.
     Signal {
@@ -117,14 +128,23 @@ impl World {
         }
     }
 
-    fn prune(&mut self, at: u64, slip: Slip) {
-        let (stack, sp) = (self.stack, self.sp);
+    /// Whether the words name no wait and no call: the program's own code, a handler's among it.
+    fn outermost(&self) -> bool {
+        self.live
+            .iter()
+            .all(|f| matches!(f.what, What::Handler(_) | What::Wait(false)))
+    }
+
+    /// `Tables::prune`, as the library calls it: the pushing code stands at `sp`.
+    fn prune(&mut self, sp: u64, at: u64, outermost: bool, slip: Slip) {
+        let stack = self.stack;
         let before = self.table;
-        self.table.prune(stack, sp, at, Self::fault(slip));
+        self.table
+            .prune(class, stack, sp, at, outermost, Self::fault(slip));
         if slip == Slip::InferenceReleases {
-            for i in 0..before.len() {
-                let (id, _, take) = before.entry(i).unwrap();
-                if self.table.get(id).is_none() {
+            for i in 0..before.holds.len() {
+                let (id, _, take) = before.holds.entry(i).unwrap();
+                if self.table.holds.get(id).is_none() {
                     let n = self.held.len();
                     self.held.retain(|&t| t != take);
                     self.let_go |= self.held.len() != n;
@@ -133,13 +153,15 @@ impl World {
         }
     }
 
-    fn push(&mut self, id: u64, stack: Stack, at: u64, val: u64) -> bool {
-        let key = Key {
-            stack,
-            at,
-            pinned: false,
-        };
-        self.table.push(id, key, val)
+    /// A seen exit's releases: the holds made since `upto` was the newest.
+    fn release_above(&mut self, upto: u64, slip: Slip) {
+        while let Some((id, take)) = self.table.holds.above(upto) {
+            self.held.retain(|&t| t != take);
+            self.table.holds.remove(id);
+            if slip == Slip::Table(Fault::CutsOnlyItself) {
+                break;
+            }
+        }
     }
 
     fn events(&self) -> Vec<Event> {
@@ -156,7 +178,7 @@ impl World {
                 e.push(Event::Elsewhere);
             }
         }
-        if !matches!(top, Some(What::Wait)) {
+        if !matches!(top, Some(What::Wait(_))) {
             e.push(Event::Wait);
         }
         for own in [false, true] {
@@ -165,7 +187,14 @@ impl World {
             }
         }
         match top {
-            Some(What::Call(_) | What::Wait) => e.push(Event::Return),
+            Some(What::Call(_)) => e.push(Event::Return),
+            Some(What::Wait(named)) => {
+                e.push(Event::Name);
+                // (a wait ends when the words name it no more)
+                if !named {
+                    e.push(Event::Return);
+                }
+            }
             Some(What::Handler(_)) => e.push(Event::HandlerReturns),
             None => {}
         }
@@ -181,18 +210,15 @@ impl World {
         left
     }
 
-    /// A seen exit: the table is cut back to `upto`, and what it lets go is let go.
-    fn cut(&mut self, upto: u64, slip: Slip) {
-        let held = &mut self.held;
-        self.table.cut(upto, Self::fault(slip), |_, take| {
-            held.retain(|&t| t != take)
-        });
-    }
-
     /// `false`: there was no room, so nothing happened.
     fn step(&mut self, event: Event, slip: Slip) -> Result<bool, String> {
         match event {
             Event::Call(_) | Event::Wait => {
+                // (the program's code calls in: an outermost look first)
+                if self.outermost() {
+                    let sp = self.sp;
+                    self.prune(sp, u64::MAX, true, slip);
+                }
                 self.made += 1;
                 let id = self.made;
                 let n = match event {
@@ -203,18 +229,27 @@ impl World {
                 let sp = under - FRAME;
                 self.sp = sp;
                 for k in 0..u64::from(n) {
-                    self.prune(sp + k, slip);
-                    let val = id * 2 + k;
-                    if !self.push(id * 2 + k, stack, sp + k, val) {
+                    self.prune(sp, sp + k, false, slip);
+                    let (eid, key) = (
+                        id * 2 + k,
+                        Key {
+                            at: sp + k,
+                            pinned: false,
+                        },
+                    );
+                    let went = if matches!(event, Event::Call(_)) {
+                        self.held.push(eid);
+                        self.table.holds.push(eid, key, eid)
+                    } else {
+                        self.table.waits.push(eid, key, eid)
+                    };
+                    if !went {
                         return Ok(false);
-                    }
-                    if matches!(event, Event::Call(_)) {
-                        self.held.push(val);
                     }
                 }
                 let what = match event {
                     Event::Call(n) => What::Call(n),
-                    _ => What::Wait,
+                    _ => What::Wait(false),
                 };
                 self.live.push(Frame {
                     what,
@@ -224,16 +259,26 @@ impl World {
                     frame: (stack, sp),
                 });
             }
+            Event::Name => {
+                if let Some(Frame {
+                    what: What::Wait(named),
+                    ..
+                }) = self.live.last_mut()
+                {
+                    *named = !*named;
+                }
+            }
             Event::Return => {
                 let f = *self.live.last().unwrap();
                 self.live.pop();
                 (self.stack, self.sp) = (f.stack, f.sp);
                 for k in (0..2).rev() {
                     let id = f.id * 2 + k;
-                    if let Some(take) = self.table.get(id) {
+                    if let Some(take) = self.table.holds.get(id) {
                         self.held.retain(|&t| t != take);
-                        self.table.remove(id);
+                        self.table.holds.remove(id);
                     }
+                    self.table.waits.remove(id);
                 }
             }
             Event::Signal { own, alternate } => {
@@ -245,16 +290,25 @@ impl World {
                 } else {
                     (stack, under - FRAME)
                 };
-                // (sparse: an entry only if something of the library's lies under the context)
-                let plain = self.live.iter().all(|f| matches!(f.what, What::Handler(_)));
+                // (sparse: an entry only if something of the library's lies under the context, as its words say)
+                let plain = self.outermost();
                 let skip =
                     plain && slip == Slip::PlainDeliveryKeeps || own && slip == Slip::DeliveryKeeps;
                 if !skip {
-                    self.prune(at, slip);
+                    self.prune(under, at, plain, slip);
                 }
-                if !plain && !self.push(id * 2, to, at, id * 2) {
+                let holds = self.table.holds.newest();
+                if !plain
+                    && !self
+                        .table
+                        .handlers
+                        .push(id * 2, Key { at, pinned: false }, holds)
+                {
                     return Ok(false);
                 }
+                // (the handler's starting words are written)
+                let top = self.table.handlers.newest();
+                self.table.back_to(top, holds, 0, Self::fault(slip));
                 (self.stack, self.sp) = (to, at);
                 self.live.push(Frame {
                     what: What::Handler(!plain),
@@ -268,13 +322,14 @@ impl World {
                 let f = *self.live.last().unwrap();
                 let (stack, at) = f.frame;
                 (self.stack, self.sp) = (stack, at);
-                // (no entry is put: none is in the way)
-                self.prune(u64::MAX, slip);
                 let What::Handler(entered) = f.what else {
                     unreachable!()
                 };
-                match self.table.at(stack, at) {
-                    Some((id, _)) if entered && id == f.id * 2 => self.cut(id - 1, slip),
+                match self.table.handlers.at(at) {
+                    Some((id, holds)) if entered && id == f.id * 2 => {
+                        self.release_above(holds, slip);
+                        self.table.back_to(id - 1, holds, 0, Self::fault(slip));
+                    }
                     None if !entered => {}
                     found => {
                         return Err(format!("the handler {} finds {found:?}", f.id));
@@ -291,19 +346,25 @@ impl World {
                     self.live.len(),
                     self.stack,
                     self.sp,
-                    self.table.newest(),
-                    self.live.last().map_or(0, |f| f.id),
+                    self.table.handlers.newest(),
+                    self.table.holds.newest(),
                 ));
             }
             Event::Longjmp => {
-                let (n, stack, sp, upto, _) = self.jmp.unwrap();
+                let (n, stack, sp, top, holds) = self.jmp.unwrap();
                 let left: Vec<Frame> = self.live.split_off(n);
                 (self.stack, self.sp) = (stack, sp);
-                self.cut(upto, slip);
+                self.release_above(holds, slip);
+                self.table
+                    .jumped(class, stack, sp, top, 0, Self::fault(slip));
+                self.table.back_to(top, holds, 0, Self::fault(slip));
                 for f in left {
                     for k in 0..2 {
                         let id = f.id * 2 + k;
-                        if self.table.get(id).is_some() {
+                        if self.table.handlers.get(id).is_some()
+                            || self.table.waits.get(id).is_some()
+                            || self.table.holds.get(id).is_some()
+                        {
                             return Err(format!("siglongjmp leaves the entry {id}"));
                         }
                     }
@@ -313,12 +374,9 @@ impl World {
             Event::Elsewhere => (self.stack, self.sp) = (Stack::Other, BASE[2]),
             Event::End => {
                 if slip == Slip::EndByEntries {
-                    let held = &mut self.held;
-                    self.table
-                        .cut(0, Fault::None, |_, take| held.retain(|&t| t != take));
+                    self.release_above(0, slip);
                 } else {
                     self.held.clear();
-                    self.table.cut(0, Fault::None, |_, _| {});
                 }
                 if !self.held.is_empty() {
                     return Err(format!("an ended thread owns {:?}", self.held));
@@ -344,32 +402,33 @@ impl World {
             return Err("a stream is let go where no exit was seen".into());
         }
         for f in &self.live {
-            let n = match f.what {
-                What::Call(n) => n,
-                What::Wait => 1,
-                What::Handler(entered) => u8::from(entered),
-            };
-            for k in 0..u64::from(n) {
+            for k in 0..2 {
                 let id = f.id * 2 + k;
-                if self.table.get(id).is_none() {
+                let has = match f.what {
+                    What::Call(n) if k < u64::from(n) => {
+                        if !self.held.contains(&id) {
+                            return Err(format!("the live call {}'s stream is let go", f.id));
+                        }
+                        self.table.holds.get(id).is_some()
+                    }
+                    What::Wait(_) if k == 0 => self.table.waits.get(id).is_some(),
+                    What::Handler(true) if k == 0 => self.table.handlers.get(id).is_some(),
+                    _ => true,
+                };
+                if !has {
                     return Err(format!("the live {:?} {} has no entry", f.what, f.id));
-                }
-                if matches!(f.what, What::Call(_)) && !self.held.contains(&id) {
-                    return Err(format!("the live call {}'s stream is let go", f.id));
                 }
             }
         }
-        // (what is dead by place or by stack does not stay past the next push that stands above it)
+        // (what is dead by place or by stack does not stay past the next outermost look)
         let mut next = self.table;
-        next.prune(
-            self.stack,
-            self.sp,
-            self.sp.wrapping_sub(FRAME),
-            Fault::None,
-        );
-        for i in 0..next.len() {
-            let (id, k, _) = next.entry(i).unwrap();
-            if k.stack == self.stack && k.stack != Stack::Other && k.at < self.sp {
+        next.prune(class, self.stack, self.sp, u64::MAX, true, Fault::None);
+        let below = |(id, k, _): (u64, Key, u64)| {
+            (class(k.at) == self.stack && class(k.at) != Stack::Other && k.at < self.sp)
+                .then_some(id)
+        };
+        for t in [next.handlers, next.waits, next.holds] {
+            if let Some(id) = (0..t.len()).find_map(|i| below(t.entry(i).unwrap())) {
                 return Err(format!("the entry {id} below the code stays"));
             }
         }
@@ -419,6 +478,8 @@ fn each_planted_fault_is_caught() {
         Slip::DeliveryKeeps,
         Slip::InferenceReleases,
         Slip::EndByEntries,
+        Slip::Table(Fault::PrunesAtEntry),
+        Slip::Table(Fault::WriteCutsWaits),
     ] {
         match run(slip, DEPTH) {
             Err(m) => println!("{slip:?}: {m}"),
@@ -431,18 +492,14 @@ fn each_planted_fault_is_caught() {
 #[test]
 fn a_full_table_refuses() {
     let mut t: Table<u64> = Table::default();
-    let key = |at| Key {
-        stack: Stack::Own,
-        at,
-        pinned: false,
-    };
+    let key = |at| Key { at, pinned: false };
     for i in 0..CAP as u64 {
         assert!(t.push(i + 1, key(100 - i), i));
     }
     assert!(!t.push(99, key(1), 0));
     assert_eq!(t.len(), CAP);
     // (a push that stands above them all makes room)
-    t.prune(Stack::Own, 200, 196, Fault::None);
+    t.prune(|_| Stack::Own, Stack::Own, 200, 196, Fault::None);
     assert!(t.is_empty());
 }
 

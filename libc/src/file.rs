@@ -11,9 +11,8 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::AtomicBool;
 
 mod lock;
-use crate::words::Chain;
 use lock::lock_of;
-pub(crate) use lock::{leave_holds, leave_queue, materialize, mend_queue, Hold};
+pub(crate) use lock::{leave_holds, leave_queue, materialize, Hold};
 
 pub const BUFSIZ: usize = 4096;
 const EOF: c_int = -1;
@@ -642,7 +641,7 @@ pub(crate) fn fork_child(old: u64, new: u64) {
         unsafe { lock_of(std_stream(i)).after_fork(old, new) };
     }
     // (a stream closed by a handler over one of its calls is on the list of those still held, and is held by a record)
-    lock::after_fork_held(old, new, &crate::words::healed());
+    lock::after_fork_held(old, new);
     let mut list = OPEN.lock();
     lock::after_fork_walkers(&mut list);
     for mut f in [list.head, list.free, list.held] {
@@ -656,13 +655,13 @@ pub(crate) fn fork_child(old: u64, new: u64) {
     }
 }
 
-/// The calls of this thread that a jump nobody saw left for good have left records that cannot be read, and what they stood for is
-/// told from the other side (`waitcore::giveback`): every stream is looked at, against the records of the calls still under way.
-pub(crate) fn mend_streams(chain: &Chain) {
+/// The calling thread ends, or ends the process: every stream it owns is let go, with its input mark. The lock word says which
+/// those are, so it needs no entry of a call's.
+pub(crate) fn release_owned() {
     let _entry = crate::sig::enter();
     for i in 0..3 {
         // SAFETY: the static streams; inside an entry.
-        while unsafe { lock::mend(std_stream(i), chain) } {}
+        unsafe { lock::release_if_owned(std_stream(i)) };
     }
     loop {
         let found = {
@@ -672,7 +671,7 @@ pub(crate) fn mend_streams(chain: &Chain) {
                 f = head;
                 // SAFETY: a record is never freed; a linked one's `next` is linked or null (changed only under the lock).
                 unsafe {
-                    while !f.is_null() && !lock::amiss(f, chain) {
+                    while !f.is_null() && !lock::owned(f) {
                         f = (*f).next;
                     }
                 }
@@ -684,9 +683,7 @@ pub(crate) fn mend_streams(chain: &Chain) {
         };
         let Some(f) = found else { return };
         // SAFETY: inside an entry, and `OPEN` is let go (a release may retire the record).
-        if !unsafe { lock::mend(f, chain) } {
-            return;
-        }
+        unsafe { lock::release_if_owned(f) };
     }
 }
 

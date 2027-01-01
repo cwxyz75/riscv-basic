@@ -355,8 +355,10 @@ pub fn run_atexit() {
 pub extern "C" fn exit(code: c_int) -> ! {
     let _entry = crate::sig::enter();
     // (an `exit` from a handler leaves the stream calls under it for good: their locks are let go)
-    crate::file::leave_holds(0, &crate::words::healed());
+    crate::file::leave_holds(0);
     run_atexit();
+    // (and the streams it holds that no call of its records: `flockfile`'s, and those of calls a jump nobody saw left)
+    crate::file::release_owned();
     crate::file::flush_all();
     // (what the flush raised, a `SIGPIPE`, is acted on: this entry is never left)
     crate::sig::deliver();

@@ -199,30 +199,24 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
 
-## Signal handlers left for good (handler-levels, OD512)
+## Signal handlers left for good (handler-levels, OD512, OD513)
 
-A handler's record and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. What is left:
+A handler's entry and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. The entries
+are in the thread's block. What is left:
 
-* **A jump out of a handler that stays below it on its stack** (a changed `pc` or a jump of the program's own assembly to code that runs deeper on the same
-  stack than the handler it leaves). The thread counts as still inside that handler, as far as its stack says so: an asynchronous cancellation waits as
-  inside that handler, and a kept call's slot under it stays taken. It heals at the next library call or stop made above the handler. A `siglongjmp` is always seen.
-* **A jump of the program's own assembly out of a handler** (no `longjmp`, no changed `pc`): healed at the start of the next library call made above
-  the handler's record, and by a frame of the signal thread's when a signal or an asynchronous cancellation finds the thread above it; until then the
-  handler's words stand.
-* **Stacks of the program's own making** (user-level threads): a record on one is never found gone by its address. An alternate stack's records go as soon
-  as the code is off it. Stacks carved out of a thread's first stack (a local array) are not told from it, and are compared by address.
-* **A stream call left on a stack of the program's own making** (a handler over `fgets` on a user-level thread's stack that switches away and never
-  comes back). The call's record stays on the thread's chain: it lies on that stack, and nothing on the stream's side tells that it is stale. If the
-  stack is then used for something else or unmapped, `pthread_exit`, `exit`, a `fork` or a heal that walks the chain reads what is there now, which
-  may fault or let go of the wrong stream. Do not reuse such a stack; `siglongjmp` or return out of the call instead.
-* **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function (a fault in `memcpy`) ahead by at most 16
-  bytes, `sp` unchanged, stays in the function. A larger or backward move leaves it.
-* A stream call that a jump nobody saw left gives its stream back at the next library call: the stream is held as often as `flockfile` and
-  the calls still under way say.
-* **A jump the library cannot see over two or more handlers**, into one that is neither the one directly under the handler it left nor the
-  first handler, followed by deep stack use that writes over the record it left before the next library call: what lay under that record
-  is forgotten, so the calls under the handlers further down count as not there (a stream they hold loses its lock, and a cancellation
-  may act over them). `siglongjmp` is always seen: use it. (The block names the record under the innermost and the outermost one; naming
-  every one would be the list off the stack that OD512 rejects.)
-- A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over
-  that wait), leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
+* **A jump the library cannot see out of a handler** (the program's own assembly, `__builtin_longjmp`): the handler's words stand until the next push
+  (a library call, or a signal) made where its entry is seen to be dead: above its frame on the same stack, off the alternate stack, or in its
+  place. Until then an asynchronous cancellation waits and a kept call's slot stays taken. A handler over the program's own code has no entry and
+  leaves nothing. `siglongjmp` is always seen: use it.
+* **A stream held by a call that such a jump left** stays the thread's until the thread ends: its other calls go on using it, other threads wait for
+  it, and `exit` and `fflush(NULL)` from another thread wait for it if it has output buffered. `siglongjmp` and a changed `pc` give it back at once.
+* **Stacks of the program's own making** (user-level threads): nothing on one is inferred dead. An entry taken inside a library function that is no
+  wait (a fault in `memcpy`) is never inferred dead on any stack. Stacks carved out of a thread's first stack (a local array) are not told from it.
+* **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
+  stays pending; a fault ends the process with `SIGSEGV`). User-level threads switched from a handler can hold at most 8 preempted inside a library
+  wait; a thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers.
+* **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function ahead by at most 16 bytes, `sp`
+  unchanged, stays in the function. A larger or backward move leaves it.
+* A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
+  leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
+- A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. What the others counted (a parked place, that the thread is in a call, a clock watched) and the streams they hold stay until the thread ends; with four parked places so taken it runs no more handlers until one ends.

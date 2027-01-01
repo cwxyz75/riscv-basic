@@ -875,6 +875,10 @@ fn deliver(t: &SignalState) {
     }
     let due = crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
         && t.depth.load(Ordering::SeqCst) == 0;
+    // (a cancellation that waits for calls which may be those of a handler that a jump nobody saw has left)
+    if t.depth.load(Ordering::SeqCst) == 0 {
+        crate::words::prune(t, g[1], u64::MAX, t.in_call.load(Ordering::SeqCst) == 0);
+    }
     if due && t.calling.load(Ordering::SeqCst) == 0 {
         t.cancel.fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
         // (it never returns: what lies below its `sp` is left alone, and no more)
@@ -900,18 +904,7 @@ fn deliver(t: &SignalState) {
     } else {
         area
     };
-    // (a cancellation that waits for calls which may be those of a handler that a jump nobody saw has left: the thread heals in
-    // a frame of its own, and the return looks again)
-    if due && crate::words::looks(t, g[1]) {
-        let Some(mut regs) = push_heal(area, t, &g, &f, v) else {
-            drop(table);
-            return resume();
-        };
-        let (at, len) = general_bytes(&mut regs);
-        if !write_state(handle, ts::GENERAL, at, len) {
-            die(SIGSEGV);
-        }
-    } else if let Some((sig, from)) = table.due(t) {
+    if let Some((sig, from)) = table.due(t) {
         // (the instance is taken here as in `deliver_from`: a timer's count is read, and either may raise the signal again)
         let info = info_of(sig, &crate::sig::instance(&mut table, sig, from, t));
         let mark = mark_of(&table, sig);
@@ -1292,7 +1285,7 @@ fn push(
     let switch = table.flags[sig as usize] & SA_ONSTACK != 0 && size != 0 && !on;
     let top = if switch { ss + size } else { sp };
     let bytes = sigframe::frame_size(vlenb()) as u64;
-    let base = crate::words::clear_of_record(target, top, bytes + 16).checked_sub(bytes)? & !15;
+    let base = top.checked_sub(bytes)? & !15;
     if (on || switch) && base < ss {
         return None;
     }
@@ -1337,51 +1330,6 @@ fn push(
     Some(regs)
 }
 
-/// A handler that does nothing.
-extern "C" fn nothing(_: c_int, _: *mut c_void, _: *mut c_void) {}
-
-/// A frame on `g`'s stack that runs no handler of the program's: the thread fills in its record, which heals its words
-/// (`words::finish`), and returns. `None`: no room.
-fn push_heal(
-    area: *mut Area,
-    target: &SignalState,
-    g: &sigframe::General,
-    f: &sigframe::Float,
-    v: &[u8],
-) -> Option<sigframe::General> {
-    let bytes = sigframe::frame_size(vlenb()) as u64;
-    let base = crate::words::clear_of_record(target, g[1], bytes + 16).checked_sub(bytes)? & !15;
-    let mask = target.mask.load(Ordering::Relaxed);
-    let context = sigframe::Context {
-        flags: 0,
-        link: 0,
-        stack_sp: target.altstack_sp.load(Ordering::Relaxed) as u64,
-        stack_flags: 0,
-        stack_size: target.altstack_size.load(Ordering::Relaxed) as u64,
-        sigmask: if target.under_at.load(Ordering::Relaxed) != 0 {
-            target.under_mask.load(Ordering::Relaxed)
-        } else {
-            mask
-        },
-    };
-    let info = sigframe::Info {
-        signo: 0,
-        errno: 0,
-        code: 0,
-        value: 0,
-        sigval: 0,
-    };
-    let handler = nothing as extern "C" fn(c_int, *mut c_void, *mut c_void) as usize;
-    make_frame(
-        area,
-        target,
-        (&info, &context),
-        (g, f, v),
-        base,
-        (handler, 0, mask),
-    )
-}
-
 /// Write the frame at `base` of `target`'s stack into its area over the state `g`, `f`, `v`, with its record, and return the
 /// registers that run the stub with `handler`; `old` is the mask the thread has had.
 fn make_frame(
@@ -1392,10 +1340,14 @@ fn make_frame(
     base: u64,
     (handler, mark, old): (usize, u32, u64),
 ) -> Option<sigframe::General> {
-    // (the record lies in the trailer, where the stub will copy it; the handler has not started until `arrive` says so)
-    let at = base + sigframe::trailer_words_at(vlenb()) as u64;
+    // (the handler has not started until `arrive` says so)
+    let outermost = target.in_call.load(Ordering::SeqCst) == 0;
+    crate::words::prune(target, g[1], base, outermost);
     let mut now = crate::words::read(target);
-    let trailer = crate::words::pushed(target, &mut now, at, (g[31], g[1]), mark, old);
+    if !crate::words::pushed(target, &mut now, base, (g[31], g[1]), (mark, old)) {
+        return None;
+    }
+    let trailer = [0; sigframe::TRAILER_WORDS];
     // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
     let frame = unsafe { frame_of(area) };
     let bytes = sigframe::frame_size(vlenb()) as u64;
@@ -1403,6 +1355,9 @@ fn make_frame(
         return None;
     }
     crate::words::write(target, &now);
+    // (counted from here: the stub's copy onto the stack may wait for its pager for ever)
+    target.framed.fetch_add(1, Ordering::Relaxed);
+    target.running.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as above.
     let busy = unsafe {
         (*area).busy.store(1, Ordering::Release);
@@ -1617,6 +1572,7 @@ core::arch::global_asm!(
     // (what was sent while the frame was on its way: the area is free for it now)
     "  mv s1, a0",
     "  mv s2, a3",
+    "  mv a0, sp",
     "  call {arrive}",
     "  mv a0, s1",
     "  mv a3, s2",
@@ -1634,15 +1590,11 @@ core::arch::global_asm!(
 );
 
 /// A frame's handler is about to run: deliver what was sent while the frame was on its way. A signal found now is one of the code the
-/// frame interrupted: its record says the handler has not started (`words.rs`).
-extern "C" fn arrive() {
+/// frame interrupted: its entry says the handler has not started (`words.rs`).
+extern "C" fn arrive(frame: *const u8) {
     crate::testhooks::trap_gap(1);
-    let me = crate::sig::me();
-    let top = me.top.load(Ordering::SeqCst);
-    crate::words::finish(me, top, true);
-    crate::words::kept_under(top);
     crate::sig::flush();
-    crate::words::started(crate::sig::me());
+    crate::words::started(frame as u64);
     // (a stop that found the depth raised for that write has left what it brought pending)
     crate::sig::flush();
     crate::testhooks::trap_gap(2);
@@ -1657,8 +1609,6 @@ extern "C" fn restore(frame: *const u8) -> ! {
     }
     // SAFETY: the calling thread's area.
     let a = unsafe { &*area };
-    // (what the handler left by a jump nobody saw is below its frame, and goes first)
-    let chain = crate::words::healed_at(frame as u64);
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
@@ -1675,20 +1625,25 @@ extern "C" fn restore(frame: *const u8) -> ! {
     let mut words = None;
     if let Some((trailer, pc, sp)) = sigframe::left_at(whole, vlenb()) {
         if crate::words::of_direct(&trailer).is_none() {
-            if !crate::words::same(&trailer, pc, sp) {
-                // (a wait for a child that a jump leaves behind)
-                crate::spawn::abandon_waits();
-            }
-            // (the thread goes on in a wait under a mask of its own with that wait's mask: what the context says is put back as
-            // the wait ends)
-            let (now, then) = crate::words::returns(&trailer, pc, sp, mask);
-            mask = then;
-            crate::file::leave_holds(now.under.holds as usize, &chain);
-            crate::words::kept_under(now.top);
+            let me = crate::sig::me();
+            me.framed.fetch_sub(1, Ordering::Relaxed);
+            me.running.fetch_sub(1, Ordering::Relaxed);
+            let now = match crate::words::returns(frame as u64, pc, sp, mask) {
+                Some((now, then, same)) => {
+                    if !same {
+                        // (a wait for a child that a jump leaves behind)
+                        crate::spawn::abandon_waits();
+                    }
+                    // (the thread goes on in a wait under a mask of its own with that wait's mask: what the context says is put
+                    // back as the wait ends)
+                    mask = then;
+                    now
+                }
+                None => crate::words::plain_now(me, crate::words::read(me)),
+            };
+            crate::file::leave_holds(now.under.holds);
             // (what the server is told is counted with what the calls still have masked)
-            crate::sig::me()
-                .masked_was
-                .store(now.under.masked, Ordering::SeqCst);
+            me.masked_was.store(now.under.masked, Ordering::SeqCst);
             words = Some(crate::words::direct(&now));
         }
     }
@@ -1839,7 +1794,7 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) -> bool {
             unsafe { rt::tls::free_lost_thread(t) };
         }
     }
-    let live = me.top.load(Ordering::Relaxed) != 0;
+    let live = me.running.load(Ordering::Relaxed) != 0;
     // (the test's refusals start here, at the first handle the child makes for signals)
     let mode = CHILD_REFUSED.load(Ordering::SeqCst);
     if mode & 8 != 0 {
@@ -1913,7 +1868,19 @@ pub extern "C" fn __os_sig_areas() -> c_int {
 pub unsafe extern "C" fn __os_thread_frames(t: usize) -> c_int {
     // SAFETY: the caller's.
     let signal = unsafe { &(*(t as *const Tcb)).signal };
-    c_int::from(signal.top.load(Ordering::Acquire) != 0)
+    // (a handler left by a jump that nobody saw, or for another's context, stays counted: this says "maybe" after it)
+    c_int::from(signal.running.load(Ordering::Acquire) != 0)
+}
+
+/// Whether the thread `t` has a handler's entry: something of the library's is recorded as lying under a handler.
+///
+/// # Safety
+/// `t` is a thread that has not been joined.
+#[no_mangle]
+pub unsafe extern "C" fn __os_thread_records(t: usize) -> c_int {
+    // SAFETY: the caller's.
+    let signal = unsafe { &(*(t as *const Tcb)).signal };
+    c_int::from(crate::words::recorded(signal))
 }
 
 /// Memory whose pager never answers: any touch of it waits for ever.

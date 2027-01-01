@@ -16,8 +16,9 @@
 //! being made and for a thread that enters at the program's entry after modules were added.
 
 use crate::{set_thread_pointer, sys, thread_pointer};
-#[cfg(feature = "heap")]
 use core::alloc::GlobalAlloc as _;
+#[cfg(feature = "heap")]
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kshared::tls::{self, Module, ThreadLayout};
 
@@ -85,16 +86,15 @@ pub struct SignalState {
     pub altstack_size: AtomicUsize,
     /// The save area the C library's signal thread made for this thread's frames (0: none; SGN3).
     pub save: AtomicUsize,
-    /// The innermost handler's record, on the thread's chain of them (0: none; `libc`'s `words.rs`).
-    pub top: AtomicU64,
-    /// Two records further down the chain, for a heal that finds the innermost written over: the one under it, and the outermost
-    /// (`waitcore`'s `Kept`).
-    pub parent: AtomicU64,
-    pub first: AtomicU64,
+    /// The C library's entries for the thread's handlers, waits and stream holds (`libc`'s `words.rs`).
+    pub records: Records,
     /// Which `fork` child the process is, which tells its parked places from its parent's.
     pub forks: AtomicU32,
-    /// Records made so far, which tells two made at one place apart.
-    pub records: AtomicU32,
+    /// Entries made so far: an entry's id, which rises.
+    pub serial: AtomicU64,
+    /// Handlers running, and those of them on frames the signal thread made (a test hook). One left by a jump is still counted.
+    pub running: AtomicU32,
+    pub framed: AtomicU32,
     /// The mapping of the stack the thread began on: until `own_hi` is set, `own_lo` is an address on it.
     pub own_lo: AtomicUsize,
     pub own_hi: AtomicUsize,
@@ -151,10 +151,15 @@ pub struct SignalState {
     /// The ids of the calls the thread keeps parked (at most four), and how many.
     pub parked: [AtomicU64; PARKED],
     pub nparked: AtomicU32,
-    /// The C library's stream locks the calls now under way hold: the newest record (on the thread's stack). A `siglongjmp`,
-    /// a handler's changed `pc`, `pthread_exit` or `exit` lets go of the ones whose calls it leaves (`file::leave_holds`).
-    pub holds: AtomicUsize,
 }
+
+/// The C library's tables. Changed by the thread itself while no handler can run on it, or by the library's signal thread while
+/// the thread is stopped in the program's own code (`libc`'s `words.rs`).
+#[repr(transparent)]
+pub struct Records(pub UnsafeCell<sigwords::table::Tables>);
+
+// SAFETY: the two never change it at once (above).
+unsafe impl Sync for Records {}
 
 /// The calls a thread may keep parked (the kernel's limit).
 pub const PARKED: usize = 4;
@@ -168,11 +173,11 @@ impl SignalState {
             altstack_sp: AtomicUsize::new(0),
             altstack_size: AtomicUsize::new(0),
             save: AtomicUsize::new(0),
-            top: AtomicU64::new(0),
-            parent: AtomicU64::new(0),
-            first: AtomicU64::new(0),
+            records: Records(UnsafeCell::new(sigwords::table::Tables::NEW)),
             forks: AtomicU32::new(0),
-            records: AtomicU32::new(0),
+            serial: AtomicU64::new(0),
+            running: AtomicU32::new(0),
+            framed: AtomicU32::new(0),
             walker: Walker {
                 next: AtomicUsize::new(0),
                 linked: AtomicBool::new(false),
@@ -187,7 +192,6 @@ impl SignalState {
             effect: AtomicU32::new(0),
             parked: [const { AtomicU64::new(0) }; PARKED],
             nparked: AtomicU32::new(0),
-            holds: AtomicUsize::new(0),
             poke: AtomicU32::new(0),
             used_up: AtomicU32::new(0),
             handled: AtomicU32::new(0),

@@ -884,7 +884,7 @@ static int away(void) {
 // ---- a second signal at the points of a delivery, and a nested handler's exits ----
 
 void __os_trap_gap(int at);
-int __os_thread_frames(pthread_t t);
+int __os_thread_records(pthread_t t);
 static volatile int gap_at, gap_hit, gap_leaves, first_runs;
 static void (*volatile gap_wait)(void);
 static void first_handler(int sig, siginfo_t *si, void *p) {
@@ -1025,7 +1025,7 @@ static void load_outer(void) {
             errno = 0;
             good += sigsuspend(&none) == -1 && errno == EINTR && blocked(SIGUSR1) && !blocked(SIGUSR2) && blocked(SIGHUP);
         }
-        printf("a nested handler loads the context under it: %d of 1000, records %d\n", good, __os_thread_frames(pthread_self()));
+        printf("a nested handler loads the context under it: %d of 1000, records %d\n", good, __os_thread_records(pthread_self()));
         _exit(0);
     }
     jumped("the outer context", p);
@@ -1054,7 +1054,7 @@ static void load_outer_computing(void) {
         usleep(30000);
         int before = counted;
         usleep(30000);
-        printf("a nested handler loads a frame's context: goes on %d, records %d\n", counted != before, __os_thread_frames(t));
+        printf("a nested handler loads a frame's context: goes on %d, records %d\n", counted != before, __os_thread_records(t));
         _exit(0);
     }
     jumped("a frame's context", p);
@@ -1327,7 +1327,7 @@ static void unseen_then_handler(void) {
     CHECK(pthread_join(t, &end) == 0);
     printf(": cancelled %d\n", end == PTHREAD_CANCELED);
 }
-// A stream call is left by such a jump: the stream is given back, but not what `flockfile` took of it.
+// A stream call is left by such a jump, which nobody sees: the stream stays the thread's until the thread ends, which passes it on.
 static volatile int with_flockfile;
 static void *leaves_a_stream_call(void *a) {
     char line[8];
@@ -1355,7 +1355,9 @@ static void unseen_stream(int flocked) {
     usleep(30000);
     CHECK(pthread_kill(t, SIGUSR1) == 0);
     CHECK(until(&settled, 2));
-    printf(": held %d\n", ftrylockfile(held_stream) != 0);
+    int held = ftrylockfile(held_stream) != 0;
+    CHECK(pthread_cancel(t) == 0 && pthread_join(t, 0) == 0);
+    printf(": held %d, after its end %d\n", held, ftrylockfile(held_stream) != 0);
 }
 static void unseen_stream_free(void) { unseen_stream(0); }
 static void unseen_stream_flocked(void) { unseen_stream(1); }
@@ -1485,7 +1487,7 @@ static void unseen_from_a_frame(void) {
     int under = ftrylockfile(held_stream) != 0;
     printf(": held %d, %d\n", under, ftrylockfile(second_stream) != 0);
 }
-// A stream closed by a handler over its read, which is then left by such a jump, is let go: a thread waiting for it goes on.
+// A stream closed by a handler over its read, which is then left by such a jump: a thread waiting for it goes on once the holder ends.
 static void closes_and_leaves(int sig, siginfo_t *si, void *p) {
     (void)sig, (void)si, (void)p;
     CHECK(fclose(held_stream) == 0);
@@ -1522,7 +1524,10 @@ static void unseen_after_close(void) {
     usleep(30000);
     CHECK(pthread_kill(t, SIGUSR1) == 0);
     CHECK(until(&settled, 2));
-    printf(": the waiter went on %d\n", until(&read_on, 1));
+    usleep(30000);
+    int early = read_on;
+    CHECK(pthread_cancel(t) == 0 && pthread_join(t, 0) == 0);
+    printf(": the waiter went on %d, after the holder's end %d\n", early, until(&read_on, 1));
 }
 static void unseen(const char *what, void (*run)(void)) {
     fflush(stdout);

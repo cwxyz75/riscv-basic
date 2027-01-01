@@ -441,6 +441,14 @@ pub extern "C" fn __os_handler_path() -> c_int {
     (pushed * 256 + own) as c_int
 }
 
+/// The calling thread has left its handlers: the count of those on the signal thread's frames starts again.
+#[no_mangle]
+pub extern "C" fn __os_handler_path_reset() {
+    crate::sig::me()
+        .framed
+        .store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
 static HAND_OVER_OF: AtomicUsize = AtomicUsize::new(0);
 static HAND_OVER_SIGNAL: AtomicUsize = AtomicUsize::new(0);
 

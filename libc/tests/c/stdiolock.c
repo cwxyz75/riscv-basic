@@ -412,6 +412,7 @@ static void after_the_leave(void) {
 
 // How the handler that changed the `pc` was delivered (`__os_handler_path`).
 extern int __os_handler_path(void);
+extern void __os_handler_path_reset(void);
 static atomic_int left_by;
 enum { BY_ITSELF = 1, ON_A_FRAME = 256 };
 
@@ -441,6 +442,8 @@ static void *left_writer(void *arg) {
 
 // Once from the thread's own alarm, once from another thread's signal.
 static void changed_pc_out_of_a_blocked_flush(int other) {
+    // (handlers that earlier cases jumped out of are still counted)
+    __os_handler_path_reset();
     shared = stuck();
     catch_with_context(SIGUSR1);
     catch_with_context(SIGALRM);

@@ -10,10 +10,9 @@ use crate::levels::{Handler, Stack, Wait};
 /// Entries of one kind.
 pub const CAP: usize = 8;
 
-/// Where the frame of an entry lies.
+/// Where the frame of an entry lies. Which stack that is on is asked as a push looks at it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Key {
-    pub stack: Stack,
     pub at: u64,
     /// Never inferred dead (a context taken inside a library function that is no wait).
     pub pinned: bool,
@@ -34,10 +33,14 @@ pub enum Fault {
     KeepsSamePlace,
     /// A seen exit takes its own entry only.
     CutsOnlyItself,
+    /// The pushing frame is taken to stand where its entry does.
+    PrunesAtEntry,
+    /// A write of the words cuts the waits that they do not name.
+    WriteCutsWaits,
 }
 
-/// Whether `e` is dead for code that stands at `sp` on `stack` and puts an entry at `at`.
-pub fn dead(e: Key, stack: Stack, sp: u64, at: u64, fault: Fault) -> bool {
+/// Whether `e`, on `on`, is dead for code that stands at `sp` on `stack` and puts an entry at `at`.
+pub fn dead(e: Key, on: Stack, stack: Stack, sp: u64, at: u64, fault: Fault) -> bool {
     if fault == Fault::NeverPrunes {
         return false;
     }
@@ -46,7 +49,7 @@ pub fn dead(e: Key, stack: Stack, sp: u64, at: u64, fault: Fault) -> bool {
     if e.at == at && fault != Fault::KeepsSamePlace {
         return true;
     }
-    if e.pinned || e.stack == Stack::Other {
+    if e.pinned || on == Stack::Other {
         return false;
     }
     let margin = match fault {
@@ -54,8 +57,8 @@ pub fn dead(e: Key, stack: Stack, sp: u64, at: u64, fault: Fault) -> bool {
         Fault::PrunesOwnFrame => 2,
         _ => 0,
     };
-    let same_stack = e.stack == stack && e.at < sp + margin;
-    same_stack || e.stack == Stack::Alternate && stack != Stack::Alternate
+    let same_stack = on == stack && e.at < sp + margin;
+    same_stack || on == Stack::Alternate && stack != Stack::Alternate
 }
 
 /// Entries in the order they were made: `ids` rise. Changed only by the thread with its depth raised, or by the signal thread
@@ -79,21 +82,105 @@ pub struct Hold {
     pub lifted: u32,
 }
 
-/// A thread's tables.
-#[derive(Clone, Copy, Debug)]
-pub struct Tables {
+/// A thread's tables. The library and the model call the same [`prune`](Tables::prune), [`back_to`](Tables::back_to) and
+/// [`jumped`](Tables::jumped), so that what is cut is decided here alone.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Tables<H = Handler, W = Wait, S = Hold> {
     /// The handlers that something of the library's lies under (the others leave nothing to put back).
-    pub handlers: Table<Handler>,
-    pub waits: Table<Wait>,
-    pub holds: Table<Hold>,
+    pub handlers: Table<H>,
+    pub waits: Table<W>,
+    pub holds: Table<S>,
 }
 
-impl Tables {
-    pub const NEW: Tables = Tables {
+impl<H: Copy, W: Copy, S: Copy> Default for Tables<H, W, S> {
+    fn default() -> Self {
+        Tables::NEW
+    }
+}
+
+impl<H: Copy, W: Copy, S: Copy> Tables<H, W, S> {
+    pub const NEW: Tables<H, W, S> = Tables {
         handlers: Table::NEW,
         waits: Table::NEW,
         holds: Table::NEW,
     };
+
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty() && self.waits.is_empty() && self.holds.is_empty()
+    }
+
+    /// An entry is about to be made at `at` (`u64::MAX`: none) by code that stands at `sp` on `stack`: what that shows to be dead
+    /// goes, and nothing is released. `outermost`: the code is in no library call and no wait, and the answer is the oldest
+    /// handler dropped, whose words say what lies under the code now; elsewhere handlers' entries wait for such a look, but one
+    /// whose very place is taken.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune(
+        &mut self,
+        class: impl Fn(u64) -> Stack + Copy,
+        stack: Stack,
+        sp: u64,
+        at: u64,
+        outermost: bool,
+        fault: Fault,
+    ) -> Option<H> {
+        let sp = if fault == Fault::PrunesAtEntry && at != u64::MAX {
+            at
+        } else {
+            sp
+        };
+        self.holds.prune(class, stack, sp, at, fault);
+        self.waits.prune(class, stack, sp, at, fault);
+        if outermost {
+            return self
+                .handlers
+                .prune(class, stack, sp, at, fault)
+                .map(|x| x.1);
+        }
+        if fault != Fault::KeepsSamePlace {
+            if let Some((id, _)) = self.handlers.at(at) {
+                self.handlers.remove(id);
+            }
+        }
+        None
+    }
+
+    /// The words are written, and name `top` as the newest handler and `holds` as the newest hold (whose releases, for those
+    /// newer, are the caller's and come first). **No wait is cut**: one that is live may not be named yet, or any more.
+    pub fn back_to(&mut self, top: u64, holds: u64, wait: u64, fault: Fault) {
+        self.handlers.cut(top, fault, |_, _| {});
+        self.holds.cut(holds, Fault::None, |_, _| {});
+        if fault == Fault::WriteCutsWaits {
+            self.waits.cut(top.max(wait), Fault::None, |_, _| {});
+        }
+    }
+
+    /// A `siglongjmp` to code at `sp` on `stack` whose words name `top` and the wait `wait`: the waits that the jump leaves go,
+    /// those newer than the words and below the code gone to on its stack, or on a stack of the program's that the jump comes
+    /// away from, and what is dead from there. (**Not by age alone**: a wait that the words do not name yet may be live above a
+    /// handler that does both ends of the jump.)
+    pub fn jumped(
+        &mut self,
+        class: impl Fn(u64) -> Stack + Copy,
+        stack: Stack,
+        sp: u64,
+        top: u64,
+        wait: u64,
+        fault: Fault,
+    ) {
+        for i in (0..self.waits.len()).rev() {
+            let Some((id, key, _)) = self.waits.entry(i) else {
+                continue;
+            };
+            let on = class(key.at);
+            let below = on == stack && key.at < sp || on == Stack::Other && stack == Stack::Own;
+            if id > top.max(wait) && below || dead(key, on, stack, sp, u64::MAX, fault) {
+                self.waits.remove(id);
+                if fault == Fault::CutsOnlyItself {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Whether the walk of `exit` and `fflush(NULL)` passes a stream that is marked as waited on for input: only one with nothing
@@ -113,7 +200,6 @@ impl<T: Copy> Table<T> {
         len: 0,
         ids: [0; CAP],
         keys: [Key {
-            stack: Stack::Own,
             at: 0,
             pinned: false,
         }; CAP],
@@ -145,11 +231,15 @@ impl<T: Copy> Table<T> {
         self.vals[i]
     }
 
-    /// The newest entry whose frame is at `at` on `stack`.
-    pub fn at(&self, stack: Stack, at: u64) -> Option<(u64, T)> {
+    pub fn is_full(&self) -> bool {
+        self.len == CAP
+    }
+
+    /// The newest entry whose frame is at `at` (no two live ones share a place).
+    pub fn at(&self, at: u64) -> Option<(u64, T)> {
         (0..self.len)
             .rev()
-            .find(|&i| self.keys[i].stack == stack && self.keys[i].at == at)
+            .find(|&i| self.keys[i].at == at)
             .and_then(|i| self.vals[i].map(|v| (self.ids[i], v)))
     }
 
@@ -179,8 +269,18 @@ impl<T: Copy> Table<T> {
 
     /// Drop what is dead for code at `sp` on `stack` that stands to put an entry at `at`. The oldest dropped, whose words are
     /// those from before all that is gone.
-    pub fn prune(&mut self, stack: Stack, sp: u64, at: u64, fault: Fault) -> Option<(u64, T)> {
-        self.keep(|_, k| !dead(k, stack, sp, at, fault))
+    pub fn prune(
+        &mut self,
+        class: impl Fn(u64) -> Stack,
+        stack: Stack,
+        sp: u64,
+        at: u64,
+        fault: Fault,
+    ) -> Option<(u64, T)> {
+        if self.len == 0 {
+            return None;
+        }
+        self.keep(|_, k| !dead(k, class(k.at), stack, sp, at, fault))
     }
 
     /// Add an entry, the newest. False: no room.
@@ -196,7 +296,24 @@ impl<T: Copy> Table<T> {
 
     /// Take out the entry `id`: its call has returned.
     pub fn remove(&mut self, id: u64) {
-        self.keep(|x, _| x != id);
+        // (the newest, as it is for a call that returns)
+        match self.len.checked_sub(1) {
+            Some(i) if self.ids[i] == id => {
+                (self.ids[i], self.keys[i], self.vals[i]) = (0, Key::default(), None);
+                self.len = i;
+            }
+            _ => {
+                self.keep(|x, _| x != id);
+            }
+        }
+    }
+
+    /// The newest entry, if it was made since `upto` was the newest.
+    pub fn above(&self, upto: u64) -> Option<(u64, T)> {
+        let i = self.len.checked_sub(1)?;
+        self.vals[i]
+            .filter(|_| self.ids[i] > upto)
+            .map(|v| (self.ids[i], v))
     }
 
     /// A seen exit back to when `upto` was the newest: what was made since is handed to `gone`, the newest first, and dropped.

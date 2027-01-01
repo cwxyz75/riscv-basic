@@ -2,10 +2,12 @@
 //! over long random ones.
 //!
 //! The reference is a proper stack of activations: the library functions, the waits and the handlers that are there, from which what
-//! the thread's words ought to say is worked out. The records are memory: one stays believed until something is put over it. After
-//! every event the words, healed as a stop of the thread would heal them, must say what the reference says.
+//! the thread's words ought to say is worked out. The entries are in the thread's block, where nothing writes over them; which of
+//! them a jump the library cannot see left dead is `table`'s rule (and its own model's). After every event the words, healed as a
+//! push would heal them, must say what the reference says.
 
 use waitcore::levels::*;
+use waitcore::table::{dead, Fault as Never, Key};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WaitKind {
@@ -15,6 +17,8 @@ enum WaitKind {
     Library,
     /// `sigsuspend`'s, under a mask of its own.
     Masked,
+    /// A condition variable's or a semaphore's with no deadline, made at the program's depth: the words name it and count nothing.
+    Bare,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +51,7 @@ struct Act {
 
 #[derive(Clone)]
 struct World {
-    /// The handlers' records that are still in memory.
+    /// The entries.
     memory: Vec<Handler>,
     /// The calls said to be left, by the serial of their outermost wait.
     left: Vec<u64>,
@@ -57,12 +61,13 @@ struct World {
     serial: u64,
     /// The program has jumped where nothing saw it.
     unseen: bool,
-    kept: Kept,
-    /// Where each handler's record was put, which its name says whether or not it is still there.
+    /// Where each handler's frame was put.
     addresses: Vec<(u64, Stack, u64)>,
     /// The thread's blocked set.
     mask: u64,
     forks: u32,
+    /// A handler without an entry went elsewhere: what streams were held are held still.
+    kept_holds: bool,
 }
 
 impl Records for World {
@@ -71,9 +76,6 @@ impl Records for World {
     }
     fn leave(&mut self, call: u64) {
         self.left.push(call);
-    }
-    fn kept(&self) -> Kept {
-        self.kept
     }
 }
 
@@ -110,8 +112,6 @@ enum Event {
     AsmJump(usize),
     /// The thread calls `fork`, and this is the child.
     Fork,
-    /// The signal thread comes to act on the thread's words (a cancellation).
-    Cancel,
 }
 
 const MAIN: (Stack, u64) = (Stack::Own, 1_000_000);
@@ -127,10 +127,10 @@ impl World {
             truth: Vec::new(),
             serial: 0,
             unseen: false,
-            kept: Kept::default(),
             addresses: Vec::new(),
             mask: 0,
             forks: 0,
+            kept_holds: false,
         }
     }
 
@@ -165,10 +165,6 @@ impl World {
         });
     }
 
-    fn overwrite(&mut self, stack: Stack, from: u64) {
-        self.memory.retain(|h| h.stack != stack || h.at >= from);
-    }
-
     fn place(&self) -> Place {
         match self.truth.last().map(|a| a.what) {
             Some(What::Entry) => Place {
@@ -176,7 +172,7 @@ impl World {
                 ..Place::default()
             },
             Some(What::Wait(kind, w)) => Place {
-                depth: 1,
+                depth: u32::from(kind != WaitKind::Bare),
                 point: kind == WaitKind::Server,
                 wait: w.serial,
                 put_back: self.truth.last().unwrap().put_back,
@@ -271,6 +267,10 @@ impl World {
         self.code_at(k).0 != Stack::Other
             && self.code_at(self.truth.len()).0 != Stack::Other
             && self.truth[k..].iter().all(|a| a.stack != Stack::Other)
+            // (an entry made inside a library function that is no wait is never inferred dead)
+            && self.truth[k..].iter().all(|a| {
+                !matches!(a.what, What::Handler(h) if h.saved.place.depth > 0 && h.in_call.call == 0)
+            })
     }
 
     fn events(&self) -> Vec<Event> {
@@ -283,24 +283,16 @@ impl World {
                 Event::Wait(WaitKind::Server),
                 Event::Wait(WaitKind::Library),
                 Event::Wait(WaitKind::Masked),
+                Event::Wait(WaitKind::Bare),
             ]);
-            // (after an unseen jump the words are healed only from above the records left, on the same stack: code that first goes
+            // (after a jump past handlers the words are healed only from above the entries left, on the same stack: code that first goes
             // further down, or to another stack, keeps them until it is back)
             let mut healed = self.clone();
-            healed.heal(Fault::None);
-            // (unless the innermost handler left is one the block names: a record further down that is written over is found again
-            // by it)
-            // (by what the block is to name, not by what it does: the one under the innermost record, and the outermost)
-            let under = self.handler(self.now.top).map(|h| h.saved.top);
-            let named = self
-                .handlers()
-                .next()
-                .is_none_or(|s| Some(s) == under || s == self.kept.first);
-            if !self.unseen || healed.now == self.now || named {
+            healed.heal();
+            if healed.now == self.now {
                 e.push(Event::Deeper);
             }
-            if (!self.unseen || healed.now == self.now) && n > 0 && self.code_at(n).0 == Stack::Own
-            {
+            if healed.now == self.now && n > 0 && self.code_at(n).0 == Stack::Own {
                 e.push(Event::Elsewhere);
             }
             e.extend((0..n).filter(|&k| self.is_program(k)).map(Event::Longjmp));
@@ -326,9 +318,6 @@ impl World {
             }
             Some(What::Handler(h)) if !h.started => e.push(Event::Starts),
             _ => {}
-        }
-        if self.unseen {
-            e.push(Event::Cancel);
         }
         if !self.unseen && self.truth.iter().any(|a| !a.forked) {
             e.push(Event::Fork);
@@ -366,16 +355,23 @@ impl World {
         })
     }
 
-    fn heal(&mut self, fault: Fault) {
+    /// What the next push does: the entries dead where the code stands go, and what lay under the oldest of them is put back.
+    fn heal(&mut self) {
         let (stack, sp) = self.code_at(self.truth.len());
-        let mut now = self.now;
-        let top = now.top;
-        heal(self, &mut now, stack, sp, fault);
-        if now.top != top {
-            let under = self.handler(now.top).map_or(0, |h| h.saved.top);
-            self.kept.at(now.top, under);
+        let (mut id, mut oldest) = (self.now.top, None);
+        while let Some(h) = self.handler(id) {
+            let &(_, on, at) = self.addresses.iter().find(|a| a.0 == id).unwrap();
+            let key = Key { at, pinned: false };
+            if dead(key, on, stack, sp, u64::MAX, Never::None) {
+                oldest = Some(h);
+            }
+            id = h.saved.top;
         }
-        self.now = now;
+        let Some(h) = oldest else { return };
+        let mut under = left_under(self, &h);
+        under.slots = places(under.slots, self.now.under.slots);
+        self.now.under = under;
+        self.now.top = h.saved.top;
     }
 
     /// The handler records that the program's code at this place runs over, the innermost first.
@@ -386,20 +382,49 @@ impl World {
         })
     }
 
-    fn ended(&mut self) {
-        let top = self.now.top;
-        let under = self.handler(top).map_or(0, |h| h.saved.top);
-        self.kept.at(top, under);
+    /// The handler `h`'s code returns, its context saying `pc`, `sp` and `mask`, as the library does it: by its entry, and without
+    /// one only the place it was taken is told from another.
+    fn returns(&mut self, h: &Handler, pc: u64, sp: u64, mask: u64, fault: Fault) -> u64 {
+        let mut now = self.now;
+        let got = if self.handler(h.serial).is_some() || (pc, sp) == (h.pc, h.sp) {
+            handler_returns(self, &mut now, h, pc, sp, mask, fault)
+        } else {
+            self.kept_holds = true;
+            now = goes_on_unrecorded(now, h.saved.top, now.under.holds);
+            mask
+        };
+        self.now = now;
+        got
+    }
+
+    /// Forget what nothing can name again: only the entries of handlers that run, and those the words' chain reaches, are looked
+    /// up (a long run would otherwise search all it ever made).
+    fn forget(&mut self) {
+        let mut named: Vec<u64> = self.handlers().collect();
+        named.push(self.now.top);
+        let mut i = 0;
+        while i < named.len() {
+            if let Some(h) = self.handler(named[i]) {
+                if !named.contains(&h.saved.top) {
+                    named.push(h.saved.top);
+                }
+            }
+            i += 1;
+        }
+        self.memory.retain(|h| named.contains(&h.serial));
+        self.addresses.retain(|a| named.contains(&a.0));
     }
 
     /// Do `event`. `Err`: what the rules got wrong. `Ok(false)`: nothing follows.
     fn step(&mut self, event: Event, fault: Fault) -> Result<bool, String> {
+        self.forget();
+        self.left.clear();
         let n = self.truth.len();
         let (stack, sp) = self.code_at(n);
         match event {
             Event::Enter => {
                 // (an outermost entry)
-                self.heal(fault);
+                self.heal();
                 let below = self.now;
                 self.now.place.depth = 1;
                 self.now.history = History::default();
@@ -407,7 +432,6 @@ impl World {
                 self.now.under.holds = self.serial;
                 // (and something counted of what it does, as a wait for a time would)
                 self.now.under.clocks += 1;
-                self.overwrite(stack, sp);
                 self.push(What::Entry, stack, sp - 5, below);
                 self.truth.last_mut().unwrap().hold = self.serial;
             }
@@ -425,32 +449,13 @@ impl World {
                     a.forked = true;
                 }
             }
-            Event::Cancel => {
-                let top = self.now.top;
-                let stale = self
-                    .addresses
-                    .iter()
-                    .rev()
-                    .find(|a| a.0 == top)
-                    .is_some_and(|&(_, on, at)| looks(&self.now, at, on, stack, sp, fault));
-                if stale {
-                    self.heal(fault);
-                }
-                // (a record the program's own use wrote over, deeper than the code now is, is not seen by address)
-                if self.under().calling || !self.is_program(n) {
-                    return Ok(true);
-                }
-                if self.now.under.calling && self.handler(self.now.top).is_some() {
-                    return Err("a cancellation never acts".into());
-                }
-            }
             Event::Wait(kind) => {
                 let outer = match self.truth.last().map(|a| a.what) {
                     Some(What::Wait(_, o)) => Some(o),
                     _ => None,
                 };
                 if self.is_program(n) {
-                    self.heal(fault);
+                    self.heal();
                     self.now.history = History::default();
                 }
                 self.serial += 1;
@@ -464,7 +469,7 @@ impl World {
                     if_left,
                 };
                 self.now.place = Place {
-                    depth: 1,
+                    depth: u32::from(kind != WaitKind::Bare),
                     point: kind == WaitKind::Server,
                     wait: serial,
                     put_back: before
@@ -479,7 +484,6 @@ impl World {
                     self.now.under.masked |= 1 << (serial % 60);
                     self.mask = 1 << (serial % 60) | 1 << 62;
                 }
-                self.overwrite(stack, sp);
                 self.push(What::Wait(kind, w), stack, sp - 5, before);
             }
             Event::WaitReturns => {
@@ -507,8 +511,6 @@ impl World {
                 if n == 0 {
                     return Ok(false);
                 }
-                // (what is called writes over what was there)
-                self.overwrite(stack, sp);
                 self.truth[n - 1].sp -= 3;
             }
             Event::Elsewhere => {
@@ -516,7 +518,7 @@ impl World {
                 self.truth[n - 1].sp = OTHER_TOP - 100 * n as u64;
             }
             Event::Signal { alternate } => {
-                self.heal(fault);
+                self.heal();
                 let (to, at) = if alternate && stack != Stack::Alternate {
                     (Stack::Alternate, ALTERNATE_TOP)
                 } else {
@@ -536,8 +538,6 @@ impl World {
                     mark: 1 << (self.serial % 30),
                     pc,
                     sp,
-                    stack: to,
-                    at,
                     then: self.mask,
                     ..Handler::default()
                 };
@@ -545,19 +545,14 @@ impl World {
                 let below = self.now;
                 let mut now = self.now;
                 let h = deliver(self, &mut now, master, new, fault);
-                self.now = now;
-                // (the signal thread names only the outermost: the thread names the rest as the frame's record is filled in)
-                if h.saved.top == 0 {
-                    self.kept.first = h.serial;
-                }
-                self.addresses.push((h.serial, to, at));
-                self.mask |= 1 << (self.serial % 30);
-                if to == Stack::Alternate && stack != Stack::Alternate {
-                    self.overwrite(to, u64::MAX);
+                if unrecorded(&h, fault) {
+                    now.top = h.saved.top;
                 } else {
-                    self.overwrite(to, sp);
+                    self.addresses.push((h.serial, to, at));
+                    self.memory.push(h);
                 }
-                self.memory.push(h);
+                self.now = now;
+                self.mask |= 1 << (self.serial % 30);
                 self.push(What::Handler(h), to, at - 5, below);
             }
             Event::Starts => {
@@ -566,10 +561,6 @@ impl World {
                 };
                 h.started = true;
                 let serial = h.serial;
-                if fault != Fault::NeverNamed {
-                    let under = self.handler(serial).map_or(0, |h| h.saved.top);
-                    self.kept.at(serial, under);
-                }
                 for m in &mut self.memory {
                     if m.serial == serial {
                         m.started = true;
@@ -595,10 +586,7 @@ impl World {
                 } else {
                     was
                 };
-                let mut now = self.now;
-                let got = handler_returns(self, &mut now, &h, pc, at, to, mask, fault);
-                self.now = now;
-                self.ended();
+                let got = self.returns(&h, pc, at, mask, fault);
                 self.truth.pop();
                 // (in the wait the context was taken in, the thread keeps that wait's mask; anywhere else it has the context's)
                 let want = if pc == h.pc && h.saved.place.put_back.is_some() {
@@ -667,11 +655,8 @@ impl World {
                 if dest == h.sp {
                     return Ok(false);
                 }
-                let (to, _) = self.code_at(k);
-                let mut now = self.now;
-                self.mask = handler_returns(self, &mut now, &h, 99, dest, to, 0, fault);
-                self.now = now;
-                self.ended();
+                let (_to, _) = self.code_at(k);
+                self.mask = self.returns(&h, 99, dest, 0, fault);
                 if taken_in != 0 && !self.left.contains(&taken_in) {
                     return Err("a call left is not told".into());
                 }
@@ -684,13 +669,22 @@ impl World {
                 let What::Handler(h) = self.truth[n - 1].what else {
                     unreachable!()
                 };
-                let (stack, _) = self.code_at(j);
+                let (_stack, _) = self.code_at(j);
+                // (the one case the library does not follow, having no entry to find the context by: a handler that interrupted the
+                // program's own code has its context loaded past library calls other than the one the loading handler was over. What
+                // those counted and hold stays: LIBC-GAPS)
+                if self.handler(to.serial).is_none()
+                    && self.truth[j..n - 2.min(n)].iter().any(|a| match a.what {
+                        What::Wait(_, w) => w.call != h.in_call.call,
+                        What::Entry => true,
+                        _ => false,
+                    })
+                {
+                    return Ok(false);
+                }
                 // (the context's mask is left as the handler that loads found it)
                 let mask = h.saved.place.put_back.unwrap_or(h.then) ^ 1 << 61;
-                let mut now = self.now;
-                let got = handler_returns(self, &mut now, &h, to.pc, to.sp, stack, mask, fault);
-                self.now = now;
-                self.ended();
+                let got = self.returns(&h, to.pc, to.sp, mask, fault);
                 let want = if to.saved.place.put_back.is_some() {
                     to.then
                 } else {
@@ -722,7 +716,6 @@ impl World {
             Event::Longjmp(k) => {
                 let saved = if k < n { self.truth[k].below } else { self.now };
                 jump(&mut self.now, saved, fault);
-                self.ended();
                 self.truth.truncate(k);
             }
             Event::AsmJump(k) => {
@@ -754,16 +747,17 @@ impl World {
         }
         // (what a stop of the thread finds)
         let mut seen = self.clone();
-        seen.heal(fault);
+        seen.heal();
         if seen.now.place != self.place() {
             return Err(format!("at {:?}, not {:?}", seen.now.place, self.place()));
         }
-        if seen.now.under != self.under() {
-            return Err(format!(
-                "under {:?}, not {:?}",
-                seen.now.under,
-                self.under()
-            ));
+        // (after such a way out a stream the code left may stay held: nothing else of what is under)
+        let mut under = self.under();
+        if self.kept_holds {
+            under.holds = seen.now.under.holds;
+        }
+        if seen.now.under != under {
+            return Err(format!("under {:?}, not {:?}", seen.now.under, under));
         }
         if !self.is_program(n) && matches!(self.truth[n - 1].what, What::Entry | What::Wait(..)) {
             let history = self.truth[self.call_start(n - 1)].history;
@@ -896,17 +890,12 @@ fn each_planted_fault_is_caught() {
         Fault::SwitchForgets,
         Fault::StepLeaves,
         Fault::FarStays,
-        Fault::NoHeal,
-        Fault::KeepsAlternate,
         Fault::NoMark,
         Fault::WaitForgets,
         Fault::LosesEdit,
-        Fault::HealsLate,
-        Fault::LosesChain,
-        Fault::NeverLooks,
         Fault::WrongWaitMask,
         Fault::PutsBackParentsSlots,
-        Fault::NeverNamed,
+        Fault::UnrecordedIgnoresBelow,
     ] {
         match random(fault, 100_000) {
             Some(e) => println!("{fault:?}: {e}"),
@@ -936,92 +925,8 @@ fn jumps_for_ever_leave_the_words_as_they_were() {
         ] {
             world.step(event, Fault::None).unwrap();
         }
-        world.heal(Fault::None);
+        world.heal();
         world.truth.clear();
         assert_eq!(world.now, Words::default(), "round {i}");
     }
-}
-
-/// Two of the program's stacks in one mapping: running on the upper one finds nothing of the lower one gone.
-#[test]
-fn nothing_is_found_gone_on_a_stack_of_the_programs_own() {
-    let h = Handler {
-        serial: 1,
-        stack: Stack::Other,
-        at: 800,
-        ..Handler::default()
-    };
-    let mut world = World::new();
-    world.memory.push(h);
-    let mut now = Words {
-        top: 1,
-        ..Words::default()
-    };
-    heal(&world, &mut now, Stack::Other, 5000, Fault::None);
-    assert_eq!(now.top, 1);
-    heal(&world, &mut now, Stack::Other, 5000, Fault::HealsAnyStack);
-    assert_eq!(now.top, 0);
-}
-
-/// A handler's exit that is seen heals at once, so that code which then goes far down and writes over the records leaves nothing
-/// stale; and a record written over before an unseen jump is healed stops nothing.
-#[test]
-fn exits_then_running_deep_leave_nothing() {
-    for event in [Event::Gone(0), Event::AsmJump(0)] {
-        let mut world = World::new();
-        for round in 0..5 {
-            for e in [
-                Event::Wait(WaitKind::Server),
-                Event::Signal { alternate: false },
-                Event::Starts,
-                Event::Signal { alternate: false },
-                Event::Starts,
-                event,
-            ] {
-                world.step(e, Fault::None).unwrap();
-            }
-            // (deeper than everything, over the records)
-            world.memory.clear();
-            world.heal(Fault::None);
-            assert_eq!(world.now, Words::default(), "{event:?}, round {round}");
-        }
-    }
-}
-
-/// A record written over before the words were healed: what it said lay under it is gone with it.
-#[test]
-fn a_record_written_over_stops_no_healing() {
-    let world = World::new();
-    let stale = Words {
-        under: Under {
-            calling: true,
-            slots: 1,
-            ..Under::default()
-        },
-        top: 1,
-        ..Words::default()
-    };
-    let mut now = stale;
-    heal(&world, &mut now, Stack::Own, 5000, Fault::None);
-    assert_eq!(now, Words::default());
-    now = stale;
-    heal(&world, &mut now, Stack::Own, 5000, Fault::KeepsUnread);
-    assert_eq!(now, stale);
-}
-
-/// Records are written over in no order that can be counted on: an older one may be gone while newer ones, popped, are still
-/// there to be read, and the block still names one of those.
-#[test]
-fn a_heal_ends_though_an_older_record_is_gone_and_newer_are_not() {
-    let mut world = World::new();
-    for _ in 0..3 {
-        for event in [Event::Signal { alternate: false }, Event::Starts] {
-            world.step(event, Fault::None).unwrap();
-        }
-    }
-    world.step(Event::AsmJump(0), Fault::None).unwrap();
-    let oldest = world.memory.iter().map(|h| h.serial).min().unwrap();
-    world.memory.retain(|h| h.serial != oldest);
-    world.heal(Fault::None);
-    assert_eq!(world.now, Words::default());
 }

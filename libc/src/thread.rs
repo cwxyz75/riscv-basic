@@ -41,7 +41,7 @@ pub(crate) fn set_threaded(on: bool) {
     let was = THREADED.swap(on, Ordering::Relaxed);
     if on && !was {
         // (the stream calls under way, this thread's alone, took no lock)
-        crate::file::materialize(&crate::words::healed());
+        crate::file::materialize();
     }
 }
 
@@ -173,6 +173,8 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     // (never left: the thread ends)
     let _entry = crate::sig::enter();
     crate::file::leave_queue();
+    // (a thread that ends holding a stream passes it on)
+    crate::file::release_owned();
     crate::spawn::abandon_waits();
     crate::sigsend::unregister(&(*t).signal, crate::thread::my_tid());
     crate::poll::retire_thread();
@@ -616,7 +618,7 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
         .cancel
         .fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
     // (the streams the calls under this one hold are let go first: a cleanup handler may use them; `flockfile`'s stay)
-    crate::file::leave_holds(0, &crate::words::healed());
+    crate::file::leave_holds(0);
     crate::cancel::run_cleanups();
     let t = tcb();
     if t.is_null() || (*t).posix.main {

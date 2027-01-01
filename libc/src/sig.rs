@@ -22,7 +22,7 @@
 
 use crate::errno;
 use crate::setjmp::{MASK_SAVED_WORD, MASK_WORD, WORDS_AT};
-use crate::words::{self, WaitRecord};
+use crate::words;
 use core::ffi::c_int;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals as sg;
@@ -208,6 +208,7 @@ impl Held<'_> {
         if target.depth.load(Ordering::SeqCst) != 0
             || target.held.load(Ordering::Relaxed) != 0
             || target.nparked.load(Ordering::Relaxed) as usize >= PARKED
+            || words::full(target)
         {
             return None;
         }
@@ -258,14 +259,18 @@ impl Drop for Depth {
 pub(crate) struct Entry(());
 
 /// The program's code calls in: what a jump nobody saw left below it goes, before anything is done by what the thread's words say.
+#[inline]
 pub(crate) fn heal_here() {
     heal_from(stack_pointer() as u64);
 }
 
 /// The program's code runs, or is about to be returned to, at `sp`: what was recorded below it is gone.
 pub(crate) fn heal_from(sp: u64) {
-    if me().depth.load(Ordering::Relaxed) == 0 {
-        words::healed_at(sp);
+    let me = me();
+    if me.depth.load(Ordering::Relaxed) == 0 && words::any(me) {
+        me.depth.store(1, Ordering::SeqCst);
+        words::prune(me, sp, u64::MAX, me.in_call.load(Ordering::Relaxed) == 0);
+        me.depth.store(0, Ordering::SeqCst);
     }
 }
 
@@ -414,9 +419,9 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     // SAFETY: a `jmp_buf` is `JMP_BUF_WORDS` words.
     unsafe { core::ptr::copy_nonoverlapping(env.add(WORDS_AT), saved.as_mut_ptr(), saved.len()) };
     let mut to = words::unpack(&saved);
-    let chain = words::healed();
+    heal_here();
     // (the stream calls the jump leaves give up their locks, before a delivery below can run anything)
-    crate::file::leave_holds(to.under.holds as usize, &chain);
+    crate::file::leave_holds(to.under.holds);
     // SAFETY: as above.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -438,7 +443,12 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     to.history = now.history;
     to.history.cancel &= !crate::cancel::ACTING;
     waitcore::levels::jump(&mut now, to, waitcore::levels::Fault::None);
-    words::put(&now, &words::healed());
+    {
+        let _off = Depth::raise();
+        // SAFETY: a `jmp_buf`'s second word is the frame's `sp` (`setjmp.rs`).
+        words::jumped(&now, unsafe { env.add(1).read() });
+    }
+    words::put(&now);
     let mask = me.mask.load(Ordering::Relaxed);
     if dropped || recount(me) {
         frame_returns(mask);
@@ -470,12 +480,19 @@ extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
 pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
     let me = me();
     let around = me.in_call.load(Ordering::Relaxed);
-    let mut record = WaitRecord::new(around as u64);
-    me.in_call
-        .store(record.address() as usize, Ordering::SeqCst);
+    let here = 0u8;
+    let id = words::wait_begin(around as u64, core::ptr::addr_of!(here) as u64);
+    if id != 0 {
+        me.in_call.store(id as usize, Ordering::SeqCst);
+    }
+    // (with no entry to be had, no handler runs inside it)
+    let _off = (id == 0).then(Depth::raise);
     let r = wait();
     me.in_call.store(around, Ordering::SeqCst);
-    if !record.goes_on() {
+    let on = words::wait_end(id);
+    // (the place is the wait's while it has its entry: nothing else of this frame takes it)
+    core::hint::black_box(&here);
+    if !on {
         crate::sigctx::came_back();
     }
     r
@@ -528,18 +545,22 @@ fn block_on(
         me.ran.store(0, Ordering::Relaxed);
         let depth = me.depth.load(Ordering::Relaxed);
         // (the place this call's id would be parked in is taken for as long as a handler can run while the call is made)
-        let open = me.held.load(Ordering::Relaxed) == 0;
+        let around = me.in_call.load(Ordering::Relaxed);
+        let here = 0u8;
+        let id = if me.held.load(Ordering::Relaxed) == 0 {
+            words::wait_begin(around as u64, core::ptr::addr_of!(here) as u64)
+        } else {
+            0
+        };
+        let open = id != 0;
         let n = me.nparked.load(Ordering::Relaxed);
         let reserved = open && slot.is_none() && (n as usize) < PARKED;
         if reserved {
             me.nparked.store(n + 1, Ordering::SeqCst);
         }
         let calling = me.calling.load(Ordering::Relaxed);
-        let around = me.in_call.load(Ordering::Relaxed);
-        let mut record = WaitRecord::new(around as u64);
         if open {
-            me.in_call
-                .store(record.address() as usize, Ordering::SeqCst);
+            me.in_call.store(id as usize, Ordering::SeqCst);
             me.calling.store(1, Ordering::SeqCst);
             me.depth.store(0, Ordering::SeqCst);
         }
@@ -547,7 +568,9 @@ fn block_on(
         me.depth.store(depth, Ordering::SeqCst);
         me.in_call.store(around, Ordering::SeqCst);
         // (a handler sent the thread elsewhere out of this call, and it has come back)
-        if !record.goes_on() {
+        let on = words::wait_end(id);
+        core::hint::black_box(&here);
+        if !on {
             crate::sigctx::came_back();
         }
         me.calling.store(calling, Ordering::SeqCst);
@@ -1023,7 +1046,7 @@ pub fn fork_child() -> bool {
 /// Whether the child of a `fork` made now needs its signal thread before it runs on: a handler is caught, or one is running. Under the
 /// table's lock.
 pub(crate) fn fork_needs_thread(t: &Held<'_>) -> bool {
-    me().top.load(Ordering::Relaxed) != 0 || t.catches_a_fault() || caught(t) != 0
+    me().running.load(Ordering::Relaxed) != 0 || t.catches_a_fault() || caught(t) != 0
 }
 
 pub fn own_pid() -> u32 {
@@ -1683,11 +1706,13 @@ fn deliver_pass(mut look: bool, inner: bool, at_end: bool, out: &mut Delivered) 
         let taken = {
             let mut t = TABLE.lock();
             // (a thread with four calls parked runs no more handlers until one ends, so that none of them is abandoned: OD454)
-            let excluded = if me.nparked.load(Ordering::Relaxed) as usize >= PARKED {
-                caught(&t)
-            } else {
-                0
-            };
+            // (nor one with no room for another entry)
+            let excluded =
+                if me.nparked.load(Ordering::Relaxed) as usize >= PARKED || words::full(me) {
+                    caught(&t)
+                } else {
+                    0
+                };
             let mine = me.pending.load(Ordering::SeqCst);
             let (mut own, mut blocked) = (mine, mask | excluded);
             let ready = t.take_ready(&mut own, &mut blocked, SA_NODEFER, SA_RESETHAND);
@@ -1757,10 +1782,14 @@ fn deliver_pass(mut look: bool, inner: bool, at_end: bool, out: &mut Delivered) 
                     // (the delivery is in a call: a wait of this function's own, where none is recorded, which the handler's changed
                     // `pc` leaves for good)
                     let around = me.in_call.load(Ordering::SeqCst);
-                    let mut record = WaitRecord::new(around as u64);
-                    if around == 0 {
-                        me.in_call
-                            .store(record.address() as usize, Ordering::SeqCst);
+                    let here = 0u8;
+                    let id = if around == 0 {
+                        words::wait_begin(0, core::ptr::addr_of!(here) as u64)
+                    } else {
+                        0
+                    };
+                    if id != 0 {
+                        me.in_call.store(id as usize, Ordering::SeqCst);
                     }
                     let entered = me.depth.load(Ordering::Relaxed);
                     if flags & SA_SIGINFO == 0 {
@@ -1774,7 +1803,9 @@ fn deliver_pass(mut look: bool, inner: bool, at_end: bool, out: &mut Delivered) 
                     // loaded the context, whose record says the program's depth)
                     me.depth.store(entered, Ordering::SeqCst);
                     me.in_call.store(around, Ordering::SeqCst);
-                    if around == 0 && !record.goes_on() {
+                    let on = words::wait_end(id);
+                    core::hint::black_box(&here);
+                    if !on {
                         crate::sigctx::came_back();
                     }
                 }
@@ -1802,9 +1833,6 @@ struct Caught {
 /// this returns or goes elsewhere. `depth`: the delivery's, at a call's end, given up here. True: the capture's general registers are to
 /// be loaded.
 fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> bool {
-    /// The delivery's record (`words.rs`), where the rules find it: in this frame.
-    #[repr(align(16))]
-    struct Slot(words::Record);
     let me = me();
     let Caught {
         sig,
@@ -1829,8 +1857,11 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
     crate::sigsend::masks_changed(mask);
     mask_changed();
     let mark = if flags & SA_RESTART == 0 { 3 } else { 1 };
-    let mut slot = Slot([0; sigframe::TRAILER_WORDS]);
-    let at = core::ptr::addr_of_mut!(slot.0);
+    // (this frame's place, by which its entry is found)
+    let here = 0u8;
+    let at = core::ptr::addr_of!(here) as u64;
+    // (the words the context is taken with, for a handler that has no entry)
+    let before = core::cell::Cell::new(waitcore::levels::Words::default());
     let mut said = put_back;
     let (mut changed, mut goes) = (false, false);
     let mut frame = None;
@@ -1841,17 +1872,15 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
         me.calling.store(1, Ordering::SeqCst);
     }
     callback_after(seen, || {
-        // The handler's record is made and put on the chain: from here to the call it is as a handler that has begun.
+        // The handler's entry is made: from here to the call it is as a handler that has begun.
         let begin = |pc: u64, sp: u64| {
-            // (what a handler run since the delivery was chosen left is gone before a record is put over it)
-            let chain = words::healed();
             me.depth.fetch_add(1, Ordering::SeqCst);
+            words::prune(me, stack_pointer() as u64, at, !inner && !in_wait);
             let mut now = words::read(me);
             now.place.depth = u32::from(inner);
             now.under.calling = calling != 0;
-            let record = words::deliver(chain, &mut now, at as u64, (pc, sp), (mark, mask));
-            // SAFETY: this frame's own record.
-            unsafe { at.write_volatile(record) };
+            before.set(now);
+            words::deliver(&mut now, at, (pc, sp), (mark, mask));
             words::write(me, &now);
             crate::testhooks::trap_gap(3);
             // (what was sent while the depth was raised)
@@ -1860,15 +1889,25 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             }
             crate::testhooks::trap_gap(4);
         };
+        me.running.fetch_add(1, Ordering::Relaxed);
         // What the context says as the handler returns: the words that are to be.
-        let end = |pc: u64, sp: u64, mask: u64| {
-            // (the handler may have left calls by a jump nobody saw: their records go before this frame's own calls lie over them)
-            let chain = words::healed_at(at as u64);
+        let end = |pc: u64, sp: u64, said: u64| {
             me.depth.fetch_add(1, Ordering::SeqCst);
-            // SAFETY: the record written above.
-            let record = unsafe { at.read_volatile() };
-            let (now, then) = words::returns(&record, pc, sp, mask);
-            words::put(&now, &chain);
+            let (now, then) = match words::returns(at, pc, sp, said) {
+                Some((now, then, _)) => (now, then),
+                None => {
+                    let (w, then) = waitcore::levels::resumes(
+                        before.get(),
+                        mark,
+                        mask,
+                        said,
+                        waitcore::levels::Fault::None,
+                    );
+                    (words::plain_now(me, w), then)
+                }
+            };
+            words::put(&now);
+            me.running.fetch_sub(1, Ordering::Relaxed);
             (now, then)
         };
         match capture {
@@ -1902,7 +1941,7 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             None => {
                 // SAFETY: a function pointer the program registered with `signal` or `sigaction`.
                 let f: extern "C" fn(c_int) = unsafe { core::mem::transmute(f) };
-                let sp = at as u64;
+                let sp = at;
                 begin(0, sp);
                 // (the rounding mode and the flags are the interrupted code's, as after a handler on Linux)
                 let rounding = fcsr();
@@ -1915,6 +1954,7 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
             }
         }
     });
+    core::hint::black_box(&here);
     // (what the context says, or the mask of the wait that goes on, which puts that back as it ends: `words::returns`)
     let now = to.map_or(said, |(_, then)| then);
     me.mask.store(now, Ordering::SeqCst);

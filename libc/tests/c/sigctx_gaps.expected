@@ -81,12 +81,12 @@ an unseen jump, then an asynchronous cancellation: cancelled 1
 an unseen jump back into the handler under it, then deep stack: held 1
 an unseen jump back into the handler under it, then a signal: held 1
 an unseen jump, a signal, and a cancellation in its handler: cancelled 1
-an unseen jump out of a stream call: held 0
-an unseen jump out of a stream call under flockfile: held 1
-an unseen jump, then setjmp and longjmp: held 1, the left one 0
+an unseen jump out of a stream call: held 1, after its end 0
+an unseen jump out of a stream call under flockfile: held 1, after its end 0
+an unseen jump, then setjmp and longjmp: held 1, the left one 1
 an unseen jump, then the handler returns: read 1, held 0, the left one 0
 an unseen jump from a frame's handler, over two streams: held 1, 1
-an unseen jump out of a read whose stream a handler closed: the waiter went on 1
+an unseen jump out of a read whose stream a handler closed: the waiter went on 0, after the holder's end 1
 byte calls after an unseen jump, plain then plain: right in 8 of 8
 byte calls after an unseen jump, siginfo then siginfo: right in 8 of 8
 byte calls after an unseen jump, plain then siginfo: right in 8 of 8
