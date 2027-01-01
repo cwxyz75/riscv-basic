@@ -2594,9 +2594,13 @@ impl<T: Object> Registry<T> {
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
     pub fn obs_registrations(&self) -> alloc::vec::Vec<(Tid, ObjId, ObsKind, Via)> {
+        self.obs_each().collect()
+    }
+
+    /// `obs_registrations` one at a time, with no list of them (the stall report, which must not allocate a block that grows with the system).
+    pub fn obs_each(&self) -> impl Iterator<Item = (Tid, ObjId, ObsKind, Via)> + '_ {
         self.used_recs()
             .filter_map(|(_, r)| r.on.map(|on| (r.thread, on.obj, on.kind, on.via)))
-            .collect()
     }
 
     /// How many threads wait on object `obj` now (registered in its observer list, so committed to sleep: the predicate was judged false in the registering take): for a

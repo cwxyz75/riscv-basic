@@ -1205,6 +1205,12 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         442 => thread::wait_state(),
         // (441, the suite: the threads asleep on the object the handle `a[2]` names, `u64::MAX` for a handle that names none; the proof that a thread is asleep on THIS object)
         441 => ipc::debug_waiters_on(objs, &handles, Handle(a[2])).unwrap_or(u64::MAX),
+        // (the suite: the stall report now, as a hang would print it, so that a test can make one of a system with many threads)
+        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+        476 => {
+            crate::stalldiag::report_now();
+            0
+        }
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
         375 => {

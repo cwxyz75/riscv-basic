@@ -2146,18 +2146,31 @@ pub fn pager_leftovers<E: Env + ?Sized>(env: &mut E) -> (usize, usize) {
 /// Every live pager's waits, as text (a stall report: `tid:vmo/page=req` for up to 8 linked waiters of each), from the jobs' lists.
 pub fn describe<E: Env + ?Sized>(env: &mut E) -> alloc::string::String {
     let mut out = alloc::string::String::new();
+    let mut left = 0usize;
     let mut cursor = kcore::job::PressureCursor::start();
     loop {
         let mut batch = [NO_OBJ; 16];
         let n = next_pagers(env.jobs(), &mut cursor, &mut batch);
         if n == 0 && cursor.ended() {
+            if left > 0 {
+                use core::fmt::Write as _;
+                let _ = write!(out, "{left} more pagers not described");
+            }
             return out;
         }
         for &o in batch.iter().take(n) {
-            describe_one(env, o, &mut out);
+            // (the report is one string: bounded, however many pagers there are)
+            if out.len() < DESCRIBE_BYTES {
+                describe_one(env, o, &mut out);
+            } else {
+                left = left.saturating_add(1);
+            }
         }
     }
 }
+
+/// Past this many bytes of text `describe` counts the pagers instead of describing them.
+const DESCRIBE_BYTES: usize = 8192;
 
 /// The waiters `describe` shows of one pager: `(tid, vmo uid, page, req)`.
 type Seen = [kcore::pager::Seen; 8];

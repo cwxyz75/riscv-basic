@@ -2529,8 +2529,38 @@ fn starvation_report(verdict: kcore::watchdog::Verdict, tid: Tid, started: usize
     );
 }
 
-/// The scheduler's half of the stall report (`stalldiag`): every hart's current thread, queue and next event, and the record of every thread that is not
-/// idle-ready (state, deadline, park word), one line each.
+/// The most threads, and the most thread names, that the stall report lists; the rest are counted. A report allocates a bounded amount however large the
+/// system is (a list that grew with it would be one block past the heap's stated order, and the report would stop the kernel it reports on).
+const STALL_THREADS: usize = 256;
+const STALL_NAMES: usize = 64;
+
+/// The first `cap` values given to it, and how many came after.
+pub struct Capped<T> {
+    pub kept: Vec<T>,
+    pub left: usize,
+    cap: usize,
+}
+
+impl<T> Capped<T> {
+    pub fn new(cap: usize) -> Capped<T> {
+        Capped {
+            kept: Vec::with_capacity(cap),
+            left: 0,
+            cap,
+        }
+    }
+
+    pub fn push(&mut self, v: T) {
+        if self.kept.len() < self.cap {
+            self.kept.push(v);
+        } else {
+            self.left = self.left.saturating_add(1);
+        }
+    }
+}
+
+/// The scheduler's half of the stall report (`stalldiag`): every hart's current thread, queue and next event, and the record of the first
+/// [`STALL_THREADS`] threads (state, deadline, park word), one line each.
 #[cold]
 #[inline(never)]
 pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
@@ -2540,13 +2570,29 @@ pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
         "harts (current, queued, marked, in transit, next event): {}",
         hart_states_text(started)
     ));
-    for tid in sc.tids() {
+    let tids = stall_tids();
+    for &tid in &tids.kept {
         if let Some(line) = sc.stall_line(tid) {
             v.push(line);
         }
     }
+    if tids.left > 0 {
+        v.push(alloc::format!("{} more threads not listed", tids.left));
+    }
     stall_names(&mut v);
     v
+}
+
+/// The threads of the report (a walk of the table under an epoch section, no lock, as `stall_names`). A frame of its own (KT13).
+#[inline(never)]
+fn stall_tids() -> Capped<Tid> {
+    let mut tids = Capped::new(STALL_THREADS);
+    let was = irq::save_and_disable();
+    let pin = klock::kdomain::pin();
+    tab().for_each(&pin, |tid, _| tids.push(tid));
+    drop(pin);
+    irq::restore(was);
+    tids
 }
 
 /// The names the programs gave their threads, as stall lines, to read the lines above by (OF6; display only). A frame of its own (KT13).
@@ -2555,7 +2601,7 @@ fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
     // (a walk of the table under an epoch section, no lock: a stall report may be written from an interrupt, and a thread inserted or removed meanwhile may be missed)
     let was = irq::save_and_disable();
     let pin = klock::kdomain::pin();
-    let mut named: Vec<(Tid, kcore::name::DisplayName)> = Vec::new();
+    let mut named: Capped<(Tid, kcore::name::DisplayName)> = Capped::new(STALL_NAMES);
     tab().for_each(&pin, |tid, t| {
         let name = kcore::name::DisplayName::from_words(core::array::from_fn(|i| {
             t.user_name.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
@@ -2566,8 +2612,14 @@ fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
     });
     drop(pin);
     irq::restore(was);
-    for (tid, name) in named {
+    for (tid, name) in named.kept {
         v.push(alloc::format!("thread {tid} is named {name:?}"));
+    }
+    if named.left > 0 {
+        v.push(alloc::format!(
+            "{} more named threads not listed",
+            named.left
+        ));
     }
 }
 
