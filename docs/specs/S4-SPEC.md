@@ -906,3 +906,11 @@ It changes section 8 and adds to the amendment of 2026-12-30 (sixth).
 
 6. **A dead end is not handed on.** A bundle has no record for one. The program started gets dead ends of its own by item 1, at 0, 1
    and 2 only.
+
+## Amendment 2026-12-31: the executable bit is information, not a check (DL4) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-31** ("I approve the spec change outlined above"), on the text below. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-17 (second), "Executing a file", third point.
+
+**The executable bit is information, not a check.** The amendment of 2026-12-17 (second) no longer requires it. `GetVmo` with its EXEC flag, on a connection with EXECUTE, returns a read-only handle with EXECUTE (never WRITE), whatever the file's permission bits say. Without EXECUTE on the connection it returns what it does today, never with EXECUTE. Neither the kernel nor a file server reads the bit to decide whether a file may run. A program that starts others, such as the shell, may refuse a file without it.
