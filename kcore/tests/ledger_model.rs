@@ -619,7 +619,7 @@ fn a_freed_job_leaves_no_stock_and_resets_its_head() {
 }
 
 /// OD515: a lookup costs one look wherever the cell is, once it has been found; a spoilt hint costs one scan and is put right. Jobs eight slots apart
-/// (a client and its server) do not share a hint entry.
+/// (a client and its server) in one block of 64 slots do not share a hint entry.
 #[test]
 fn a_cell_is_found_at_one_look_wherever_it_is() {
     let l = Ledger::new(1, Config::KERNEL);

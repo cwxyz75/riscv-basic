@@ -278,11 +278,21 @@ pub const HINTS: usize = 32;
 const _: () = assert!(HINTS.is_multiple_of(STOCKED) && (HINTS / STOCKED).is_power_of_two());
 
 /// The hint entry of job slot `i` and stock index `s`. The slot's higher bits are folded into the row, so that jobs a multiple of eight slots apart
-/// (which the low bits alone would put together) have rows of their own, in any 64 slots.
+/// (which the low bits alone would put together) have rows of their own **within one aligned block of 64 slots**; across blocks they may share
+/// (slots 8 and 64, or 0 and 72).
 const fn hint_of(i: u32, s: usize) -> usize {
     let row = (i ^ (i >> 3) ^ (i >> 6)) as usize % (HINTS / STOCKED);
     row.wrapping_mul(STOCKED).wrapping_add(s) % HINTS
 }
+
+// (OD515: the hints are on the header's line with `victim`, and cost a stock no line of its own)
+#[cfg(not(any(loom, shuttle)))]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<Stock>() == 192);
+    assert!(offset_of!(Stock, hint) / 64 == offset_of!(Stock, victim) / 64);
+    assert!((offset_of!(Stock, hint) % 64).saturating_add(HINTS) <= 64);
+};
 
 /// One hart's stock (LGS3: public, so that the kernel keeps each hart's in its per-hart record, sized when the device tree's hart count is known,
 /// as the commit's cells are): its header on a cache line of its own, its cells on lines of their own (`Line`), so no two harts' cells share a line.
@@ -906,15 +916,31 @@ impl Ledger {
         let stock = self.stocks.stock(hart)?;
         let hint = stock.hint.get(hint_of(i, s))?;
         let mine = |w: u64| {
-            w & BUSY == 0
-                && (cfg!(feature = "fault-ledger-hint-unchecked") || job_of(w) == u64::from(i))
-                && res_of(w) == s
+            // (the negative control: any job's cell is believed; an empty one names none and is not)
+            let job = if cfg!(feature = "fault-ledger-hint-unchecked") {
+                job_of(w) != NO_JOB
+            } else {
+                job_of(w) == u64::from(i)
+            };
+            w & BUSY == 0 && job && res_of(w) == s
         };
         // (`Relaxed`: the hart's own, and no more than a place to look first)
         let first = usize::from(hint.load(Ordering::Relaxed));
         if let Some(cell) = stock.cell(first, self.cells) {
             let w = cell.load(Ordering::Acquire);
             if mine(w) {
+                // (in the model builds and the host's debug builds, never the kernel's: what the hint gave is what a scan gives. Only this hart
+                // fills its cells, so no other may hold the pair, whatever drains run meanwhile)
+                #[cfg(all(
+                    any(loom, shuttle, all(debug_assertions, not(target_os = "none"))),
+                    not(feature = "fault-ledger-hint-unchecked")
+                ))]
+                assert!(
+                    (0..self.cells).filter(|&at| at != first).all(|at| stock
+                        .cell(at, self.cells)
+                        .is_none_or(|c| !mine(c.load(Ordering::Acquire)))),
+                    "the hinted cell is not the one a scan finds"
+                );
                 return Some((cell, w, 1));
             }
         }
