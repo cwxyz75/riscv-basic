@@ -132,14 +132,20 @@ pub extern "C" fn __os_test_in_library(pc: usize) -> c_int {
     c_int::from((lo..hi).contains(&pc))
 }
 
-/// Spin in the program's own code with an address of the system library's in a register until `*go` is not 0, as a stub does for
-/// a few instructions before it calls: whether the register still says an address in the library.
+/// Where the system library's code is.
+#[no_mangle]
+pub extern "C" fn __os_test_library() -> u64 {
+    rt::library::text().0 as u64
+}
+
+/// Spin in the program's own code with `value` in a register until `*go` is not 0, as a stub does with a library address for a few
+/// instructions before it calls: what the register says afterwards.
 ///
 /// # Safety
 /// `go` points at a word that another writes.
 #[no_mangle]
-pub unsafe extern "C" fn __os_test_hold_library_address(go: *const c_int) -> c_int {
-    let after: usize;
+pub unsafe extern "C" fn __os_test_hold(value: u64, go: *const c_int) -> u64 {
+    let after: u64;
     // SAFETY: reads `*go` alone.
     unsafe {
         core::arch::asm!(
@@ -149,10 +155,10 @@ pub unsafe extern "C" fn __os_test_hold_library_address(go: *const c_int) -> c_i
             "# {a}",
             go = in(reg) go,
             t = out(reg) _,
-            a = inout(reg) rt::library::text().0 => after,
+            a = inout(reg) value => after,
         );
     }
-    __os_test_in_library(after)
+    after
 }
 
 /// The places the calling thread has taken for kept calls.

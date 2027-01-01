@@ -37,8 +37,10 @@ pub const END_MAGIC: u32 = 0;
 /// `sizeof(struct rt_sigframe)`.
 pub const FIXED_SIZE: usize = SIGINFO_SIZE + UC_SIZE;
 /// The trailer's room.
-pub const TRAILER_SIZE: usize = 48;
-const TRAILER_BASE: usize = 20;
+pub const TRAILER_SIZE: usize = 64;
+const TRAILER_BASE: usize = 36;
+// The trailer is the top of the frame, and a handler may push on the interrupted stack (a runtime's injected call), over the last of
+// it: what is read by value and could move the program's registers, the library's address, is at the bottom, with its complement.
 const TRAILER_MAGIC: u64 = 0x6d61_7266_6769_7373;
 
 /// Where the signal stack's ucontext is, from the frame's start: `a2` of a handler.
@@ -103,6 +105,8 @@ pub struct Trailer {
     pub pc: u64,
     /// The library's record of a frame under this one whose handler has not started (0: none).
     pub arriving: u64,
+    /// Where the system library's code was mapped as the frame was made (0: not said). A `fork` child has it elsewhere.
+    pub library: u64,
 }
 
 /// The registers, in `thread_read_state`'s layouts: GENERAL is x1 to x31 then pc, FP is f0 to f31 then fcsr.
@@ -188,13 +192,15 @@ pub fn write(
     put32(f, end + 4, 0);
     let t = trailer_at(vlenb);
     put(f, t, TRAILER_MAGIC);
-    put32(f, t + 8, trailer.depth);
-    put32(f, t + 12, trailer.ran);
-    put32(f, t + 16, trailer.effect);
+    put(f, t + 8, trailer.library);
+    put(f, t + 16, !trailer.library);
+    put32(f, t + 24, trailer.depth);
+    put32(f, t + 28, trailer.ran);
+    put32(f, t + 32, trailer.effect);
     put32(f, t + TRAILER_BASE, trailer.base);
-    put(f, t + 24, trailer.call);
-    put(f, t + 32, trailer.pc);
-    put(f, t + 40, trailer.arriving);
+    put(f, t + 40, trailer.call);
+    put(f, t + 48, trailer.pc);
+    put(f, t + 56, trailer.arriving);
     true
 }
 
@@ -203,20 +209,28 @@ pub fn set_base(frame: &mut [u8], vlenb: usize, base: u32) {
     put32(frame, trailer_at(vlenb) + TRAILER_BASE, base);
 }
 
-/// Change the addresses a frame holds: each of the context's `pc` and `x1` to `x31` for which `to` answers another value, and
-/// the trailer's `pc`, which a return compares with the context's. (A `fork` child, whose system library is not where its
-/// parent's was.) Nothing for a frame that is short or has no trailer.
-pub fn relocate(frame: &mut [u8], vlenb: usize, to: impl Fn(u64) -> Option<u64>) {
+/// Move what a frame made where the system library was elsewhere (a `fork` child's, made in its parent) says of it: each of the
+/// context's `pc` and `x1` to `x31`, and the trailer's `pc`, which a return compares with the context's, that lie in the `len` bytes
+/// from the trailer's `library` is moved as far as `here` is from there. A frame made where the library is, one that does not say,
+/// or one with no trailer is left alone.
+pub fn relocate(frame: &mut [u8], vlenb: usize, here: u64, len: u64) {
     let t = trailer_at(vlenb);
     if frame.len() < frame_size(vlenb) || get(frame, t) != TRAILER_MAGIC {
         return;
     }
+    let was = get(frame, t + 8);
+    if was == 0 || was == here || get(frame, t + 16) != !was {
+        return;
+    }
     let registers = (0..32).map(|i| UC + UC_REGS + 8 * i);
-    for at in registers.chain([t + 32]) {
-        if let Some(v) = to(get(frame, at)) {
-            put(frame, at, v);
+    for at in registers.chain([t + 48]) {
+        let v = get(frame, at);
+        if v.wrapping_sub(was) < len {
+            put(frame, at, v - was + here);
         }
     }
+    put(frame, t + 8, here);
+    put(frame, t + 16, !here);
 }
 
 /// The trailer of a frame and the `pc` its context now says, or `None` if `frame` is short or its trailer is not one.
@@ -230,13 +244,14 @@ pub fn left_at(frame: &[u8], vlenb: usize) -> Option<(Trailer, u64)> {
 
 fn trailer_of(f: &[u8], t: usize) -> Trailer {
     Trailer {
-        depth: get32(f, t + 8),
-        ran: get32(f, t + 12),
-        effect: get32(f, t + 16),
+        depth: get32(f, t + 24),
+        ran: get32(f, t + 28),
+        effect: get32(f, t + 32),
         base: get32(f, t + TRAILER_BASE),
-        call: get(f, t + 24),
-        pc: get(f, t + 32),
-        arriving: get(f, t + 40),
+        call: get(f, t + 40),
+        pc: get(f, t + 48),
+        arriving: get(f, t + 56),
+        library: get(f, t + 8),
     }
 }
 

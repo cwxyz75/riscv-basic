@@ -200,9 +200,13 @@ Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER
 Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
 ## `fork` from a signal handler (fork-frames)
 
-* A call that a server had read when the signal came is the parent's: the parent takes its reply. In a child forked by the handler the
-  call returns `EINTR`, with `SA_RESTART` too, and sends nothing. Linux restarts an interrupted `read` with `SA_RESTART` in both; here
-  the request has been acted on, and sending it again could read or write the bytes twice. A wait that sent nothing (a pipe, a mutex,
-  a condition variable, a sleep, a semaphore) goes on in the child as on Linux.
-* A handler that forks is shown, in the child, the `ucontext` the signal thread made: a `pc` or a register that says an address of
-  the system library says the parent's. It is moved as the handler returns.
+* A server call whose request the server had read when the signal came is the parent's: in the child it ends with `EINTR`, also
+  under `SA_RESTART` (Linux restarts it), and sends nothing. So does one whose request was still queued: it may carry the end of a
+  reply channel that the parent's wait has too.
+* A wait with a reply channel of its own (`flock` and `F_SETLKW`) is asked again by the child under `SA_RESTART`, and ends with
+  `EINTR` there without it. A handler that forks while the library's cancel of such a wait, or the request for it, is under way
+  leaves the child `EINTR`.
+* Waits that sent nothing (a pipe, a mutex, a sleep) go on in both as on Linux.
+* The handler, in the child, is shown the `ucontext` as the signal made it: a `pc` or a register that says an address of the
+  system library says the parent's, and is moved as the handler returns. An integer of the program's that lay in the parent's
+  library pages as the signal came is moved too.

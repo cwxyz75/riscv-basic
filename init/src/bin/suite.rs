@@ -72684,6 +72684,7 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
             b"exit",
             b"killed",
             b"identity",
+            b"forkwait",
         ],
     )
 }

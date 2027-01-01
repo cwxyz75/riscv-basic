@@ -316,10 +316,16 @@ static void write_once(void) {
  * the caller has one thread and may fork. */
 static volatile pid_t forked_child = -1;
 
+/* The interruption of the call at which `forks` forks (the ones before it only return). */
+static int fork_at = 1;
+
 static void forks(int sig) {
     (void)sig;
+    if (__atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST) < fork_at) {
+        alarm(1);
+        return;
+    }
     forked_child = fork();
-    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
 }
 
 static void fork_over_kept(int flags) {
@@ -339,7 +345,7 @@ static void fork_over_kept(int flags) {
     if (server == 0) {
         uint64_t id = __os_test_read(ends[1], 5000, &tx);
         CHECK(id != 0);
-        sleep_ms(2500); /* past the caller's alarm */
+        sleep_ms(1500 + 1000 * fork_at); /* past the caller's alarms */
         CHECK(__os_test_reply(ends[1], id, tx, 1) == 0);
         CHECK(__os_test_read(ends[1], 500, &tx) == 0); /* never sent twice */
         _exit(0);
@@ -347,7 +353,7 @@ static void fork_over_kept(int flags) {
     alarm(1);
     errno = 0;
     long long r = __os_test_call(ends[0]);
-    CHECK(hits == 1 && forked_child >= 0);
+    CHECK(hits == fork_at && forked_child >= 0);
     CHECK(__os_test_parked() == 0 && __os_test_depth() == 0);
     if (forked_child == 0) {
         CHECK(r == -1 && errno == EINTR);
@@ -711,6 +717,10 @@ int sigrestart_test(const char *which, const char *dir) {
     if (!strcmp(which, "forkkept")) {
         fork_over_kept(0);
         fork_over_kept(SA_RESTART);
+        /* (a call that is already kept, resumed, and interrupted again) */
+        fork_at = 2;
+        fork_over_kept(SA_RESTART);
+        fork_at = 1;
         fork_over_accept();
         fork_over_two_kept();
     } else if (!strcmp(which, "room")) {

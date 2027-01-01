@@ -1315,6 +1315,7 @@ fn push(
     target.arriving.store(now, Ordering::SeqCst);
     let arriving = under as u64;
     let trailer = sigframe::Trailer {
+        library: crate::forkframes::here(),
         arriving,
         depth: target.depth.load(Ordering::Relaxed),
         ran: target.ran.load(Ordering::Relaxed) | mark,

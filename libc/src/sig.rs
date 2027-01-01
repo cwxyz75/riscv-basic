@@ -604,14 +604,15 @@ fn block_on(
     let outer = me.ran.load(Ordering::Relaxed);
     let mut kept = first;
     // (a handler run in the call may `fork`: the child has none of the parent's kept calls, nor places for them. Each kept id is
-    // known by the generation of the attempt that first answered it)
-    let mut kept_in = (first, FORKS.load(Ordering::Relaxed));
+    // known by the generation of the attempt that first answered it, and the child sends nothing that was asked before the `fork`)
+    let born = crate::poll::forks();
+    let mut kept_in = (first, born);
     // whether the call was already resumed for a NO_MEMORY that kept it (WN6)
     let mut resumed_for_memory = false;
     // the place of this call's id among the parked ones
-    let mut slot: Option<(usize, u32)> = None;
+    let mut slot: Option<(usize, u64)> = None;
     let r = loop {
-        let forks = FORKS.load(Ordering::Relaxed);
+        let forks = crate::poll::forks();
         if slot.is_some_and(|(_, of)| of != forks) {
             slot = None;
         }
@@ -647,14 +648,15 @@ fn block_on(
             crate::sigctx::came_back();
         }
         me.calling.store(calling, Ordering::SeqCst);
-        if reserved && FORKS.load(Ordering::Relaxed) == forks {
+        if reserved && crate::poll::forks() == forks {
             me.nparked.store(n, Ordering::SeqCst);
         }
         // (the kernel knows the id only in the process that made the call: the server has read the request and the parent takes
         // its reply, so the child is answered as interrupted, with no id to resume, and nothing is sent again, `SA_RESTART` or not)
         if resumes.is_some()
-            && FORKS.load(Ordering::Relaxed) != kept_in.1
-            && matches!(r, Err(CallError::Status(_)))
+            && crate::poll::forks() != kept_in.1
+            && matches!(r, Err(CallError::Status(s))
+                if s == Status::BadState.code() || s == Status::BadHandle.code())
         {
             break Err(CallError::Status(Status::Interrupted.code()));
         }
@@ -669,7 +671,7 @@ fn block_on(
                     let n = me.nparked.load(Ordering::Relaxed) as usize;
                     if n < PARKED {
                         me.nparked.store(n as u32 + 1, Ordering::Relaxed);
-                        slot = Some((n, FORKS.load(Ordering::Relaxed)));
+                        slot = Some((n, crate::poll::forks()));
                     }
                 }
                 if let Some((i, _)) = slot {
@@ -707,6 +709,10 @@ fn block_on(
             }
             Err(CallError::Status(s)) if kept.is_none() && s == Status::NotDelivered.code() => {
                 deliver_from(true, false);
+                // (a `fork` child's: the request may carry the end of a channel that is the parent's wait's too)
+                if crate::poll::forks() != born {
+                    break Err(CallError::Status(Status::Interrupted.code()));
+                }
                 let call = if whole || me.effect.load(Ordering::Relaxed) != 0 {
                     Call::Whole
                 } else {
@@ -725,16 +731,13 @@ fn block_on(
         me.effect.store(1, Ordering::Relaxed);
     }
     if let Some((i, of)) = slot {
-        if of == FORKS.load(Ordering::Relaxed) {
+        if of == crate::poll::forks() {
             me.nparked.store(i as u32, Ordering::Relaxed);
         }
     }
     me.ran.store(outer, Ordering::Relaxed);
     r
 }
-
-/// The `fork`s between this process and the first: what a call that was under way tells a child from its parent by.
-static FORKS: AtomicU32 = AtomicU32::new(0);
 
 /// The signal state a `vfork` child must not change for its parent: saved when `vfork` is called, put back when the child ends
 /// (the signals that arrived meanwhile stay pending).
@@ -1109,7 +1112,6 @@ pub fn fork_child() -> bool {
     let me = me();
     me.pending.store(0, Ordering::SeqCst);
     me.nparked.store(0, Ordering::Relaxed);
-    FORKS.fetch_add(1, Ordering::Relaxed);
     me.poke.store(0, Ordering::SeqCst);
     me.cancel.fetch_and(
         crate::cancel::DISABLED | crate::cancel::ASYNC,
@@ -2054,6 +2056,7 @@ fn run_caught(
     // (counted as a frame of the signal thread's is: its return takes the count back)
     me.frames.fetch_add(1, Ordering::Relaxed);
     let trailer = sigframe::Trailer {
+        library: crate::forkframes::here(),
         depth: 0,
         ran: me.ran.load(Ordering::Relaxed),
         effect: 0,
@@ -2345,31 +2348,37 @@ pub enum Wait {
 /// Wait until one of `items` (object, signal mask) is ready, `deadline` (absolute ms; `u64::MAX` for never) passes, or a
 /// signal's handler has run. With `restart`, a handler installed with `SA_RESTART` does not end the wait.
 pub fn wait_any(items: &[(u64, u32)], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, &[], None, deadline, restart, false)
+    wait_from(None, items, &[], None, deadline, restart, false, None)
+}
+
+/// [`wait_any`] on something that is the calling process's alone (a wait's own reply channel), begun when [`crate::poll::forks`] said
+/// `born`: a handler that `fork`ed ends the wait in the child, `Interrupted` without `SA_RESTART` and `Timeout` with it.
+pub(crate) fn wait_own(items: &[(u64, u32)], born: u64) -> Wait {
+    wait_from(None, items, &[], None, u64::MAX, true, false, Some(born))
 }
 
 /// [`wait_any`] for a read of a signalfd over `mask`: also over (`Ready`) once a signal of the mask is pending for the calling thread alone,
 /// which nothing that can be slept on says (a handler that runs here may send it).
 pub fn wait_signalfd(items: &[(u64, u32)], mask: &AtomicU64) -> Wait {
-    wait_from(None, items, &[], Some(mask), u64::MAX, true, false)
+    wait_from(None, items, &[], Some(mask), u64::MAX, true, false, None)
 }
 
 /// [`wait_any`], where item `i` waits for READABLE as **`bytes[i]` queued bytes** (D32; 0 or past the end of `bytes`: the object's own READABLE). The count is carried by the
 /// wait (`object_wait_bytes`, or the port binding the wait makes), never written to the object, so a thread that is killed or leaves by `siglongjmp` in the wait leaves nothing.
 pub fn wait_any_bytes(items: &[(u64, u32)], bytes: &[u64], deadline: u64, restart: bool) -> Wait {
-    wait_from(None, items, bytes, None, deadline, restart, false)
+    wait_from(None, items, bytes, None, deadline, restart, false, None)
 }
 
 /// Wait until the word is no longer what it was (read before the caller looked at what it waits for): then `Wait::Ready(0)`. Otherwise as
 /// [`wait_any`].
 pub fn wait_change(change: (&AtomicU32, u32), deadline: u64, restart: bool) -> Wait {
-    wait_from(Some(change), &[], &[], None, deadline, restart, false)
+    wait_from(Some(change), &[], &[], None, deadline, restart, false, None)
 }
 
 /// [`wait_change`] for a wait that no signal's poke ends (`sigwait`: the signal it waits for is blocked): a change this process records must be heard
 /// whatever the sleep is on.
 fn wait_change_local(change: (&AtomicU32, u32), deadline: u64) -> Wait {
-    wait_from(Some(change), &[], &[], None, deadline, false, true)
+    wait_from(Some(change), &[], &[], None, deadline, false, true, None)
 }
 
 /// The sleeps a blocking call of this process went to (a wait that found its condition ready is not one), and the objects they named: what a test reads with `__os_sleeps` and
@@ -2431,6 +2440,7 @@ pub(crate) fn rouse() {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // (each a way a wait differs; its five callers are the functions above)
 fn wait_from(
     change: Option<(&AtomicU32, u32)>,
     items: &[(u64, u32)],
@@ -2439,6 +2449,7 @@ fn wait_from(
     deadline: u64,
     restart: bool,
     local: bool,
+    born: Option<u64>,
 ) -> Wait {
     let mut looked = false;
     loop {
@@ -2457,6 +2468,9 @@ fn wait_from(
             };
             if step(Answer::Wait, call, ran) == Step::Eintr {
                 return Wait::Interrupted;
+            }
+            if born.is_some_and(|b| b != crate::poll::forks()) {
+                return Wait::Timeout;
             }
         }
         // (and the cancellation of this thread ends it, after the handlers)

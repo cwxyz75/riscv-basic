@@ -200,8 +200,6 @@ fn regions(me: u64, out: &mut Vec<Region>) -> Result<(), c_int> {
     let (lib_lo, lib_hi) = {
         let (base, text_end) = rt::library::text();
         let data = rt::library::data_addr();
-        // (a frame of a handler around this `fork` may say an address here: `forkframes.rs`)
-        crate::forkframes::note_library(base, text_end.max(data + 4096));
         (base as u64, (text_end.max(data + 4096)) as u64)
     };
     let mut at = 0u64;

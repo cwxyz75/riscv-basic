@@ -29,7 +29,8 @@ int __os_sig_thread_crash(int locked);
 int __os_sig_areas(void);
 int __os_test_in_library(uintptr_t pc);
 int __os_handler_path(void);
-int __os_test_hold_library_address(const int *go);
+uint64_t __os_test_library(void);
+uint64_t __os_test_hold(uint64_t value, const int *go);
 int __os_thread_frames(pthread_t t);
 void *__os_silent_pager(size_t bytes);
 #endif
@@ -593,9 +594,9 @@ static void fork_after_holder(int sig) {
     (void)sig;
     end_holder();
     forked = fork();
-    /* a fork of a fork, the same frames under it */
-    if (again && forked == 0) {
-        again = 0;
+    /* a fork of a fork (and so on, `again` times), the same frames under it */
+    while (again > 0 && forked == 0) {
+        again--;
         forked = fork();
     }
 }
@@ -624,6 +625,7 @@ static void over_mutex(void) { mutex_case(0, 0); }
 static void over_pi_mutex(void) { mutex_case(1, 0); }
 static void over_mutex_twice(void) { mutex_case(0, 1); }
 static void over_pi_mutex_twice(void) { mutex_case(1, 1); }
+static void over_mutex_deep(void) { mutex_case(0, 12); }
 
 static void over_stream(void) {
     FCHECK(pipe(fpipe) == 0 && (fstream = fdopen(fpipe[1], "w")) != NULL);
@@ -829,8 +831,34 @@ static void holding_an_address(void) {
     hold_go = 0;
     catch_with(SIGALRM, fork_and_go, SA_RESTART);
     alarm(1);
-    FCHECK(__os_test_hold_library_address((const int *)&hold_go));
+    uint64_t after = __os_test_hold(__os_test_library(), (const int *)&hold_go);
+    FCHECK(__os_test_in_library(after));
     both();
+}
+
+static void go_only(int sig) {
+    (void)sig;
+    hold_go = 1;
+}
+
+/* A frame made after the `fork` is left alone: in the child, a mapping where the parent's library was, and a register that points
+ * into it as a signal comes. */
+static void a_mapping_where_the_library_was(void) {
+    uint64_t was = __os_test_library();
+    forked = fork();
+    if (forked != 0) {
+        both();
+        return;
+    }
+    char *p = mmap((void *)was, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    FCHECK(p == (char *)was);
+    p[64] = 42;
+    hold_go = 0;
+    catch_with(SIGALRM, go_only, SA_RESTART);
+    alarm(1);
+    uint64_t after = __os_test_hold((uint64_t)(p + 64), (const int *)&hold_go);
+    FCHECK(after == (uint64_t)(p + 64) && *(char *)after == 42);
+    _exit(0);
 }
 
 static int fork_over_waits(void) {
@@ -853,6 +881,8 @@ static int fork_over_waits(void) {
         {"a thread that is not the main one", on_another_thread},
         {"clock_gettime", in_clock_gettime},
         {"a register that holds a library address", holding_an_address},
+        {"nothing: a mapping where the parent's library was", a_mapping_where_the_library_was},
+        {"a mutex wait, twelve forks deep", over_mutex_deep},
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         int s = in_child(cases[i].run);
