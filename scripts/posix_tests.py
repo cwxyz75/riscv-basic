@@ -50,6 +50,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
 import difflib
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -134,6 +135,42 @@ def write_sources(d, names):
     return files
 
 
+def host_run(cmd, timeout, cwd):
+    """`subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)` for a host test program, which may fork: it runs in a
+    process group of its own, and that whole group is ended afterwards, whatever happened. (The output goes to files, so that a child left
+    behind holds no pipe open. A shell leads the group, so that the program is no group leader and may call `setsid`; a program ended by
+    signal N is reported as 128 + N.)"""
+
+    def terminated(num, _frame):
+        raise SystemExit(128 + num)
+
+    old = signal.signal(signal.SIGTERM, terminated)
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            p = subprocess.Popen(["/bin/sh", "-c", '"$0" "$@"; exit $?', *cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=cwd, preexec_fn=os.setpgrp)
+            expired = False
+            try:
+                p.wait(timeout)
+            except subprocess.TimeoutExpired:
+                expired = True
+            finally:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass  # (nobody is left; macOS says EPERM of a group of zombies)
+                p.wait()
+
+            def text(f):
+                f.seek(0)
+                return f.read().decode(errors="replace")
+
+            if expired:
+                raise subprocess.TimeoutExpired(cmd, timeout, text(out), text(err))
+            return subprocess.CompletedProcess(cmd, p.returncode, text(out), text(err))
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
 def host_transcript(forks=False, pshared=False):
     names = cases() + (pshared_cases() if pshared else [])
     with tempfile.TemporaryDirectory() as d:
@@ -144,7 +181,7 @@ def host_transcript(forks=False, pshared=False):
         if cc.returncode != 0:
             raise SystemExit("could not build the host oracle: " + cc.stderr[-600:])
         group = ["fork"] if forks else ["pshared"] if pshared else []
-        run = subprocess.run([exe, "pts"] + group, capture_output=True, text=True, timeout=300, cwd=d)
+        run = host_run([exe, "pts"] + group, timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host oracle exited {run.returncode}: {run.stdout[-300:]}")
         return run.stdout.splitlines()
@@ -161,7 +198,7 @@ def host_mmap_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "mmap.c")], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host mmap program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "mmap"], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe, "mmap"], timeout=120, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host mmap program exited {run.returncode}: {run.stdout[-300:]}")
         return run.stdout.splitlines()
@@ -210,7 +247,7 @@ def host_pshared_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "pshared.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host pshared program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=d)
+        run = host_run([exe], timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host pshared program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -233,7 +270,7 @@ def host_malloc_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "malloc.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host malloc program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=d)
+        run = host_run([exe], timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host malloc program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -254,7 +291,7 @@ def host_fdthreads_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "fdthreads.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host fdthreads program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host fdthreads program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -275,7 +312,7 @@ def host_files_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "files.c")], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host files program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "files", d], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe, "files", d], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host files program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -288,7 +325,7 @@ def host_locks_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "locks.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host locks program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "all", d], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe, "all", d], timeout=120, cwd=d)
         lines = run.stdout.splitlines()
         if run.returncode != 0 or any(l.startswith("FAIL") for l in lines):
             raise SystemExit(f"the host locks program exited {run.returncode}: {run.stdout[-900:]}")
@@ -310,7 +347,7 @@ def host_sockets_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "sockets_threads.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host sockets program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host sockets program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -332,7 +369,7 @@ def host_wait_c_transcript(name, *args):
         if cc.returncode != 0:
             raise SystemExit(f"could not build the host {name} program: " + cc.stderr[-600:])
         try:
-            run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60, cwd=d)
+            run = host_run([exe, *args], timeout=60, cwd=d)
         except subprocess.TimeoutExpired as e:
             # (what it printed before it stopped says where: a hang is a failure that names its line)
             out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -434,7 +471,7 @@ def host_rwlock_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "rwlock.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host rwlock program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe], timeout=120, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host rwlock program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -457,7 +494,7 @@ def host_tls_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "tls.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host tls program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host tls program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -479,7 +516,7 @@ def host_children_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "children.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host children program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host children program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -515,7 +552,7 @@ def host_c_transcript(name):
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", name), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe], timeout=120, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
