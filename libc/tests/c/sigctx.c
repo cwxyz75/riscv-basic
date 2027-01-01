@@ -1237,6 +1237,33 @@ static void unseen_then_async(void) {
     CHECK(pthread_join(t, &end) == 0);
     printf(": cancelled %d\n", end == PTHREAD_CANCELED);
 }
+// A deferred thread leaves a handler over its read by such a jump, and its next call is a wait of the library's own: a
+// cancellation still acts there.
+static sem_t never;
+static void *leaves_a_read_and_waits(void *a) {
+    char c;
+    if (!quiet_set(quiet_to)) {
+        read(quiet_pipe[0], &c, 1);
+        _exit(7);
+    }
+    settled = 1;
+    sem_wait(&never);
+    return a;
+}
+static void unseen_then_wait(void) {
+    set_for(SIGUSR1, reads_from, 0);
+    CHECK(sem_init(&never, 0, 0) == 0);
+    pthread_t t;
+    CHECK(pthread_create(&t, 0, leaves_a_read_and_waits, 0) == 0);
+    usleep(30000);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    CHECK(until(&settled, 1));
+    usleep(30000);
+    void *end = 0;
+    CHECK(pthread_cancel(t) == 0);
+    CHECK(pthread_join(t, &end) == 0);
+    printf(": cancelled %d\n", end == PTHREAD_CANCELED);
+}
 // Two handlers over a stream call: the upper one jumps back into the lower, which goes on to use much stack, or to be signalled,
 // and calls the library. The stream stays held.
 static volatile int back_signals, upper_runs;
@@ -1923,6 +1950,7 @@ static int gaps(void) {
     smallest_stack_nested();
     plain_handler_left();
     unseen("an unseen jump, then an asynchronous cancellation", unseen_then_async);
+    unseen("an unseen jump, then a semaphore wait, cancelled", unseen_then_wait);
     unseen("an unseen jump back into the handler under it, then deep stack", unseen_back_deep);
     unseen("an unseen jump back into the handler under it, then a signal", unseen_back_signal);
     unseen("an unseen jump, a signal, and a cancellation in its handler", unseen_then_handler);

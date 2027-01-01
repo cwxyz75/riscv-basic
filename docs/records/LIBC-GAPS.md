@@ -213,13 +213,17 @@ are in the thread's block. What is left:
 * **Stacks of the program's own making** (user-level threads): nothing on one is inferred dead. An entry taken inside a library function that is no
   wait (a fault in `memcpy`) is never inferred dead on any stack. Stacks carved out of a thread's first stack (a local array) are not told from it.
 * **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
-  stays pending; a fault ends the process with `SIGSEGV`). User-level threads switched from a handler can hold at most 8 preempted inside a library
-  wait; a thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers.
+  stays pending; a fault ends the process with `SIGSEGV`). A thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers. With 8 streams held at once a further take is not recorded, and a `siglongjmp` out of
+  its call does not give that stream back.
+* **User-level threads switched from a handler** are followed only last-in, first-out. A seen exit (a handler's return, `siglongjmp`) lets go of the
+  streams and entries of everything newer than what it goes back to, whichever of the program's threads made them: resumed in another order, a stream
+  can be let go under a live call, and a context taken in a wait ends the process with the named line. At most 8 can be preempted inside a library
+  wait.
 * **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function ahead by at most 16 bytes, `sp`
   unchanged, stays in the function. A larger or backward move leaves it.
 * A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
   leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
-- A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. What the others counted (a parked place, that the thread is in a call, a clock watched) and the streams they hold stay until the thread ends; with four parked places so taken it runs no more handlers until one ends. `main` does not follow it either (a frame's return there puts back the mask and the registers alone), so nothing that worked is lost.
+* A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. The streams the others hold stay the thread's until it ends. What else they counted (a parked place, that the thread is in a call, a clock watched) goes at the next look that finds their entries dead by position; on a stack of the program's own making it stays, and with four parked places so taken the thread runs no more handlers. `main` does not follow it either (a frame's return there puts back the mask and the registers alone), so nothing that worked is lost.
 
 ## `fork` from a signal handler (fork-frames)
 
@@ -233,3 +237,5 @@ are in the thread's block. What is left:
 * The handler, in the child, is shown the `ucontext` as the signal made it: a `pc` or a register that says an address of the
   system library says the parent's, and is moved as the handler returns. An integer of the program's that lay in the parent's
   library pages as the signal came is moved too.
+* In a `fork` child made from a nested handler, loading the context of a handler further down, taken inside the system library, before that
+  handler has returned, goes to the parent's address for the library and ends in `SIGSEGV`: only the returning frame's registers are moved.

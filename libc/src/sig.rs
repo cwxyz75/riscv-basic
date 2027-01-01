@@ -271,6 +271,7 @@ pub(crate) fn heal_from(sp: u64) {
         me.depth.store(1, Ordering::SeqCst);
         words::prune(me, sp, u64::MAX, me.in_call.load(Ordering::Relaxed) == 0);
         me.depth.store(0, Ordering::SeqCst);
+        look_again(me);
     }
 }
 
@@ -478,6 +479,8 @@ extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
 /// A wait of the library's own that holds no lock (a mutex's, a condition variable's, a semaphore's): as a server call, it is one a
 /// handler's changed `pc` leaves for good.
 pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
+    // (no entry was made on the way here: what a jump nobody saw left goes first, or this wait is made under its words)
+    heal_here();
     let me = me();
     let around = me.in_call.load(Ordering::Relaxed);
     let here = 0u8;
@@ -495,7 +498,15 @@ pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
     if !on {
         crate::sigctx::came_back();
     }
+    look_again(me);
     r
+}
+
+/// The depth was raised outside an entry, and a signal sent meanwhile was left for its sender to be seen to: look for it.
+fn look_again(me: &SignalState) {
+    if me.poke.load(Ordering::Relaxed) != 0 {
+        flush();
+    }
 }
 
 fn ran_of(me: &SignalState) -> Ran {
