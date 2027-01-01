@@ -571,6 +571,25 @@ another hart. The harness prints the `irq_off_max`, `lock_wait_max_*` and `rt_*`
 prints `##BENCH irq_off_max` and compares it with `bench/latency.tsv` (`bench_compare.py`).
 `make lint-target` (the `build` job) lints this feature's code (`cargo clippy --features latency-trace`) on every pull request.
 
+**Interrupts-off stretches in instructions** (`scripts/irqoff.py`; for a person's measurement, in no gate). The trace's times are the host's: a
+stretch there is as long as the host made it. This counts the instructions of every stretch instead, so that work and waiting are told apart, and
+lists those above a size (kernel and firmware instructions) by the place where each ended and the system call it was in (none for a call
+that takes the trap's short way, `thread_yield`, the futex calls and the hot calls). It needs a kernel built with `latency-marks` (the trace,
+plus a hint instruction at each end of a stretch) and QEMU with TCG plugins; it builds the plugin (`scripts/irqoff_span.c`) itself.
+
+```
+scripts/user_cargo.sh build --release
+(cd kernel && OS_USER_PROFILE=release cargo build --release --features latency-marks --target-dir ../target/irq-rel)
+OS_SMP=1 OS_BOOT_TIMEOUT=3600 python3 scripts/irqoff.py target/irq-rel/riscv64gc-unknown-none-elf/release/kernel
+```
+
+(Without `--release` in both, the debug kernel.) `--profile N` adds, under the largest stretch of each row, the functions its instructions were
+in (slower: a callback per block). `--icount` makes 1 instruction 1 ns of guest time (one hart, no disks: with `OS_DISK=0`). `--report-only`
+reads the last run's file again. Under `-icount shift=0` a figure is also the stretch's time, against B1's 100 us; without it, it is only a
+count. The plugin's `S` lines (each end site's largest) count the kernel's instructions alone. A stretch with a spin in it (several harts) counts the spin's instructions, and the row's `lockcheck.rs` or lock-class figures in the
+raw file (`target/irqoff/spans`) say which lock. A window (`irq::window`) ends a stretch and begins the next, which has no call named. The
+marks miss nothing that goes through `irq.rs` and the trap entry; a stretch in which user instructions ran was closed by no mark and is dropped.
+
 **Schedule perturbation.** `make os-chaos` (overnight) boots the kernel-only shard on the `chaos` kernel, one boot per
 seed in `CHAOS_SEEDS` and per hart count, with delays at lock, IPI, switch and user-return points. A failing seed is
 named and its log kept under `target/chaos/`; `OS_CHAOS_POINTS=<mask>` (1 acquire, 2 release, 4 IPI, 8 switch, 16 user

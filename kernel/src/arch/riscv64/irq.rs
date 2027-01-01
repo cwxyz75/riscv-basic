@@ -76,6 +76,17 @@ pub static WINDOWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 
 #[track_caller]
 pub fn window() {
+    if let_interrupts_in() {
+        // (the switch the trap asked for, with no lock: OSP7)
+        crate::thread::preempt_point();
+    }
+}
+
+/// [`window`] without the switch: pending interrupts are taken and the thread **stays on its hart**; a switch they asked for stays asked for, and is made at
+/// the next preemption point. For work on what no other hart can do (`user::drain_epoch_bag`: this hart's epoch bag). False, and nothing done, when the
+/// caller's interrupts are on.
+#[track_caller]
+pub fn let_interrupts_in() -> bool {
     use core::sync::atomic::Ordering;
     // (the checks read this hart's records, which a hart's own thread may read with interrupts off alone: a kernel thread (the collector, a
     // process's exit teardown) calls with them on, and a tick between `this()` and the read can resume it on another hart, whose record belongs to
@@ -100,7 +111,7 @@ pub fn window() {
         if !cfg!(feature = "fault-window-irq-on") {
             restore(was);
         }
-        return; // (not a trap context: the caller's own interrupts are on and a tick is taken anyway)
+        return false; // (not a trap context: the caller's own interrupts are on and a tick is taken anyway)
     }
     let me = crate::percpu::this();
     WINDOWS.fetch_add(1, Ordering::Relaxed);
@@ -111,6 +122,16 @@ pub fn window() {
     save_and_disable();
     me.syscall_window.store(false, Ordering::SeqCst);
     crate::latency::switch_in();
-    // (the switch the trap asked for, with no lock: OSP7)
-    crate::thread::preempt_point();
+    true
+}
+
+/// The latency trace's mark (`latency-marks`, `scripts/irqoff.py`): the hint `sltiu x0, a0, M`, with `a` and `b` in `a0` and `a1` for the plugin that
+/// counts between the marks.
+#[cfg(feature = "latency-marks")]
+#[inline(always)]
+pub fn latency_mark<const M: u32>(a: u64, b: u64) {
+    // SAFETY: an instruction that writes `x0` and reads two registers: it has no effect on memory, the stack or the flags.
+    unsafe {
+        asm!("sltiu zero, a0, {m}", m = const M, in("a0") a, in("a1") b, options(nostack, nomem));
+    }
 }
