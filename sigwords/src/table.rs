@@ -361,17 +361,20 @@ impl<T: Copy> Table<T> {
 
     /// Add an entry, the newest. False: no room.
     #[must_use]
+    #[inline]
     pub fn push(&mut self, id: u64, key: Key, val: T) -> bool {
-        if self.len == CAP {
+        // (the length looked at once: every stream call of a threaded program comes here)
+        let i = self.len;
+        if i >= CAP {
             return false;
         }
-        (self.ids[self.len], self.keys[self.len], self.vals[self.len]) = (id, key, Some(val));
-        self.len += 1;
+        (self.ids[i], self.keys[i], self.vals[i]) = (id, key, Some(val));
+        self.len = i + 1;
         true
     }
 
     /// Take out the entry `id`: its call has returned.
-    #[inline]
+    #[inline(always)]
     pub fn remove(&mut self, id: u64) {
         // (the newest, as it is for a call that returns)
         match self.len.checked_sub(1) {

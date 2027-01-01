@@ -136,12 +136,15 @@ unsafe fn reading_of<'a>(f: *mut File) -> &'a AtomicBool {
 unsafe fn enter_hold(me: &SignalState, at: u64, info: table::Hold) -> u64 {
     // (with no stream entered, as for a call that is no handler's, there is nothing to look at)
     // SAFETY: the caller's.
-    if !unsafe { holds(me) }.is_empty() {
+    let mut entries = unsafe { holds(me) };
+    if !entries.is_empty() {
         words::prune_for_hold(me, crate::sig::stack_pointer() as u64, at);
+        // (the look wrote the table: the reference is had again)
+        // SAFETY: as above.
+        entries = unsafe { holds(me) };
     }
     let id = words::serial(me);
-    // SAFETY: the caller's.
-    if unsafe { holds(me) }.push(id, Key { at, pinned: false }, info) {
+    if entries.push(id, Key { at, pinned: false }, info) {
         id
     } else {
         0
@@ -173,20 +176,15 @@ impl Hold {
     }
 
     unsafe fn push(&mut self, f: *mut File, kind: u8, was: bool, lifted: u32) -> Taken<'_> {
-        self.info = table::Hold {
+        let info = table::Hold {
             file: f as usize,
             kind,
             was,
             lifted,
         };
+        self.info = info;
         // SAFETY: the caller's entry.
-        self.id = unsafe {
-            enter_hold(
-                crate::sig::me(),
-                core::ptr::from_mut(self) as u64,
-                self.info,
-            )
-        };
+        self.id = unsafe { enter_hold(crate::sig::me(), core::ptr::from_mut(self) as u64, info) };
         Taken { rec: self }
     }
 
@@ -587,6 +585,7 @@ unsafe fn give_back_around(f: *mut File) {
 /// `written` (tried: a write that fails must not keep a walk waiting), else only with none left, so that no walk passes what a call left
 /// by a jump had buffered. Then a walk waits for the next call on the stream, though the holder only waits for input: it takes a jump out
 /// of a handler that interrupted a stream call, after which POSIX says nothing of the stream.
+#[inline(always)]
 unsafe fn pop(me: &SignalState, id: u64, h: table::Hold, written: bool) {
     // SAFETY: a stream's record is never freed; the caller holds it.
     unsafe {

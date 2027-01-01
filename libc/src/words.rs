@@ -49,7 +49,8 @@ fn look(t: &SignalState) -> &Tables {
 
 /// A new entry's id. The caller as for [`tables`].
 pub(crate) fn serial(t: &SignalState) -> u64 {
-    let n = t.serial.load(Ordering::Relaxed) + 1;
+    // (never wraps: one a nanosecond lasts five centuries)
+    let n = t.serial.load(Ordering::Relaxed).wrapping_add(1);
     t.serial.store(n, Ordering::Relaxed);
     n
 }
