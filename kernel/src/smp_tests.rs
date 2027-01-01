@@ -299,6 +299,9 @@ static PEER_RUNS: AtomicUsize = AtomicUsize::new(0);
 static PEER_STOP: AtomicBool = AtomicBool::new(false);
 static DRAIN_OWED: AtomicBool = AtomicBool::new(false);
 static DRAIN_SWITCHED: AtomicBool = AtomicBool::new(false);
+static DRAIN_DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// Several of a drain's parts.
+const DRAIN_ITEMS: usize = 8 * klock::kdomain::SAFE_POINT_ITEMS;
 static RETIRED_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn count_a_drop(_: usize) {
@@ -368,8 +371,8 @@ fn drain_past_a_slice(_: usize) {
         thread::yield_now();
     }
     crate::irq::off(|| {
-        retirer(8 * klock::kdomain::SAFE_POINT_ITEMS);
-        let until = thread::now_ns() + 30 * MS;
+        retirer(DRAIN_ITEMS);
+        let until = thread::now_ns() + 12 * MS; // (past a slice of 10 ms)
         while thread::now_ns() < until {
             core::hint::spin_loop();
         }
@@ -377,19 +380,19 @@ fn drain_past_a_slice(_: usize) {
         crate::user::drain_epoch_bag();
         DRAIN_OWED.store(thread::switch_owed(), Ordering::SeqCst);
         DRAIN_SWITCHED.store(PEER_RUNS.load(Ordering::SeqCst) != before, Ordering::SeqCst);
+        DRAIN_DROPPED.store(RETIRED_DROPPED.load(Ordering::SeqCst), Ordering::SeqCst);
     });
 }
 
 /// X7 (T284, OD-panic "an exited thread was scheduled again"): a tick taken while a drain keeps the thread on its hart moves the designation; the switch is
 /// made before the drain returns. Fails with the switch left standing: the caller's exit, block or yield would then act on the other thread.
 fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), String> {
-    if smp::started() < 2 {
-        return Ok(());
-    }
+    let hart = usize::from(smp::started() > 1); // (the two need one hart between them, any hart)
+    RETIRED_DROPPED.store(0, Ordering::SeqCst);
     PEER_RUNS.store(0, Ordering::SeqCst);
     PEER_STOP.store(false, Ordering::SeqCst);
-    let peer = thread::spawn_on("drain_peer", 20, drain_peer, 0, 1);
-    thread::join(thread::spawn_on("drainer", 20, drain_past_a_slice, 0, 1));
+    let peer = thread::spawn_on("drain_peer", 20, drain_peer, 0, hart);
+    thread::join(thread::spawn_on("drainer", 20, drain_past_a_slice, 0, hart));
     PEER_STOP.store(true, Ordering::SeqCst);
     thread::join(peer);
     if DRAIN_OWED.load(Ordering::SeqCst) {
@@ -397,6 +400,12 @@ fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), S
     }
     if !DRAIN_SWITCHED.load(Ordering::SeqCst) {
         return Err("no switch was asked for during the drain: the test proved nothing".into());
+    }
+    let dropped = DRAIN_DROPPED.load(Ordering::SeqCst);
+    if dropped != DRAIN_ITEMS {
+        return Err(format!(
+            "the drain gave back {dropped} of {DRAIN_ITEMS} retired blocks: it switched before it had finished"
+        ));
     }
     Ok(())
 }
