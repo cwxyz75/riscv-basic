@@ -793,6 +793,64 @@ static void a_reader_left_from_a_nested_read(void) {
     CHECK(fclose(shared) == 0 && close(peer) == 0);
 }
 
+// A handler over an input wait reads the same stream by a locking call, which lifts the wait's mark, and a second handler jumps out of
+// that read, back into the first. The jump is seen and the read left nothing buffered: the mark is back, so what the first handler then
+// writes goes out at once, as over any input wait, and no walk is left to wait for the input. (A walk alone shows nothing: it does not
+// look at a stream with nothing buffered.)
+static sigjmp_buf back_over_the_wait;
+static atomic_int in_the_handler, jumped_back;
+
+static void read_and_be_left(int sig) {
+    (void)sig;
+    if (sigsetjmp(back_over_the_wait, 1) == 0) {
+        atomic_store(&in_the_handler, 1);
+        getc(shared);
+        CHECK(!"the read was to block");
+    }
+    CHECK(fputs("x", shared) >= 0);
+    atomic_store(&jumped_back, 1);
+}
+
+static void jump_back(int sig) {
+    (void)sig;
+    siglongjmp(back_over_the_wait, 1);
+}
+
+static void a_jump_back_over_a_wait_gives_the_mark_back(void) {
+    shared = talk();
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = read_and_be_left;
+    a.sa_flags = SA_RESTART;
+    CHECK(sigaction(SIGUSR1, &a, 0) == 0);
+    catch_with(SIGUSR2, jump_back);
+    atomic_store(&reader_in, 0);
+    atomic_store(&in_the_handler, 0);
+    atomic_store(&jumped_back, 0);
+    pthread_t t = start(wait_for_a_line, 0);
+    while (!atomic_load(&reader_in))
+        nap(1);
+    nap(100);
+    CHECK(pthread_kill(t, SIGUSR1) == 0);
+    while (!atomic_load(&in_the_handler))
+        nap(1);
+    nap(100);
+    CHECK(pthread_kill(t, SIGUSR2) == 0);
+    while (!atomic_load(&jumped_back))
+        nap(1);
+    nap(100);
+    char x = 0;
+    CHECK(recv(peer, &x, 1, MSG_DONTWAIT) == 1 && x == 'x');
+    // (bounded: a walk that waits here would wait for ever)
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+    CHECK(fflush(0) == 0);
+    alarm(0);
+    CHECK(write(peer, "go\n", 3) == 3);
+    join(t);
+    CHECK(fclose(shared) == 0 && close(peer) == 0);
+}
+
 // ---- a walk that found the stream busy before its holder waited for input ----
 
 extern void __os_walk_hold(int *entered, const int *go, int queued);
@@ -1641,6 +1699,7 @@ static int stdiolock_test(void) {
     a_walk_passes_after_a_handler_that_read();
     a_walk_passes_once_a_handlers_write_is_out();
     a_reader_left_from_a_nested_read();
+    a_jump_back_over_a_wait_gives_the_mark_back();
     thread_ended_in_a_blocked_flush(0);
     thread_ended_in_a_blocked_flush(1);
     a_cycle();
