@@ -219,7 +219,7 @@ are in the thread's block. What is left:
   unchanged, stays in the function. A larger or backward move leaves it.
 * A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
   leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
-- A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. What the others counted (a parked place, that the thread is in a call, a clock watched) and the streams they hold stay until the thread ends; with four parked places so taken it runs no more handlers until one ends.
+- A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. What the others counted (a parked place, that the thread is in a call, a clock watched) and the streams they hold stay until the thread ends; with four parked places so taken it runs no more handlers until one ends. `main` does not follow it either (a frame's return there puts back the mask and the registers alone), so nothing that worked is lost.
 
 ## `fork` from a signal handler (fork-frames)
 
