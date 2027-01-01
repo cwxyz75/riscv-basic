@@ -402,9 +402,10 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
     })
 }
 
-/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held); the section answer's room for the
-/// removed-handle notes of such a slice (K22).
-const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
+/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held; B1: a handle costs 2 to 6 thousand
+/// instructions to close, TEST-TOOLS.md). No more than the section answer has room for removed-handle notes (K22).
+const TEARDOWN_HANDLES: usize = 32;
+const _: () = assert!(TEARDOWN_HANDLES <= kcore::observe::SECTION_GONE);
 
 /// `drain_slice`'s last step, once the table is empty: the kernel's ends of a torn-down process are closed. A frame of its own (KT13).
 #[inline(never)]
@@ -527,10 +528,11 @@ pub fn forget_hart(hart: usize) {
 /// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
-/// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
-const TEARDOWN_CHUNK: u64 = 64;
-/// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4).
-const TEARDOWN_TABLES: u64 = 64;
+/// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: at most 64; B1: a chunk of 32 is under 100 thousand instructions in the
+/// release kernel; sixteen would cost a process's end more than it may).
+const TEARDOWN_CHUNK: u64 = 32;
+/// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4; each is 512 entries read).
+const TEARDOWN_TABLES: u64 = 16;
 
 /// The harts and ASIDs that ran the removed process's space (a frame of its own: KT13).
 #[inline(never)]
@@ -671,6 +673,7 @@ fn teardown_mappings(
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
     // then a preemption point (X4, KW1: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick is taken)
+    irq::window(); // (what came before in this trap is a stretch of its own: B1)
     let mut gone = kcore::aspace::Gone::new();
     loop {
         let was = irq::save_and_disable();

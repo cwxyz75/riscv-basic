@@ -17845,7 +17845,7 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
-/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (256) at a
+/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (32) at a
 /// time, a preemption point between two (T206, KW1): `debug_stat` 379 counts them.
 fn process_kill_takes_windows_in_slices() -> Outcome {
     const HANDLES: u64 = 4096;

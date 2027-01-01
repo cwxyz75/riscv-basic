@@ -251,7 +251,7 @@ pub fn reclaim_slots() -> usize {
 
 /// What one safe point gives back at most, with interrupts off (B1). A bag that a burst filled empties over the next safe points: a payment takes one
 /// between its slices, the idle loop goes round while anything comes back, and a refused retire gives back this many, of which it needs one.
-pub const SAFE_POINT_ITEMS: usize = 512;
+pub const SAFE_POINT_ITEMS: usize = 32;
 
 /// Give back what is due on this hart's bag: blocks are freed, and a slot goes to `slot` (the tests' own; the kernel uses [`reclaim_slots`]).
 pub fn reclaim(mut slot: impl FnMut(u32)) -> usize {
