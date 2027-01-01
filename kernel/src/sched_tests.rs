@@ -805,9 +805,9 @@ fn sharing_hog(which: usize) {
 }
 
 /// Judged on the turns the hogs take, not on a nap of fixed length: a pause of the host that covered the nap made main's timer overdue
-/// with the first hog's slice, and main preempted before the second hog had run. Main sleeps until the hogs wake it, so nothing but the
-/// end of a slice switches from one to the other (a thread that main preempted would go back to the front of its queue in any case); the
-/// deadline is only there to turn "no rotation" into a failure.
+/// with the first hog's slice, and main preempted before the second hog had run. Main sleeps until the hogs wake it, and the debug
+/// kernel's watchdog tick is off meanwhile (it would end a slice whose own timer was never armed), so the end of a slice is what
+/// switches from one hog to the other. The deadline turns "no rotation" into a failure.
 fn equal_priority_hogs_share_the_cpu() -> Outcome {
     clean(|| {
         let turns = run_the_sharing_hogs();
@@ -825,6 +825,7 @@ fn run_the_sharing_hogs() -> u64 {
     LAST_HOG.store(2, SeqCst);
     HOG_TURNS.store(0, SeqCst);
     HOG_WAITER.store(thread::current(), SeqCst);
+    let watchdog_tick_was_off = thread::set_watchdog_tick_off(true);
     let a = thread::spawn("hog-a", NORMAL, sharing_hog, 0);
     let b = thread::spawn("hog-b", NORMAL, sharing_hog, 1);
     thread::wait_prepared(
@@ -833,6 +834,7 @@ fn run_the_sharing_hogs() -> u64 {
         thread::now_ns() + SETTLE_TICKS * MS,
     );
     let turns = HOG_TURNS.load(SeqCst);
+    thread::set_watchdog_tick_off(watchdog_tick_was_off != 0);
     STOP.store(true, SeqCst);
     thread::join(a);
     thread::join(b);
@@ -1192,19 +1194,19 @@ mod priority {
                 0,
             );
             // (the higher-priority thread is waited for: a pause of the host could cover a nap before it had run at all)
-            ensure(
-                settles(SETTLE_TICKS, || HOG_A.load(SeqCst) > 0),
-                "the higher-priority thread did not run",
-            )?;
+            let high_ran = settles(SETTLE_TICKS, || HOG_A.load(SeqCst) > 0);
             thread::sleep_ns(30 * MS); // (three of its slices)
-            ensure_eq(
-                HOG_B.load(SeqCst),
-                0,
-                "progress of the lower-priority thread while a higher one spins",
-            )?;
+            let low_early = HOG_B.load(SeqCst);
+            // (stopped and joined before anything is judged: a failure must not leave the spinning thread to the tests after)
             STOP.store(true, SeqCst);
             thread::join(high);
             thread::join(low);
+            ensure(high_ran, "the higher-priority thread did not run")?;
+            ensure_eq(
+                low_early,
+                0,
+                "progress of the lower-priority thread while a higher one spins",
+            )?;
             ensure_eq(
                 HOG_B.load(SeqCst),
                 1,
