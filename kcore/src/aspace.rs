@@ -5659,7 +5659,7 @@ impl Vmos {
         }
         let writable = if v.pager.is_some() {
             dirty
-        } else if Self::source_fenced(v) {
+        } else if v.read_only || Self::source_fenced(v) {
             0
         } else {
             u64::MAX
@@ -15911,7 +15911,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .next_back()
             .is_some_and(|(_, r)| !r.perms.get().write);
         if read_only {
-            self.look_around(mem.mm(), va & !(PAGE_SIZE - 1), around);
+            self.look_around(mem.view_alone(), va & !(PAGE_SIZE - 1), around);
         }
     }
 
@@ -15926,7 +15926,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(), FaultError> {
         if around.owed != 0 {
             mem.end();
-            self.map_owed(mem.mm(), page_va, around)
+            // (a process's tables were built and charged with its regions; an unmetered space may build one here, under the ledger's gate)
+            let mm = if self.meter.is_some() {
+                mem.view_alone()
+            } else {
+                mem.mm()
+            };
+            self.map_owed(mm, page_va, around)
         } else {
             Ok(())
         }

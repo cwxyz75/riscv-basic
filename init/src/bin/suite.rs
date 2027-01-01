@@ -71022,6 +71022,26 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
         charged[2]
     );
     sys::handle_close(writable);
+    // (LN1: a fault on committed memory through a mapping with no write, which looks at its window with no family's lock, does not enter the ledger's
+    // gate; of 16 untouched windows one at least is not spoilt by another thread's fault)
+    let me = me()?;
+    let v = vmo(16 * 16)?;
+    ok(sys::vmo_commit(v, 0, 16 * 16 * 4096), "commit")?;
+    let at = map_anywhere(me, v, 16 * 16 * 4096, PF_R, "read only")?;
+    let quiet = (0..16u64)
+        .filter(|w| {
+            let takes = sys::debug_stat(264);
+            // SAFETY: inside the mapping just made, readable.
+            unsafe { core::ptr::read_volatile((at + w * 16 * 4096) as *const u8) };
+            sys::debug_stat(264) == takes
+        })
+        .count();
+    ensure!(
+        quiet > 0,
+        "every read-only fault on committed memory entered the ledger's gate"
+    );
+    let _ = sys::process_unmap(me, at);
+    sys::handle_close(v);
     Ok(())
 }
 

@@ -691,7 +691,8 @@ impl Session {
             if self.with_kas {
                 self.kas = Some(crate::kmem::KASPACE.lock());
             }
-            self.hold = crate::kmem::op_hold();
+            // (kept if a `view_alone` began it)
+            self.hold |= crate::kmem::op_hold();
             self.whole_run = true;
             self.claim();
         }
@@ -1253,6 +1254,15 @@ impl MemAccess<DirectMap> for Session {
 
     fn mm(&mut self) -> &mut Mm<DirectMap> {
         self.take_tail();
+        self.view()
+    }
+
+    /// Interrupts off and the hart's view claimed, no gate: what an open family's section holds. Given back by `drop_tail`, as the rest.
+    fn view_alone(&mut self) -> &mut Mm<DirectMap> {
+        if self.claimed.is_none() {
+            self.hold = crate::kmem::op_hold();
+            self.claim();
+        }
         self.view()
     }
 
