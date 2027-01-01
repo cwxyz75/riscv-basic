@@ -215,10 +215,11 @@ are in the thread's block. What is left:
 * **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
   stays pending; a fault ends the process with `SIGSEGV`). A thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers. With 8 streams held at once a further take is not recorded, and a `siglongjmp` out of
   its call does not give that stream back.
-* **User-level threads switched from a handler** are followed only last-in, first-out. A seen exit (a handler's return, `siglongjmp`) lets go of the
-  streams and entries of everything newer than what it goes back to, whichever of the program's threads made them: resumed in another order, a stream
-  can be let go under a live call, and a context taken in a wait ends the process with the named line. At most 8 can be preempted inside a library
-  wait.
+* **User-level threads switched from a handler** are followed only last-in, first-out. A handler's return, or its changed `pc`, lets go of no
+  stream taken since that handler was delivered, whoever took it. A `siglongjmp` reads the innermost handler the words name, which after a switch the
+  library did not see may be another thread's: it can then let go of a stream of that thread's suspended call. A handler that loads another thread's
+  context taken under it leaves the calls of those between, as the contract says. A context taken in a wait and resumed after it was left ends the
+  process with the named line. At most 8 can be preempted inside a library wait.
 * **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function ahead by at most 16 bytes, `sp`
   unchanged, stays in the function. A larger or backward move leaves it.
 * A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),

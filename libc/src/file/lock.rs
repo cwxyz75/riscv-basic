@@ -610,15 +610,16 @@ pub(super) fn after_fork_held(old: u64, new: u64) {
     }
 }
 
-/// Let go of the streams held by the entries newer than `to` (0: of all): the calls that a `siglongjmp`, a handler's changed `pc`,
-/// `pthread_exit` or `exit` leaves for good. Called from `words::put`, `pthread_exit` and `exit`.
-pub(crate) fn leave_holds(to: u64) {
+/// Let go of the streams held by the entries newer than `to` (0: of all) and not newer than `upto` (`Tables::release`): the calls
+/// that a `siglongjmp`, a handler's changed `pc`, `pthread_exit` or `exit` leaves for good. Called from `words::put`,
+/// `pthread_exit` and `exit`.
+pub(crate) fn leave_holds(to: u64, upto: u64) {
     let me = crate::sig::me();
     // (no handler runs between the releases: a release never delivers, and at this depth nothing else does)
     me.depth.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the depth is raised.
     unsafe {
-        while let Some((id, h)) = holds().above(to) {
+        while let Some((id, h)) = crate::words::tables(me).release(to, upto, table::Fault::None) {
             pop(id, h, false);
         }
     }

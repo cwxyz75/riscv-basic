@@ -1645,8 +1645,8 @@ extern "C" fn restore(frame: *const u8) -> ! {
             let me = crate::sig::me();
             me.framed.fetch_sub(1, Ordering::Relaxed);
             me.running.fetch_sub(1, Ordering::Relaxed);
-            let now = match crate::words::returns(frame as u64, pc, sp, mask) {
-                Some((now, then, same)) => {
+            let (now, upto) = match crate::words::returns(frame as u64, pc, sp, mask) {
+                Some((now, then, same, upto)) => {
                     if !same {
                         // (a wait for a child that a jump leaves behind)
                         crate::spawn::abandon_waits();
@@ -1654,11 +1654,11 @@ extern "C" fn restore(frame: *const u8) -> ! {
                     // (the thread goes on in a wait under a mask of its own with that wait's mask: what the context says is put
                     // back as the wait ends)
                     mask = then;
-                    now
+                    (now, upto)
                 }
-                None => crate::words::plain_now(me, crate::words::read(me)),
+                None => (crate::words::plain_now(me, crate::words::read(me)), 0),
             };
-            crate::file::leave_holds(now.under.holds);
+            crate::file::leave_holds(now.under.holds, upto);
             // (what the server is told is counted with what the calls still have masked)
             me.masked_was.store(now.under.masked, Ordering::SeqCst);
             words = Some(crate::words::direct(&now));

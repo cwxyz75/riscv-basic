@@ -232,7 +232,7 @@ pub(crate) fn write(t: &SignalState, w: &Words) {
     t.ran.store(w.history.ran, Ordering::Relaxed);
     t.effect.store(w.history.effect, Ordering::Relaxed);
     // SAFETY: the caller's.
-    unsafe { tables(t) }.back_to(w.top, w.under.holds, w.place.wait, table::Fault::None);
+    unsafe { tables(t) }.back_to(w.top, w.place.wait, table::Fault::None);
     write_under(t, &w.under);
     t.depth.store(w.place.depth, Ordering::SeqCst);
 }
@@ -248,10 +248,10 @@ pub(crate) fn jumped(to: &Words, sp: u64) {
 }
 
 /// [`write`] for the calling thread, which first lets go of the locks that the calls it leaves hold.
-pub(crate) fn put(w: &Words) {
+pub(crate) fn put(w: &Words, upto: u64) {
     let me = crate::sig::me();
     me.depth.fetch_add(1, Ordering::SeqCst);
-    crate::file::leave_holds(w.under.holds);
+    crate::file::leave_holds(w.under.holds, upto);
     write(me, w);
 }
 
@@ -297,8 +297,19 @@ pub(crate) fn full(t: &SignalState) -> bool {
 /// there is no room: that wait is then not to be interrupted.
 pub(crate) fn wait_begin(around: u64, at: u64) -> u64 {
     let t = crate::sig::me();
+    let program = t.depth.load(Ordering::Relaxed) == 0 && t.in_call.load(Ordering::Relaxed) == 0;
     off(t, || {
-        prune(t, crate::sig::stack_pointer() as u64, at, false);
+        if any(t) {
+            let sp = crate::sig::stack_pointer() as u64;
+            let (stack, class) = (stack_of(t, sp), |x: u64| stack_of(t, x));
+            // SAFETY: handlers are off.
+            let entries = unsafe { tables(t) };
+            let none = table::Fault::None;
+            if let Some(h) = entries.prune_for_wait(class, stack, sp, at, program, none) {
+                let under = levels::left_under(&Entries { t }, &h);
+                write_under(t, &under);
+            }
+        }
         let id = serial(t);
         let if_left = levels::program(&Entries { t }, look(t).handlers.newest());
         // SAFETY: handlers are off.
@@ -400,20 +411,26 @@ pub(crate) fn started(at: u64) {
     });
 }
 
+/// The newest hold there was as the handler `top` was delivered (0: no record of one): the most a seen exit out of it lets go of.
+pub(crate) fn held_under(top: u64) -> u64 {
+    let entries = look(crate::sig::me());
+    entries.handlers.get(top).map_or(0, |h| h.saved.under.holds)
+}
+
 /// The handler whose frame is at `at` has returned, its context saying `pc`, `sp` and `mask`: what the thread's words are to be,
-/// the mask it goes on with, and whether the context says where it was taken. `None`: it has no entry. A call left for good is
+/// the mask it goes on with, whether the context says where it was taken, and what [`held_under`] it. `None`: it has no entry. A call left for good is
 /// left here. The caller holds handlers off.
 #[inline(never)]
-pub(crate) fn returns(at: u64, pc: u64, sp: u64, mask: u64) -> Option<(Words, u64, bool)> {
+pub(crate) fn returns(at: u64, pc: u64, sp: u64, mask: u64) -> Option<(Words, u64, bool, u64)> {
     let t = crate::sig::me();
     let (_, h) = look(t).handlers.at(at)?;
     if (h.pc, h.sp) == (pc, sp) {
         let (w, then) = levels::resumes(h.saved, h.mark, h.then, mask, Fault::None);
-        return Some((w, then, true));
+        return Some((w, then, true, h.saved.under.holds));
     }
     let mut now = read(t);
     let then = levels::handler_returns(&mut Entries { t }, &mut now, &h, pc, sp, mask, Fault::None);
-    Some((now, then, false))
+    Some((now, then, false, h.saved.under.holds))
 }
 
 /// The words for code that goes on with nothing of the library's under it, after a handler that had no entry: the streams held

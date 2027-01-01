@@ -154,8 +154,8 @@ impl World {
     }
 
     /// A seen exit's releases: the holds made since `upto` was the newest.
-    fn release_above(&mut self, upto: u64, slip: Slip) {
-        while let Some((id, take)) = self.table.holds.above(upto) {
+    fn release(&mut self, to: u64, upto: u64, slip: Slip) {
+        while let Some((id, take)) = self.table.release(to, upto, Self::fault(slip)) {
             self.held.retain(|&t| t != take);
             self.table.holds.remove(id);
             if slip == Slip::Table(Fault::CutsOnlyItself) {
@@ -214,8 +214,10 @@ impl World {
     fn step(&mut self, event: Event, slip: Slip) -> Result<bool, String> {
         match event {
             Event::Call(_) | Event::Wait => {
-                // (the program's code calls in: an outermost look first)
-                if self.outermost() {
+                let program = self.outermost();
+                // (a stream call is an entry of the library's, and the program's code calls in by it: an outermost look first;
+                // a wait's look is its own)
+                if program && matches!(event, Event::Call(_)) {
                     let sp = self.sp;
                     self.prune(sp, u64::MAX, true, slip);
                 }
@@ -229,7 +231,26 @@ impl World {
                 let sp = under - FRAME;
                 self.sp = sp;
                 for k in 0..u64::from(n) {
-                    self.prune(sp, sp + k, false, slip);
+                    if matches!(event, Event::Call(_)) {
+                        self.prune(sp, sp + k, false, slip);
+                    } else {
+                        let (at, fault) = (sp + k, Self::fault(slip));
+                        self.table
+                            .prune_for_wait(class, stack, sp, at, program, fault);
+                        let stale = |i| self.table.handlers.entry(i).unwrap();
+                        if let Some((id, _, _)) =
+                            (0..self.table.handlers.len())
+                                .map(stale)
+                                .find(|&(_, k, _)| {
+                                    program
+                                        && class(k.at) == stack
+                                        && stack != Stack::Other
+                                        && k.at < sp
+                                })
+                        {
+                            return Err(format!("a wait keeps the dead handler {id}"));
+                        }
+                    }
                     let (eid, key) = (
                         id * 2 + k,
                         Key {
@@ -308,7 +329,7 @@ impl World {
                 }
                 // (the handler's starting words are written)
                 let top = self.table.handlers.newest();
-                self.table.back_to(top, holds, 0, Self::fault(slip));
+                self.table.back_to(top, 0, Self::fault(slip));
                 (self.stack, self.sp) = (to, at);
                 self.live.push(Frame {
                     what: What::Handler(!plain),
@@ -327,8 +348,9 @@ impl World {
                 };
                 match self.table.handlers.at(at) {
                     Some((id, holds)) if entered && id == f.id * 2 => {
-                        self.release_above(holds, slip);
-                        self.table.back_to(id - 1, holds, 0, Self::fault(slip));
+                        // (back to where it was taken: nothing made since its delivery is its to let go)
+                        self.release(holds, holds, slip);
+                        self.table.back_to(id - 1, 0, Self::fault(slip));
                     }
                     None if !entered => {}
                     found => {
@@ -354,16 +376,18 @@ impl World {
                 let (n, stack, sp, top, holds) = self.jmp.unwrap();
                 let left: Vec<Frame> = self.live.split_off(n);
                 (self.stack, self.sp) = (stack, sp);
-                self.release_above(holds, slip);
+                let newest = self.table.handlers.newest();
+                let upto = self.table.handlers.get(newest).unwrap_or(0);
+                self.release(holds, upto, slip);
                 self.table
                     .jumped(class, stack, sp, top, 0, Self::fault(slip));
-                self.table.back_to(top, holds, 0, Self::fault(slip));
+                self.table.back_to(top, 0, Self::fault(slip));
                 for f in left {
                     for k in 0..2 {
                         let id = f.id * 2 + k;
                         if self.table.handlers.get(id).is_some()
                             || self.table.waits.get(id).is_some()
-                            || self.table.holds.get(id).is_some()
+                            || self.table.holds.get(id).is_some() && id <= upto
                         {
                             return Err(format!("siglongjmp leaves the entry {id}"));
                         }
@@ -374,7 +398,7 @@ impl World {
             Event::Elsewhere => (self.stack, self.sp) = (Stack::Other, BASE[2]),
             Event::End => {
                 if slip == Slip::EndByEntries {
-                    self.release_above(0, slip);
+                    self.release(0, u64::MAX, slip);
                 } else {
                     self.held.clear();
                 }
@@ -480,11 +504,30 @@ fn each_planted_fault_is_caught() {
         Slip::EndByEntries,
         Slip::Table(Fault::PrunesAtEntry),
         Slip::Table(Fault::WriteCutsWaits),
+        Slip::Table(Fault::WaitKeeps),
     ] {
         match run(slip, DEPTH) {
             Err(m) => println!("{slip:?}: {m}"),
             Ok(_) => panic!("{slip:?}: not caught"),
         }
+    }
+}
+
+/// Two of the program's own threads, switched out of handlers over stream calls and resumed first-in first-out: the first
+/// one's return lets go of nothing of the second's.
+#[test]
+fn a_return_lets_go_of_nothing_made_since() {
+    for fault in [Fault::None, Fault::ReleasesNewer] {
+        let mut t: Tables<u64, u64, u64> = Tables::default();
+        let key = |at| Key { at, pinned: false };
+        // (A's take, its handler; B's take on a stack of the program's, its handler, which switches back)
+        assert!(t.holds.push(1, key(990), 1));
+        assert!(t.handlers.push(2, key(900), 1));
+        assert!(t.holds.push(3, key(2990), 3));
+        assert!(t.handlers.push(4, key(2900), 3));
+        // (A's handler returns to its context: to the words of its delivery)
+        let let_go = t.release(1, 1, fault);
+        assert_eq!(let_go.is_some(), fault == Fault::ReleasesNewer);
     }
 }
 

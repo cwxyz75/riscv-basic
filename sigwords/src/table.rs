@@ -37,6 +37,10 @@ pub enum Fault {
     PrunesAtEntry,
     /// A write of the words cuts the waits that they do not name.
     WriteCutsWaits,
+    /// A seen exit lets go of what was made since the handler it leaves was delivered, too.
+    ReleasesNewer,
+    /// A wait begun from the program's own code takes no outermost look.
+    WaitKeeps,
 }
 
 /// Whether `e`, on `on`, is dead for code that stands at `sp` on `stack` and puts an entry at `at`.
@@ -144,11 +148,43 @@ impl<H: Copy, W: Copy, S: Copy> Tables<H, W, S> {
         None
     }
 
-    /// The words are written, and name `top` as the newest handler and `holds` as the newest hold (whose releases, for those
-    /// newer, are the caller's and come first). **No wait is cut**: one that is live may not be named yet, or any more.
-    pub fn back_to(&mut self, top: u64, holds: u64, wait: u64, fault: Fault) {
+    /// [`prune`](Tables::prune) for a wait's entry. `program`: the wait is begun by the program's own code, with no library entry
+    /// made on the way, so this is its outermost look.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_for_wait(
+        &mut self,
+        class: impl Fn(u64) -> Stack + Copy,
+        stack: Stack,
+        sp: u64,
+        at: u64,
+        program: bool,
+        fault: Fault,
+    ) -> Option<H> {
+        let outermost = program && fault != Fault::WaitKeeps;
+        self.prune(class, stack, sp, at, outermost, fault)
+    }
+
+    /// The newest hold that a seen exit lets go of, which goes back to words whose newest hold was `to` out of a handler that
+    /// was delivered when `upto` was the newest (0: out of none): made after `to` and **not after `upto`**. What was made since
+    /// that delivery is of no call that the exit is seen to leave (a handler's own calls are over, or another of the program's
+    /// threads made them), and stays held.
+    pub fn release(&self, to: u64, upto: u64, fault: Fault) -> Option<(u64, S)> {
+        let upto = if fault == Fault::ReleasesNewer {
+            u64::MAX
+        } else {
+            upto
+        };
+        (0..self.holds.len())
+            .rev()
+            .filter_map(|i| self.holds.entry(i))
+            .find(|&(id, _, _)| id > to && id <= upto)
+            .map(|(id, _, hold)| (id, hold))
+    }
+
+    /// The words are written, and name `top` as the newest handler (a seen exit's releases are the caller's; **no hold is cut**
+    /// here: one is forgotten only where it is let go or inferred gone). **No wait is cut**: one that is live may not be named yet, or any more.
+    pub fn back_to(&mut self, top: u64, wait: u64, fault: Fault) {
         self.handlers.cut(top, fault, |_, _| {});
-        self.holds.cut(holds, Fault::None, |_, _| {});
         if fault == Fault::WriteCutsWaits {
             self.waits.cut(top.max(wait), Fault::None, |_, _| {});
         }
@@ -306,14 +342,6 @@ impl<T: Copy> Table<T> {
                 self.keep(|x, _| x != id);
             }
         }
-    }
-
-    /// The newest entry, if it was made since `upto` was the newest.
-    pub fn above(&self, upto: u64) -> Option<(u64, T)> {
-        let i = self.len.checked_sub(1)?;
-        self.vals[i]
-            .filter(|_| self.ids[i] > upto)
-            .map(|v| (self.ids[i], v))
     }
 
     /// A seen exit back to when `upto` was the newest: what was made since is handed to `gone`, the newest first, and dropped.

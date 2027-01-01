@@ -422,7 +422,9 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
     let mut to = words::unpack(&saved);
     heal_here();
     // (the stream calls the jump leaves give up their locks, before a delivery below can run anything)
-    crate::file::leave_holds(to.under.holds);
+    // (out of the handler that the words say runs, if any: no more than was held as it was delivered)
+    let upto = words::held_under(words::read(me()).top);
+    crate::file::leave_holds(to.under.holds, upto);
     // SAFETY: as above.
     if unsafe { env.add(MASK_SAVED_WORD).read() } != 0 {
         // (the entry is left before the jump: a signal the mask lets in is delivered first, as with glibc)
@@ -449,7 +451,7 @@ extern "C" fn __os_longjmp_mark(env: *const u64) {
         // SAFETY: a `jmp_buf`'s second word is the frame's `sp` (`setjmp.rs`).
         words::jumped(&now, unsafe { env.add(1).read() });
     }
-    words::put(&now);
+    words::put(&now, upto);
     let mask = me.mask.load(Ordering::Relaxed);
     if dropped || recount(me) {
         frame_returns(mask);
@@ -479,8 +481,6 @@ extern "C" fn __os_sigsetjmp_mask(env: *mut u64, save: c_int) -> *mut u64 {
 /// A wait of the library's own that holds no lock (a mutex's, a condition variable's, a semaphore's): as a server call, it is one a
 /// handler's changed `pc` leaves for good.
 pub(crate) fn in_library_wait<R>(wait: impl FnOnce() -> R) -> R {
-    // (no entry was made on the way here: what a jump nobody saw left goes first, or this wait is made under its words)
-    heal_here();
     let me = me();
     let around = me.in_call.load(Ordering::Relaxed);
     let here = 0u8;
@@ -1933,8 +1933,8 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
         // What the context says as the handler returns: the words that are to be.
         let end = |pc: u64, sp: u64, said: u64| {
             me.depth.fetch_add(1, Ordering::SeqCst);
-            let (now, then) = match words::returns(at, pc, sp, said) {
-                Some((now, then, _)) => (now, then),
+            let (now, then, upto) = match words::returns(at, pc, sp, said) {
+                Some((now, then, _, upto)) => (now, then, upto),
                 None => {
                     let (w, then) = waitcore::levels::resumes(
                         before.get(),
@@ -1943,10 +1943,10 @@ fn run_caught(c: &Caught, capture: Option<*mut u8>, depth: Option<Depth>) -> boo
                         said,
                         waitcore::levels::Fault::None,
                     );
-                    (words::plain_now(me, w), then)
+                    (words::plain_now(me, w), then, 0)
                 }
             };
-            words::put(&now);
+            words::put(&now, upto);
             me.running.fetch_sub(1, Ordering::Relaxed);
             (now, then)
         };

@@ -1424,7 +1424,7 @@ static void unseen_then_setjmp(void) {
     printf(": held %d, the left one %d\n", under, ftrylockfile(second_stream) != 0);
 }
 static volatile int read_on;
-// What a jump nobody saw left is let go by a handler's own return too, before the return's calls lie over it.
+// What a jump nobody saw left is not in the way of a handler's own return, whose calls lie over it.
 __attribute__((noinline)) static void scrawl(void) {
     volatile char fill[32 * 1024];
     for (unsigned i = 0; i < sizeof fill; i++)
