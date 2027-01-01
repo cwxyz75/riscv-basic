@@ -20,6 +20,7 @@
 //!   since its look).
 //! - **A charge against a lowering** that looks at usage before the charge lands: the job, above its new limit, stays marked. Negative control
 //!   `fault-ledger-charge-no-remark` (shuttle).
+//! - **A stale hint against a drain** (OD515): a lookup whose hint names a cell now another job's. Negative control `fault-ledger-hint-unchecked`.
 //! - **A credit's merge against a drain**, and **an eviction against the evicted job's death**: nothing lost or doubled, no credit to a freed record.
 //! - **A job's last release against a drain of its stock** (T355): the release passes its check that the job has no usage while another hart is
 //!   moving the job's stock back to the counters (a check made of a report, the counter less the stock, read one after the other, saw the stock as
@@ -242,6 +243,38 @@ fn credit_against_drain() {
     assert_eq!(l.usage(JobId::ROOT).unwrap().objects, 1);
     l.drain_job(0, JobId::ROOT);
     assert_eq!(l.counted(JobId::ROOT, O), 1, "no charge lost or doubled");
+}
+
+/// OD515: hart 0 finds job A's cell through its hint, the cell (the one cell) is taken for job B, and hart 0 charges A again through the stale hint,
+/// while hart 1 drains A. Each job's counter is its usage and its stock, nothing else: a hinted cell is believed only for its own job. Negative
+/// control `fault-ledger-hint-unchecked`.
+fn a_stale_hint_against_a_drain() {
+    let l = Arc::new(Ledger::with_capacity(2, small(), 3));
+    let (a, b) = (JobId::from_index(1), JobId::from_index(2));
+    l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.create(0, b, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.charge(0, a, O, 1).unwrap();
+    let x = {
+        let l = l.clone();
+        thread::spawn(move || {
+            l.charge(0, b, O, 1).unwrap();
+            l.charge(0, a, O, 1).unwrap();
+        })
+    };
+    let y = {
+        let l = l.clone();
+        thread::spawn(move || l.drain_job(1, a))
+    };
+    x.join().unwrap();
+    y.join().unwrap();
+    for (j, used) in [(a, 2), (b, 1)] {
+        assert_eq!(l.usage(j).unwrap().objects, used, "the usage of {j:?}");
+        assert_eq!(
+            l.counted(j, O),
+            used + l.stocked(j, O),
+            "{j:?} counts its usage and its stock"
+        );
+    }
 }
 
 /// A miss of job B on hart 0 that evicts job A's cell (one cell a hart) against A's death on hart 1: no credit reaches A's freed record.
@@ -518,6 +551,18 @@ fn loom_credit_against_drain() {
 #[test]
 fn shuttle_credit_against_drain() {
     shuttle::check_pct(credit_against_drain, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_stale_hint_against_a_drain() {
+    bounded().check(a_stale_hint_against_a_drain);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_stale_hint_against_a_drain() {
+    shuttle::check_pct(a_stale_hint_against_a_drain, 20000, 3);
 }
 
 #[cfg(loom)]
