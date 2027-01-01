@@ -100,3 +100,25 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
 - **Look at this lock again with more harts, and when the File mappings bring every program to it** (figures: OD512): when four programs fault all their
   text at once on four harts, a take of the one family's lock is still found held about 45% of the time. No wall time is lost to it today.
 - **D21 is not measured again:** `spawnmany` starts its children through the launcher from memfsd's File, which this piece does not change.
+
+**2027-01-01: the owner's answers, and the plan (OD517).** Where the text above says otherwise, this holds.
+- **The executable bit is information, not a check** (S4-SPEC, amendment of 2026-12-31). The right to run a file is EXECUTE on the connection, which goes with READ by
+  default. Whoever has it can run the file, wherever the file is. So `a_file_without_x_cannot_be_spawned` is replaced by: a connection without EXECUTE
+  cannot run a file it can read; a file without x runs when started below the C library; `execve` and `posix_spawn` of it answer `EACCES`.
+- **Only the C library refuses an unmarked file**, in one function (`plan()` in `libc/src/spawn.rs` serves both calls; it returns early for bare names and
+  `/bin/name`: cover that branch, or say why not). `ish` has no check. Kernel and file servers never read the bit. A `#!` script is read by its
+  interpreter, so EXECUTE does not govern it.
+- **`mprotect(PROT_WRITE)` on shared text stays refused**, and goes into LIBC-GAPS.
+- **Slices:** A, a child's pages looked up a window at a time; B, the EXECUTE right and the exec form of `GetVmo`; C, `TEXT_BUSY`; D, spawn and launcher map from
+  the File (not for writable files before C is in); E, every other starter, and the C library's check; F, D21 measured, the OD447 amendment, close
+  DL4 and D21.
+- **Slice A is written**, on the branch `dl4/window-lookup-children` (b6dcb3446), no PR: merge `main` in, run the lock census, repeat OD512's figures.
+- **Slice B:** `rights::ALL` goes from 31 to 63. `account_same_rights` (`rt/src/fs.rs`) asks for the rights held, not a list of probe bits (not checked whether the
+  request can say that; otherwise a protocol change). Places found by grep, to check again:
+  - follow by themselves: `fileserver` Open and Clone, fsd's account mask, registryd's views, sessiond's account roots, netsup, `sh.rs` `PROGRAM_RIGHTS`, read-write
+    volumes and grants;
+  - must add it: sessiond's `sh_fs` and its `/tmp` connection; in `sh.rs` the `Accts::share` fallback, `CWD_WRITE`, `tmp_conn`, `mem_conn` and cwd, read-only
+    volume mounts, read-only confine grants, `vol_conn`'s fallback mask, `cd`; in libc `fd.rs` (about lines 394, 978, 1206, 1303, 2052) and `bundle.rs`'s `f.rights()`;
+  - stay without: `/proc`, `/dev`, `/run`, `list_dir`, `remove_tree`, the session's sync, volmgr, the opens of clockd, rng and net, libc `fd.rs` about 2972.
+- "Read but not run" in a grant waits for the namespace work.
+- **Order of the epics (owner):** this one first, as `epic/shared-images`, then `one-table` (OT0); CLK1 beside either. DL6 to DL9 are placed after it.
