@@ -975,7 +975,8 @@ impl Answer {
     }
 }
 
-/// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (`TEARDOWN_HANDLES`, SCHED-SMP-SPEC X4).
+/// The removed-handle notes a section's answer has room for (SCHED-SMP-SPEC X4: the most one section removes; a slice of a teardown's drain closes
+/// `TEARDOWN_HANDLES`, which is no more than this).
 pub const SECTION_GONE: usize = 256;
 
 /// The notes [`Section::fit_notes`] makes room for: under one frame of them (a request of the reserve's is at most that).
@@ -1037,8 +1038,8 @@ impl Section {
         self.own_of_thread
     }
 
-    /// Room for the removed-handle notes of the biggest section there is: a teardown's slice closes [`SECTION_GONE`] handles (K22: the answer of such a
-    /// section is fitted for them, before any lock, so no note of a close is lost for want of room).
+    /// Room for the removed-handle notes of the biggest section there is: [`SECTION_GONE`] handles closed (K22: the answer of such a section is fitted for
+    /// them, before any lock, so no note of a close is lost for want of room).
     fn fit_gone(&mut self) -> Result<(), NoMem> {
         self.ans
             .gone

@@ -220,6 +220,9 @@ pub(crate) fn teardown(pid: u64) -> i32 {
     super::wake::pay_dying();
     dying::note(index, pid, dying::Stage::Memory);
     teardown_memory(pid, process); // (ends the record of the process, `dying::done`, before the cell goes back)
+                                   // (the handle directory's blocks were retired just now, after the last payment: they go back before TERMINATED is raised)
+    super::drain_epoch_bag();
+    irq::window();
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
@@ -237,6 +240,8 @@ pub(crate) fn teardown(pid: u64) -> i32 {
 /// process is counted, so the sync reads a live record and live objects, and the signal never rises before what the process was charged is back.
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
+    // (what the teardown leaves in this hart's bag as the process is declared over, `debug_stat` 460)
+    LEFT_AT_END.store(irq::off(klock::kdomain::queued_here), Ordering::Relaxed);
     super::call::with_section(|s| {
         // (the ledger's gate for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before the ledger's gate; the count the
         // signals are brought up to date from is read under each object's own lock)
@@ -402,9 +407,10 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
     })
 }
 
-/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held); the section answer's room for the
-/// removed-handle notes of such a slice (K22).
-const TEARDOWN_HANDLES: usize = kcore::observe::SECTION_GONE;
+/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held; B1: a handle costs 2 to 6 thousand
+/// instructions to close, TEST-TOOLS.md). No more than the section answer has room for removed-handle notes (K22).
+const TEARDOWN_HANDLES: usize = 32;
+const _: () = assert!(TEARDOWN_HANDLES <= kcore::observe::SECTION_GONE);
 
 /// `drain_slice`'s last step, once the table is empty: the kernel's ends of a torn-down process are closed. A frame of its own (KT13).
 #[inline(never)]
@@ -527,10 +533,14 @@ pub fn forget_hart(hart: usize) {
 /// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
-/// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
-const TEARDOWN_CHUNK: u64 = 64;
-/// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4).
-const TEARDOWN_TABLES: u64 = 64;
+/// The items in the tearing hart's epoch bag when the last process ended (the suite reads it: a teardown leaves none).
+pub(super) static LEFT_AT_END: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: at most 64; B1: a chunk of 32 is under 100 thousand instructions in the
+/// release kernel; sixteen would cost a process's end more than it may).
+const TEARDOWN_CHUNK: u64 = 32;
+/// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4; each is 512 entries read).
+const TEARDOWN_TABLES: u64 = 16;
 
 /// The harts and ASIDs that ran the removed process's space (a frame of its own: KT13).
 #[inline(never)]
@@ -671,15 +681,25 @@ fn teardown_mappings(
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
     // then a preemption point (X4, KW1: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick is taken)
+    irq::window(); // (what came before in this trap is a stretch of its own: B1)
+    let mut gone = kcore::aspace::Gone::new();
     loop {
         let was = irq::save_and_disable();
-        let done = teardown_user_chunk(aspace, ran, asids);
+        let done = teardown_user_chunk(aspace, ran, asids, &mut gone);
         irq::restore(was);
+        // (the references of the regions that went, after that section's shootdown (TLB2), one VMO to a section: B1)
+        while !gone.is_empty() {
+            irq::window();
+            let was = irq::save_and_disable();
+            teardown_release_one(&mut gone);
+            irq::restore(was);
+        }
         if done {
             break;
         }
         irq::window();
     }
+    irq::window(); // (the last release's section and the first slice of tables are two, not one)
     crate::ledger::dying_tables_freeing(index);
     loop {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
@@ -699,26 +719,27 @@ fn teardown_mappings(
     }
 }
 
-/// One chunk of a dying space's mappings (interrupts off): cleared, flushed by the pages it cleared, then the references of the regions that went (a
-/// VMO's last frees its frames, TLB2). A frame of its own (KT13).
+/// One chunk of a dying space's mappings (interrupts off): cleared, then flushed by the pages it cleared. The references of the regions that went are
+/// left in `gone` for the caller to give back after this (a VMO's last frees its frames, TLB2). A frame of its own (KT13).
 #[inline(never)]
 fn teardown_user_chunk(
     aspace: &mut kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
+    gone: &mut kcore::aspace::Gone,
 ) -> bool {
     let mut mem = crate::vmofam::Session::call();
-    let mut gone = kcore::aspace::Gone::new();
-    let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, &mut gone);
+    let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, gone);
     // (by the ASIDs the space ran under, on the harts that ran it and on this one)
-    let batch = aspace.take_batch();
-    batch.commit(
-        |batch| {
-            crate::smp::flush_gone_space(ran, asids, batch);
-        },
-        || gone.release(&mut mem),
-    );
+    crate::smp::flush_gone_space(ran, asids, &aspace.take_batch());
     done
+}
+
+/// One of the references a chunk left (interrupts off). A frame of its own (KT13).
+#[inline(never)]
+fn teardown_release_one(gone: &mut kcore::aspace::Gone) {
+    let mut mem = crate::vmofam::Session::call();
+    gone.release_one(&mut mem);
 }
 
 /// One slice of a dying space's tables (interrupts off): a table's frame is reusable at once, so each ASID is flushed whole. A frame of its own (KT13).
