@@ -4,7 +4,7 @@
 #include <time.h>
 #include <sched.h>
 typedef unsigned long pthread_t;
-typedef struct { unsigned long stacksize; int detached; int inheritsched, schedpolicy, schedpriority; } pthread_attr_t;
+typedef struct { unsigned long stacksize; int detached; int inheritsched, schedpolicy, schedpriority; void *stackaddr; } pthread_attr_t;
 /* `state`: a plain mutex's 0/1/2 word is its low 32 bits; a priority-inheritance mutex's is the 64-bit PI lock word (owner tid in bits 0-61, owner-died bit 62, waiters bit 63) */
 typedef struct { unsigned long state; unsigned kind, count; unsigned long owner; } pthread_mutex_t;
 typedef struct { unsigned kind; } pthread_mutexattr_t;
@@ -60,6 +60,8 @@ int pthread_getname_np(pthread_t thread, char *buf, size_t len);
 int pthread_attr_init(pthread_attr_t *a);
 int pthread_attr_destroy(pthread_attr_t *a);
 int pthread_attr_setstacksize(pthread_attr_t *a, size_t size);
+int pthread_attr_setstack(pthread_attr_t *a, void *addr, size_t size);
+int pthread_attr_getstack(const pthread_attr_t *a, void **addr, size_t *size);
 int pthread_attr_setdetachstate(pthread_attr_t *a, int state);
 int pthread_attr_setinheritsched(pthread_attr_t *a, int inherit);
 int pthread_attr_getinheritsched(const pthread_attr_t *a, int *inherit);
