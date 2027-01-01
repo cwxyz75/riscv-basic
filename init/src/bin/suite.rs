@@ -39446,16 +39446,25 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     let r = sys::port_wait(p, 0);
     ensure_eq!(r.status, 0, "both bindings are ready");
     // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again. (HR2: this close is finished on the
-    // full path, over a section of its own; its end may switch, and another thread then takes the buffers this hart kept for the answer. The knob
-    // takes them every time: a debug kernel stops if the answer's room is then asked of the heap that must not refuse in more than a frame)
-    let armed = sys::debug_stat2(461, 1);
-    let lost = sys::debug_stat(461);
-    ok(sys::handle_close(ev), "close the first handle")?;
-    ensure_eq!(
-        sys::debug_stat(461),
-        lost + armed,
-        "the hart's buffers were taken while the close was finished"
-    );
+    // full path, over a section of its own; see `with_the_harts_buffers_taken`)
+    let ev = core::cell::Cell::new(ev);
+    with_the_harts_buffers_taken(
+        &mut || ok(sys::handle_close(ev.get()), "close the first handle").map(drop),
+        &mut || {
+            ev.set(
+                ok(
+                    sys::handle_duplicate(dup, Rights::SAME.0),
+                    "duplicate again",
+                )?
+                .a1 as u64,
+            );
+            ok(
+                sys::port_bind(p, ev.get(), 1 << 24, 1),
+                "bind through the new handle",
+            )?;
+            Ok(())
+        },
+    )?;
     for _ in 0..4 {
         let r = sys::port_wait(p, 0);
         ensure!(
@@ -39468,6 +39477,109 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     ok(sys::handle_close(dup), "close the duplicate")?;
     let r = sys::port_wait(p, sys::clock_get() + 20);
     ensure_eq!(st(r), Some(S::TimedOut), "no binding is left");
+    a_call_goes_on_after_its_send_was_finished_in_full(p)
+}
+
+/// HR2: `send` is a hot call that its own end hands to the full path, over a section of its own. That end may switch, and another thread then takes
+/// the buffers this hart kept for the call's answer: `debug_stat` 461 takes them every time, once for an armed thread (debug kernels: else it does
+/// nothing and `send` runs once). A call that fell back before it was sent hot (memory pressure, a moved attention word, a pending interrupt:
+/// `debug_stat` 339 moved) does not get there: `again` sets the same state up afresh and it is sent once more, a few times at most.
+fn with_the_harts_buffers_taken(
+    send: &mut dyn FnMut() -> Result<(), Detail>,
+    again: &mut dyn FnMut() -> Result<(), Detail>,
+) -> Result<(), Detail> {
+    for _ in 0..8 {
+        let lost = sys::debug_stat(461);
+        let fell = sys::debug_stat(339);
+        let armed = sys::debug_stat2(461, 1);
+        let sent = send();
+        sys::debug_stat2(461, 2);
+        sent?;
+        if sys::debug_stat(461) == lost + armed {
+            return Ok(());
+        }
+        ensure!(
+            sys::debug_stat(339) != fell,
+            "the call ran hot and was not finished on the full path"
+        );
+        again()?;
+    }
+    ensure!(false, "no close or call stayed on the hot path in 8 tries");
+    Ok(())
+}
+
+/// The server of [`a_call_goes_on_after_its_send_was_finished_in_full`], on the channel end in [`ACT_B`]: each request's handle is closed and the
+/// request answered with the event in [`INTR_H`] duplicated.
+extern "C" fn takes_one_handle_answers_one(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let event = INTR_H.load(Ordering::SeqCst);
+    let mut request = [0u8; 8];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut got = [0u64; 1];
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1);
+        if read.status != 0 {
+            break;
+        }
+        sys::handle_close(got[0]);
+        let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
+        sys::channel_reply(b, read.a3 as u64, request.as_ptr(), read.a1, h.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2: a `channel_call` that moves a handle a binding was made through is finished on the full path as it sends, and the call goes on: it waits for
+/// its reply, which carries a handle, and ends its record, over buffers its hart no longer had (`port`: any port of the caller's).
+fn a_call_goes_on_after_its_send_was_finished_in_full(port: u64) -> Outcome {
+    let (a, b) = channel()?;
+    let answer = event()?;
+    ACT_B.store(b, Ordering::SeqCst);
+    INTR_H.store(answer, Ordering::SeqCst);
+    let t = new_thread(takes_one_handle_answers_one, 0)?;
+    let moved = core::cell::Cell::new(0u64);
+    let bind = || -> Result<(), Detail> {
+        let e = event()?;
+        ok(
+            sys::port_bind(port, e, 1 << 26, 3),
+            "bind the handle to send",
+        )?;
+        moved.set(e);
+        Ok(())
+    };
+    bind()?;
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    with_the_harts_buffers_taken(
+        &mut || {
+            let req = 7u32.to_le_bytes();
+            let h = [moved.get()];
+            let args = CallArgs {
+                req_bytes: req.as_ptr() as u64,
+                req_handles: h.as_ptr() as u64,
+                req_nbytes: 4,
+                req_nhandles: 1,
+                rep_bytes: reply.as_mut_ptr() as u64,
+                rep_handles: got.as_mut_ptr() as u64,
+                rep_max_bytes: 8,
+                rep_max_handles: 1,
+                deadline: sys::clock_get() + 5000,
+            };
+            let r = sys::channel_call(a, &args);
+            ensure_eq!(st(r), Some(S::Ok), "the call is answered");
+            ensure_eq!((r.a1, reply[..4] == req), (4, true), "the reply's bytes");
+            ok(sys::handle_close(got[0]), "the reply's handle arrived")?;
+            Ok(())
+        },
+        &mut || bind(),
+    )?;
+    ok(sys::handle_close(a), "close the caller's end")?;
+    ok(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000),
+        "the server ends",
+    )?;
+    sys::handle_close(t);
+    sys::handle_close(b);
+    sys::handle_close(answer);
     Ok(())
 }
 

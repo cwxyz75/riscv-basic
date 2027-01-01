@@ -301,12 +301,13 @@ fn epoch_work() {
 ///
 /// On a page fault's path no interrupt is taken on top of the fault's frame (X7) and a switch could move the thread: the parts run in one interrupts-off
 /// stretch there (a pager's close that destroys many objects).
-pub(super) fn drain_epoch_bag() {
+pub(super) fn drain_epoch_bag() -> u64 {
     if !klock::kdomain::pending() {
-        return;
+        return 0;
     }
     let let_in = !calls::on_fault_path();
     let rounds = 2 * klock::epoch::Config::KERNEL.bag_cap / klock::kdomain::SAFE_POINT_ITEMS;
+    // (what is left is counted with interrupts still off, on the hart whose bag was drained: the thread may switch, and move, as this returns)
     irq::kept(|k| {
         for _ in 0..rounds {
             let n = klock::kdomain::reclaim_slots();
@@ -320,7 +321,8 @@ pub(super) fn drain_epoch_bag() {
                 k.let_in();
             }
         }
-    });
+        klock::kdomain::queued_here()
+    })
 }
 
 /// `kdomain`'s slot sink (OSP5): a slot the epoch reclaimed goes to the calling hart's cache of the kernel's one store of object slots.

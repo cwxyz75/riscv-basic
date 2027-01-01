@@ -790,7 +790,7 @@ impl Answer {
     }
 
     /// Room for the references a call gives back, **alone**: for a call that goes on after its notes and buffers went to a section (`user::hot`'s
-    /// `finish_full`, HR2), where what is still to come can release and cannot be refused. The notes' room is not asked for: it is more than a frame,
+    /// `finish_full`, HR2) and now ends its record, which can release and cannot be refused. The notes' room is not asked for: it is more than a frame,
     /// and whatever takes handles next refits first, refusably. At most a frame (the assertion below), so it may be made where nothing is refused.
     ///
     /// # Errors

@@ -1267,7 +1267,7 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         // (HR2) 457: the most threads there have been at once with their charge given back and not ended (debug builds; else 0)
         457 => Some(crate::thread::uncharged_peak()),
         // (HR2) 461: `a2` = 1 has the calling thread's next `finish_full` find its hart's spare buffers gone once it has paid (1 if armed, 0 in a
-        // build with no debug assertions); `a2` = 0: how many times that has happened
+        // build with no debug assertions), `a2` = 2 disarms; `a2` = 0: how many times that has happened
         461 => Some(super::hot::lose_hart_bufs(a[2])),
         460 => Some(super::lifecycle::LEFT_AT_END.load(Ordering::Relaxed)),
         // (STR14) 413: the hold nodes of the donation graph made and not retired (a file's append hold, a stream's seek hold: one each, made with the record and retired after it)

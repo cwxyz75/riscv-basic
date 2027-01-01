@@ -236,7 +236,7 @@ fn teardown_as(pid: u64, leaving: Option<&Leaving>) -> i32 {
     dying::note(index, pid, dying::Stage::Memory);
     teardown_memory(pid, process); // (ends the record of the process, `dying::done`, before the cell goes back)
                                    // (the handle directory's blocks were retired just now, after the last payment: they go back before TERMINATED is raised)
-    super::drain_epoch_bag();
+    let left = super::drain_epoch_bag();
     irq::window();
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
@@ -245,9 +245,9 @@ fn teardown_as(pid: u64, leaving: Option<&Leaving>) -> i32 {
         // (what the drain and the memory left to pay is paid first, charged)
         notify();
         irq::save_and_disable();
-        teardown_end(obj, code, job, Some(m));
+        teardown_end(obj, code, job, Some(m), left);
     } else {
-        teardown_end(obj, code, job, None);
+        teardown_end(obj, code, job, None, left);
         notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
     }
     code
@@ -266,9 +266,10 @@ fn teardown_end(
     code: i32,
     job: kcore::job::JobId,
     last: Option<&Leaving>,
+    left: u64,
 ) {
-    // (what the teardown leaves in this hart's bag as the process is declared over, `debug_stat` 460)
-    LEFT_AT_END.store(irq::off(klock::kdomain::queued_here), Ordering::Relaxed);
+    // (what the teardown's drain left in the bag it drained, `debug_stat` 460)
+    LEFT_AT_END.store(left, Ordering::Relaxed);
     super::call::with_section(|s| {
         if let Some(m) = last {
             thread_over(s, m);
