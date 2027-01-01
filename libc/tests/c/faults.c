@@ -101,11 +101,30 @@ static int in_child(void (*f)(void)) {
     fflush(stdout);
     pid_t p = fork();
     if (p == 0) {
+#ifdef STANDALONE
+        /* a child must not outlive a run that is killed: macOS takes an ignored fault again for ever, where Linux ends the
+         * process with SIGSEGV */
+        alarm(10);
+#endif
         f();
         _exit(0);
     }
     int st = 0;
+#ifdef STANDALONE
+    if (p < 0) return -1;
+    /* (a second longer than the child's own alarm: then it is ended here, and reaped either way) */
+    for (int i = 0; waitpid(p, &st, WNOHANG) != p; i++) {
+        if (i == 1100) {
+            kill(p, SIGKILL);
+            if (waitpid(p, &st, 0) != p) return -1;
+            break;
+        }
+        struct timespec t = {0, 10 * 1000 * 1000};
+        nanosleep(&t, NULL);
+    }
+#else
     if (p < 0 || waitpid(p, &st, 0) != p) return -1;
+#endif
     return WIFSIGNALED(st) ? 100 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 
