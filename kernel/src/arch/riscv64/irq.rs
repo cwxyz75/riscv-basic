@@ -91,6 +91,11 @@ pub fn window() {
         let me = crate::percpu::this();
         crate::lockcheck::switch_point("irq::window");
         crate::percpu::check_switch_allowed("irq::window");
+        // (HR2: interrupts are off here but under the negative control, whose kernel stops at `HeldCell` below)
+        #[cfg(debug_assertions)]
+        if !enabled() {
+            crate::thread::assert_holds_one("irq::window");
+        }
         debug_assert!(
             me.held.with(|h| h.is_empty()),
             "irq::window with a lock held"

@@ -186,14 +186,11 @@ pub struct ThreadRec {
     /// by the thread itself.
     #[cfg(debug_assertions)]
     hart_section: core::sync::atomic::AtomicBool,
-    /// Debug builds: what the thread has in hand of what a thread is charged for once (HR2, `holding`): the full sections it has taken and not given
-    /// back, and whether it holds a hot answer's buffers. Written and read by the thread itself.
+    /// Debug builds: what the thread has in hand of what it is charged for once (HR2), in one byte so that a check is one load: the full sections taken
+    /// and not given back (`SECTIONS`), a hot answer's buffers (`HOT_BUFS`), and that the charge has been given back (`UNCHARGED_BIT`). Written and
+    /// read by the thread itself.
     #[cfg(debug_assertions)]
-    full_sections: core::sync::atomic::AtomicU8,
-    #[cfg(debug_assertions)]
-    note_bufs: core::sync::atomic::AtomicBool,
-    /// HR2: the thread has given its charge back and not yet ended (debug builds: `note_uncharged`).
-    uncharged: core::sync::atomic::AtomicBool,
+    holds: core::sync::atomic::AtomicU8,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
@@ -292,10 +289,7 @@ impl ThreadRec {
             #[cfg(debug_assertions)]
             hart_section: core::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
-            full_sections: core::sync::atomic::AtomicU8::new(0),
-            #[cfg(debug_assertions)]
-            note_bufs: core::sync::atomic::AtomicBool::new(false),
-            uncharged: core::sync::atomic::AtomicBool::new(false),
+            holds: core::sync::atomic::AtomicU8::new(0),
             paying: core::sync::atomic::AtomicBool::new(false),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
@@ -1750,19 +1744,62 @@ pub fn hold_hart_section(held: bool) {
     let _ = held;
 }
 
+/// `ThreadRec::holds`: a hot answer's buffers are held.
+#[cfg(debug_assertions)]
+const HOT_BUFS: u8 = 0x80;
+/// `ThreadRec::holds`: the thread has given its charge back and not yet ended.
+#[cfg(debug_assertions)]
+const UNCHARGED_BIT: u8 = 0x40;
+/// `ThreadRec::holds`: the full sections held.
+#[cfg(debug_assertions)]
+const SECTIONS: u8 = 0x3f;
+
+/// Change the calling thread's `holds` and give what it was before (`None`: no thread yet). The thread's own record, which it alone writes, so a load
+/// and a store; interrupts off only to stay on the hart while the record is found.
+#[cfg(debug_assertions)]
+fn change_holds(f: impl FnOnce(u8) -> u8) -> Option<u8> {
+    let was = irq::save_and_disable();
+    let held = running_rec_opt().map(|r| {
+        let held = r.holds.load(Ordering::Relaxed);
+        r.holds.store(f(held), Ordering::Relaxed);
+        held
+    });
+    irq::restore(was);
+    held
+}
+
+/// A take that the rule refuses. What is counted is cleared first, because the panic's own path turns interrupts on and switches.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
+fn refuse_holds(held: u8, what: &str) -> ! {
+    let _ = change_holds(|_| 0);
+    let (sections, bufs) = (held & SECTIONS, held & HOT_BUFS != 0);
+    if held & UNCHARGED_BIT != 0 {
+        panic!("a thread that has given its charge back is at {what}");
+    }
+    panic!("{sections} full sections and {bufs} hot buffers held at {what}");
+}
+
 /// Note that the calling thread took (`true`) or gave back a full section (not its own). **A take is wrong in a thread that already holds one, or a hot
 /// answer's buffers**, whether or not a switch follows: the takes that are legal beside another say so ([`note_section_beside`]). Debug builds only.
+#[inline]
 #[track_caller]
 pub fn note_full_section(taken: bool) {
     #[cfg(debug_assertions)]
-    let held = count_section(taken);
-    #[cfg(debug_assertions)]
-    #[allow(clippy::panic)]
-    // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
-    if let (true, Some((sections, bufs))) = (taken, held) {
-        if sections > 0 || bufs {
-            forget_holdings();
-            panic!("a full section taken by a thread that holds {sections} full sections and {bufs} hot buffers");
+    if !taken {
+        let _ = change_holds(|h| {
+            if h & SECTIONS == 0 {
+                h
+            } else {
+                h.saturating_sub(1)
+            }
+        });
+    } else if let Some(held) = change_holds(|h| h.saturating_add(1)) {
+        if held != 0 {
+            refuse_holds(held, "a take of a full section");
         }
     }
     let _ = taken;
@@ -1771,6 +1808,7 @@ pub fn note_full_section(taken: bool) {
 /// A take beside what the thread holds (HR2), by a caller that keeps interrupts off from the take to the give back: no window and no block is in between
 /// (`call::with_section`, `CallCx::new_with`). One closure opens a window inside it, `lifecycle::cpu_subject_gone`, on paths where the thread holds nothing
 /// else; the check at the window is what would catch another. Debug builds only.
+#[inline]
 #[track_caller]
 pub fn note_section_beside() {
     #[cfg(debug_assertions)]
@@ -1779,88 +1817,46 @@ pub fn note_section_beside() {
             !irq::enabled(),
             "a section taken beside another with interrupts on"
         );
-        let _ = count_section(true);
+        let _ = change_holds(|h| h.saturating_add(1));
     }
-}
-
-/// Count a full section in or out: what the thread held before.
-#[cfg(debug_assertions)]
-fn count_section(taken: bool) -> Option<(u8, bool)> {
-    crate::irq::off(|| {
-        running_rec_opt().map(|r| {
-            let was = r.full_sections.load(Ordering::Relaxed);
-            let n = if taken {
-                was.saturating_add(1)
-            } else {
-                was.saturating_sub(1)
-            };
-            r.full_sections.store(n, Ordering::Relaxed);
-            (was, r.note_bufs.load(Ordering::Relaxed))
-        })
-    })
-}
-
-/// Clear the counts before a failed check's panic, whose own path turns interrupts on and switches.
-#[cfg(debug_assertions)]
-fn forget_holdings() {
-    crate::irq::off(|| {
-        if let Some(r) = running_rec_opt() {
-            r.full_sections.store(0, Ordering::Relaxed);
-            r.note_bufs.store(false, Ordering::Relaxed);
-        }
-    });
 }
 
 /// Does the calling thread hold a full section? Debug builds know; a release `fault-alloc` kernel answers yes (`faultalloc::reap_left`).
 #[cfg(feature = "fault-alloc")]
 pub fn holds_full_section() -> bool {
     #[cfg(debug_assertions)]
-    return crate::irq::off(|| {
-        running_rec_opt().is_some_and(|r| r.full_sections.load(Ordering::Relaxed) > 0)
-    });
+    return change_holds(|h| h).is_some_and(|h| h & SECTIONS != 0);
     #[cfg(not(debug_assertions))]
     true
 }
 
 /// Note that the calling thread holds (`true`) or no longer holds the buffers of a hot call's answer; taken while it holds a section is wrong, as
-/// [`note_full_section`]. Debug builds only.
+/// [`note_full_section`]. Debug builds only: `held` is not asked otherwise (a release kernel pays nothing for the note).
+#[inline]
 #[track_caller]
-pub fn note_hot_bufs(held: bool) {
+pub fn note_hot_bufs(held: impl FnOnce() -> bool) {
     #[cfg(debug_assertions)]
-    {
-        let sections = crate::irq::off(|| {
-            running_rec_opt().map_or(0, |r| {
-                r.note_bufs.store(held, Ordering::Relaxed);
-                r.full_sections.load(Ordering::Relaxed)
-            })
-        });
-        #[allow(clippy::panic)] // INVARIANT: as `note_full_section`'s
-        if held && sections > 0 {
-            forget_holdings();
-            panic!("a hot answer's buffers taken by a thread that holds {sections} full sections");
+    if !held() {
+        let _ = change_holds(|h| h & !HOT_BUFS);
+    } else if let Some(was) = change_holds(|h| h | HOT_BUFS) {
+        if was & !HOT_BUFS != 0 {
+            refuse_holds(was, "a take of a hot answer's buffers");
         }
     }
     let _ = held;
 }
 
 /// **A thread has one full section or one set of a hot answer's buffers, never two of these, wherever it can leave its hart** (HR2): what lets the
-/// charge made at its creation be for one section. Asked at every preemption point, window and block of a debug kernel. Interrupts off.
+/// charge made at its creation be for one section. And a thread that has given its charge back does not leave its hart before it ends. Asked where a
+/// debug kernel's thread can leave its hart: at a block, at a window, at a preemption point that switches, and (`calls::switch_point`) on a fault's
+/// path. One load. Interrupts off.
 #[cfg(debug_assertions)]
 #[track_caller]
-#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
-fn assert_holds_one(what: &str) {
+pub fn assert_holds_one(what: &str) {
     let Some(r) = running_rec_opt() else { return };
-    // (cleared before the panic, as below)
-    if r.uncharged.swap(false, Ordering::Relaxed) {
-        panic!("a thread that has given its charge back is at {what}");
-    }
-    let sections = r.full_sections.load(Ordering::Relaxed);
-    let bufs = r.note_bufs.load(Ordering::Relaxed);
-    if sections > 1 || (sections == 1 && bufs) {
-        // (cleared before the panic, whose own path turns interrupts on and switches)
-        r.full_sections.store(0, Ordering::Relaxed);
-        r.note_bufs.store(false, Ordering::Relaxed);
-        panic!("{sections} full sections and {bufs} hot buffers held at {what}");
+    let held = r.holds.load(Ordering::Relaxed);
+    if held > 1 && held != HOT_BUFS {
+        refuse_holds(held, what);
     }
 }
 
@@ -1871,13 +1867,12 @@ static UNCHARGED: AtomicU64 = AtomicU64::new(0);
 static UNCHARGED_PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The calling thread has given its charge back (HR2, `lifecycle::thread_over`): from here to its end it is not switched out, so there is at most one such
-/// thread a hart. Debug builds only: every preemption point and block asks.
+/// thread a hart. Debug builds only (`assert_holds_one`).
 pub fn note_uncharged() {
     #[cfg(debug_assertions)]
     {
         debug_assert!(!crate::irq::enabled(), "uncharged with interrupts on");
-        if let Some(r) = running_rec_opt() {
-            r.uncharged.store(true, Ordering::Relaxed);
+        if change_holds(|h| h | UNCHARGED_BIT).is_some() {
             let now = UNCHARGED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             UNCHARGED_PEAK.fetch_max(now, Ordering::Relaxed);
         }
@@ -2289,12 +2284,18 @@ pub fn preempt_point() {
         let was = irq::save_and_disable();
         crate::percpu::check_switch_allowed("thread::preempt_point");
         crate::percpu::check_no_owed_wakes("thread::preempt_point");
-        assert_holds_one("thread::preempt_point");
         irq::restore(was);
     }
     let me = crate::percpu::this();
     // (a hart that holds the others stopped keeps its thread: the switch is made at the first point after the hold, `need_resched` stays set)
     if me.need_resched.load(Ordering::Relaxed) && !me.stopping.load(Ordering::Relaxed) {
+        // (HR2: the thread leaves its hart here; a point that switches nothing asks nothing)
+        #[cfg(debug_assertions)]
+        {
+            let was = irq::save_and_disable();
+            assert_holds_one("a switch at a preemption point");
+            irq::restore(was);
+        }
         // (the hart makes its own designation right, then switches: the settle a wake deferred)
         reschedule_this_hart();
     }
@@ -3402,7 +3403,7 @@ pub fn exit() -> ! {
     irq::off(|| {
         let h = hart();
         #[cfg(debug_assertions)]
-        if running_rec_opt().is_some_and(|r| r.uncharged.swap(false, Ordering::Relaxed)) {
+        if change_holds(|h| h & !UNCHARGED_BIT).is_some_and(|h| h & UNCHARGED_BIT != 0) {
             UNCHARGED.fetch_sub(1, Ordering::Relaxed);
         }
         {

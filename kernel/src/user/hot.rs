@@ -417,7 +417,7 @@ fn take_answer() -> Option<kcore::fbox::FBox<Answer>> {
         give_answer(a);
         return None;
     }
-    thread::note_hot_bufs(a.has_bufs());
+    thread::note_hot_bufs(|| a.has_bufs());
     Some(a)
 }
 
@@ -429,7 +429,7 @@ fn take_bufs_back(a: &mut Answer) {
             drop(cell.put(r));
         }
     }
-    thread::note_hot_bufs(a.has_bufs());
+    thread::note_hot_bufs(|| a.has_bufs());
 }
 
 /// The answer's buffers to this hart for a sleep: a sleeper holds none of them (`kcore::observe::NoteBufs`, some 12 KiB). A second set on the
@@ -440,7 +440,7 @@ fn give_bufs(a: &mut Answer) {
         "a call sleeps with its wakes or notes not acted on"
     );
     if let Some(r) = a.take_bufs() {
-        thread::note_hot_bufs(false);
+        thread::note_hot_bufs(|| false);
         drop(crate::percpu::this().hot_bufs.put(r));
     }
 }
@@ -455,7 +455,7 @@ fn new_answer() -> Option<kcore::fbox::FBox<Answer>> {
 /// The answer back to this hart (the hart's own if it has none; another is dropped, with no lock held).
 fn give_answer(mut a: kcore::fbox::FBox<Answer>) {
     a.clear();
-    thread::note_hot_bufs(false);
+    thread::note_hot_bufs(|| false);
     drop(crate::percpu::this().hot_ans.put(a));
 }
 
@@ -560,7 +560,7 @@ fn finish_full(ans: &mut Answer) {
             // (refused only when the emergency reserve has none. A reference this call had to give back after that would find no room: a debug panic, one
             // reference leaked in release. A reply that was taken leaves the call's record none; a later reply goes to the full path, by its own refit)
             let _ = crate::heap::nofail(|| ans.refit());
-            thread::note_hot_bufs(ans.has_bufs());
+            thread::note_hot_bufs(|| ans.has_bufs());
         }
         Err(_) => finish_without_cx(ans),
     }
@@ -2298,7 +2298,7 @@ fn call_wait_reply(
         if ans.refit().is_err() {
             return cold(call);
         }
-        thread::note_hot_bufs(ans.has_bufs());
+        thread::note_hot_bufs(|| ans.has_bufs());
         let mut fallback = false;
         let r = read_message(
             cx,

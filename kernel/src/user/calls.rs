@@ -910,6 +910,9 @@ fn switch_point() {
         crate::percpu::this().held.with(|h| h.is_empty()),
         "a switch point on a fault's path with a lock held"
     );
+    // (HR2: asked whether or not a switch is wanted just now)
+    #[cfg(debug_assertions)]
+    thread::assert_holds_one("a switch point on a fault's path");
     thread::preempt_point();
 }
 
