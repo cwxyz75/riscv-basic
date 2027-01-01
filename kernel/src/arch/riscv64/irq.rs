@@ -68,6 +68,14 @@ pub fn off<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Is a timer interrupt pending on this hart (`sip.STIP`)? For a test that needs one before it lets interrupts in.
+pub fn timer_pending() -> bool {
+    let sip: usize;
+    // SAFETY: reads a CSR; no side effect.
+    unsafe { core::arch::asm!("csrr {}, sip", out(reg) sip, options(nomem, nostack)) };
+    sip & (1 << 5) != 0
+}
+
 /// T206: a window in a syscall's long loop. Interrupts are taken here (one nested trap at most: the handler only records `need_resched` and returns with
 /// interrupts off, `trap.rs` `window_trap`), then the switch a wake or a tick asked for happens at this depth, as at any preempt point. Called with
 /// **no lock held** (none of the hart's held set) between the slices of a sweep, a drain or a teardown.

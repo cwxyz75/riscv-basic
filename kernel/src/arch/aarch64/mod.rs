@@ -288,6 +288,9 @@ pub mod irq {
     pub fn window() {
         unimplemented!()
     }
+    pub fn timer_pending() -> bool {
+        unimplemented!()
+    }
     pub struct Kept;
     impl Kept {
         pub fn let_in(&mut self) {
