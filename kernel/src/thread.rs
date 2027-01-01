@@ -1267,7 +1267,8 @@ fn hart_idle_step() -> bool {
                 return true;
             }
             // (the epoch bag, which no other hart can empty: what is due goes back, a part at a time, before the caches it frees into are returned)
-            if klock::kdomain::reclaim_slots() > 0 {
+            // (nothing given back and items left: another hart is inside a read section, and the next round looks again)
+            if klock::kdomain::reclaim_slots() > 0 || klock::kdomain::pending() {
                 return true;
             }
             // (the magazines first: an emptied slab's frame goes to this hart's frame cache since T271, so the cache is flushed after them, FC1)

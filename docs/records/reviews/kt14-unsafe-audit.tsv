@@ -559,3 +559,4 @@ kernel/src/percpu.rs	e8c9ff3ea3fb	ok	HR1: tp holds &PerHart in kernel code (bind
 kernel/src/arch/aarch64/mod.rs	a2560eed4c8f	ok	HR1: a stub (AR1c), unimplemented; unsafe to match the riscv64 layer's contract
 kernel/src/arch/riscv64/cpu.rs	303d0cee590a	ok	HR1: the caller's contract (tp + offset is an aligned readable word); the body is the one load
 kernel/src/arch/riscv64/cpu.rs	496064e11837	ok	HR1: adds tp and the offset into a scratch register and loads one doubleword; writes no memory, no stack
+kernel/src/smp_tests.rs	d69522e8a6cd	ok	a drop that reads no pointer: it counts; unsafe only by the signature retire_raw takes

@@ -153,7 +153,7 @@ pub fn pinned() -> bool {
 
 /// Retire a block that has been taken out of its directory: freed when no reader can hold it (at once with no domain installed).
 ///
-/// A full bag means a hart was pinned for as long as the bag takes to fill, or no safe point reclaimed: the bag is emptied of what needs no registry
+/// A full bag means a hart was pinned for as long as the bag takes to fill, or no safe point reclaimed: what is due and needs no registry (a part of it, `SAFE_POINT_ITEMS`) is given back
 /// (the blocks) here and the retire tried again; a second refusal is a kernel bug and panics with the bag's counters (the item is never dropped).
 #[track_caller]
 pub(crate) fn retire_block(b: RawBlock) {
@@ -237,6 +237,11 @@ fn give_back(it: Item) {
     }
 }
 
+/// How many items the calling hart's bag holds (interrupts off for an exact answer).
+pub fn queued_here() -> u64 {
+    domain().map_or(0, |d| d.queued_here())
+}
+
 /// The safe point's reclaim (OSP5): what is due on this hart's bag goes back (blocks freed, slots to the sink). For a caller inside no read section
 /// (the end of a state section, or of a call that took no `OBJ0` and holds no lock); two loads (the domain, the items in all bags) when nothing waits.
 pub fn reclaim_slots() -> usize {
@@ -249,8 +254,8 @@ pub fn reclaim_slots() -> usize {
     d.reclaim_at_most(SAFE_POINT_ITEMS, give_back)
 }
 
-/// What one safe point gives back at most, with interrupts off (B1). A bag that a burst filled empties over the next safe points: a payment takes one
-/// between its slices, the idle loop goes round while anything comes back, and a refused retire gives back this many, of which it needs one.
+/// What one safe point gives back at most, with interrupts off (B1). A burst leaves more than this: the kernel's `drain_epoch_bag` (a payment, a teardown)
+/// takes part after part, the idle loop goes round while anything comes back, and a refused retire gives back this many, of which it needs one.
 pub const SAFE_POINT_ITEMS: usize = 32;
 
 /// Give back what is due on this hart's bag: blocks are freed, and a slot goes to `slot` (the tests' own; the kernel uses [`reclaim_slots`]).

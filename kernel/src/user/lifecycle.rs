@@ -220,6 +220,9 @@ pub(crate) fn teardown(pid: u64) -> i32 {
     super::wake::pay_dying();
     dying::note(index, pid, dying::Stage::Memory);
     teardown_memory(pid, process); // (ends the record of the process, `dying::done`, before the cell goes back)
+                                   // (the handle directory's blocks were retired just now, after the last payment: they go back before TERMINATED is raised)
+    super::drain_epoch_bag();
+    irq::window();
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
@@ -237,6 +240,8 @@ pub(crate) fn teardown(pid: u64) -> i32 {
 /// process is counted, so the sync reads a live record and live objects, and the signal never rises before what the process was charged is back.
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
+    // (what the teardown leaves in this hart's bag as the process is declared over, `debug_stat` 460)
+    LEFT_AT_END.store(irq::off(klock::kdomain::queued_here), Ordering::Relaxed);
     super::call::with_section(|s| {
         // (the ledger's gate for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before the ledger's gate; the count the
         // signals are brought up to date from is read under each object's own lock)
@@ -528,6 +533,9 @@ pub fn forget_hart(hart: usize) {
 /// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
+/// The items in the tearing hart's epoch bag when the last process ended (the suite reads it: a teardown leaves none).
+pub(super) static LEFT_AT_END: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: at most 64; B1: a chunk of 32 is under 100 thousand instructions in the
 /// release kernel; sixteen would cost a process's end more than it may).
 const TEARDOWN_CHUNK: u64 = 32;

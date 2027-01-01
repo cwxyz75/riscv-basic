@@ -13,17 +13,19 @@
 //! * **Advance** ([`Domain::advance`]): moves the global epoch by one when every pinned participant has seen the current one.
 //! * **Reclaim** ([`Domain::reclaim`]): gives back a bag's items whose tag is two epochs old: by then the epoch has advanced twice since the retire,
 //!   and each advance needed every pinned hart to have seen the epoch it left, so no section that began before the removal is still open. It runs
-//!   from the hart's own safe points (the kernel's: the end of each state section, `user::epoch_safe_point`; a hart that goes idle keeps its bag until its next section) with no lock held; the callback is the caller's, and this module allocates
-//!   nothing there.
+//!   from the hart's own safe points (the kernel's: the end of each state section, `user::epoch_safe_point`, its drain after a burst,
+//!   `user::drain_epoch_bag`, and the idle loop), and from a retire that finds the bag full (`kdomain`: with the retirer's locks); the callback is the
+//!   caller's, and this module allocates nothing there.
 //!
 //! **Bounded memory.** (`reclaim` moves the epoch on itself, at most twice, until the newest item is due; a refused retire always attempts an advance.) Sections are short (KW1: no wait and no switch point inside one), so the epoch advances whenever each hart leaves its section
-//! for a moment, and a bag holds a few items **if its hart reaches a safe point and reclaims**. The contract is the caller's: a hart retires at most
-//! `bag_cap - trigger` items between two safe points that call [`Domain::reclaim`], and calls it when a retire says [`Retired::ReclaimDue`]. A safe point may take a part
-//! ([`Domain::reclaim_at_most`]): a bag a burst filled then empties over the next ones, and a refused retire, which needs one place, finds due items. A hart that
+//! for a moment, and a bag holds a few items **if its hart reclaims**. The contract is the caller's: a hart retires at most
+//! `bag_cap - trigger` items between two safe points that call [`Domain::reclaim`], and calls it when a retire says [`Retired::ReclaimDue`]. A safe point
+//! may take a part ([`Domain::reclaim_at_most`]); whoever retired a burst then reclaims part after part until the bag is empty, for **no other hart can
+//! empty it** and this one may reach no further safe point. A hart that
 //! holds `trigger` items tries to advance on every `stride`th retire (a sixty-fourth of the room above the trigger, at least 1); one that holds `bag_cap` of them is refused: `Err(`[`Full`]`(item))`, counted in
-//! [`BagStats::refused`]. A refusal means either a section held past its rules (some hart has been pinned for as long as the bag takes to fill) or a
-//! caller that did not reach a safe point; either is a kernel bug, and the item, which is already out of its table, must not be dropped (its slot would
-//! leak): the caller reclaims, which it can do only from a point with no lock held, and retries, or panics with the counters.
+//! [`BagStats::refused`]. The item, which is already out of its table, must not be dropped (its slot would leak): the caller reclaims what is due and
+//! retries (the callback needs no lock but the allocator's, so this is done inside the retire), or panics with the counters: a second refusal means a
+//! section held past its rules (some hart pinned for as long as the bag takes to fill).
 //!
 //! The model checks of this protocol are `klock/tests/epoch_concurrency.rs` (loom and shuttle, with the negative controls `fault-epoch-*`).
 
@@ -215,6 +217,13 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
     /// Does any hart's bag hold an item? One load: the quick look of a safe point, before [`Domain::pending_here`].
     pub fn pending_anywhere(&self) -> bool {
         self.queued.0.load(Ordering::Relaxed) != 0
+    }
+
+    /// How many items the calling hart's bag holds (as [`Domain::pending_here`]: exact with interrupts off).
+    pub fn queued_here(&self) -> u64 {
+        self.parts
+            .get(M::hart())
+            .map_or(0, |p| p.queued.load(Ordering::Relaxed))
     }
 
     /// Does the calling hart's bag hold an item? Exact when the hart cannot move (interrupts off, as at the kernel's safe points);
@@ -412,9 +421,8 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         self.reclaim_at_most(usize::MAX, f)
     }
 
-    /// [`Domain::reclaim`] of at most `max` items, the oldest first: the rest stay due for the next safe point. A safe point that holds interrupts off
-    /// bounds its section by this (a full bag is thousands of items); it keeps the bag bounded as long as `max` is no less than what a hart retires
-    /// between two of them.
+    /// [`Domain::reclaim`] of at most `max` items, the oldest first: the rest stay due. A safe point that holds interrupts off bounds its section by this (a
+    /// full bag is thousands of items); a caller that may have retired more than `max` calls it again until [`Domain::pending_here`] is false.
     pub fn reclaim_at_most(&self, max: usize, mut f: impl FnMut(T)) -> usize {
         let cap = self.cfg.bag_cap;
         // a safe point moves the epoch itself (at most twice: one look at every hart each) until the newest item is due, so that a hart that follows
