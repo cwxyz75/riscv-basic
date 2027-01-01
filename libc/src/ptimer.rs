@@ -320,13 +320,15 @@ extern "C" fn notify_thread(arg: *mut c_void) -> *mut c_void {
 }
 
 /// Run `f(value)` on a thread made for it (detached, every signal blocked: the notifier's mask, which it inherits).
-fn spawn_notify(f: extern "C" fn(usize), value: usize, stack: u64, sched: (u8, bool)) {
+fn spawn_notify(f: extern "C" fn(usize), value: usize, stack: u64, sched: (u8, bool)) -> bool {
     let arg = alloc::boxed::Box::into_raw(alloc::boxed::Box::new((f, value)));
     if !crate::thread::start_detached(notify_thread, arg.cast(), stack, sched) {
         // (no room for a thread: this expiry's notification is lost, as on Linux)
         // SAFETY: no thread took the box.
         drop(unsafe { alloc::boxed::Box::from_raw(arg) });
+        return false;
     }
+    true
 }
 
 /// The thread that makes the `SIGEV_THREAD` ones, a library thread as the signal thread is: that one only marks the timer and wakes it, and so takes
@@ -348,7 +350,14 @@ extern "C" fn notifier(_arg: usize, _tid: usize) -> ! {
                 _ => None,
             });
         match next {
-            Some((f, value, stack, sched)) => spawn_notify(f, value, stack, sched),
+            Some((f, value, stack, sched)) => {
+                if !spawn_notify(f, value, stack, sched) && crate::thread::none_live() {
+                    // (the program's last thread ended while this one was being made: nobody else is left to end the process)
+                    drop(quiet);
+                    drop(entry);
+                    crate::stdlib::exit(0);
+                }
+            }
             None => {
                 drop(quiet);
                 drop(entry);

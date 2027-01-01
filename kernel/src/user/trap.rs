@@ -1474,6 +1474,11 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         let at = crate::iommu::vector_route(objs, p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
+    // 455 (T284): a test's spinner says it has reached its spin; counts up and answers 0.
+    if a[1] == 455 {
+        crate::smp::SPINNERS_READY.fetch_add(1, Ordering::SeqCst);
+        return 0;
+    }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
     // the host covered the window from `a2` (nanoseconds on the clock `clock_ns` reads) to now for a test whose bound is `a3`
     // microseconds (two harts took a timer interrupt more than `a3` late inside it, `kcore::pause::covering`, or one hart was shown not to
