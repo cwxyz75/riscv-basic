@@ -99,3 +99,7 @@ know about) is DL9.
 - **1C, dynamic programs exist**: `crt1`, the build rules and the fixtures, `check_pie.py`'s dynamic rule (needs 6A).
 - **1D, the loader in libos** (needs 1A, 1B, 1C and DL6's 6C): its own pull request and Fable review.
 - **1E, the loader services** (needs 1B).
+
+**2027-01-02 (slice 1A, `dynload`).** The pure half is the crate `dynload` (parse, lookup, binding, relocation, load and init order, static TLS).
+RISC-V has no `R_RISCV_GLOB_DAT`: a GOT word is `R_RISCV_64`. "A reference to `name@V` binds only to that version" is taken to the letter: an
+unversioned definition ahead in search order does not interpose on it (glibc and musl would let it).
