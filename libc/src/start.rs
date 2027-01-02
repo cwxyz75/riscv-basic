@@ -71,7 +71,9 @@ unsafe fn start(main: Main) -> i32 {
     let env: &'static rt::startup::Env = alloc::boxed::Box::leak(alloc::boxed::Box::new(env));
     crate::native::keep(env);
     crate::spawn::init(env.handle(Role::ServiceSpawn).unwrap_or(0));
-    crate::sig::init();
+    if !crate::sig::init() {
+        return rt::startup::EXIT_BAD_STARTUP;
+    }
     crate::wallclock::init(
         env.handle(Role::Clock).unwrap_or(0),
         env.handle(Role::ClockStep).unwrap_or(0),

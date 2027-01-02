@@ -1,0 +1,53 @@
+# The C ABI of `libos.so`
+
+`libos.so` (DL6, OD423) is the one shared object of user space: the native runtime, the C library and (DL1) the loader. What programs compile against is
+its C ABI. Changed in place with the code.
+
+## The list
+
+`libos/symbols.txt` is every export, as `name@NODE`. The build fails (`scripts/check_libos.py`, run by every user build) unless the built `.dynsym` is
+exactly that list.
+
+- `LIBOS_1` is the interface. It is not released yet, so a line may still move or go; once released it only grows, and a later addition may open
+  `LIBOS_2`. An export is never changed in place: a new meaning is a new name or a new version.
+- `LIBOS_PRIVATE` is the library's test hooks. No interface: they may change and go, and a program that is not a test of the library binds none.
+- A C name the library defines and does not export is in `libos/local.txt`. No Rust-ABI name is exported.
+- A Rust program declares exports only in `os/src/ffi.rs`; `scripts/check_os.py` fails a declaration that the list does not have at `LIBOS_1` or whose
+  signature is not the library's.
+
+## Two families of call
+
+- **The C calls** (`libc/include/`): POSIX and C, with their own conventions (`-1` and `errno`, or an `errno` value as the result, as each one's standard
+  says). They are most of the surface, and what a Rust program uses through `os`: one descriptor table, one set of signal and cancellation rules.
+- **The `os_*` calls** (`libc/include/os.h`, generated from the definitions): only what POSIX has no call for. One that can fail answers a status, 0 or
+  negative; none returns a Rust type or unwinds.
+
+| Call | What it does |
+|---|---|
+| `__libos_start_main(main)` | The one start of a program: below. Never returns. |
+| `os_panic(text, len)` | `##PANIC user program: <text>` and the `##TRACE` line, exit status 101. Never returns. |
+| `os_debug_print(text, len)` | Writes to the kernel's debug output. A program without the debug resource is refused. |
+
+## Buffers and ownership
+
+- A buffer is the caller's: a pointer and a length, read or written during the call and not kept, unless the call's standard says it is kept (`putenv`,
+  `setvbuf`).
+- What the library allocates for a caller has its own free (`freeaddrinfo`, `closedir`, `globfree`, `regfree`), or is freed with `free`.
+- A handle is opaque: a descriptor number, a `FILE *`, a `pthread_t`. Kernel handles and the protocols are inside the library.
+- A failure to allocate is an answer (`NULL`, `ENOMEM`), never an abort.
+
+## The start
+
+A program's entry calls `__libos_start_main(main)` once, with nothing of the library run before it. The call reads the startup message and the descriptor
+bundle, sets up the environment, the descriptor table (0 to 2 are never empty) and signals, calls `main(argc, argv)`, then runs the `atexit` handlers,
+flushes the streams and exits with `main`'s answer.
+
+A dynamic program's `_start` is only that call (`crt1` for C, `os::entry!` for Rust). A static program's entry is `rt`'s, which calls the same code.
+
+Panics inside the library have no file and line (`-Zlocation-detail=none` on the library's build): the `##TRACE` line says where.
+
+## What every process pays
+
+The library's writable segments (RELRO, data, bss) are private pages of every process that runs it. `libos/budget.txt` is the most a build may have, for
+each build profile, at the figure measured; `scripts/check_libos.py` fails a build over it. A rise changes the line in the same pull request, with the
+reason. Large state that a process may never use does not belong in a static: make its room on the heap at the start, as the real-time signal batches are.

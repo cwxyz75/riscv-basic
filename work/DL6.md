@@ -85,3 +85,7 @@ refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b, OD454]
   the private pages, then the budget at the figure measured; `os.h`; `LIBOS-ABI`. The ticket's Fable review of the boundary follows it.
 - DL1's slices (1A to 1E) are in `work/DL1.md`.
 - The C library is not on falloc: D43 (a decision, with the interim answer adopted).
+- **6C, done** (this ticket stays open until the epic's smoke). The start is `__libos_start_main` (`libc/src/start.rs`); `os/` and `apps/oshello`; `os.h` and
+  `scripts/check_os.py`; `docs/reference/LIBOS-ABI.md`. The Rust surface is the C calls with safe types (the plan's Q1): the only `os_*` calls are `os_panic` and
+  `os_debug_print`. A call that answers a kernel handle (a startup handle by role or name, a File for a path) is added when a program can use a handle.
+  Private pages: debug 38 to 15, release 19 to 13 (no panic locations in the library, 19 pages; the real-time signal batches on the heap, 4).
