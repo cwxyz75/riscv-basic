@@ -43381,7 +43381,7 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     shell_script_output_dev(script, None)
 }
 
-/// [`shell_script_output`], the shell given the connection `dev` as its `/dev` (`Role::DevDir`).
+/// [`shell_script_output`], the shell given the connection `dev` as its `/dev` (`Role::DevDir`), and then the programs' root too.
 fn shell_script_output_dev(
     script: &[u8],
     dev: Option<u64>,
@@ -43417,6 +43417,10 @@ fn shell_script_output_dev(
     if let Some(d) = dev {
         roles.push((Role::DevDir, give.len() as u32));
         give.push(d);
+        // (with it the programs' root, as a session's shell has: redirections are opened there)
+        let programs = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
+        roles.push((Role::FsRoot, give.len() as u32));
+        give.push(programs.ch);
     }
     let s = startup_of_vecs(vec![b"sh".to_vec()], vec![], vec![], roles);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -47524,8 +47528,8 @@ fn a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on() ->
     dead_end_case("run", true, None)
 }
 
-/// OT5: a program the harness starts with a bundle and no stream role prints to the pipe the bundle names.
-fn a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe() -> Outcome {
+/// OT5: a program the harness starts with a bundle prints to the pipe the bundle names.
+fn a_program_given_a_bundle_prints_to_its_pipe() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/echo")?;
     let image = rt::spawn::ImageRef {
@@ -47552,7 +47556,9 @@ fn a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe() -> Outcome {
 
 /// OT6 (S4-SPEC, the amendments of 2026-12-30 (sixth) and (seventh)): every starter gives descriptor 1 the same way. From a real shell and from a C program, to a Rust
 /// program and to a C one: the program says whether descriptor 1 is the terminal, its line arrives where descriptor 1 leads, it is the terminal only when it was
-/// given the terminal, and it exits 0. (A shell has no way to name a socket as a program's output and holds none: the socket rows are the C starter's.)
+/// given the terminal, and it exits 0. (A shell has no way to name a socket as a program's output and holds none: the socket rows are the C starter's. A program the shell runs that
+/// exits with anything but 0 is a line of the shell's, `sh: ...: exit status N`, so the shell rows' statuses are in what is compared.) The shell is given the
+/// programs' root (`Role::FsRoot`), as a session gives it: its redirections are opened there.
 fn every_starter_gives_descriptor_1_the_same_way() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/devd")?;
@@ -47607,6 +47613,18 @@ fn a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe() -> Outcom
         String::from_utf8_lossy(&said),
         "env: status 0, marked tty=0\nDONE\n",
         "what the program started with the strings said"
+    );
+    Ok(())
+}
+
+/// OT6: the shell's reading of a spawn request with no standard-stream handles. A request with no bundle starts a program, whose descriptors 0 to 2 are dead ends
+/// (it writes to one and exits 0); a request in the old shape, three handles for the streams, is refused `BAD_REQUEST`, and the handles it carried are closed.
+fn a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs() -> Outcome {
+    let (said, _) = shell_script_output(b"hello badspawn\necho DONE\n")?;
+    ensure_eq!(
+        String::from_utf8_lossy(&said),
+        "no bundle: status 0, exit 0\nstream handles: refused, closed\nDONE\n",
+        "what the requester saw"
     );
     Ok(())
 }
@@ -87249,8 +87267,8 @@ pub fn app_main() -> i32 {
             a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on,
         ),
         (
-            "a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe",
-            a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe,
+            "a_program_given_a_bundle_prints_to_its_pipe",
+            a_program_given_a_bundle_prints_to_its_pipe,
         ),
         (
             "every_starter_gives_descriptor_1_the_same_way",
@@ -87259,6 +87277,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe",
             a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe,
+        ),
+        (
+            "a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs",
+            a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs,
         ),
         (
             "a_launcher_never_reads_a_bundle",
@@ -89763,7 +89785,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 373] = [
+    const SHARD_J: [&str; 374] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -89979,9 +90001,10 @@ pub fn app_main() -> i32 {
         "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2",
         "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2",
         "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
-        "a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe",
+        "a_program_given_a_bundle_prints_to_its_pipe",
         "every_starter_gives_descriptor_1_the_same_way",
         "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe",
+        "a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs",
         "a_launcher_never_reads_a_bundle",
         "a_program_that_dies_before_reading_its_bundle_leaks_nothing",
         "a_spawned_childs_output_continues_the_parents_offset",

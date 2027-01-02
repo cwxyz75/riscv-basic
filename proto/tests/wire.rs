@@ -267,7 +267,7 @@ fn startup_rejects_every_kind_of_malformation() {
     let mut r = good.clone();
     r[n - 8] = 3;
     assert_eq!(d(&r, 3), Err(StartupError::DuplicateRole));
-    // the same handle index twice (stdout also uses index 1)
+    // the same handle index twice (the second role also uses index 1)
     let mut x = good.clone();
     x[n - 4] = 1;
     assert_eq!(d(&x, 3), Err(StartupError::DuplicateHandle));

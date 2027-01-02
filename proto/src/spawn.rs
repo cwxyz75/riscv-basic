@@ -49,8 +49,6 @@ pub const fn handle_count(bundle: bool, pid: bool, in_vmo: bool) -> usize {
 pub const FLAG_STRINGS_VMO: u32 = 1;
 /// The most bytes of a request that carries its strings inline: one channel message.
 pub const MAX_BYTES: usize = abi::limits::MAX_MSG_BYTES;
-/// The handles of a request whose strings are in a VMO.
-pub const HANDLES_WITH_VMO: usize = HANDLES + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request<'a> {
@@ -589,7 +587,7 @@ mod tests {
         let r = decode(&b).unwrap();
         assert!(r.bundle);
         assert_eq!(r.handle_count(), 1);
-        assert_eq!(handle_count(false, false, true), HANDLES_WITH_VMO);
+        assert_eq!(handle_count(false, false, true), 1);
         assert_eq!(handle_count(true, true, true), MAX_HANDLES);
         // a registration: the flag, and two more handles
         let Encoded::Inline(p) = encode_registered(7, b"ls", &[b"ls"], &[], true, true).unwrap()

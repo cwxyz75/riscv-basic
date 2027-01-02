@@ -421,14 +421,14 @@ impl Drop for Job {
 /// the launcher's answer gave, kept in its [`Broker`]) and bound on the shell's port under `KEY_TASK | pid`: the shell has no thread for it and goes on serving every other
 /// program, and the program's channel is not read until this is answered. What the stall holds (the request's record and buffer, the strings' room) is the program's: one
 /// request per program, which costs it one record and at most 64 KiB of buffer. The program closing its channel, or ending, drops this, which closes the request (the cancel);
-/// the streams the request carried are closed with it.
+/// the handles the request carried are closed with it.
 struct PendingSpawn {
     reader: Option<rt::aread::Reader>,
     /// The strings' VMO the program sent (ours, only read), closed after the reader.
     vmo: u64,
     /// The request's message (the strings' length and the rest of the head are in it) and the request's handles (its bundle among them).
     msg: Vec<u8>,
-    streams: Vec<u64>,
+    handles: Vec<u64>,
     /// The reply id of the request's call (`channel_read`'s `a3`, CALL2): the answer goes to it. 0: the program wrote its request and reads the reply.
     rid: u64,
 }
@@ -438,7 +438,7 @@ impl Drop for PendingSpawn {
         // (the request first: the cancel; then the VMO it read)
         self.reader = None;
         sys::handle_close(self.vmo);
-        close_all(&self.streams);
+        close_all(&self.handles);
     }
 }
 
@@ -1604,13 +1604,13 @@ impl Os {
             Ok(b) => Strings::Read(b),
             Err(c) => Strings::Failed(c),
         };
-        let (msg, streams, rid) = (
+        let (msg, handles, rid) = (
             core::mem::take(&mut p.msg),
-            core::mem::take(&mut p.streams),
+            core::mem::take(&mut p.handles),
             p.rid,
         );
         drop(p);
-        let keep = self.serve_spawn(pid, &msg, &streams, strings, rid);
+        let keep = self.serve_spawn(pid, &msg, &handles, strings, rid);
         // (no room to watch the channel again: the program loses it, as for any resource the shell lacks)
         if !(keep && ch_watched) {
             self.drop_broker(pid);
@@ -1654,7 +1654,7 @@ impl Os {
                 end(h);
             }
         };
-        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read here, once, and the handle closed)
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its last handle: read here, once, and the handle closed)
         let block: Vec<u8>;
         let mut hs = hs;
         let req = match proto::spawn::decode_message(msg) {
@@ -1685,13 +1685,13 @@ impl Os {
                         // (T377, AVR5: the VMO is the program's, whatever backs it: read with read requests, charged to the asking program's job and bound on the shell's
                         // port, the request pending until the read has ended; the shell makes no thread and names no job of its own)
                         let vmo = hs[hs.len() - 1];
-                        let streams = hs[..hs.len() - 1].to_vec();
+                        let handles = hs[..hs.len() - 1].to_vec();
                         let len = head.strings_len;
                         let key = u64::from(asker);
                         let payer = self.chains.broker(asker).map_or(0, |b| b.job.0.get());
                         let refuse = |st: i32, keep: bool| {
                             sys::handle_close(vmo);
-                            close_all(&streams);
+                            close_all(&handles);
                             reply(st, 0, None);
                             keep
                         };
@@ -1722,7 +1722,7 @@ impl Os {
                             reader: Some(reader),
                             vmo,
                             msg: msg.to_vec(),
-                            streams,
+                            handles,
                             rid,
                         };
                         self.unwatch(KEY_BROKER | key);
@@ -2145,8 +2145,9 @@ impl Os {
     }
 
     /// Open `path` for a redirection: where the shell may open it by name, and in a file server's own answer. `/tmp` is the shell's own scratch directory (the parent
-    /// of the programs' private ones) and `/dev` the device server's, not parts of the image. **A file opened for writing is in the programs' account** (the
-    /// connection the programs' are made from), `/tmp` included: a program writes through it, and nothing a program does may take the shell's own room (OD191).
+    /// of the programs' private ones) and `/dev` the device server's, not parts of the image. **A file opened on the memory filesystem is in the programs' account**
+    /// (the connection the programs' are made from), `/tmp` included and for reading too: a program reads and writes through it, and nothing a program does may
+    /// take the shell's own room (OD191).
     /// OD495: wherever the file system lets it be written, as for a program; the server refuses a read-only place.
     fn open_file(&mut self, path: &str, mode: OpenMode) -> Result<OpenFile, HostError> {
         let write = !matches!(mode, OpenMode::Read);
@@ -2163,7 +2164,7 @@ impl Os {
         let scratch = rel.strip_prefix(b"tmp/");
         let (dir, under) = match (device, scratch) {
             (Some(under), _) => (self.dev.as_mut(), under),
-            (None, _) if write && self.full_root.is_some() => (self.full_root.as_mut(), &rel[..]),
+            (None, _) if self.full_root.is_some() => (self.full_root.as_mut(), &rel[..]),
             (None, Some(under)) => (self.tmp.as_mut(), under),
             (None, None) if write => (None, &rel[..]),
             (None, None) => (Some(&mut self.root), &rel[..]),
@@ -2619,6 +2620,9 @@ impl Os {
             ($what:expr, $e:expr) => {{
                 sys::handle_close(vmo);
                 close_all(&forward);
+                if let Some(b) = self.pending_broker.take() {
+                    b.close();
+                }
                 return Err(refused($what, $e));
             }};
         }

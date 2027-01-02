@@ -120,6 +120,78 @@ fn read_to_end(h: u64) -> Vec<u8> {
     out
 }
 
+/// OT6 `hello badspawn`: two requests to the shell (`spawn`) that no library writes. One with no bundle: the program is started and writes to its dead ends. One
+/// in the old shape, three handles for the standard streams: refused, and the handles are closed (the other end of their socket says so). The shell ends the
+/// channel after the second.
+fn bad_spawn(spawn: u64) -> i32 {
+    let process = PROCESS.load(Ordering::Relaxed);
+    let request = |txid: u32, extra: &[u64]| -> bool {
+        let Ok(mut registration) = rt::pid::register((process != 0).then_some(process)) else {
+            return false;
+        };
+        let Ok(proto::spawn::Encoded::Inline(head)) = proto::spawn::encode_registered(
+            txid,
+            b"hello",
+            &[b"hello", b"args", b"child", b"bare"],
+            &[],
+            false,
+            registration.is_some(),
+        ) else {
+            return false;
+        };
+        let mut hs = [0u64; 5];
+        let mut n = extra.len();
+        hs[..n].copy_from_slice(extra);
+        if let Some(r) = registration.as_mut() {
+            hs[n] = r.take_conn();
+            hs[n + 1] = r.take_token();
+            n += 2;
+        }
+        rt::sys::channel_write(spawn, head.as_ptr(), head.len(), hs.as_ptr(), n).status == 0
+    };
+    if !request(1, &[]) {
+        return 81;
+    }
+    let Some((status, child)) = spawn_reply(spawn) else {
+        return 82;
+    };
+    let w = rt::sys::object_wait(
+        child,
+        rt::abi::signals::TERMINATED,
+        rt::sys::clock_get() + 60_000,
+    );
+    if w.status != 0 {
+        return 83;
+    }
+    let code = rt::sys::process_exit_code(child).a1 as i64;
+    say(alloc::format!("no bundle: status {status}, exit {code}\n").as_bytes());
+    let s = rt::sys::socket_create();
+    let (ours, theirs) = (s.a1 as u64, s.a2 as u64);
+    let mut streams = [theirs; 3];
+    for h in streams.iter_mut().skip(1) {
+        *h = rt::sys::handle_duplicate(theirs, rt::abi::rights::Rights::SAME.0).a1 as u64;
+    }
+    if !request(2, &streams) {
+        return 84;
+    }
+    let refused =
+        matches!(spawn_reply(spawn), Some((st, 0)) if st == proto::file::status::BAD_REQUEST);
+    let closed = rt::sys::object_wait(
+        ours,
+        rt::abi::signals::PEER_CLOSED,
+        rt::sys::clock_get() + 60_000,
+    )
+    .status
+        == 0;
+    say(alloc::format!(
+        "stream handles: {}, {}\n",
+        if refused { "refused" } else { "not refused" },
+        if closed { "closed" } else { "held" }
+    )
+    .as_bytes());
+    0
+}
+
 /// A relocated pointer to this: DL2 puts the pointer in RELRO (`.data.rel.ro`).
 static RELRO_TARGET: u8 = 7;
 static RELRO_WORD: &u8 = &RELRO_TARGET;
@@ -623,6 +695,13 @@ fn run() -> i32 {
             env.startup.args.len()
         );
         return if say(line.as_bytes()) { 0 } else { 91 };
+    }
+    // (OT6) `hello badspawn`: see `bad_spawn`
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"badspawn") {
+        let Some(spawn) = env.handle(Role::ServiceSpawn) else {
+            return 80;
+        };
+        return bad_spawn(spawn);
     }
     // (DL4) `hello relro`: see `relro`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"relro") {
