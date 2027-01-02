@@ -124,6 +124,15 @@ int main(int argc, char **argv) {
         printf("hello from a dynamic C program, data %d\n", a_data);
         return 0;
     }
+    /* (DL9: stay, so that many instances are alive at once and what each holds can be read: say so, then read to the end of input) */
+    if (strcmp(mode, "hold") == 0) {
+        puts("ready");
+        fflush(stdout);
+        char c;
+        while (read(0, &c, 1) > 0) {
+        }
+        return 0;
+    }
     if (strcmp(mode, "relro") == 0) return relro("program", ro_words) | relro("library", a_ro);
     if (strcmp(mode, "tls") == 0) return tls();
     if (strcmp(mode, "fork") == 0) return forks(argv);

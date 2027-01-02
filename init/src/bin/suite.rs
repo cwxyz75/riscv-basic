@@ -73441,6 +73441,245 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     )
 }
 
+/// The instances of each program that [`n_instances_share_their_images`] has alive at once.
+const SHARERS: usize = 20;
+
+/// What each start of [`sharers`] left charged, in pages: the instance's own job, the file server's (the owner of the program's File), and what the
+/// machine's commit fell by, which counts every owner, `libos.so`'s image among them.
+struct Sharing {
+    own: [u64; SHARERS],
+    owner: [u64; SHARERS],
+    machine: [u64; SHARERS],
+}
+
+fn commit_room() -> Result<u64, Detail> {
+    sys::machine()
+        .map(|m| m.commit_room)
+        .map_err(|_| detail("the machine's commit"))
+}
+
+/// Start [`SHARERS`] instances of `name` in `dir` with `args`, each from a File of its own and in a job of its own, read what each start charged once
+/// the instance has said it is running (`ready`), and end them all when the last is up. `service`: the loader service of a dynamic program.
+fn sharers(
+    dir: &mut Fs,
+    name: &[u8],
+    args: &[&[u8]],
+    service: Option<u64>,
+    owner_job: u64,
+    ready: impl Fn(&Running) -> Outcome,
+) -> Result<Sharing, Detail> {
+    let mut seen = Sharing {
+        own: [0; SHARERS],
+        owner: [0; SHARERS],
+        machine: [0; SHARERS],
+    };
+    let mut alive = Vec::new();
+    let root = root_job()?;
+    for i in 0..SHARERS {
+        let (x, len) = exec_file(dir, name)?.map_err(|s| detail(&format!("the exec form: {s}")))?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let before = commit_room()?;
+        let (in_w, in_r) = socket()?;
+        let (out_r, out_w) = socket()?;
+        let mut roles = vec![(Role::Descriptors, 0)];
+        let mut handles = vec![stdio_bundle(Some(in_r), out_w)?];
+        if let Some(ch) = service {
+            roles.push((Role::LoaderService, 1));
+            handles.push(rt::ldsvc::clone_of(ch, 0).map_err(|_| msg_at(line!()))?);
+        }
+        let s = startup_of_vecs(
+            args.iter().map(|a| a.to_vec()).collect(),
+            vec![],
+            vec![],
+            roles,
+        );
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let proc = load_file(x, len, &bytes, &handles, j)?;
+        sys::handle_close(x);
+        let p = Running {
+            proc,
+            input: in_w,
+            output: out_r,
+        };
+        ready(&p)?;
+        seen.own[i] = job_use(j, R::Pages)?.0;
+        seen.owner[i] = job_use(owner_job, R::Pages)?.0;
+        seen.machine[i] = before.saturating_sub(commit_room()?);
+        alive.push((p, j));
+    }
+    for (p, j) in alive {
+        p.end(false)?;
+        sys::handle_close(j);
+    }
+    sys::handle_close(root);
+    Ok(seen)
+}
+
+/// The pages of the segments of the boot image's `name` that an instance does not share (what it writes, or what is not whole pages of the file) and of
+/// those it does, from its program headers (read here: the loaders under test have their own readers).
+fn private_and_shared_pages(bi: u64, name: &[u8]) -> Result<(u64, u64), Detail> {
+    let (off, len) = image_entry(bi, name)?;
+    let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the image"))?;
+    let word = |at: usize, n: usize| -> Result<u64, Detail> {
+        let b = bytes.get(at..at + n).ok_or_else(|| msg_at(line!()))?;
+        Ok(b.iter().rev().fold(0, |v, &b| v << 8 | u64::from(b)))
+    };
+    let (table, size, count) = (word(32, 8)?, word(54, 2)?, word(56, 2)?);
+    let (mut private, mut shared) = (0, 0);
+    for i in 0..count {
+        let h = (table + i * size) as usize;
+        // (PT_LOAD; PF_W)
+        if word(h, 4)? != 1 {
+            continue;
+        }
+        let write = word(h + 4, 4)? & 2 != 0;
+        let (vaddr, filesz, memsz) = (word(h + 16, 8)?, word(h + 32, 8)?, word(h + 40, 8)?);
+        let pages = (vaddr + memsz).div_ceil(4096) - vaddr / 4096;
+        if !write && memsz == filesz {
+            shared += pages;
+        } else {
+            private += pages;
+        }
+    }
+    Ok((private, shared))
+}
+
+/// What a dynamic instance's job is charged beyond its modules' own pages and the committed top of its stack, at most: its first heap, thread blocks and
+/// page tables (64 pages measured). Far under `libos.so`'s text, so that a copy of it does not fit.
+const DYNAMIC_OVERHEAD_PAGES: u64 = 96;
+
+/// What a start may move in the machine's commit beside the instance's own job (25 pages measured): this suite's own sockets and job, and the server's
+/// records of one more File and connection. Judged on the median of the starts, as a single start can take a chunk of a cache.
+const START_NOISE_PAGES: u64 = 48;
+
+/// What the job of one instance of the program `bytes` is charged when nothing of it can be shared: started from a VMO that can be written.
+fn copied_instance(bytes: &[u8]) -> Result<u64, Detail> {
+    let copy = vmo((bytes.len() as u64).div_ceil(4096))?;
+    ensure_eq!(sys::vmo_write_all(copy, 0, bytes), 0, "the copy");
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let (start, input, output, std) = hello_startup(&[b"hello"])?;
+    let proc = load_file(copy, bytes.len() as u64, &start, &[std], j)?;
+    sys::handle_close(copy);
+    let p = Running {
+        proc,
+        input,
+        output,
+    };
+    p.answers()?;
+    let own = job_use(j, R::Pages)?.0;
+    p.end(false)?;
+    sys::handle_close(j);
+    Ok(own)
+}
+
+/// DL9: twenty instances of a program, and of one that uses `libos.so` (`dyntest`, with `libdyna.so` of the file server's `/lib`), share their images,
+/// by the charges: each instance's job is charged its private pages alone, the owner of the program's File is charged no more after the first, and the
+/// machine's commit falls by what the instance's job is charged, whoever else might have paid for a copy.
+fn n_instances_share_their_images() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let root = root_job()?;
+    let mj = job(root, 1, 16, 8192)?;
+    sys::handle_close(root);
+    let (ch, theirs) = channel()?;
+    let (_p, mut fsroot, _bi) = start_memfsd_with(
+        Some(mj),
+        &[
+            "TMP_NODES=8192",
+            "TMP_BYTES=8388608",
+            "TMP_FILE=4194304",
+            "TMP_META=2097152",
+        ],
+        Some(theirs),
+    )?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let mut tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let hello = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read hello"))?;
+    write_file(&mut tmp, b"s", &hello)?;
+    let (off, len) = image_entry(bi, b"bin/dyntest")?;
+    let dyntest = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read dyntest"))?;
+    write_file(&mut tmp, b"d", &dyntest)?;
+    let copied = copied_instance(&hello)?;
+    let plain = sharers(&mut tmp, b"s", &[b"hello"], None, mj, Running::answers)?;
+    let linked = sharers(&mut tmp, b"d", &[b"dyntest", b"hold"], Some(ch), mj, |p| {
+        let mut said = Vec::new();
+        let mut buf = [0u8; 64];
+        while !said.ends_with(b"ready\n") {
+            let n = rt::io::read(p.output, &mut buf).map_err(|_| msg_at(line!()))?;
+            ensure!(
+                n != 0,
+                "the program ended: {:?}",
+                String::from_utf8_lossy(&said)
+            );
+            said.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    })?;
+    sys::handle_close(ch);
+
+    let (hello_private, hello_shared) = private_and_shared_pages(bi, b"bin/hello")?;
+    let mut dyn_private = 0;
+    let mut dyn_shared = 0;
+    for name in [&b"bin/dyntest"[..], b"lib/libos.so", b"lib/libdyna.so"] {
+        let (p, s) = private_and_shared_pages(bi, name)?;
+        dyn_private += p;
+        dyn_shared += s;
+    }
+    println!(
+        "share: {SHARERS} of hello: {hello_private} private and {hello_shared} shared pages of image; one copied {copied}; each job {:?}; the owner {:?}; the machine {:?}",
+        plain.own, plain.owner, plain.machine
+    );
+    println!(
+        "share: {SHARERS} of dyntest: {dyn_private} private and {dyn_shared} shared pages of image; each job {:?}; the owner {:?}; the machine {:?}",
+        linked.own, linked.owner, linked.machine
+    );
+    // (`hello` grows its heap, so its private pages are said against an instance of it that shares nothing; a dynamic program cannot be made to share
+    // nothing, so its own are said against its modules' writable segments)
+    for (seen, shared, most) in [
+        (
+            &plain,
+            hello_shared,
+            copied.saturating_sub(hello_shared) + 8,
+        ),
+        (
+            &linked,
+            dyn_shared,
+            dyn_private + abi::user::STACK_COMMIT_INITIAL + DYNAMIC_OVERHEAD_PAGES,
+        ),
+    ] {
+        ensure!(
+            shared > START_NOISE_PAGES + DYNAMIC_OVERHEAD_PAGES,
+            "there is enough to share to be told apart: {shared} pages"
+        );
+        for (i, &own) in seen.own.iter().enumerate().skip(1) {
+            ensure!(
+                own <= most,
+                "instance {i} is charged {own} pages, more than its private ones ({most})"
+            );
+        }
+        let mut beside: Vec<u64> = (1..SHARERS)
+            .map(|i| seen.machine[i].saturating_sub(seen.own[i]))
+            .collect();
+        beside.sort_unstable();
+        ensure!(
+            beside[beside.len() / 2] <= START_NOISE_PAGES,
+            "a start takes of the machine what its job is charged: {beside:?} beside it"
+        );
+        ensure!(
+            seen.owner[SHARERS - 1] <= seen.owner[0] + START_NOISE_PAGES,
+            "the owner of the program's file is charged no more after the first: {:?}",
+            seen.owner
+        );
+    }
+    Ok(())
+}
+
 /// DL4: the same of a program started from a file: from a File of the exec form its text and plain read-only data are the file's pages, and from the same
 /// bytes in a VMO anyone can write they are a copy. The second start from the exec File charges its job for no page of them, and the
 /// file's owner for none either.
@@ -86614,6 +86853,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_waits_for_200_children_by_events",
             a_c_program_waits_for_200_children_by_events,
+        ),
+        (
+            "n_instances_share_their_images",
+            n_instances_share_their_images,
         ),
         (
             "two_instances_of_a_program_share_their_text",
