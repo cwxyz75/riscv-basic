@@ -42,11 +42,15 @@ const PROGRAM: usize = 0;
 pub struct Rec {
     /// What it was asked for as (empty: the program).
     name: FVec<u8>,
+    /// Its `DT_SONAME` (empty: none), copied: the module's own string is its File's page, which is not touched under [`TAB`].
+    soname: FVec<u8>,
     /// What `dladdr` names it, NUL-ended.
     path: FVec<u8>,
     /// What is mapped of it: `[lo, hi)`.
     lo: u64,
     hi: u64,
+    /// What of `[lo, hi)` is not its own ([`map::gaps`]).
+    pub gaps: FVec<(u64, u64)>,
     module: Module<'static>,
     /// What it needs, in `DT_NEEDED`'s order.
     deps: FVec<usize>,
@@ -64,6 +68,7 @@ pub struct Rec {
 impl Rec {
     pub fn new(
         name: FVec<u8>,
+        soname: FVec<u8>,
         path: FVec<u8>,
         (lo, hi): (u64, u64),
         module: Module<'static>,
@@ -72,9 +77,11 @@ impl Rec {
     ) -> Rec {
         Rec {
             name,
+            soname,
             path,
             lo,
             hi,
+            gaps: FVec::new(),
             module,
             deps,
             id: None,
@@ -87,7 +94,7 @@ impl Rec {
 
     fn is_called(&self, name: &[u8]) -> bool {
         (!self.name.is_empty() && self.name[..] == *name)
-            || self.module.object.soname() == Some(name)
+            || (!self.soname.is_empty() && self.soname[..] == *name)
     }
 
     fn scope(&self) -> Option<&'static Scope> {
@@ -95,6 +102,9 @@ impl Rec {
         unsafe { self.scope.load(Ordering::Acquire).as_ref() }
     }
 }
+
+/// What of a module a record copies out of it: its `DT_SONAME`, and its [`map::gaps`].
+type Named = (FVec<u8>, FVec<(u64, u64)>);
 
 /// What a handle's module brings with it.
 struct Scope {
@@ -339,7 +349,15 @@ fn load(p: &mut Pending, root: Root<'_>, global: bool) -> Result<usize, Why> {
             Loaded::Preloaded => {
                 // (another name of one that is there: remembered, so that it is not asked for again)
                 let so = object.soname().unwrap_or(wanted);
-                let index = recs.iter().position(|r| r.is_called(so)).unwrap_or(first);
+                // (a name it is known by: a module's, a second one of it, or else the root's own)
+                let second =
+                    |list: &FVec<Alias>| list.iter().find(|a| a.name[..] == *so).map(|a| a.index);
+                let index = recs
+                    .iter()
+                    .position(|r| r.is_called(so))
+                    .or_else(|| old_aliases.iter().find(|a| a.0[..] == *so).map(|a| a.1))
+                    .or_else(|| second(&aliases))
+                    .unwrap_or(first);
                 drop(object);
                 p.drop_last();
                 aliases.try_push(Alias {
@@ -462,6 +480,11 @@ fn load(p: &mut Pending, root: Root<'_>, global: bool) -> Result<usize, Why> {
     let mut traced: FVec<trace::Traced> = FVec::try_with_capacity(new)?;
     let mut made: FVec<Rec> = FVec::try_with_capacity(new)?;
     let order = postorder(first, needs)?;
+    let mut sonames: FVec<Named> = FVec::try_with_capacity(new)?;
+    for (m, (base, layout)) in modules.iter().zip(p.mapped.iter()) {
+        let soname = copy(m.object.soname().unwrap_or(&[]))?;
+        sonames.try_push((soname, map::gaps(layout, *base)?))?;
+    }
     let mut units: FVec<&'static Unit> = FVec::try_with_capacity(order.len())?;
     let mut scopes: FVec<Scope> = FVec::try_with_capacity(1)?;
     {
@@ -473,7 +496,10 @@ fn load(p: &mut Pending, root: Root<'_>, global: bool) -> Result<usize, Why> {
     }
     // (the last thing that can be refused, and all or nothing itself)
     // SAFETY: each image is `filesz` bytes of a module mapped here, relocated and sealed, which stays.
-    unsafe { rt::tls::add_modules(&tls) }.map_err(|s| map::refused("thread storage", s.code()))?;
+    let given = unsafe { rt::tls::add_modules(&tls) }
+        .map_err(|s| map::refused("thread storage", s.code()))?;
+    // (the ids are in the relocated words already; only a load adds a module, so the ones predicted are the ones given)
+    debug_assert!(given == rt::tls::next_module_id() - tls.len());
 
     // ---- nothing below can fail: each vector has its room ----
     p.done = true;
@@ -482,15 +508,19 @@ fn load(p: &mut Pending, root: Root<'_>, global: bool) -> Result<usize, Why> {
         .zip(IntoIterator::into_iter(paths))
         .zip(IntoIterator::into_iter(arrays))
         .zip(IntoIterator::into_iter(deps))
+        .zip(IntoIterator::into_iter(sonames))
         .zip(p.mapped.iter());
-    for (k, (((((module, name), path), (init, fini)), deps), (base, layout))) in parts.enumerate() {
+    for (k, ((((((module, name), path), (init, fini)), deps), (soname, gaps)), (base, layout))) in
+        parts.enumerate()
+    {
         let (lo, hi) = (
             base.wrapping_add(layout.start),
             base.wrapping_add(layout.end),
         );
         // SAFETY: relocated entries of the arrays of a module that stays mapped.
         let unit = unsafe { Unit::new(init.leak(), fini.leak()) };
-        let mut rec = Rec::new(name, path, (lo, hi), module, deps, unit);
+        let mut rec = Rec::new(name, soname, path, (lo, hi), module, deps, unit);
+        rec.gaps = gaps;
         rec.root = first;
         if k == 0 {
             rec.id = root.id;
@@ -660,7 +690,8 @@ fn module_at(addr: u64) -> Option<(usize, &'static Rec)> {
     let tab = TAB.lock();
     let (_, &i) = tab.by_base.range(..=addr).next_back()?;
     let rec = *tab.recs.get(i)?;
-    (addr < rec.hi).then_some((i, rec))
+    let in_gap = rec.gaps.iter().any(|&(a, b)| (a..b).contains(&addr));
+    (addr < rec.hi && !in_gap).then_some((i, rec))
 }
 
 /// What a symbol is looked for in.
@@ -693,7 +724,8 @@ fn open_module(handle: usize) -> Option<(usize, &'static Rec)> {
 impl Loader for Dl {
     fn open(&self, name: Option<&[u8]>, flags: c_int, err: &mut dyn Write) -> Option<Opened> {
         let _load = LOAD.lock();
-        let Some(name) = name else {
+        // (no name, or an empty one, is the program)
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
             record(PROGRAM)?.opened.fetch_add(1, Ordering::AcqRel);
             return Some(Opened {
                 handle: PROGRAM + 1,

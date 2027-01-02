@@ -15326,6 +15326,135 @@ fn dlopen_in_a_namespace(bin: &[u8], args: &[&[u8]], want: &str) -> Outcome {
     Ok(())
 }
 
+/// What a test that is `dltest`'s loader service answers: every name is the one File it has.
+struct OneLibrary {
+    file: u64,
+    len: u64,
+}
+
+impl proto::ldsvc::Libraries for OneLibrary {
+    fn load(&mut self, _name: &[u8]) -> Result<proto::ldsvc::Image, i32> {
+        let d = sys::handle_duplicate(self.file, Rights::SAME.0);
+        if d.status != 0 {
+            return Err(proto::ldsvc::status::NO_MEMORY);
+        }
+        Ok(proto::ldsvc::Image {
+            handle: d.a1 as u64,
+            offset: 0,
+            len: self.len,
+        })
+    }
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        sys::handle_close(end);
+        Err(proto::ldsvc::status::NO_MEMORY)
+    }
+    fn close(&mut self, handle: u64) {
+        sys::handle_close(handle);
+    }
+}
+
+/// DL7: a `dlopen` whose reads wait for a slow pager goes through while another thread of the process keeps signalling the loading one. The test is
+/// the loader service and the pager: each page of `libplugdep.so` comes a while after it was asked for, so that the loader sleeps for it.
+fn dlopen_goes_on_under_signals() -> Outcome {
+    let (_, _, bi) = start_memfsd()?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (at, len) = image_entry(bi, b"lib/libplugdep.so")?;
+    let (pager, requests, pv) = pager_vmo_of(len.div_ceil(4096))?;
+    let file = own_exec_file(pv)?;
+    let mut library = OneLibrary { file, len };
+    let (service, theirs_service) = channel()?;
+    let (offset, size) = image_entry(bi, b"bin/dltest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len: size,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"dltest", b"signals"],
+        &[],
+        &[],
+        &[(Role::Descriptors, 0), (Role::LoaderService, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let p = image
+        .spawn(&bytes, &[bundle, theirs_service])
+        .map_err(|_| detail("not started"))?;
+    let end = sys::clock_get() + 60_000;
+    let mut served = 0;
+    while sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0 {
+        ensure!(sys::clock_get() < end, "the process ended");
+        let mut msg = [0u8; 512];
+        let mut got = [0u64; 1];
+        let r = sys::channel_read(service, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 1);
+        if r.status == 0 {
+            let handle = (r.a2 != 0).then_some(got[0]);
+            if let Some(a) = proto::ldsvc::answer(&mut library, &msg[..r.a1], handle) {
+                let h = a.handle.unwrap_or(0);
+                let n = usize::from(a.handle.is_some());
+                ok(
+                    sys::channel_reply(
+                        service,
+                        r.a3 as u64,
+                        a.bytes.as_ptr(),
+                        a.bytes.len(),
+                        &h,
+                        n,
+                    ),
+                    "the answer",
+                )?;
+            }
+        }
+        if sys::object_wait(requests, sig::READABLE, sys::clock_get() + 1).status != 0 {
+            continue;
+        }
+        let (_, off, n, kind) = pager_request(requests)?;
+        ensure_eq!(kind, rt::abi::pager::READ, "a read request");
+        // (the loader is asleep by now, and signals keep arriving)
+        let _ = sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 20);
+        let src = sys::vmo_create(n / 4096).a1 as u64;
+        for page in 0..n / 4096 {
+            let from = off + page * 4096;
+            let mut buf = [0u8; 4096];
+            let have = len.saturating_sub(from).min(4096) as usize;
+            if have != 0 {
+                ensure_eq!(
+                    sys::vmo_read(bi, at + from, buf.as_mut_ptr(), have).status,
+                    0,
+                    "the library's page"
+                );
+            }
+            sys::vmo_write(src, page * 4096, buf.as_ptr(), 4096);
+        }
+        ok(
+            sys::pager_supply(pager, pv, off, n, src, 0),
+            "supply the page",
+        )?;
+        sys::handle_close(src);
+        served += 1;
+    }
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let out = read_to_end(out_mine)?;
+    for h in [out_mine, out_theirs, service, file, pv, requests, pager] {
+        sys::handle_close(h);
+    }
+    if code != 0 {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(served > 0, "the library's pages were asked for");
+    ensure!(
+        out == b"plugdep init\nloaded under signals\nplugdep fini\n",
+        "the transcript"
+    );
+    Ok(())
+}
+
 /// DL7, the oracle: Lua's own loader (`LUA_USE_DLOPEN`) requires a C module, which calls the interpreter's API.
 fn lua_requires_a_c_module() -> Outcome {
     dlopen_in_a_namespace(
@@ -86916,6 +87045,10 @@ pub fn app_main() -> i32 {
         (
             "dlopen_global_local_and_next",
             dlopen_global_local_and_next,
+        ),
+        (
+            "dlopen_goes_on_under_signals",
+            dlopen_goes_on_under_signals,
         ),
         (
             "lua_requires_a_c_module",

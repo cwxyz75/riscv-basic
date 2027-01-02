@@ -68,6 +68,17 @@ pub fn check(r: rt::Ret, what: &'static str) -> Result<rt::Ret, Why> {
     }
 }
 
+/// `call`, made again for as long as it says INTERRUPTED. Only for the calls made here, under the loader's lock (or at the start): a signal's sender
+/// interrupts whatever its target sleeps in, no handler can run on a thread that holds that lock, and the signal stays pending until the entry is left.
+pub fn again(mut call: impl FnMut() -> rt::Ret) -> rt::Ret {
+    loop {
+        let r = call();
+        if r.status != Status::Interrupted.code() {
+            return r;
+        }
+    }
+}
+
 /// A handle closed on the way out, whichever way.
 pub struct Owned(pub u64);
 
@@ -96,7 +107,7 @@ fn read_into(vmo: u64, at: u64, len: u64, sink: Sink) -> Result<Reader, Why> {
     loop {
         if let Some(h) = reader.handle() {
             check(
-                sys::object_wait(h, rt::abi::signals::READABLE, u64::MAX),
+                again(|| sys::object_wait(h, rt::abi::signals::READABLE, u64::MAX)),
                 "waiting for a read",
             )?;
         }
@@ -199,7 +210,7 @@ pub fn map_module(
         Ok(m) => Ok(m),
         Err(e) => {
             relro.truncate(kept);
-            sys::process_unmap_range(me, at, span);
+            again(|| sys::process_unmap_range(me, at, span));
             Err(e)
         }
     }
@@ -229,7 +240,7 @@ fn fill_module(
                 let h = Owned(d.a1 as u64);
                 let flags = R | exec | map_flags::MAY_WAIT | map_flags::REPLACE;
                 check(
-                    sys::process_map(me, h.0, addr, offset + from, n, flags),
+                    again(|| sys::process_map(me, h.0, addr, offset + from, n, flags)),
                     "mapping an image",
                 )?;
             }
@@ -241,25 +252,13 @@ fn fill_module(
                     R | map_flags::REPLACE
                 };
                 check(
-                    sys::process_map(me, made.0, addr, 0, n, flags),
+                    again(|| sys::process_map(me, made.0, addr, 0, n, flags)),
                     "mapping data",
                 )?;
             }
             (Source::Fill { .. }, None) => return Err(NOT_MAPPED),
         }
     }
-    // (what lies between the pieces is given back: a stray pointer there faults. Nothing else was mapped in the reservation meanwhile.)
-    let mut end = layout.start;
-    for piece in layout.pieces.iter() {
-        if piece.vaddr > end {
-            check(
-                sys::process_unmap_range(me, base.wrapping_add(end), piece.vaddr - end),
-                "address space",
-            )?;
-        }
-        end = end.max(piece.vaddr + piece.bytes());
-    }
-
     // The tables `dynload` reads are in what is never written.
     let mut segments: FVec<Segment<'static>> = FVec::try_with_capacity(layout.pieces.len())?;
     for piece in layout.pieces.iter().filter(|p| !p.write) {
@@ -287,6 +286,15 @@ fn fill_module(
             relro.try_push((base.wrapping_add(piece.vaddr), piece.bytes(), made))?;
         }
     }
+    // (what lies between the pieces is given back: a stray pointer there faults. Last, and with nothing that can fail after it: once it is free,
+    // another thread's mapping may be there, so the reservation must not be unmapped whole again. One that will not go stays reserved, which faults too.)
+    let mut end = layout.start;
+    for piece in layout.pieces.iter() {
+        if piece.vaddr > end {
+            again(|| sys::process_unmap_range(me, base.wrapping_add(end), piece.vaddr - end));
+        }
+        end = end.max(piece.vaddr + piece.bytes());
+    }
     Ok(Mapped {
         base,
         layout,
@@ -311,7 +319,7 @@ pub fn seal(me: u64, relro: &mut FVec<Relro>) -> Result<(), Why> {
     while let Some((addr, len, mut made)) = relro.pop() {
         narrow(&mut made)?;
         check(
-            sys::process_map(me, made.0, addr, 0, len, R | map_flags::REPLACE),
+            again(|| sys::process_map(me, made.0, addr, 0, len, R | map_flags::REPLACE)),
             "sealing RELRO",
         )?;
     }
@@ -321,7 +329,7 @@ pub fn seal(me: u64, relro: &mut FVec<Relro>) -> Result<(), Why> {
 /// Give back what [`map_module`] mapped, of a load that failed or of a library that turns out to be one already there. Its `Object` is not used again.
 pub fn unmap(me: u64, base: u64, layout: &Layout, relro: &mut FVec<Relro>) {
     for piece in layout.pieces.iter() {
-        sys::process_unmap_range(me, base.wrapping_add(piece.vaddr), piece.bytes());
+        again(|| sys::process_unmap_range(me, base.wrapping_add(piece.vaddr), piece.bytes()));
     }
     let (from, end) = (
         base.wrapping_add(layout.start),
@@ -357,6 +365,19 @@ pub fn preloaded(base: u64) -> Result<(Object<'static>, dynload::Headers, u64), 
         .max()
         .unwrap_or(0);
     Ok((Object::parse(&segments, dynamic)?, found, end))
+}
+
+/// What of the module's extent is not its own: the gaps between its pieces, by address. Another mapping may be in one.
+pub fn gaps(layout: &Layout, base: u64) -> Result<FVec<(u64, u64)>, NoMemory> {
+    let mut gaps = FVec::new();
+    let mut end = layout.start;
+    for piece in layout.pieces.iter() {
+        if piece.vaddr > end {
+            gaps.try_push((base.wrapping_add(end), base.wrapping_add(piece.vaddr)))?;
+        }
+        end = end.max(piece.vaddr + piece.bytes());
+    }
+    Ok(gaps)
 }
 
 /// A module's writable memory, by link address.

@@ -192,6 +192,43 @@ static int global(void) {
     return 0;
 }
 
+static volatile sig_atomic_t hits;
+static void hit(int sig) {
+    (void)sig;
+    hits++;
+}
+
+static pthread_t loader_thread;
+static int loaded_all; /* (atomic) */
+
+static void *pester(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&loaded_all, __ATOMIC_ACQUIRE)) {
+        pthread_kill(loader_thread, SIGUSR1);
+        usleep(50);
+    }
+    return NULL;
+}
+
+/* signals that keep arriving while the library's pages are waited for (the test serves them slowly) */
+static int signalled(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = hit;
+    sa.sa_flags = SA_RESTART;
+    NEED(sigaction(SIGUSR1, &sa, NULL) == 0);
+    loader_thread = pthread_self();
+    pthread_t t;
+    NEED(pthread_create(&t, NULL, pester, NULL) == 0);
+    while (!hits) usleep(100);
+    void *h = dlopen("libslow.so", RTLD_NOW);
+    __atomic_store_n(&loaded_all, 1, __ATOMIC_RELEASE);
+    NEED(pthread_join(t, NULL) == 0);
+    NEED(h);
+    printf("loaded under signals\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "basic") == 0) return basic();
@@ -200,5 +237,6 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "missing") == 0) return missing();
     if (strcmp(mode, "nomem") == 0) return nomem();
     if (strcmp(mode, "global") == 0) return global();
+    if (strcmp(mode, "signals") == 0) return signalled();
     return 2;
 }

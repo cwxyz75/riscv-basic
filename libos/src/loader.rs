@@ -225,7 +225,7 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
     let mut kept = IntoIterator::into_iter(kept);
     let mut ends = ends;
     for (i, module) in IntoIterator::into_iter(all).enumerate() {
-        let (called, path, lo, hi, deps) = match kept.next() {
+        let (called, path, lo, hi, gaps, deps) = match kept.next() {
             Some(k) => {
                 let lo = k.base.wrapping_add(k.layout.start);
                 let hi = k.base.wrapping_add(k.layout.end);
@@ -240,7 +240,8 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
                 )?;
                 // (the program is asked for by no name)
                 let called: &[u8] = if i == 0 { b"" } else { k.name };
-                (called, k.name, lo, hi, k.deps)
+                let gaps = at(k.name, map::gaps(&k.layout, k.base))?;
+                (called, k.name, lo, hi, gaps, k.deps)
             }
             None => {
                 let (end, n) = at(name, ends.next().ok_or(NOT_MAPPED))?;
@@ -250,17 +251,22 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
                     module.base,
                     module.base.wrapping_add(end),
                     FVec::new(),
+                    FVec::new(),
                 )
             }
         };
-        let rec = Rec::new(
+        let soname = module.object.soname().unwrap_or(&[]);
+        let soname = at(name, FVec::try_from_slice(soname))?;
+        let mut rec = Rec::new(
             at(name, FVec::try_from_slice(called))?,
+            soname,
             at(name, dl::c_name(path))?,
             (lo, hi),
             module,
             deps,
             oslibc::Unit::started(),
         );
+        rec.gaps = gaps;
         at(name, recs.try_push(rec))?;
     }
     at(name, dl::start(service, recs).ok_or(NoMemory))?;
