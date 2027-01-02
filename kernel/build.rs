@@ -110,6 +110,8 @@ fn main() {
         "forkbomb",
         "waitkid",
         "oshello",
+        // (DL1: the shared library a dynamic program is started as; in the boot image as `lib/libos.so`)
+        "libos.so",
     ] {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());
@@ -120,7 +122,18 @@ fn main() {
         }
         // AC1b (P10): a program that lost its ABI note, or carries another pair than this build's, fails the build (a missing program is an empty
         // entry, so that a bare `cargo clippy` still builds). The loaders refuse such a program at run time; this is the same check made before any boot.
-        if !bytes.is_empty() {
+        // DL1: a dynamic program carries no note (its ABI check is `libos.so`'s symbol versions, made as it loads) and names `libos.so`, which carries one
+        // and is checked here as every static program is.
+        let dynamic = !bytes.is_empty()
+            && match kcore::elf::interpreter_source(bytes.as_slice(), b"libos.so") {
+                Ok(kcore::elf::Interpreter::Static) => false,
+                Ok(kcore::elf::Interpreter::Named) => true,
+                other => panic!(
+                    "{}: its interpreter is {other:?}, want libos.so or none",
+                    src.display()
+                ),
+            };
+        if !bytes.is_empty() && !dynamic {
             let want = (abi::version::MAJOR, abi::version::MINOR);
             match kcore::elf::abi_note(&bytes) {
                 Ok(pair) if pair == want => {}
@@ -131,7 +144,8 @@ fn main() {
             }
         }
         if !matches!(name, "suite" | "abi_conformance" | "kfuzz" | "initdemo") {
-            image_files.push((format!("bin/{name}").into_bytes(), bytes.clone()));
+            let dir = if name.ends_with(".so") { "lib" } else { "bin" };
+            image_files.push((format!("{dir}/{name}").into_bytes(), bytes.clone()));
         }
         std::fs::write(out.join(format!("{name}.elf")), bytes).expect("write the embedded program");
     }

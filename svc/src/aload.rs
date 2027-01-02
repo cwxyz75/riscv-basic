@@ -10,6 +10,10 @@
 //!   for it: a read that waits for the client's pager is an event on the server's port. The reads, in order: the header and program headers (and, for a static-PIE,
 //!   its dynamic section and relocation table, and the ABI note), each into a `Vec`; then, for each segment, its file bytes into the segment's VMO.
 //!
+//! **A dynamic program** (DL1: it names `libos.so` in `PT_INTERP`) is not loaded here. The spawner loads its own image of the interpreter in the program's
+//! place, and gives it two more startup roles: the program (`ProgramImage`) and a channel of the loader service (`LoaderService`). Nothing of the program but its
+//! headers and the name is read; the interpreter, a static-PIE, is loaded and its ABI note checked as any program's.
+//!
 //! The header, the program headers, the relocations and the note are checked by `kshared::elf` itself, over a **resident** copy of the pieces of the image read so
 //! far ([`Resident`]): a read the parser makes of a piece not yet read is not an error but the next [`Want`], and the parse begins again when it arrives. So the
 //! machine and the one-shot loader accept and refuse the same images with the same error, by the same code. A piece is read a window at a time, the window doubling
@@ -19,7 +23,25 @@ use abi::rights::{ProcessRights, Rights, VmoRights};
 use abi::user::STACK_TOP;
 use core::cell::Cell;
 use falloc::FVec;
-use kshared::elf::{self, Backing, Source};
+use kshared::elf::{self, Backing, Origin, Source};
+
+/// The one interpreter a program may name: a bare name, which the spawner answers with its own image of it ([`Env::interpreter`]), never a path.
+pub const INTERPRETER: &[u8] = b"libos.so";
+
+/// The startup roles a spawner gives a dynamic program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderRole {
+    ProgramImage,
+    LoaderService,
+}
+
+/// Why a role could not be added to a startup message ([`Env::with_role`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleFault {
+    /// The message does not decode, or has no room for one more role and handle.
+    NoRoom,
+    NoMemory,
+}
 
 /// Why a spawn failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +65,27 @@ const PF_X: u64 = 4;
 
 /// What the loader asks of the kernel. Every call is one system call of `rt::sys` in the real environment; an `Err` or a non-zero return is the kernel's status.
 pub trait Env {
+    /// The spawner's image of the interpreter.
+    type Interpreter: Source;
+    /// The image of [`INTERPRETER`] this spawner loads for a dynamic program; `None`: it holds none, and starts no dynamic program.
+    fn interpreter(&mut self) -> Option<Self::Interpreter>;
+    /// A new handle, for the interpreter, holding `program` from its first byte: the handle the program is read through, narrowed, or a read-only view of
+    /// the extent. Charged to `job` if it makes an object.
+    fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32>;
+    /// A new channel of the loader service this spawner gives a program whose asker named none; `None`: it has none.
+    fn loader_service(&mut self) -> Result<Option<u64>, i32> {
+        Ok(None)
+    }
+    /// Whether the startup message `startup`, which arrives with `handles` handles, names `role`.
+    fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool;
+    /// `startup` and `handles` again with `role` naming `h`, which is added at the end. `h` is kept on an error.
+    fn with_role(
+        &mut self,
+        startup: &[u8],
+        handles: &[u64],
+        role: LoaderRole,
+        h: u64,
+    ) -> Result<(FVec<u8>, FVec<u64>), RoleFault>;
     /// The ABI version of the running kernel `(major, minor)`, or `None` if it could not be had.
     fn running_abi(&mut self) -> Option<(u32, u32)>;
     /// `process_create_in(job)`: a process handle.
@@ -337,6 +380,64 @@ fn abi_ok(
     }
 }
 
+// ---- a dynamic program (DL1) ----
+
+/// A message and its handles.
+type Message = (FVec<u8>, FVec<u64>);
+
+/// Add `role` naming `h` to `to`; `h` is closed if it cannot be.
+fn add_role<E: Env>(
+    env: &mut E,
+    to: &Message,
+    role: LoaderRole,
+    h: u64,
+) -> Result<Message, SpawnError> {
+    match env.with_role(&to.0, &to.1, role, h) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            env.close(h);
+            Err(match e {
+                RoleFault::NoRoom => SpawnError::TooBig,
+                RoleFault::NoMemory => sys_err(abi::status::Status::NoMemory.code()),
+            })
+        }
+    }
+}
+
+/// The message the interpreter of the dynamic program `program` is started with: the asker's `startup` and `handles`, then [`LoaderRole::ProgramImage`]
+/// (the spawner's alone to give: a message that names it already is `BadElf`) and [`LoaderRole::LoaderService`] (the asker's if it named one, else the
+/// spawner's service if it has one). On an error everything made here is closed and the asker's handles are left as they were, the caller's to close.
+fn dynamic_startup<E: Env>(
+    env: &mut E,
+    program: Origin,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<Message, SpawnError> {
+    if env.names_role(startup, handles.len(), LoaderRole::ProgramImage) {
+        return Err(SpawnError::BadElf);
+    }
+    let no_memory = || sys_err(abi::status::Status::NoMemory.code());
+    let given: Message = (
+        FVec::try_from_slice(startup).map_err(|_| no_memory())?,
+        FVec::try_from_slice(handles).map_err(|_| no_memory())?,
+    );
+    let view = env.program_view(program, job).map_err(sys_err)?;
+    let with_view = add_role(env, &given, LoaderRole::ProgramImage, view)?;
+    if env.names_role(startup, handles.len(), LoaderRole::LoaderService) {
+        return Ok(with_view);
+    }
+    let service = match env.loader_service() {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(with_view),
+        Err(s) => {
+            env.close(view);
+            return Err(sys_err(s));
+        }
+    };
+    add_role(env, &with_view, LoaderRole::LoaderService, service).inspect_err(|_| env.close(view))
+}
+
 // ---- the one-shot driver, for a trusted image ----
 
 /// The bytes a copy of an image's segment from its source to the segment's VMO moves at a time (KLIM4).
@@ -483,8 +584,37 @@ pub fn map_sync<E: Env, S: Source + ?Sized>(
 }
 
 /// Create a process from the ELF image `image` holds and start it with `startup` and `handles` (which move into the child's message): **the handles are consumed in
-/// every case**. On failure everything created here is released. Returns the process handle narrowed to [`caller_rights`].
+/// every case**. On failure everything created here is released. Returns the process handle narrowed to [`caller_rights`]. A dynamic program is started as
+/// its interpreter ([`dynamic_startup`]); it must be held by a handle ([`Source::origin`]).
 pub fn spawn_sync<E: Env, S: Source + ?Sized>(
+    env: &mut E,
+    image: &S,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<u64, SpawnError> {
+    let early = |env: &mut E, e: SpawnError| {
+        close_all(env, handles);
+        Err(e)
+    };
+    match elf::interpreter_source(image, INTERPRETER) {
+        Ok(elf::Interpreter::Static) => spawn_static(env, image, startup, handles, job),
+        Ok(elf::Interpreter::Named) => {
+            let (Some(interpreter), Some(program)) = (env.interpreter(), image.origin()) else {
+                return early(env, SpawnError::BadElf);
+            };
+            match dynamic_startup(env, program, startup, handles, job) {
+                Ok((st, hs)) => spawn_static(env, &interpreter, &st, &hs, job),
+                Err(e) => early(env, e),
+            }
+        }
+        Ok(elf::Interpreter::Other) => early(env, SpawnError::BadElf),
+        Err(e) => early(env, elf_refusal(e)),
+    }
+}
+
+/// [`spawn_sync`] of an image with no interpreter.
+fn spawn_static<E: Env, S: Source + ?Sized>(
     env: &mut E,
     image: &S,
     startup: &[u8],
@@ -615,9 +745,19 @@ pub enum Sink {
     Vmo { vmo: u64, at: u64 },
 }
 
-/// A read the machine asks for: `len` bytes of the image from `offset` (image coordinates: the driver adds where the image starts in its VMO).
+/// Which image a read is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Of {
+    /// The program asked for.
+    Program,
+    /// [`Env::interpreter`]'s, in the program's place (DL1).
+    Interpreter,
+}
+
+/// A read the machine asks for: `len` bytes of the image `of` from `offset` (image coordinates: the driver adds where the image starts in its VMO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Want {
+    pub of: Of,
     pub offset: u64,
     pub len: u64,
     pub sink: Sink,
@@ -680,6 +820,10 @@ pub struct Machine {
     /// Asked for last: the `Vec` read's offset and length.
     asked: Option<(u64, u64)>,
     parsed: Option<elf::Image>,
+    /// The handle the program is held by (DL1: what its interpreter is given).
+    program: Option<Origin>,
+    /// The image being loaded: the program, or its interpreter once the program has named one.
+    of: Of,
     /// What the image may be mapped from ([`Machine::backed`]; [`usable`]'s answer once the image is parsed), and the image's length.
     backing: Option<Backing>,
     len: u64,
@@ -704,6 +848,8 @@ impl Machine {
             misses: 0,
             asked: None,
             parsed: None,
+            program: None,
+            of: Of::Program,
             backing: None,
             len,
             proc: 0,
@@ -714,6 +860,12 @@ impl Machine {
             next: 0,
             cur: None,
         }
+    }
+
+    /// The handle the program is held by. A dynamic program without one is `BadElf`.
+    pub fn program(mut self, program: Option<Origin>) -> Machine {
+        self.program = program;
+        self
     }
 
     /// The load of an image that `backing` may be mapped from (DL4): what [`segment_plan`] says to share is mapped from it and never read.
@@ -798,15 +950,46 @@ impl Machine {
         }
         self.asked = Some((at, len));
         Step::Read(Want {
+            of: self.of,
             offset: at,
             len,
             sink: Sink::Vec,
         })
     }
 
+    /// The program names an interpreter: from here the load is the spawner's image of it, started with the message [`dynamic_startup`] makes.
+    fn interpret<E: Env>(&mut self, env: &mut E) -> Step {
+        let (Some(interpreter), Some(program)) = (env.interpreter(), self.program) else {
+            return self.fail(env, SpawnError::BadElf);
+        };
+        match dynamic_startup(env, program, &self.startup, &self.handles, self.job) {
+            Ok((startup, handles)) => (self.startup, self.handles) = (startup, handles),
+            Err(e) => return self.fail(env, e),
+        }
+        self.of = Of::Interpreter;
+        self.len = interpreter.len();
+        self.backing = interpreter.backing();
+        self.resident = Resident::new(self.len);
+        self.held = 0;
+        self.misses = 0;
+        self.parse(env)
+    }
+
     /// Parse and check what is resident; a piece missing is the next read.
     fn parse<E: Env>(&mut self, env: &mut E) -> Step {
         self.resident.take_missing();
+        if self.of == Of::Program {
+            let named = elf::interpreter_source(&self.resident, INTERPRETER);
+            if let Some(at) = self.resident.take_missing() {
+                return self.want_vec(env, at);
+            }
+            match named {
+                Ok(elf::Interpreter::Static) => {}
+                Ok(elf::Interpreter::Named) => return self.interpret(env),
+                Ok(elf::Interpreter::Other) => return self.fail(env, SpawnError::BadElf),
+                Err(e) => return self.fail(env, elf_refusal(e)),
+            }
+        }
         let parsed = elf::parse_source(&self.resident);
         if let Some(at) = self.resident.take_missing() {
             return self.want_vec(env, at);
@@ -874,6 +1057,7 @@ impl Machine {
             if seg.filesz > 0 {
                 self.phase = Phase::Segment;
                 return Step::Read(Want {
+                    of: self.of,
                     offset: seg.offset,
                     len: seg.filesz,
                     sink: Sink::Vmo { vmo, at: lead },

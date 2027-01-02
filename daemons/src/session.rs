@@ -622,6 +622,8 @@ pub fn start_stack(
         Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
         39,
     )?;
+    // (DL1: the boot image, narrowed, for `lib/libos.so`: what the launcher starts a dynamic program as)
+    let interpreter = b.hold(rt::spawn::interpreter_image(image_vmo).map_err(|s| refused(s, 34))?);
     let launcher = services.start(
         b,
         b"launcher",
@@ -631,6 +633,7 @@ pub fn start_stack(
             (Role::ServicePid, 2),
             (Role::Clock, 3),
             (Role::ClockStep, 4),
+            (Role::BootImage, 5),
         ],
         &[
             launch_theirs,
@@ -638,6 +641,7 @@ pub fn start_stack(
             binder,
             page_view,
             object_view,
+            interpreter,
         ],
         &[],
     )?;

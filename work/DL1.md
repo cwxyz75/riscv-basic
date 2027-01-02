@@ -95,7 +95,15 @@ know about) is DL9.
 **2027-01-02: the slices** (`docs/records/dynlink-plan.md`, which also says what of this ticket's text is out of date).
 - **1A, the crate `dynload`**: pure and host-tested: the dynamic section, GNU hash (and `DT_HASH` for libsys), versions, the relocations, load and init
   order, static TLS offsets.
-- **1B, `proto::ldsvc`, the two roles and the spawner's half** (needs DL6's 6A).
+- **1B, `proto::ldsvc`, the two roles and the spawner's half: done** (OD521; this ticket stays open). `svc::aload` starts a program that names `libos.so` as
+  the spawner's image of it (`rt::spawn::set_interpreter`; the launcher has it from `sessiond`) with `Role::ProgramImage` and `Role::LoaderService`;
+  `Env::loader_service` answers none until 1E. The boot image holds `lib/libos.so`, memfsd shows `/lib/*` as 0755, and `check_pie.py` has the dynamic rule.
+  The library has no loader yet: a dynamic program ends at once (1D).
+  - **For 1D:** a boot-image program's `ProgramImage` is a read-only child of the kernel-sealed boot VMO, which carries no seals of its own, so `rt::spawn`'s
+    `image_backing` would say to copy it. The loader maps text straight from `ProgramImage` (the starter's to vouch for; the pages are the parent's, so they
+    are shared): it must not take `image_backing`'s answer.
+  - **For 1D and DL8:** only a launcher `sessiond` starts holds the interpreter. The suite's launchers, `init` and the supervisors call no
+    `set_interpreter`, and a dynamic program is `BadElf` from them.
 - **1C, dynamic programs exist**: `crt1`, the build rules and the fixtures, `check_pie.py`'s dynamic rule (needs 6A).
 - **1D, the loader in libos** (needs 1A, 1B, 1C and DL6's 6C): its own pull request and Fable review.
 - **1E, the loader services** (needs 1B).

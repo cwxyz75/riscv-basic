@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Build check of every user program in a directory (HD2, DL2): each is a static-PIE (`e_type` ET_DYN, no PT_INTERP) linked with `-z relro -z now -z text`:
+"""Build check of every user program in a directory (HD2, DL2): each is position-independent (`e_type` ET_DYN: a static-PIE, a shared object or a dynamic program) linked with `-z relro -z now -z text`:
 
   * a PT_GNU_RELRO that lies inside one writable PT_LOAD, and `DT_FLAGS` with BIND_NOW;
   * no `DT_TEXTREL` and no `DF_TEXTREL`, and no relocation (RELA or packed RELR) on a word outside the file bytes of a writable PT_LOAD: nothing
     relocates read-only memory (the link would have failed, and `kcore::elf` refuses such an image).
+
+**A dynamic program** (DL1: it has a `PT_INTERP`) names `libos.so`, needs it, needs a `LIBOS_*` version of it and no other, and is held to the rules above. No
+file anywhere has a copy relocation.
 
 Usage: check_pie.py DIR [--stats] | --self-test. `--stats` prints, for each program, the size of the packed table and what the same relocations take as RELA."""
 import os
@@ -15,6 +18,11 @@ PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_GNU_RELRO = 1, 2, 3, 0x6474E552
 PF_W = 2
 DT_NULL, DT_RELA, DT_RELASZ, DT_TEXTREL, DT_FLAGS = 0, 7, 8, 22, 30
 DT_RELRSZ, DT_RELR = 35, 36
+DT_NEEDED, DT_PLTRELSZ, DT_STRTAB, DT_STRSZ, DT_JMPREL = 1, 2, 5, 10, 23
+DT_VERNEED, DT_VERNEEDNUM = 0x6FFFFFFE, 0x6FFFFFFF
+R_RISCV_COPY = 4
+# the one interpreter there is (DL1): a bare name, asked of the starter's own source
+INTERPRETER = b"libos.so\0"
 DF_TEXTREL, DF_BIND_NOW = 4, 8
 
 
@@ -62,8 +70,13 @@ def problems_of(data):
     """(list of problems, (relr bytes, rela bytes, count of relative relocations)) of one program."""
     etype, phs = parse(data)
     bad = []
-    if etype != 3 or any(p[0] == PT_INTERP for p in phs):
-        return [f"e_type {etype}{' with PT_INTERP' if any(p[0] == PT_INTERP for p in phs) else ''}, not a static-PIE"], (0, 0, 0)
+    interp = [p for p in phs if p[0] == PT_INTERP]
+    if etype != 3:
+        return [f"e_type {etype}{' with PT_INTERP' if interp else ''}, not a static-PIE"], (0, 0, 0)
+    if interp:
+        off, filesz = interp[0][2], interp[0][4]
+        if len(interp) != 1 or data[off : off + filesz] != INTERPRETER:
+            bad.append(f"its interpreter is {data[off : off + filesz]!r}, not {INTERPRETER!r}")
     relro = [p for p in phs if p[0] == PT_GNU_RELRO]
     if len(relro) != 1:
         bad.append(f"{len(relro)} PT_GNU_RELRO headers (want 1: link with -z relro)")
@@ -72,12 +85,14 @@ def problems_of(data):
         if not any(p[0] == PT_LOAD and p[1] & PF_W and p[3] <= va and va + memsz <= p[3] + p[5] for p in phs):
             bad.append("PT_GNU_RELRO is not inside a writable PT_LOAD")
     dyn = [p for p in phs if p[0] == PT_DYNAMIC]
-    tags = {}
+    tags, needed = {}, []
     if len(dyn) == 1:
         _, _, off, _, filesz, _ = dyn[0]
         for tag, val in struct.iter_unpack("<QQ", data[off : off + filesz]):
             if tag == DT_NULL:
                 break
+            if tag == DT_NEEDED:
+                needed.append(val)
             tags[tag] = val
     flags = tags.get(DT_FLAGS, 0)
     if not flags & DF_BIND_NOW:
@@ -92,20 +107,63 @@ def problems_of(data):
         else:
             words += relr_words(data[where[0] : where[0] + tags[DT_RELRSZ]])
             relr_n = tags[DT_RELRSZ]
-    if tags.get(DT_RELASZ, 0) and DT_RELA in tags:
-        where = file_offset(phs, tags[DT_RELA], tags[DT_RELASZ])
+    for table, size in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
+        if not tags.get(size, 0) or table not in tags:
+            continue
+        where = file_offset(phs, tags[table], tags[size])
         if where is None:
             bad.append("the relocation table is outside the file bytes of every segment")
-        else:
-            for off, _info, _add in struct.iter_unpack("<QQQ", data[where[0] : where[0] + tags[DT_RELASZ]]):
-                words.append(off)
-            rela_n = tags[DT_RELASZ]
+            continue
+        for off, info, _add in struct.iter_unpack("<QQQ", data[where[0] : where[0] + tags[size]]):
+            words.append(off)
+            # (the library binds its own symbols, `-Bsymbolic`: a copy would split a variable such as `environ` in two; link with `-z nocopyreloc`)
+            if info & 0xFFFFFFFF == R_RISCV_COPY:
+                bad.append(f"a copy relocation of the word at {off:#x}")
+        rela_n += tags[size]
+    if interp:
+        bad += dynamic_problems(data, phs, tags, needed)
     for w in words:
         where = file_offset(phs, w, 8)
         if where is None or not where[1] & PF_W:
             bad.append(f"relocation of the word at {w:#x}, which is not in a writable segment (-z text)")
             break
     return bad, (relr_n, rela_n, len(words))
+
+
+def dynamic_problems(data, phs, tags, needed):
+    """What a dynamic program needs besides (DL1): `libos.so` among its DT_NEEDED, and a `LIBOS_*` version of it, which is its ABI check (it carries no kernel
+    ABI note), and no version of the library that is not one."""
+
+    def string(off):
+        where = file_offset(phs, tags.get(DT_STRTAB, 0), tags.get(DT_STRSZ, 0))
+        if where is None or off >= tags.get(DT_STRSZ, 0):
+            return b""
+        start = where[0] + off
+        return data[start : data.index(0, start)]
+
+    names = [string(n) for n in needed]
+    if b"libos.so" not in names:
+        return [f"a dynamic program that needs libos.so does not name it in DT_NEEDED ({names})"]
+    versions = []
+    at = tags.get(DT_VERNEED)
+    for _ in range(tags.get(DT_VERNEEDNUM, 0)):
+        where = None if at is None else file_offset(phs, at, 16)
+        if where is None:
+            return ["the version needs are outside the file bytes of every segment"]
+        _, count, file, aux, nxt = struct.unpack_from("<HHIII", data, where[0])
+        vat = at + aux
+        for _ in range(count):
+            w = file_offset(phs, vat, 16)
+            if w is None:
+                return ["the version needs are outside the file bytes of every segment"]
+            _, _, _, name, vnext = struct.unpack_from("<IHHII", data, w[0])
+            if string(file) == b"libos.so":
+                versions.append(string(name))
+            vat += vnext
+        at += nxt
+    if not versions or any(not v.startswith(b"LIBOS_") for v in versions):
+        return [f"the version needs of libos.so are {versions}, want LIBOS_* only and at least one"]
+    return []
 
 
 def problems(d, stats=False):
@@ -152,6 +210,53 @@ def self_test():
             struct.pack_into("<QQ", data, 0x2000 + i * 16, t, v)
         return bytes(data)
 
+    def dynamic(interp=b"libos.so\0", needed=(b"libos.so",), version=b"LIBOS_1", version_of=b"libos.so", copy=False, plt_text=False):
+        # one RW segment holding everything: strings, the dynamic section, the version needs and a relocation table
+        strings, at = bytearray(b"\0"), {}
+        for s in (*needed, version, version_of):
+            if s not in at:
+                at[s] = len(strings)
+                strings += s + b"\0"
+        phdr = lambda t, f, o, v, fs, ms: struct.pack("<IIQQQQQQ", t, f, o, v, v, fs, ms, 4096)
+        phs = [
+            phdr(PT_INTERP, 4, 0x2700, 0x2700, len(interp), len(interp)),
+            phdr(PT_LOAD, 5, 0x1000, 0, 0x800, 0x800),
+            phdr(PT_LOAD, 6, 0x2000, 0x2000, 0x800, 0x1000),
+            phdr(PT_DYNAMIC, 6, 0x2000, 0x2000, 0x100, 0x100),
+            phdr(PT_GNU_RELRO, 4, 0x2000, 0x2000, 0x800, 0x1000),
+        ]
+        data = bytearray(0x2800)
+        data[:4] = b"\x7fELF"
+        struct.pack_into("<H", data, 16, 3)
+        struct.pack_into("<Q", data, 32, 64)
+        struct.pack_into("<HH", data, 54, 56, len(phs))
+        for i, ph in enumerate(phs):
+            data[64 + i * 56 : 64 + (i + 1) * 56] = ph
+        data[0x2700 : 0x2700 + len(interp)] = interp
+        data[0x2200 : 0x2200 + len(strings)] = strings
+        struct.pack_into("<HHIII", data, 0x2400, 1, 1, at[version_of], 16, 0)
+        struct.pack_into("<IHHII", data, 0x2410, 0, 0, 2, at[version], 0)
+        # a symbolic relocation (R_RISCV_64) and a PLT one (R_RISCV_JUMP_SLOT), or a copy
+        struct.pack_into("<QQQ", data, 0x2500, 0x2600, 1 << 32 | (R_RISCV_COPY if copy else 2), 0)
+        struct.pack_into("<QQQ", data, 0x2520, 0x100 if plt_text else 0x2608, 1 << 32 | 5, 0)
+        dyn = [(DT_NEEDED, at[n]) for n in needed]
+        dyn += [(DT_STRTAB, 0x2200), (DT_STRSZ, len(strings)), (DT_RELA, 0x2500), (DT_RELASZ, 24), (DT_JMPREL, 0x2520), (DT_PLTRELSZ, 24)]
+        dyn += [(DT_VERNEED, 0x2400), (DT_VERNEEDNUM, 1), (DT_FLAGS, DF_BIND_NOW), (DT_NULL, 0)]
+        for i, (t, v) in enumerate(dyn):
+            struct.pack_into("<QQ", data, 0x2000 + i * 16, t, v)
+        return bytes(data)
+
+    dyn = lambda **kw: problems_of(dynamic(**kw))[0]
+    assert dyn() == [], dyn()
+    assert dyn(needed=(b"liba.so", b"libos.so")) == [], dyn(needed=(b"liba.so", b"libos.so"))
+    assert any("interpreter" in m for m in dyn(interp=b"/lib/ld.so\0"))
+    assert any("interpreter" in m for m in dyn(interp=b"libos.so"))
+    assert any("needs libos.so" in m for m in dyn(needed=(b"liba.so",)))
+    assert any("version" in m for m in dyn(version=b"GLIBC_2.27"))
+    assert any("version" in m for m in dyn(version_of=b"liba.so", needed=(b"liba.so", b"libos.so")))
+    assert any("copy relocation" in m for m in dyn(copy=True))
+    assert any("-z text" in m for m in dyn(plt_text=True)), dyn(plt_text=True)
+
     ok = lambda **kw: problems_of(image(**kw))[0]
     assert ok() == [], ok()
     assert any("not a static-PIE" in m for m in ok(etype=2))
@@ -172,4 +277,4 @@ if __name__ == "__main__":
         sys.exit(f"no programs found in {sys.argv[1]}")
     if bad:
         sys.exit("\n".join(bad))
-    print(f"check_pie: {n} programs, every one a static-PIE with RELRO, linked -z now and -z text")
+    print(f"check_pie: {n} programs, every one position-independent with RELRO, linked -z now and -z text")

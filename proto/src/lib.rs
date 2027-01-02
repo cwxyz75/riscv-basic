@@ -21,6 +21,7 @@ pub mod devmgr;
 pub mod file;
 pub mod frame;
 pub mod launch;
+pub mod ldsvc;
 pub mod memd;
 pub mod net;
 pub mod netledger;

@@ -15092,6 +15092,98 @@ fn exit_code_of(p: u64, ticks: u64) -> Result<i64, Detail> {
     Ok(sys::process_exit_code(p).a1 as i64)
 }
 
+/// DL1 (slice 1B): a program whose `PT_INTERP` names `libos.so` is started as `libos.so`, given the program, by the spawner's two routes: the one-shot
+/// loader, for a program at its VMO's start (the handle is narrowed) and part way in (a read-only child of the extent), and the resumable one (`Load`, the
+/// launcher's). The library has no loader yet: it ends at once with the status of a start it cannot use, which only a process that reached its entry can.
+fn a_dynamic_program_is_started_as_libos() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    // (a second run finds it held already, and closes the handle)
+    let _ = rt::spawn::set_interpreter(image);
+    // the header, a loadable segment and PT_INTERP: all that a spawner reads of a dynamic program
+    const NAME: &[u8] = b"libos.so\0";
+    let mut elf = [0u8; 64 + 2 * 56 + NAME.len()];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16] = 3; // ET_DYN
+    elf[18] = 243;
+    elf[20] = 1;
+    elf[32] = 64; // e_phoff
+    elf[54] = 56;
+    elf[56] = 2;
+    let name_at = (64 + 2 * 56) as u64;
+    elf[64] = 1; // PT_LOAD
+    elf[68] = 4;
+    for (ph, kind) in [(64usize, 1u8), (64 + 56, 3)] {
+        elf[ph] = kind;
+        elf[ph + 4] = 4;
+        let at = if kind == 3 { name_at } else { 0 };
+        let len = if kind == 3 {
+            NAME.len() as u64
+        } else {
+            name_at
+        };
+        elf[ph + 8..ph + 16].copy_from_slice(&at.to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&at.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&len.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&len.to_le_bytes());
+    }
+    elf[name_at as usize..].copy_from_slice(NAME);
+    let v = ok(sys::vmo_create(2), "the programs' VMO")?.a1 as u64;
+    for at in [0, 4096] {
+        ensure_eq!(
+            sys::vmo_write(v, at, elf.as_ptr(), elf.len()).status,
+            0,
+            "write the program at {}",
+            at
+        );
+    }
+    let startup = Startup::of(&[b"dyn"], &[])
+        .ok()
+        .and_then(|s| s.encode_inline().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    let unusable = i64::from(rt::startup::EXIT_BAD_STARTUP);
+    for at in [0u64, 4096] {
+        let p = rt::spawn::spawn_from_vmo_exact(v, at, elf.len() as u64, &startup, &[], 0)
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            exit_code_of(p, 2000)?,
+            unusable,
+            "libos ran for the program at {}",
+            at
+        );
+        sys::handle_close(p);
+        let program = rt::spawn::ImageRef {
+            vmo: v,
+            offset: at,
+            len: elf.len() as u64,
+        };
+        let mut load =
+            rt::spawn::Load::start(program, &startup, &[], 0, None).map_err(|_| msg_at(line!()))?;
+        let p = loop {
+            let Some(request) = load.handle() else {
+                return Err(msg_at(line!()));
+            };
+            ok(
+                sys::object_wait(request, sig::READABLE, sys::clock_get() + 2000),
+                "a read of the load",
+            )?;
+            match load.advance() {
+                rt::spawn::LoadStep::Waiting { .. } => {}
+                rt::spawn::LoadStep::Done(r) => break r.map_err(|_| msg_at(line!()))?,
+            }
+        };
+        ensure_eq!(
+            exit_code_of(p, 2000)?,
+            unusable,
+            "libos ran for the load at {}",
+            at
+        );
+        sys::handle_close(p);
+    }
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// T261 A5 (CNT1, OD158 (2)): the end-of-range counter boot's one test (`shard=e`, `make os-ktest-counters-end`, a soak target), with the kernel's
 /// counters started near their ends (`ff=` on the kernel line, which the harness checks through `##FF`). In order: processes that keep FP and vector
 /// patterns across preemption run with the token counters at their end (each state then gets the token that matches nothing, so it is always
@@ -85926,6 +86018,10 @@ pub fn app_main() -> i32 {
         (
             "a_launched_program_holds_no_root",
             a_launched_program_holds_no_root,
+        ),
+        (
+            "a_dynamic_program_is_started_as_libos",
+            a_dynamic_program_is_started_as_libos,
         ),
         (
             "debug_calls_need_a_debug_resource",

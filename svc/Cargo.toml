@@ -13,3 +13,5 @@ kshared = { path = "../kshared" }
 
 [dev-dependencies]
 failalloc = { path = "../failalloc" }
+# (DL1: the fake of `aload::Env` adds startup roles with the real encoder; `proto` depends on `svc`, so only the tests may)
+proto = { path = "../proto" }

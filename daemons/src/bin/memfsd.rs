@@ -547,7 +547,8 @@ impl Backend for Tree {
     }
 
     /// What `STAT` says about `id`: the kind, size, time and the advisory POSIX attributes (USER-VIEW-SPEC section 6). The
-    /// programs of the boot image (`/bin/*`, read-only image files that cannot carry attributes) are executable by default.
+    /// programs and shared libraries of the boot image (`/bin/*` and `/lib/*`, read-only image files that cannot carry attributes) are executable by
+    /// default: a loader maps a library's text from a File with EXECUTE (DL1).
     fn stat(&mut self, id: NodeId) -> Result<file::StatInfo, i32> {
         let e = |e| err_status(e, 0);
         // (what the streams wrote: the size and the time are the file's object's)
@@ -556,11 +557,12 @@ impl Backend for Tree {
         let attr = |name: &[u8]| self.fs.attr_get(id, name).ok().map(|(_, v)| v);
         let mut mode = file::attr_u32(attr(file::ATTR_POSIX_MODE));
         if mode == file::ABSENT && kind == memfs::Kind::Image {
-            let in_bin = self
-                .fs
-                .lookup(ROOT, b"bin")
-                .is_ok_and(|bin| self.fs.parent(id) == Ok(bin));
-            mode = if in_bin { 0o755 } else { 0o644 };
+            let runs = [&b"bin"[..], b"lib"].iter().any(|d| {
+                self.fs
+                    .lookup(ROOT, d)
+                    .is_ok_and(|dir| self.fs.parent(id) == Ok(dir))
+            });
+            mode = if runs { 0o755 } else { 0o644 };
         }
         Ok(file::StatInfo {
             kind: fileserver::kind_byte(kind_of(kind)),
