@@ -27,6 +27,7 @@ on:
       - '!*.md'
       - '!home/*.md'
       - 'docs/reference/ALLOC-ALLOW.md'
+      - 'docs/reference/LIBOS-ABI.md'
       - 'docs/reference/LOCK-ALLOW.md'
       - 'docs/reference/SYSCALLS.md'
   pull_request:

@@ -30,6 +30,12 @@ exactly that list.
 | `os_panic(text, len)` | `##PANIC user program: <text>` and the `##TRACE` line, exit status 101. Never returns. |
 | `os_debug_print(text, len)` | Writes to the kernel's debug output. A program without the debug resource is refused. |
 
+Beyond POSIX, three behaviours of the C calls (no export of their own):
+
+* `open` with `O_NOFOLLOW_ANY` (macOS's) answers `ELOOP` for a symbolic link anywhere in the path.
+* `bind` and `listen` on a port below 1024 use `/svc/net-priv` when the program's view has it; without it the stack refuses (`EACCES`).
+* `getaddrinfo` takes `RESOLVER=ADDR:PORT` (the server) and `RES_OPTIONS=timeout:N attempts:M` (the most it waits, at 12 s at most) from the environment.
+
 ## Buffers and ownership
 
 - A buffer is the caller's: a pointer and a length, read or written during the call and not kept, unless the call's standard says it is kept (`putenv`,
@@ -42,6 +48,34 @@ exactly that list.
 
 A `File` and a `Socket` that `os` opens are close-on-exec: of those, a child gets only what `Child::spawn` is told to give it (beside descriptors 0 to 2 and the
 working directory). A descriptor the program was itself given stays inheritable, as in C.
+
+## The programs of `init/`
+
+An ordinary program is written on `os` and lives in `apps/`: its dependencies reach no protocol (`scripts/check_os.py`). These stay in `init/`, and the
+check fails unless they are exactly the programs of `init/src/bin/`:
+
+| program | why it is not written on `os` |
+|---|---|
+| `sh` | system set: the shell speaks the launcher's and the session's protocols |
+| `ping` | system set: ICMP echo is the network service's protocol, and `libos.so` has no socket for it |
+| `netinfo` | system set: reads the network service's interface state, for which `libos.so` has no call |
+| `suite` | test: speaks every protocol to test the servers; the kernel starts it first in a test boot |
+| `abi_conformance` | test: the kernel's ABI, call by call |
+| `kfuzz` | test: random kernel calls |
+| `crash` | test: misbehaves towards the kernel and the servers on purpose |
+| `hello` | test: drives the launcher's and the process service's protocols and takes resources for the suite |
+| `probe` | test: speaks the file and spawn protocols to check what a program's view lets it do |
+| `bomb` | test: exhausts kernel objects |
+| `ipchog` | test: exhausts channel and port room |
+| `initdemo` | test: compiles the session manager's code and drives it |
+| `waitkid` | test: reads its startup message and streams as the kernel ABI gives them |
+| `forkbomb` | test: forks without end through the library (its Rust file only links the C library, as a C program's does) |
+| `ctest` | C program: its Rust file only links the C objects with the C library, as the ports' do |
+| `lua` | C program (port) |
+| `sqlite3` | C program (port) |
+| `busybox` | C program (port) |
+| `kilo` | C program (port) |
+| `gzip` | C program (port) |
 
 ## The start
 

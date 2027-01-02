@@ -6,29 +6,23 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
-use oslibc::native;
+os::entry!(run);
 
-prog::entry!(run);
-
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
-    let _ = p.out(b"spinning\n");
-    if p.args().first().map(|a| a.as_slice()) == Some(b"tick") {
+fn run(args: os::Args) -> i32 {
+    let _ = common::out(b"spinning\n");
+    if args.get(1) == Some(b"tick") {
         loop {
             // (a reader that is gone is `SIGPIPE`, which ends the program here; any other refusal is not the end)
-            if native::write_all(prog::STDOUT, b"tick\n") == Err(32) {
+            if os::stdout().write_all(b"tick\n") == Err(os::Error(32)) {
                 return 0; // (EPIPE, with the signal ignored)
             }
-            rt::io::nap(50);
+            os::sleep_ms(50);
         }
     }
     loop {
-        rt::io::nap(100);
+        os::sleep_ms(100);
     }
 }

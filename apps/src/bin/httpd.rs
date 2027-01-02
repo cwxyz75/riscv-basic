@@ -1,30 +1,28 @@
-//! `httpd [-p PORT]` (S9-SPEC 10.1): the demo web server. It serves the directory of its `/www` namespace entry on `PORT`
-//! (default 8080) through the network service (`/svc/net`), one thread, one listener and as many connections as its job has room for, each a
+//! `httpd [-p PORT]` (S9-SPEC 10.1): the demo web server. It serves the path `/www` of its namespace (with whatever is mounted below it) on `PORT`
+//! (default 8080) on TCP sockets, one thread, one listener and as many connections as its job has room for, each a
 //! small state machine. HTTP/1.0 semantics (one request per connection, `Connection: close`), `GET` and `HEAD` only, every failure a
 //! status and a close, a file that cannot be finished after its head was sent is **aborted** (a reset), never left looking
 //! complete. The parser and the path sanitising are the pure `http1` crate.
 //!
-//! **Port-driven** (NLIM3): it listens with the largest backlog and waits on one port for the listener's channel (a connection waits), each
+//! **Event-driven** (NLIM3): it listens with the largest backlog and waits on one `epoll` set for the listener (a connection waits), each
 //! connection's socket (bytes to read, or room to write, only while it has output) and the next deadline, which `http1::Deadlines` indexes. It
-//! serves the keys that fired and the connections whose deadline has come, never a scan of every connection and never a nap. A refusal to post or take
-//! an accept (its job is full) stops it accepting until a connection ends.
+//! serves what fired and the connections whose deadline has come, never a scan of every connection and never a nap. A refusal to take
+//! an accept (its job is full) stops it accepting until a connection ends. A file is opened refusing a symbolic link anywhere in its path, so nothing outside
+//! `/www` is served.
 #![no_std]
 #![no_main]
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
 use alloc::vec::Vec;
+use core::fmt::Write;
 use falloc::{FMap, Reserved};
 use http1::{
     content_type, parse_request, path_segments, response_head, AcceptPause, Deadlines, Method,
 };
-use proto::file::rights;
-use rt::abi::{port_flags, signals};
-use rt::fs::Fs;
-use rt::net::{Listener, Net, NetError, Stream};
-use rt::sys;
+use os::{Event, EventSet, File, Interest, Listener, Socket};
 
 /// How long a connection may take to send a complete request head, from its accept. The peer's own retransmission decides how late a head can
 /// be on a link that loses frames: a sender's retransmission timer starts at a second or more and doubles (the emulated network's, which the
@@ -35,33 +33,31 @@ const HEAD_TIMEOUT: u64 = 15_000;
 const EXCHANGE_TIMEOUT: u64 = 30_000;
 const DRAIN: u64 = 1000;
 const PIECE: usize = 16 * 1024;
-/// The listener's key on the port; a connection's keys are `id << 1` (its socket readable) and `id << 1 | 1` (room to write).
+/// The listener's key in the set; a connection's is its id plus `KEY_CONNECTIONS`.
 const KEY_LISTENER: u64 = 0;
-/// The edge binding of the listener's bit (the connections' keys are `id << 1 | write` with ids from 1: this one is the write key of id 0).
+/// The edge registration of the listener (a duplicate of its descriptor).
 const KEY_EDGE: u64 = 1;
+const KEY_CONNECTIONS: u64 = 2;
 
-/// A file being sent. `Fs` is a bare handle and closes nothing when it is dropped: this closes the file's channel, whichever way the
-/// connection ends (a finished one, a reset, a timeout). A file left open for each connection used up the file server's connections
-/// and the process's handles.
-struct OpenFile(Fs);
+const ENOENT: i32 = 2;
+const EAGAIN: i32 = 11;
+const EISDIR: i32 = 21;
+const ENOTDIR: i32 = 20;
+const EINTR: i32 = 4;
+const EINVAL: i32 = 22;
+const ENAMETOOLONG: i32 = 36;
+const ELOOP: i32 = 40;
+const EILSEQ: i32 = 84;
+const EACCES: i32 = 13;
+const ENETDOWN: i32 = 100;
 
-impl core::ops::Deref for OpenFile {
-    type Target = Fs;
-    fn deref(&self) -> &Fs {
-        &self.0
-    }
-}
-
-impl core::ops::DerefMut for OpenFile {
-    fn deref_mut(&mut self) -> &mut Fs {
-        &mut self.0
-    }
-}
-
-impl Drop for OpenFile {
-    fn drop(&mut self) {
-        sys::handle_close(self.0.ch);
-    }
+/// A line on the debug output, for a server that was given the debug resource.
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        let mut line = os::pure::Fixed::<160>::new();
+        let _ = writeln!(line, $($arg)*);
+        let _ = os::debug_print(core::str::from_utf8(line.as_bytes()).unwrap_or(""));
+    }};
 }
 
 enum Phase {
@@ -70,7 +66,7 @@ enum Phase {
     /// Sending: `out` holds what remains of the head and the current piece; `file` the source, `off` the next file offset.
     Send {
         out: Vec<u8>,
-        file: Option<OpenFile>,
+        file: Option<File>,
         off: u64,
         left: u64,
     },
@@ -79,15 +75,14 @@ enum Phase {
 }
 
 struct Conn {
-    s: Stream,
+    s: Socket,
     started: u64,
     buf: Vec<u8>,
     phase: Phase,
-    /// The two one-shot bindings of the socket on the port: made once, armed again when the connection waits for what they say.
-    rd_bound: bool,
-    rd_armed: bool,
-    wr_bound: bool,
-    wr_armed: bool,
+    /// The socket is in the set.
+    registered: bool,
+    /// Its one-shot registration is armed, for room to write (`Some(true)`) or for bytes to read.
+    armed: Option<bool>,
 }
 
 fn status_response(status: u16) -> Vec<u8> {
@@ -97,49 +92,53 @@ fn status_response(status: u16) -> Vec<u8> {
     h
 }
 
-/// Work out the response for a parsed request: the head (and for a file, its handle and size).
-fn respond(www: &mut Fs, method: Method, target: &[u8]) -> (Vec<u8>, Option<(OpenFile, u64)>) {
+/// The regular file at `path`, and its size, `Err` the status to answer.
+fn open_regular(path: &[u8]) -> Result<Option<(File, u64)>, u16> {
+    match File::open_confined(path) {
+        Ok(f) => match f.metadata() {
+            Ok(m) if m.is_file() => Ok(Some((f, m.size))),
+            Ok(m) if m.is_dir() => Ok(None),
+            Ok(_) => Err(404),
+            Err(_) => Err(500),
+        },
+        Err(os::Error(EISDIR)) => Ok(None),
+        Err(os::Error(ENOENT | ENOTDIR | ELOOP | EINVAL | ENAMETOOLONG | EILSEQ)) => Err(404),
+        Err(_) => Err(500),
+    }
+}
+
+/// Work out the response for a parsed request: the head (and for a file, the file and its size).
+fn respond(method: Method, target: &[u8]) -> (Vec<u8>, Option<(File, u64)>) {
     let segs = match path_segments(target) {
         Ok(s) => s,
         Err(r) => return (status_response(r.status()), None),
     };
-    let mut rel: Vec<u8> = Vec::new();
+    let mut path: Vec<u8> = b"/www".to_vec();
     for s in &segs {
-        if !rel.is_empty() {
-            rel.push(b'/');
-        }
-        rel.extend_from_slice(s);
+        path.push(b'/');
+        path.extend_from_slice(s);
     }
-    // a directory (or the root) serves its index.html
-    let st = if rel.is_empty() {
-        Some(rt::fs::Stat::basic(true, 0))
+    // a directory (or the root, which is one) serves its index.html
+    let mut found = if segs.is_empty() {
+        Ok(None)
     } else {
-        www.stat(&rel).ok()
+        open_regular(&path)
     };
-    let Some(st) = st else {
-        return (status_response(404), None);
-    };
-    if st.is_dir {
-        if !rel.is_empty() {
-            rel.push(b'/');
-        }
-        rel.extend_from_slice(b"index.html");
+    if matches!(found, Ok(None)) {
+        path.extend_from_slice(b"/index.html");
+        found = open_regular(&path);
     }
-    let Ok(stat) = www.stat(&rel) else {
-        return (status_response(404), None);
+    let (file, size) = match found {
+        Ok(Some(f)) => f,
+        Ok(None) => return (status_response(404), None),
+        Err(status) => return (status_response(status), None),
     };
-    if stat.is_dir {
-        return (status_response(404), None);
-    }
-    let name = rel.rsplit(|&c| c == b'/').next().unwrap_or(&rel);
-    let head = response_head(200, content_type(name), stat.size);
+    let name = path.rsplit(|&c| c == b'/').next().unwrap_or(&path);
+    let head = response_head(200, content_type(name), size);
     if method == Method::Head {
         return (head, None);
     }
-    match www.open(&rel, 0, rights::READ) {
-        Ok(f) => (head, Some((OpenFile(f), stat.size))),
-        Err(_) => (status_response(500), None),
-    }
+    (head, Some((file, size)))
 }
 
 /// What a connection's run ends in.
@@ -149,42 +148,34 @@ enum Step {
     Done,
 }
 
-/// Arm a one-shot binding on `c`'s socket on `port` for connection `id` (bind it the first time). `false`: it cannot be watched.
-fn arm(port: u64, id: u64, c: &mut Conn, write: bool) -> bool {
-    let key = (id << 1) | u64::from(write);
-    let (bound, armed, mask) = if write {
-        (
-            &mut c.wr_bound,
-            &mut c.wr_armed,
-            signals::WRITABLE | signals::PEER_CLOSED,
-        )
-    } else {
-        (
-            &mut c.rd_bound,
-            &mut c.rd_armed,
-            signals::READABLE | signals::PEER_CLOSED | signals::WRITE_CLOSED,
-        )
-    };
-    if *armed {
+/// Arm the one-shot registration of `c`'s socket in `set` for connection `id` (add it the first time). `false`: it cannot be watched.
+fn arm(set: &EventSet, id: u64, c: &mut Conn, write: bool) -> bool {
+    if c.armed == Some(write) {
         return true;
     }
-    let r = if *bound {
-        sys::port_rearm(port, key)
+    let interest = if write {
+        Interest::WRITE
     } else {
-        sys::port_bind_flags(port, c.s.socket(), mask, key, port_flags::ONESHOT)
-    };
-    if r.status == 0 {
-        *bound = true;
-        *armed = true;
+        Interest::READ
     }
-    r.status == 0
+    .once();
+    let key = id + KEY_CONNECTIONS;
+    let r = if c.registered {
+        set.modify(c.s.number(), interest, key)
+    } else {
+        set.add(c.s.number(), interest, key)
+    };
+    if r.is_ok() {
+        c.registered = true;
+        c.armed = Some(write);
+    }
+    r.is_ok()
 }
 
-/// What a connection's run needs besides the connection: the port, the files and the deadline index (apart from the table of
+/// What a connection's run needs besides the connection: the set and the deadline index (apart from the table of
 /// connections, so that a connection is run in place, with no removal and reinsertion of its row).
 struct Tables {
-    port: u64,
-    www: Fs,
+    set: EventSet,
     deadlines: Deadlines,
 }
 
@@ -227,7 +218,7 @@ impl Server {
             Step::Done => {
                 self.t.deadlines.remove(id);
                 self.finished += 1;
-                // (the connection's socket and channel close with it, and its bindings with them)
+                // (the connection's socket closes with it, and its registration with it)
                 self.conns.remove(&id);
                 self.pause.connection_ended();
                 true
@@ -245,7 +236,7 @@ impl Server {
                 Phase::Head => {
                     let mut tmp = [0u8; 1024];
                     loop {
-                        match c.s.read(&mut tmp, now) {
+                        match c.s.stream().read(&mut tmp) {
                             Ok(0) => return Step::Done,
                             Ok(n) => {
                                 c.buf.extend_from_slice(&tmp[..n]);
@@ -255,7 +246,7 @@ impl Server {
                                     break;
                                 }
                             }
-                            Err(NetError::TimedOut) => break,
+                            Err(os::Error(EAGAIN)) => break,
                             Err(_) => return Step::Done,
                         }
                     }
@@ -263,7 +254,7 @@ impl Server {
                         http1::head_end(&c.buf).is_some() || c.buf.len() > http1::MAX_HEAD;
                     if have_head {
                         let (head, file) = match parse_request(&c.buf) {
-                            Ok(r) => respond(&mut t.www, r.method, &r.target),
+                            Ok(r) => respond(r.method, &r.target),
                             Err(r) => (status_response(r.status()), None),
                         };
                         let (f, left) = match file {
@@ -280,7 +271,7 @@ impl Server {
                     }
                     let head_end = c.started + HEAD_TIMEOUT;
                     if now >= head_end {
-                        rt::println!(
+                        log!(
                             "httpd: no complete head after {} ms ({} bytes so far): 408",
                             now.saturating_sub(c.started),
                             c.buf.len()
@@ -294,7 +285,7 @@ impl Server {
                         continue;
                     }
                     // waiting for the rest of the head: its bytes, or the head's deadline
-                    if !arm(t.port, id, c, false) {
+                    if !arm(&t.set, id, c, false) {
                         return Step::Done;
                     }
                     if !t.file(id, head_end.min(exchange_end)) {
@@ -310,30 +301,32 @@ impl Server {
                 } => {
                     // refill from the file when the piece is gone
                     if out.is_empty() && *left > 0 {
-                        if let Some(f) = file.as_mut() {
-                            match f.read(*off, PIECE.min(*left as usize)) {
-                                Ok(d) if !d.is_empty() => {
-                                    *off += d.len() as u64;
-                                    *left -= d.len() as u64;
-                                    *out = d.to_vec();
+                        if let Some(f) = file.as_ref() {
+                            let mut piece = alloc::vec![0u8; PIECE.min(*left as usize)];
+                            match f.read_at(&mut piece, *off) {
+                                Ok(n) if n > 0 => {
+                                    piece.truncate(n);
+                                    *off += n as u64;
+                                    *left -= n as u64;
+                                    *out = piece;
                                 }
                                 _ => {
                                     // the file cannot be finished: a reset, so the body is never taken for complete
-                                    let _ = c.s.abort();
+                                    let _ = c.s.abort_on_close();
                                     return Step::Done;
                                 }
                             }
                         }
                     }
                     if !out.is_empty() {
-                        match c.s.try_write(out) {
+                        match c.s.send(out) {
                             Ok(n) => {
                                 out.drain(..n);
                                 continue;
                             }
                             // no room: wait for the socket to say there is, or for the exchange's end
-                            Err(NetError::WouldBlock) => {
-                                if !arm(t.port, id, c, true) {
+                            Err(os::Error(EAGAIN)) => {
+                                if !arm(&t.set, id, c, true) {
                                     return Step::Done;
                                 }
                                 if !t.file(id, exchange_end) {
@@ -345,7 +338,7 @@ impl Server {
                         }
                     }
                     if *left == 0 {
-                        c.s.shutdown_write();
+                        let _ = c.s.shutdown_write();
                         c.phase = Phase::Drain { until: now + DRAIN };
                     }
                 }
@@ -353,17 +346,17 @@ impl Server {
                     let until = *until;
                     let mut tmp = [0u8; 512];
                     loop {
-                        match c.s.read(&mut tmp, now) {
-                            Ok(0) | Err(NetError::Stack(_)) => return Step::Done,
+                        match c.s.stream().read(&mut tmp) {
+                            Ok(0) => return Step::Done,
                             Ok(_) => {}
-                            Err(NetError::TimedOut) => break,
+                            Err(os::Error(EAGAIN)) => break,
                             Err(_) => return Step::Done,
                         }
                     }
                     if now >= until {
                         return Step::Done;
                     }
-                    if !arm(t.port, id, c, false) {
+                    if !arm(&t.set, id, c, false) {
                         return Step::Done;
                     }
                     if !t.file(id, until.min(exchange_end)) {
@@ -383,7 +376,7 @@ impl Server {
                 self.pause.refused();
                 break;
             }
-            match listener.try_accept() {
+            match listener.accept() {
                 Ok(s) => {
                     let id = self.next_id;
                     self.next_id += 1;
@@ -396,65 +389,45 @@ impl Server {
                                 started: now,
                                 buf: Vec::new(),
                                 phase: Phase::Head,
-                                rd_bound: false,
-                                rd_armed: false,
-                                wr_bound: false,
-                                wr_armed: false,
+                                registered: false,
+                                armed: None,
                             },
                         )
                         .reserved();
                     self.serve(id, now);
                 }
-                // none waits (the bit is down): the port says when one does
-                Err(NetError::WouldBlock) => break,
-                Err(NetError::Closed) => return Err(6), // the stack died: the supervisor restarts us
+                // none waits: the set says when one does
+                Err(os::Error(EAGAIN | EINTR | EINVAL)) => break,
+                Err(os::Error(ENETDOWN)) => return Err(6), // the stack died: the supervisor restarts us
                 // a refused accept (the stack's pool, its heap, our account) is a plain failure of that call: stop asking until one of our connections
                 // ends, which gives back what we may have been refused for
-                Err(NetError::Stack(d)) => {
-                    rt::println!("httpd: the stack refused an accept (status {d}): waiting for a connection of ours to end or the next to arrive");
+                Err(e) => {
+                    log!("httpd: an accept was refused ({e}): waiting for a connection of ours to end or the next to arrive");
                     self.pause.refused();
                 }
-                Err(NetError::Sys(e)) => {
-                    rt::println!("httpd: a channel or socket could not be made for an accept (status {e}): waiting for a connection of ours to end or the next to arrive");
-                    self.pause.refused();
-                }
-                Err(_) => break,
             }
         }
-        // The stack's bit on the listener's channel, which it raises while a connection waits: watched by level while the server asks. While it is paused for a
-        // refusal the bit is up for the connection that was refused, so the level is not watched (it would wake the server at once, for nothing): the edge
-        // binding `KEY_EDGE` made at the start hears each arrival then.
+        // The listener, which is readable while a connection waits: watched by level while the server asks. While it is paused for a refusal it is readable
+        // for the connection that was refused, so the level is not watched (it would wake the server at once, for nothing): the edge registration
+        // `KEY_EDGE` made at the start hears each arrival then.
         if !self.listener_armed && self.pause.watch_listener() {
-            let r = sys::port_bind_flags(
-                self.t.port,
-                listener.channel(),
-                proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
-                KEY_LISTENER,
-                port_flags::ONESHOT,
-            );
-            if r.status == 0 {
-                self.listener_armed = true;
-            } else {
-                // (already bound: arm it again)
-                let r = sys::port_rearm(self.t.port, KEY_LISTENER);
-                self.listener_armed = r.status == 0;
-            }
+            self.listener_armed = self
+                .t
+                .set
+                .modify(listener.number(), Interest::READ.once(), KEY_LISTENER)
+                .is_ok();
         }
         Ok(())
     }
 }
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
+fn run(argv: os::Args) -> i32 {
     let mut port = 8080u16;
     // `--quit-after N` (the tests): exit 0 once N connections have finished
     let mut quit_after = u64::MAX;
-    let mut args = p.args().iter();
+    let mut args = common::operands(argv).into_iter();
     while let Some(a) = args.next() {
         if a == b"-p" {
             port = args
@@ -470,37 +443,34 @@ fn run() -> i32 {
                 .unwrap_or(u64::MAX);
         }
     }
-    let (Some(svc), Some(www_h)) = (p.env.namespace(b"/svc"), p.env.namespace(b"/www")) else {
-        let _ = p.complain(b"", "needs /svc and /www in its view");
-        return 3;
+    let no_view = || {
+        let _ = common::complain(argv, b"", "needs /svc and /www in its view");
+        3
     };
-    let www = Fs::new(www_h);
-    let net = match Net::connect(&mut Fs::new(svc), b"net") {
-        Ok(n) => n,
-        Err(_) => return 4,
-    };
-    // the largest backlog: the stack queues the connections, one accept is posted at a time
-    let listener = match net.listen_stream(
-        port,
-        proto::net::limits::SOMAXCONN as usize,
-        0,
-        sys::clock_get() + 5000,
-    ) {
+    if !os::symlink_metadata(b"/www").is_ok_and(|m| m.is_dir()) {
+        return no_view();
+    }
+    // (as many connections as the job has room for, not as the table's soft limit)
+    let _ = os::raise_descriptor_limit();
+    // the largest backlog: the stack queues the connections
+    let listener = match Listener::bind(port) {
         Ok(l) => l,
+        // (below 1024 the refusal is the stack's, of a view that has no `net-priv`)
+        Err(os::Error(EACCES)) if port == 0 || port >= 1024 => return no_view(),
+        Err(os::Error(ENETDOWN)) => return 4,
         Err(e) => {
-            let _ = p.out(alloc::format!("httpd: cannot listen on {port}: {e:?}\n").as_bytes());
+            let _ = common::out(alloc::format!("httpd: cannot listen on {port}: {e}\n").as_bytes());
             return 5;
         }
     };
-    rt::println!("httpd: listening on {}", listener.port);
-    let port_h = sys::port_create();
-    if port_h.status != 0 {
+    let (Ok(port), Ok(edge), Ok(set)) = (listener.port(), listener.duplicate(), EventSet::new())
+    else {
         return 8;
-    }
+    };
+    log!("httpd: listening on {port}");
     let mut srv = Server {
         t: Tables {
-            port: port_h.a1 as u64,
-            www,
+            set,
             deadlines: Deadlines::new(),
         },
         conns: FMap::new(),
@@ -509,54 +479,55 @@ fn run() -> i32 {
         pause: AcceptPause::new(),
         listener_armed: false,
     };
-    // The listener's bit by edge, for good: it is listed once for any number of arrivals until the port reports it, so no arrival is missed between a report
-    // and the next look, and it is heard only by a paused server (see `accept_all`).
-    let r = sys::port_bind_flags(
-        srv.t.port,
-        listener.channel(),
-        proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
-        KEY_EDGE,
-        port_flags::EDGE,
-    );
-    if r.status != 0 {
-        rt::println!("httpd: cannot watch the listener (status {})", r.status);
+    // The listener by edge, for good: it is listed once for any number of arrivals until the set reports it, so no arrival is missed between a report
+    // and the next look, and it is heard only by a paused server (see `accept_all`). The level registration is armed there.
+    if let Err(e) = srv
+        .t
+        .set
+        .add(edge.number(), Interest::READ.edge(), KEY_EDGE)
+        .and_then(|()| {
+            srv.t
+                .set
+                .add(listener.number(), Interest::READ.once(), KEY_LISTENER)
+        })
+    {
+        log!("httpd: cannot watch the listener ({e})");
         return 8;
     }
-    // (connections that came before the binding existed are taken first)
-    if let Err(code) = srv.accept_all(&listener, sys::clock_get()) {
+    srv.listener_armed = true;
+    // (connections that came before the registrations existed are taken first)
+    if let Err(code) = srv.accept_all(&listener, os::millis()) {
         return code;
     }
-    let mut packets = [rt::PortPacket::default(); 32];
+    let mut events = [Event::EMPTY; 32];
     loop {
         if srv.finished >= quit_after && srv.conns.is_empty() {
-            rt::println!("httpd: served {} connections, quitting", srv.finished);
+            log!("httpd: served {} connections, quitting", srv.finished);
             return 0;
         }
         // wait for an event, or until the first deadline (none: for ever)
-        let until = srv.t.deadlines.next().unwrap_or(u64::MAX);
-        let w = sys::port_wait_many(srv.t.port, &mut packets, until);
-        let now = sys::clock_get();
-        let n = if w.status == 0 { w.a1 } else { 0 };
+        let until = srv.t.deadlines.next();
+        let n = srv
+            .t
+            .set
+            .wait(&mut events, until.map(|t| t.saturating_sub(os::millis())));
+        let now = os::millis();
         let mut listener_fired = false;
-        for pk in &packets[..n.min(packets.len())] {
-            if pk.key == KEY_LISTENER {
+        for e in &events[..n] {
+            if e.key() == KEY_LISTENER {
                 srv.listener_armed = false;
                 listener_fired = true;
                 continue;
             }
-            if pk.key == KEY_EDGE {
-                // (an arrival, or the report the binding made when it was bound: heard by a paused server, and taken for nothing by one that is asking)
+            if e.key() == KEY_EDGE {
+                // (an arrival, or the report the registration made when it was added: heard by a paused server, and taken for nothing by one that is asking)
                 srv.pause.arrival();
                 listener_fired = true;
                 continue;
             }
-            let (id, write) = (pk.key >> 1, pk.key & 1 == 1);
+            let id = e.key() - KEY_CONNECTIONS;
             if let Some(c) = srv.conns.get_mut(&id) {
-                if write {
-                    c.wr_armed = false;
-                } else {
-                    c.rd_armed = false;
-                }
+                c.armed = None;
                 srv.serve(id, now);
             }
         }

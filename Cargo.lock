@@ -19,7 +19,12 @@ dependencies = [
 name = "apps"
 version = "0.1.0"
 dependencies = [
+ "basic",
+ "basic-script",
+ "falloc",
+ "http1",
  "os",
+ "rngcore",
 ]
 
 [[package]]
@@ -446,12 +451,9 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "auth",
- "basic",
- "basic-script",
  "falloc",
  "fdbundle",
  "fsfmt",
- "http1",
  "ish",
  "kcore",
  "kfuzz-gen",
@@ -466,8 +468,6 @@ dependencies = [
  "pcicore",
  "profile",
  "proto",
- "resolve",
- "rngcore",
  "rt",
  "shell-core",
  "supervise",

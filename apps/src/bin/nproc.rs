@@ -4,18 +4,14 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
-    let Ok(data) = p.read_file(b"/proc/cpuinfo") else {
-        return match p.complain(b"/proc/cpuinfo", "not found") {
+fn run(args: os::Args) -> i32 {
+    let Ok(data) = common::read_file(b"/proc/cpuinfo") else {
+        return match common::complain(args, b"/proc/cpuinfo", "not found") {
             Ok(()) => 1,
             Err(c) => c,
         };
@@ -24,7 +20,7 @@ fn run() -> i32 {
         .split(|&b| b == b'\n')
         .filter(|l| l.starts_with(b"processor"))
         .count();
-    match p.out(alloc::format!("{n}\n").as_bytes()) {
+    match common::out(alloc::format!("{n}\n").as_bytes()) {
         Ok(()) => 0,
         Err(c) => c,
     }

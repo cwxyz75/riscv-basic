@@ -44,6 +44,8 @@ struct flock { short l_type; short l_whence; long l_start; long l_len; int l_pid
 #define F_GETPIPE_SZ 1032
 #define O_NOCTTY 0400
 #define O_NOFOLLOW 0400000
+/* a symbolic link ANYWHERE in the path is ELOOP (macOS's): a server's open below a directory it serves */
+#define O_NOFOLLOW_ANY 0x20000000
 #define O_SYNC 04010000
 #define F_GETLK 5
 #define F_SETLK 6

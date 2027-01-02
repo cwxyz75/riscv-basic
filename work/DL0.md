@@ -88,3 +88,5 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 - `dynlink`: DL4 and DL5, then DL6, DL1, then DL7 and DL8, then DL9.
 
 **2026-12-20 (OD433).** The epic runs after `signals` (`docs/records/epic-sequence-2026-12-20.md`). DL4 gains the rule that a running program's file is not written.
+
+**2027-01-02.** DL8 and DL9 are a second epic, `dynamic` (`work/DL8.md`). This umbrella still needs them: it closes only with them.

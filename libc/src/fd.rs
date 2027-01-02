@@ -1078,6 +1078,24 @@ fn open_path_in(
     .map_err(status_of)
 }
 
+/// [`open_path_in`] that follows no link: the one the server meets is `ELOOP` (`O_NOFOLLOW_ANY`).
+fn open_path_no_links(
+    table: &pathres::Table,
+    path: &[u8],
+    flags: u16,
+    rights: u32,
+) -> Result<(Fs, pathres::Comps), i32> {
+    pathres::open_following(table, path, |h, rel| {
+        dir_view(h)
+            .open_stop(rel, flags, rights)
+            .map_err(|s| match s {
+                rt::fs::Stopped::Link { .. } => pathres::Stop::Status(proto::file::status::SYMLINK),
+                status => stop_of(status),
+            })
+    })
+    .map_err(status_of)
+}
+
 /// The bytes of the C string `p`, or `ENAMETOOLONG` when it is `PATH_MAX` (4096) bytes or more, NUL counted (IOL1: Linux's rule; no other
 /// count or length is ours).
 pub(crate) unsafe fn path_arg<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
@@ -1108,6 +1126,8 @@ macro_rules! path_or {
 }
 
 pub const O_DIRECTORY: c_int = 0x10000;
+/// A symbolic link anywhere in the path is `ELOOP` (macOS's): the server's report of the first link is the answer, not followed.
+pub const O_NOFOLLOW_ANY: c_int = 0x20000000;
 pub const AT_FDCWD: c_int = -100;
 
 #[no_mangle]
@@ -1186,9 +1206,14 @@ fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Resu
         f |= pf::DIRECTORY;
         r |= rights::ENUMERATE;
     }
-    let one = |r: u32| match table {
-        Some(t) => open_path_in(t, path, f, r),
-        None => open_path(path, f, r),
+    let one = |r: u32| match (table, flags & O_NOFOLLOW_ANY != 0) {
+        (Some(t), false) => open_path_in(t, path, f, r),
+        (Some(t), true) => open_path_no_links(t, path, f, r),
+        (None, false) => open_path(path, f, r),
+        (None, true) => {
+            let table = TABLE.lock().clone();
+            open_path_no_links(&table, path, f, r)
+        }
     };
     // (a directory's descriptor is handed on to children, which run files below it)
     let opened = if f & pf::DIRECTORY != 0 {

@@ -6,7 +6,7 @@ area: libc
 horizon: long
 complexity: M
 change_risk: L
-epic: dynlink
+epic: dynamic
 blocked_by: [DL7, DL8]
 refs: [DL0, DL1, DL8, OD423, OD128, D21, FZ1, OD454]
 ---
@@ -33,3 +33,8 @@ it does not know about". It is what makes `libos.so` the program-facing boundary
 
 - Both tests pass at the epic's smoke, run by CI.
 - The negative control fails as it should, without the feature switch.
+
+## The epic split and the slices (2027-01-02, `docs/records/dl8-plan.md`)
+
+DL9 is in the epic **`dynamic`** with DL8; DL0 (the `dynlink` umbrella) still needs both. Slice 9B (the sharing measurement) needs only DL1; 9A (the
+protocol-change test) needs 8D (`work/DL8.md`).

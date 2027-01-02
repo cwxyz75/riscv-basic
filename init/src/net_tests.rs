@@ -841,6 +841,27 @@ pub fn net_static_config_and_ping_the_gateway() -> Outcome {
     r
 }
 
+/// The program `udpecho` on a port below 1024, which `libos.so` asks of `/svc/net-priv` (DL8): with that name in its view it listens, with `/svc/net` alone it
+/// cannot.
+fn udpecho_low_port(f: &mut Full) -> Outcome {
+    let args: &[&[u8]] = &[b"udpecho", b"1023"];
+    let (code, out) = run_with_svc(f, b"bin/udpecho", args, vec![], 10_000)?;
+    ensure_eq!(code, 4, "a low port with /svc/net alone is refused");
+    ensure!(!contains(&out, b"listening"), "and it does not listen");
+    let (p, out) = spawn_with_view(f, b"net-priv", b"bin/udpecho", args, vec![])?;
+    // (it listens until it is killed: its first line says it bound)
+    let (code, out) = finish_with_svc(p, out, 3000)?;
+    ensure!(
+        contains(&out, b"udpecho: listening on 1023") && code == -9999,
+        "with /svc/net-priv it listens (exit {code})"
+    );
+    Ok(())
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Q4 (the guest side): `udpecho` on port 7777 through the real stack. The harness's host-side client (the host's own UDP
 /// stack, through QEMU's `hostfwd`) sends it datagrams and checks what comes back; this test echoes until the host says stop.
 pub fn net_udp_echo_through_hostfwd() -> Outcome {
@@ -873,6 +894,7 @@ pub fn net_udp_echo_through_hostfwd() -> Outcome {
             }
             nap(20)?;
         }
+        udpecho_low_port(&mut f)?;
         sys::debug_write(b"s8: udpecho ready\n");
         let end = sys::clock_get() + 60_000;
         let mut echoed = 0u32;
@@ -4121,6 +4143,28 @@ fn spawn_with_svc_in(
     extra_ns: Vec<(Vec<u8>, u64)>,
     cwd: Option<(&[u8], u64)>,
 ) -> Result<(u64, u64), Detail> {
+    spawn_with_view_in(f, b"net", name, args, extra_ns, cwd)
+}
+
+/// [`spawn_with_svc`] with the stack's `view` name as `/svc`.
+fn spawn_with_view(
+    f: &mut Full,
+    view: &[u8],
+    name: &[u8],
+    args: &[&[u8]],
+    extra_ns: Vec<(Vec<u8>, u64)>,
+) -> Result<(u64, u64), Detail> {
+    spawn_with_view_in(f, view, name, args, extra_ns, None)
+}
+
+fn spawn_with_view_in(
+    f: &mut Full,
+    view: &[u8],
+    name: &[u8],
+    args: &[&[u8]],
+    extra_ns: Vec<(Vec<u8>, u64)>,
+    cwd: Option<(&[u8], u64)>,
+) -> Result<(u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, name)?;
     let image = rt::spawn::ImageRef {
@@ -4129,7 +4173,7 @@ fn spawn_with_svc_in(
         len,
     };
     let (out_mine, out_theirs) = socket()?;
-    let svc_view = f.view(b"net")?;
+    let svc_view = f.view(view)?;
     let mut handles = vec![
         crate::std_bundle_in(None, Some(out_theirs), Some(out_theirs), cwd)?,
         svc_view.ch,
@@ -4316,7 +4360,7 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
 
 /// `httpd` serving a directory of the memory filesystem for the host's own HTTP client (through `hostfwd=tcp`): the harness
 /// downloads a 200,000-byte file, reads the index, gets 404, 405, 400 (`..`, an encoded `..`, a body), 414, 431 and 505, sends
-/// HEAD, hangs up mid-head, and downloads 32 files at once; then `httpd` quits after its 44 connections. Before the client starts, `httpd` idles for three seconds and
+/// HEAD, hangs up mid-head, and downloads 32 files at once; then `httpd` quits after its 45 connections. Before the client starts, `httpd` idles for three seconds and
 /// its CPU time is read (NLIM3: the 2 ms nap it had cost about 1,500 wakes).
 pub fn net_httpd_for_the_host() -> Outcome {
     let Some(mut f) = start_full()? else {
@@ -4347,12 +4391,15 @@ pub fn net_httpd_for_the_host() -> Outcome {
             .map_err(|e| msg_e(e, line!()))?;
         idx.write(0, b"<html>hello from the OS</html>")
             .map_err(|e| msg_e(e, line!()))?;
+        // (the host asks for it and gets 404: `httpd` follows no link)
+        tmp.symlink(b"link", b"file.bin")
+            .map_err(|e| msg_e(e, line!()))?;
         let www = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
         sys::debug_write(b"s9: httpd ready\n");
         let (p, out) = spawn_with_svc(
             &mut f,
             b"bin/httpd",
-            &[b"httpd", b"-p", b"7778", b"--quit-after", b"44"],
+            &[b"httpd", b"-p", b"7778", b"--quit-after", b"45"],
             vec![(b"/www".to_vec(), www.ch)],
         )?;
         // NLIM3: with nothing to serve it sleeps on its port, with no deadline: the 2 ms nap it had cost about 1,500 wakes in these three
@@ -4373,7 +4420,7 @@ pub fn net_httpd_for_the_host() -> Outcome {
         // answers and their FINs. Behind the lossy relay that takes retransmissions, and stopping the stack at once left one of the four
         // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
         nap(drain_ms(300))?;
-        ensure_eq!(code, 0, "httpd served its 44 connections and quit");
+        ensure_eq!(code, 0, "httpd served its 45 connections and quit");
         // (T399: the nap is not the drain. Written is not delivered: the stack holds each answer's unsent and unacknowledged bytes in the pool until
         // the host has them, and a loaded host reads 32 downloads of 200 KB slowly, so the nap ended with the stack stopped under downloads that
         // were not done, and the host's client timed out. The pool is the stack's own account: the guest waits, bounded, until it is back to what
@@ -4400,7 +4447,7 @@ pub fn net_httpd_for_the_host() -> Outcome {
         );
         ensure!(
             used <= pool_before + SLACK,
-            "the stack still held {} bytes of the 44 answers 120 s after the server quit",
+            "the stack still held {} bytes of the 45 answers 120 s after the server quit",
             used - pool_before
         );
         Ok(())

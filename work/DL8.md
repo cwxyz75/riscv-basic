@@ -6,7 +6,7 @@ area: libc
 horizon: long
 complexity: M
 change_risk: M
-epic: dynlink
+epic: dynamic
 blocked_by: [DL1]
 refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
 ---
@@ -44,3 +44,16 @@ refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
 - The `proto` check passes, and its self-test refuses a planted `proto` import in a tool.
 - **Suite:** the daemons start dynamically, and `a_server_out_of_memory_refuses_and_lives` and falloc's daemon tests still pass.
 - **Measure and record in the PR:** the boot image's size before and after; the RAM in use after boot before and after (with D21's `spawnmany`).
+
+## The epic split and the slices (2027-01-02, `docs/records/dl8-plan.md`)
+
+DL8 and DL9 are the epic **`dynamic`** (branch `epic/dynamic`), so that `dynlink` (DL6, DL1, DL7) can merge into `main` without waiting for them.
+DL0 still needs both: the `dynlink` umbrella closes only with DL8 and DL9.
+
+| Slice | What | Needs |
+|---|---|---|
+| 8A | Packages and the `proto` rule, structure only, everything still static: the ordinary tools in `apps/` on `os`; `init/` keeps the shell, `ping`, `netinfo`, the tests and the C programs, each listed with its reason in LIBOS-ABI.md; `scripts/check_os.py` holds both | — |
+| 8B | Every starter can start a dynamic program; the "before" figures and an image budget | — |
+| 8C | The core seam (`LIBOS_SYSTEM`), one daemon dynamic as the spike | — |
+| 8D | Ordinary programs and the ports go dynamic | 8A, 8B, DL7 |
+| 8E | The system set goes dynamic | 8B, 8C |

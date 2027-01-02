@@ -4,8 +4,9 @@
 * every export `os/src/ffi.rs` declares is listed in `libos/symbols.txt` at `LIBOS_1`, and its signature is the one the library defines (by shape:
   every pointer is a pointer, every integer has its width);
 * `libc/include/os.h` is as `--write` writes it from the library's `os_*` definitions (and the start);
-* the programs under `apps/` depend on `os` alone and name none of `rt`, `proto`, `svc` or `oslibc`, and `os` takes `rt` and `oslibc` only for a
-  static link.
+* the programs under `apps/` depend on `os` and on pure crates whose own dependencies reach none of `rt`, `proto`, `svc`, `oslibc` or `libsys`, and
+  name none of them; `os` takes `rt` and `oslibc` only for a static link (DL8);
+* the programs that stay in `init/` are the ones `docs/reference/LIBOS-ABI.md` lists, each with its reason (DL8), and no other.
 
 `check_os.py`, `--write` after a change of an `os_*` definition, `--self-test` (planted faults must be reported)."""
 import glob
@@ -18,6 +19,12 @@ FFI = os.path.join(ROOT, "os", "src", "ffi.rs")
 SYMBOLS = os.path.join(ROOT, "libos", "symbols.txt")
 HEADER = os.path.join(ROOT, "libc", "include", "os.h")
 START = "__libos_start_main"
+REFERENCE = os.path.join(ROOT, "docs", "reference", "LIBOS-ABI.md")
+LIST_HEADING = "## The programs of `init/`"
+# what no program written on `os` may reach
+FORBIDDEN = ("rt", "proto", "svc", "oslibc", "libsys")
+# (a dependency the walk cannot follow: refused)
+WORKSPACE = "a `workspace = true` dependency"
 
 WIDTH = {
     "c_int": "i32", "i32": "i32", "c_uint": "u32", "u32": "u32", "c_long": "i64", "i64": "i64", "isize": "i64", "usize": "u64", "u64": "u64",
@@ -115,12 +122,18 @@ def declaration_problems(ffi, sources, symbols):
 
 
 # the numbers `os` copies from the headers
-CONSTANT = re.compile(r"^const ((?:O|SEEK|AF|SOCK|EAI|F|E)_?\w*):\s*\w+\s*=\s*(-?\w+);", re.M)
-DEFINE = re.compile(r"^#define\s+(\w+)\s+\(?(-?(?:0x[0-9A-Fa-f]+|\d+))\)?\s*$", re.M)
+CONSTANT = re.compile(
+    r"^const ((?:O|SEEK|AF|SOCK|EAI|F|E|SOL|SO|SHUT|MSG|SOMAXCONN|POLL|EPOLL|EPOLLCTL|CLOCK|RLIMIT|S|DT)_?\w*):\s*\w+\s*=\s*(-?\w+(?:\s*<<\s*\d+)?);",
+    re.M,
+)
+DEFINE = re.compile(r"^#define\s+(\w+)\s+\(?(-?(?:0x[0-9A-Fa-f]+|\d+)u?(?:\s*<<\s*\d+)?)\)?\s*(?:/\*.*)?$", re.M)
 
 
 def number(text):
-    text = text.replace("_", "")
+    if "<<" in text:
+        a, b = text.split("<<")
+        return number(a.strip()) << number(b.strip())
+    text = text.replace("_", "").rstrip("u")
     sign, text = (-1, text[1:]) if text.startswith("-") else (1, text)
     if text.startswith("0o"):
         return sign * int(text[2:], 8)
@@ -148,10 +161,18 @@ def fields(text, name):
     return [shape(t.strip().rstrip(",")) for t in re.findall(r"^\s*(?:pub(?:\(crate\))?\s+)?\w+\s*:\s*([^\n]+?),?$", body.group(1), re.M)]
 
 
-def struct_problems(ffi, sources):
-    theirs = next((f for f in (fields(t, "AddrInfo") for t in sources) if f), None)
-    mine = fields(ffi, "AddrInfo")
-    return [] if mine and mine == theirs else [f"os's AddrInfo is {mine}, the library's {theirs}"]
+# the structures `os` passes to the library, which has them under the same names
+STRUCTS = ("AddrInfo", "Stat", "Dirent", "PollFd", "EpollEvent", "Timespec")
+
+
+def struct_problems(ffi, sources, names=STRUCTS):
+    bad = []
+    for name in names:
+        theirs = [f for f in (fields(t, name) for t in sources) if f]
+        mine = fields(ffi, name)
+        if not mine or mine not in theirs:
+            bad.append(f"os's {name} is {mine}, the library's {theirs}")
+    return bad
 
 
 def c_type(t):
@@ -178,34 +199,121 @@ def header(sources):
     )
 
 
+def dependencies(manifest):
+    """{name: (the line, its path or None)} of every dependency table of a Cargo.toml but the dev ones."""
+    deps, table = {}, None
+    for line in manifest.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            table = line
+            # (`[dependencies.NAME]`)
+            m = re.match(r"\[(?:target\.[^]]*\.)?(?:build-)?dependencies\.([\w-]+)\]", table)
+            if m:
+                deps[m.group(1)] = (table, None)
+        elif table and "dev-dependencies" not in table and "dependencies" in table and line and not line.startswith("#"):
+            m = re.match(r"\[(?:target\.[^]]*\.)?(?:build-)?dependencies\.([\w-]+)\]", table)
+            if m:
+                p = re.match(r'path\s*=\s*"([^"]+)"', line)
+                if p:
+                    deps[m.group(1)] = (line, p.group(1))
+                elif re.match(r"workspace\s*=\s*true", line):
+                    deps[m.group(1)] = (line, None)
+            elif "=" in line:
+                name = line.split("=")[0].strip().split(".")[0]
+                p = re.search(r'\bpath\s*=\s*"([^"]+)"', line)
+                renamed = re.search(r'\bpackage\s*=\s*"([^"]+)"', line)
+                deps[renamed.group(1) if renamed else name] = (line, p.group(1) if p else None)
+    return deps
+
+
+def reached(directory, manifests):
+    """The names of every crate the crate in `directory` depends on, through path dependencies. `manifests`: {directory: Cargo.toml text}, which
+    is read from the tree for a directory it does not hold."""
+    seen, names, todo = set(), set(), [directory]
+    while todo:
+        at = todo.pop()
+        if at in seen:
+            continue
+        seen.add(at)
+        if at not in manifests:
+            manifests[at] = open(os.path.join(ROOT, at, "Cargo.toml")).read()
+        # (the crate's own name: a dependency may be renamed where it is taken)
+        own = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', manifests[at], re.M)
+        if own and at != directory:
+            names.add(own.group(1))
+        for name, (line, path) in dependencies(manifests[at]).items():
+            names.add(name)
+            if re.search(r"\bworkspace\s*=\s*true", line):
+                names.add(WORKSPACE)
+            if path:
+                todo.append(os.path.normpath(os.path.join(at, path)))
+    return names
+
+
+def package_name(directory, manifests):
+    if directory not in manifests:
+        manifests[directory] = open(os.path.join(ROOT, directory, "Cargo.toml")).read()
+    own = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', manifests[directory], re.M)
+    return {own.group(1)} if own else set()
+
+
 def closure_problems(manifests, sources):
-    """`manifests`: {path: Cargo.toml text}, `sources`: {path: a program's source}."""
+    """`manifests`: {directory: Cargo.toml text} (`apps`, `os`, and any the walk should not read from the tree), `sources`: {path: a program's
+    source}."""
     bad = []
-    for path, text in manifests.items():
-        deps = {}
-        table = None
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("["):
-                table = line
-            elif table and "dependencies" in table and "=" in line and not line.startswith("#"):
-                deps[line.split("=")[0].strip().split(".")[0]] = line
-        if path.startswith("apps"):
-            bad += [f"{path}: depends on {d}, not on `os` alone" for d in deps if d != "os"]
+    for name, (_, path) in dependencies(manifests["apps"]).items():
+        if name == "os":
+            continue
+        if name in FORBIDDEN:
+            bad.append(f"apps/Cargo.toml: depends on {name}")
+        elif path:
+            # (`[name]` is seen by walking from `apps`: the crate's own name too)
+            through = (reached(os.path.normpath(os.path.join("apps", path)), manifests) | package_name(os.path.normpath(os.path.join("apps", path)), manifests)) & set(FORBIDDEN + (WORKSPACE,))
+            bad += [f"apps/Cargo.toml: {name} depends on {d}" for d in sorted(through)]
         else:
-            bad += [f"{path}: {d} is not optional (a dynamic program's closure is `os` and `falloc`)" for d, l in deps.items() if d != "falloc" and "optional = true" not in l]
+            bad.append(f"apps/Cargo.toml: {name} is not a crate of this repository")
+    bad += [
+        f"os/Cargo.toml: {d} is not optional (a dynamic program's closure is `os` and `falloc`)"
+        for d, (line, _) in dependencies(manifests["os"]).items()
+        if d != "falloc" and "optional = true" not in line
+    ]
     for path, text in sources.items():
         code = re.sub(r"//[^\n]*", "", text)
-        for m in re.finditer(r"\b(rt|proto|svc|oslibc)\s*::|extern\s+crate\s+(rt|proto|svc|oslibc)\b|\buse\s+(rt|proto|svc|oslibc)\b", code):
+        names = "|".join(FORBIDDEN)
+        for m in re.finditer(rf"\b({names})\s*::|extern\s+crate\s+({names})\b|\buse\s+({names})\b", code):
             bad.append(f"{path}: names {m.group(1) or m.group(2) or m.group(3)}")
     if not sources:
         bad.append("apps/ has no source: nothing was read")
     return bad
 
 
+def list_problems(reference, programs):
+    """The programs of `init/src/bin/` (`programs`, their names) against the table of the reference document."""
+    if LIST_HEADING not in reference:
+        return [f"{LIST_HEADING!r} is not in docs/reference/LIBOS-ABI.md"]
+    section = reference.split(LIST_HEADING, 1)[1].split("\n## ", 1)[0]
+    listed = {}
+    for m in re.finditer(r"^\|\s*`(\w+)`\s*\|\s*([^|]*?)\s*\|\s*$", section, re.M):
+        listed[m.group(1)] = m.group(2)
+    bad = [f"init/src/bin/{p}.rs: not in the list of LIBOS-ABI.md (a program that is not listed is written on `os`, under apps/)" for p in sorted(set(programs) - set(listed))]
+    bad += [f"LIBOS-ABI.md lists {p}, which is not in init/src/bin/" for p in sorted(set(listed) - set(programs))]
+    bad += [f"LIBOS-ABI.md gives no reason for {p}" for p, why in sorted(listed.items()) if not why]
+    return bad
+
+
+def init_programs():
+    at = os.path.join(ROOT, "init", "src", "bin")
+    names = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(at, "*.rs"))}
+    names |= {os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(at, "*", "main.rs"))}
+    # (and what the manifest declares itself)
+    manifest = open(os.path.join(ROOT, "init", "Cargo.toml")).read()
+    names |= set(re.findall(r'^\[\[bin\]\][^\[]*?^name\s*=\s*"([^"]+)"', manifest, re.M))
+    return sorted(names)
+
+
 def tree():
     rel = lambda p: os.path.relpath(p, ROOT)
-    manifests = {rel(p): open(p).read() for p in (os.path.join(ROOT, "apps", "Cargo.toml"), os.path.join(ROOT, "os", "Cargo.toml"))}
+    manifests = {d: open(os.path.join(ROOT, d, "Cargo.toml")).read() for d in ("apps", "os")}
     sources = {rel(p): open(p).read() for p in glob.glob(os.path.join(ROOT, "apps", "src", "**", "*.rs"), recursive=True)}
     return manifests, sources
 
@@ -226,25 +334,51 @@ def self_test():
     ):
         assert any(word in m for m in declaration_problems(ffi_, lib, symbols_)), (word, declaration_problems(ffi_, lib, symbols_))
     assert "_Noreturn void os_panic(const char *t, size_t len);" in header(lib), header(lib)
-    ok = {"apps/Cargo.toml": '[dependencies]\nos = { path = "../os" }\n', "os/Cargo.toml": '[dependencies]\nfalloc = {}\nrt = { optional = true }\n'}
+    ok = {
+        "apps": '[dependencies]\nos = { path = "../os" }\npure = { path = "../pure" }\n',
+        "os": '[dependencies]\nfalloc = {}\nrt = { optional = true }\n',
+        "pure": '[dependencies]\nfalloc = { path = "../falloc" }\n[dev-dependencies]\nrt = { path = "../rt" }\n',
+        "falloc": "[dependencies]\n",
+    }
     src = {"apps/src/a.rs": "use os::Args; // rt::x in a comment\n"}
-    assert closure_problems(ok, src) == [], closure_problems(ok, src)
-    for manifests, sources in (
-        ({**ok, "apps/Cargo.toml": '[dependencies]\nos = {}\nrt = {}\n'}, src),
-        ({**ok, "os/Cargo.toml": '[dependencies]\nrt = {}\n'}, src),
-        (ok, {"apps/src/a.rs": "fn f() { rt::sys::exit(0) }"}),
-        (ok, {"apps/src/a.rs": "use proto;"}),
-        (ok, {}),
+    assert closure_problems(dict(ok), src) == [], closure_problems(dict(ok), src)
+    for manifests, sources, word in (
+        ({**ok, "apps": ok["apps"] + 'rt = { path = "../rt" }\n'}, src, "depends on rt"),
+        ({**ok, "apps": ok["apps"] + 'libc = "1"\n'}, src, "not a crate of this repository"),
+        ({**ok, "pure": '[dependencies]\nmiddle = { path = "../middle" }\n', "middle": '[dependencies]\nproto = { path = "../proto" }\n', "proto": ""}, src, "depends on proto"),
+        ({**ok, "pure": '[dependencies.svc]\npath = "../svc"\n', "svc": ""}, src, "depends on svc"),
+        ({**ok, "pure": '[dependencies]\nx = { path = "../x", package = "rt" }\n', "x": ""}, src, "depends on rt"),
+        ({**ok, "pure": '[dependencies.wire]\npackage = "odd"\npath = "../odd"\n', "odd": '[package]\nname = "svc"\n'}, src, "depends on svc"),
+        ({**ok, "pure": "[dependencies]\nhelper.workspace = true\n"}, src, "workspace = true"),
+        ({**ok, "os": "[dependencies]\nrt = {}\n"}, src, "not optional"),
+        (ok, {"apps/src/a.rs": "fn f() { rt::sys::exit(0) }"}, "names rt"),
+        (ok, {"apps/src/a.rs": "use proto::file::rights;"}, "names proto"),
+        (ok, {}, "nothing was read"),
     ):
-        assert closure_problems(manifests, sources), (manifests, sources)
+        got = closure_problems(dict(manifests), sources)
+        assert any(word in m for m in got), (word, got)
+    doc = "x\n" + LIST_HEADING + "\n\n| program | why |\n|---|---|\n| `sh` | the shell |\n\n## Next\n| `ls` | not in the section |\n"
+    assert list_problems(doc, ["sh"]) == [], list_problems(doc, ["sh"])
+    for reference, programs, word in (
+        (doc, ["sh", "ls"], "not in the list"),
+        (doc, [], "which is not in init/src/bin"),
+        (doc.replace("the shell", ""), ["sh"], "no reason"),
+        ("no heading", ["sh"], "is not in docs"),
+    ):
+        got = list_problems(reference, programs)
+        assert any(word in m for m in got), (word, got)
     headers = ["#define O_CREAT 0x40\n#define EAI_AGAIN (-3)\n#define O_CLOEXEC 02000000\n"]
     good = "const O_CREAT: c_int = 0x40;\nconst EAI_AGAIN: c_int = -3;\nconst O_CLOEXEC: c_int = 0o2000000;\n"
     assert constant_problems([good], headers) == [], constant_problems([good], headers)
+    shifted = "const EPOLLET: u32 = 1 << 31;\nconst EPOLLIN: u32 = 0x001;\n"
+    assert constant_problems([shifted], ["#define EPOLLET (1u << 31)\n#define EPOLLIN 0x001u\n"]) == []
+    assert constant_problems([shifted], ["#define EPOLLET (1u << 30)\n#define EPOLLIN 0x001u\n"])
     for bad in (good.replace("0x40", "0x41"), good.replace("O_CREAT", "O_MADE_UP"), ""):
         assert constant_problems([bad], headers), bad
     info = "pub struct AddrInfo {\n    pub ai_flags: c_int,\n    pub ai_addr: *mut c_void,\n}\n"
-    assert struct_problems(info, [info]) == []
-    assert struct_problems(info, [info.replace("c_int", "usize")])
+    assert struct_problems(info, [info], ["AddrInfo"]) == []
+    assert struct_problems(info, [info.replace("c_int", "usize")], ["AddrInfo"])
+    assert struct_problems("", [info], ["AddrInfo"])
     print("check_os self-test passed")
 
 
@@ -263,13 +397,14 @@ def main(argv):
     if not os.path.isfile(HEADER) or open(HEADER).read() != header(sources):
         bad.append("libc/include/os.h is not what the library's definitions give: scripts/check_os.py --write")
     bad += closure_problems(*tree())
+    bad += list_problems(open(REFERENCE).read(), init_programs())
     os_sources = [open(p).read() for p in sorted(glob.glob(os.path.join(ROOT, "os", "src", "*.rs")))]
     headers = [open(p).read() for p in glob.glob(os.path.join(ROOT, "libc", "include", "**", "*.h"), recursive=True)]
     bad += constant_problems(os_sources, headers)
     bad += struct_problems(open(FFI).read(), sources)
     if bad:
         sys.exit("check_os: " + "\n  ".join([f"{len(bad)} problems"] + bad))
-    print(f"check_os: {len(declared(open(FFI).read()))} declarations match the library; apps/ depends on os alone")
+    print(f"check_os: {len(declared(open(FFI).read()))} declarations match the library; apps/ reaches no protocol; init/ has only the listed programs")
 
 
 if __name__ == "__main__":

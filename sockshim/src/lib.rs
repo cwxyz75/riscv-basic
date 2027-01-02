@@ -123,6 +123,27 @@ pub fn format_sockaddr_in(addr: [u8; 4], port: u16) -> [u8; SOCKADDR_IN_LEN] {
     b
 }
 
+/// How long `getaddrinfo` may take, in milliseconds, as `RES_OPTIONS` (glibc's environment variable) bounds it: `timeout:N` seconds for each of
+/// `attempts:M` tries (1 if not named), never more than `most`. Without `timeout:`, `most`.
+pub fn resolve_bound_ms(options: &[u8], most: u64) -> u64 {
+    let value = |name: &[u8]| {
+        options
+            .split(u8::is_ascii_whitespace)
+            .filter_map(|o| o.strip_prefix(name))
+            .filter_map(|v| core::str::from_utf8(v).ok()?.parse::<u64>().ok())
+            .next_back()
+    };
+    match value(b"timeout:") {
+        // (a zero is one, as glibc has it: no bound of nothing)
+        Some(t) => t
+            .max(1)
+            .saturating_mul(value(b"attempts:").unwrap_or(1).max(1))
+            .saturating_mul(1000)
+            .min(most),
+        None => most,
+    }
+}
+
 /// `inet_pton(AF_INET, ...)`: strictly four decimal fields 0 to 255, no leading zeros beyond a lone `0`, nothing else.
 pub fn inet_pton4(s: &[u8]) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];

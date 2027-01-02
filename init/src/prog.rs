@@ -1,10 +1,10 @@
-//! Shared start-up and output helpers of the small user programs (`echo`, `cat`, `ls`, `probe`, `spin`, ...): included with `#[path]`, because each program is
+//! Shared start-up and output helpers of the programs of `init/` that start as C programs do (`probe`, `ping`, `bomb`, ...): included with `#[path]`, because each program is
 //! its own binary. They start as C programs do (`oslibc::run_main`, through [`entry!`]), so their standard streams are descriptors 0, 1 and 2 of the one table
 //! and their paths resolve against the library's namespace and working directory, whoever started them (S4-SPEC, the amendments of 2026-12-30; OT2).
 #![allow(dead_code)]
 
 use alloc::vec::Vec;
-use oslibc::native::{self, DirEntryInfo, File};
+use oslibc::native::{self, File};
 use rt::startup::{Env, EXIT_BAD_STARTUP};
 
 /// The program's entry: the library's start, which calls `main`, which is `$run` (`fn() -> i32`, the exit status).
@@ -82,24 +82,5 @@ impl Prog {
                 n => data.extend_from_slice(&buf[..n]),
             }
         }
-    }
-
-    /// The entries of a directory.
-    pub fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEntryInfo>, i32> {
-        native::read_dir(path)
-    }
-}
-
-/// The word for an `errno` in the programs' messages.
-pub fn why(errno: i32) -> &'static str {
-    match errno {
-        2 => "not found",           // ENOENT
-        21 => "not a file",         // EISDIR
-        20 => "not a directory",    // ENOTDIR
-        22 | 36 | 84 => "bad path", // EINVAL, ENAMETOOLONG, EILSEQ
-        13 => "access denied",      // EACCES
-        28 => "no space left",      // ENOSPC
-        122 => "over quota",        // EDQUOT
-        _ => "error",
     }
 }
