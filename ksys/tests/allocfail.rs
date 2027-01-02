@@ -1734,11 +1734,12 @@ fn uscenarios() -> Vec<UScenario> {
                         let mut body = PAGER_BODY.with(|b| b.borrow_mut().take()).unwrap();
                         let end = body.end;
                         let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
-                        ksys::pager::pager_destroyed(
+                        let closed = ksys::pager::pager_destroyed(
                             &mut env,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             &mut body,
                         );
+                        env.close_end(closed);
                         PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
                         if w.us.shared.ktable.get(end).is_ok() {
                             return Err(abi::status::Status::BadState);
@@ -2011,11 +2012,12 @@ fn pager_setup(w: &mut UW) {
 fn pager_teardown(w: &mut UW) {
     let mut body = pager_close(w);
     let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
-    ksys::pager::pager_destroyed(
+    let closed = ksys::pager::pager_destroyed(
         &mut env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut body,
     );
+    env.close_end(closed);
     PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
     pager_waits_end(w);
 }

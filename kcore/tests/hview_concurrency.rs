@@ -24,7 +24,7 @@ use kcore::object::ObjId;
 use kcore::{
     handle::{Growth, HandleTable},
     hview::{lookup_in, FixedDir},
-    ipc::{event_create, Kobjs},
+    ipc::event_create,
 };
 
 #[cfg(loom)]

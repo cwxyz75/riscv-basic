@@ -186,10 +186,18 @@ pub struct ThreadRec {
     /// by the thread itself.
     #[cfg(debug_assertions)]
     hart_section: core::sync::atomic::AtomicBool,
+    /// Debug builds: what the thread has in hand of what it is charged for once (HR2), in one byte so that a check is one load: the full sections taken
+    /// and not given back (`SECTIONS`), a hot answer's buffers (`HOT_BUFS`), and that the charge has been given back (`UNCHARGED_BIT`). Written and
+    /// read by the thread itself.
+    #[cfg(debug_assertions)]
+    holds: core::sync::atomic::AtomicU8,
     /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
     /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::call::with_section`),
     /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
     dying: [AtomicU32; 3],
+    /// Debug builds: the last switch to this thread, for `exited_thread_runs_again`: the hart (plus one) in the high half, the thread it left in the low 48 bits.
+    #[cfg(debug_assertions)]
+    last_in: AtomicU64,
     /// The thread is inside `user::wake::pay_dying` (its cleanups run with no lock: one that pays again is a no-op, and the outer loop pays what it left).
     paying: core::sync::atomic::AtomicBool,
     /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
@@ -283,7 +291,11 @@ impl ThreadRec {
             own_sec: UnsafeCell::new(None),
             #[cfg(debug_assertions)]
             hart_section: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            holds: core::sync::atomic::AtomicU8::new(0),
             paying: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            last_in: AtomicU64::new(0),
             dying: [
                 AtomicU32::new(kcore::object::NIL),
                 AtomicU32::new(kcore::object::NIL),
@@ -337,8 +349,6 @@ const _: () = assert!(
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
-        // (ORG4: the section of the call the thread sleeps in, its room for wakes given back while it sleeps: one per thread, as a thread is in one call)
-        + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         // (WN2: what is made with the thread: its own section, the two rooms of `OWN_NOTES` entries, and its set of kept calls)
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
         + kcore::job::charged_bytes(
@@ -350,6 +360,12 @@ const _: () = assert!(
         )
         + kcore::job::charged_bytes(core::mem::size_of::<kcore::parkedset::ParkedSet>() as u64)
         <= kcore::job::KERNEL_THREAD_BYTES
+);
+// (HR2: the section of the call a thread is in, with its room, or a hot call's buffers, which are no bigger: one or the other wherever the thread can
+// leave its hart (`assert_holds_one`), charged apart from the records; `kcore/tests/section_size.rs` measures its heap)
+const _: () = assert!(
+    kcore::job::charged_bytes(core::mem::size_of::<kcore::observe::Section>() as u64)
+        <= kcore::job::THREAD_SECTION_BYTES
 );
 
 /// The thread table, set once by `init` (a leaked box: the table lives for good).
@@ -1738,10 +1754,155 @@ pub fn hold_hart_section(held: bool) {
     let _ = held;
 }
 
+/// `ThreadRec::holds`: a hot answer's buffers are held.
+#[cfg(debug_assertions)]
+const HOT_BUFS: u8 = 0x80;
+/// `ThreadRec::holds`: the thread has given its charge back and not yet ended.
+#[cfg(debug_assertions)]
+const UNCHARGED_BIT: u8 = 0x40;
+/// `ThreadRec::holds`: the full sections held.
+#[cfg(debug_assertions)]
+const SECTIONS: u8 = 0x3f;
+
+/// Change the calling thread's `holds` and give what it was before (`None`: no thread yet). The thread's own record, which it alone writes, so a load
+/// and a store; interrupts off only to stay on the hart while the record is found.
+#[cfg(debug_assertions)]
+fn change_holds(f: impl FnOnce(u8) -> u8) -> Option<u8> {
+    let was = irq::save_and_disable();
+    let held = running_rec_opt().map(|r| {
+        let held = r.holds.load(Ordering::Relaxed);
+        r.holds.store(f(held), Ordering::Relaxed);
+        held
+    });
+    irq::restore(was);
+    held
+}
+
+/// A take that the rule refuses. What is counted is cleared first, because the panic's own path turns interrupts on and switches.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a rule the thread's charge stands on
+fn refuse_holds(held: u8, what: &str) -> ! {
+    let _ = change_holds(|_| 0);
+    let (sections, bufs) = (held & SECTIONS, held & HOT_BUFS != 0);
+    if held & UNCHARGED_BIT != 0 {
+        panic!("a thread that has given its charge back is at {what}");
+    }
+    panic!("{sections} full sections and {bufs} hot buffers held at {what}");
+}
+
+/// Note that the calling thread took (`true`) or gave back a full section (not its own). **A take is wrong in a thread that already holds one, or a hot
+/// answer's buffers**, whether or not a switch follows: the takes that are legal beside another say so ([`note_section_beside`]). Debug builds only.
+#[inline]
+#[track_caller]
+pub fn note_full_section(taken: bool) {
+    #[cfg(debug_assertions)]
+    if !taken {
+        let _ = change_holds(|h| {
+            if h & SECTIONS == 0 {
+                h
+            } else {
+                h.saturating_sub(1)
+            }
+        });
+    } else if let Some(held) = change_holds(|h| h.saturating_add(1)) {
+        if held != 0 {
+            refuse_holds(held, "a take of a full section");
+        }
+    }
+    let _ = taken;
+}
+
+/// A take beside what the thread holds (HR2), by a caller that keeps interrupts off from the take to the give back: no window and no block is in between
+/// (`call::with_section`, `CallCx::new_with`). One closure opens a window inside it, `lifecycle::cpu_subject_gone`, on paths where the thread holds nothing
+/// else; the check at the window is what would catch another. Debug builds only.
+#[inline]
+#[track_caller]
+pub fn note_section_beside() {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(
+            !irq::enabled(),
+            "a section taken beside another with interrupts on"
+        );
+        let _ = change_holds(|h| h.saturating_add(1));
+    }
+}
+
+/// Does the calling thread hold a full section? Debug builds know; a release `fault-alloc` kernel answers yes (`faultalloc::reap_left`).
+#[cfg(feature = "fault-alloc")]
+pub fn holds_full_section() -> bool {
+    #[cfg(debug_assertions)]
+    return change_holds(|h| h).is_some_and(|h| h & SECTIONS != 0);
+    #[cfg(not(debug_assertions))]
+    true
+}
+
+/// Note that the calling thread holds (`true`) or no longer holds the buffers of a hot call's answer; taken while it holds a section is wrong, as
+/// [`note_full_section`]. Debug builds only: `held` is not asked otherwise (a release kernel pays nothing for the note).
+#[inline]
+#[track_caller]
+pub fn note_hot_bufs(held: impl FnOnce() -> bool) {
+    #[cfg(debug_assertions)]
+    if !held() {
+        let _ = change_holds(|h| h & !HOT_BUFS);
+    } else if let Some(was) = change_holds(|h| h | HOT_BUFS) {
+        if was & !HOT_BUFS != 0 {
+            refuse_holds(was, "a take of a hot answer's buffers");
+        }
+    }
+    let _ = held;
+}
+
+/// **A thread has one full section or one set of a hot answer's buffers, never two of these, wherever it can leave its hart** (HR2): what lets the
+/// charge made at its creation be for one section. And a thread that has given its charge back does not leave its hart before it ends. Asked where a
+/// debug kernel's thread can leave its hart: at a block, at a window, at a preemption point that switches, and (`calls::switch_point`) on a fault's
+/// path. One load. Interrupts off.
+#[cfg(debug_assertions)]
+#[track_caller]
+pub fn assert_holds_one(what: &str) {
+    let Some(r) = running_rec_opt() else { return };
+    let held = r.holds.load(Ordering::Relaxed);
+    if held > 1 && held != HOT_BUFS {
+        refuse_holds(held, what);
+    }
+}
+
+/// The threads between giving their charge back and ending, and the most there have been at once (debug builds; `debug_stat` 457).
+#[cfg(debug_assertions)]
+static UNCHARGED: AtomicU64 = AtomicU64::new(0);
+#[cfg(debug_assertions)]
+static UNCHARGED_PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread has given its charge back (HR2, `lifecycle::thread_over`): from here to its end it is not switched out, so there is at most one such
+/// thread a hart. Debug builds only (`assert_holds_one`).
+pub fn note_uncharged() {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(!crate::irq::enabled(), "uncharged with interrupts on");
+        if change_holds(|h| h | UNCHARGED_BIT).is_some() {
+            let now = UNCHARGED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            UNCHARGED_PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The most threads there have been at once with their charge given back (0 in a release build).
+pub fn uncharged_peak() -> u64 {
+    #[cfg(debug_assertions)]
+    return UNCHARGED_PEAK.load(Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    0
+}
+
 /// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
 /// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
 #[track_caller]
 fn assert_no_hart_section() {
+    #[cfg(debug_assertions)]
+    crate::irq::off(|| assert_holds_one("a block"));
     // (two negative controls keep the hart's section through a sleep on purpose, for their own test to catch)
     #[cfg(debug_assertions)]
     if !cfg!(any(
@@ -2138,8 +2299,23 @@ pub fn preempt_point() {
     let me = crate::percpu::this();
     // (a hart that holds the others stopped keeps its thread: the switch is made at the first point after the hold, `need_resched` stays set)
     if me.need_resched.load(Ordering::Relaxed) && !me.stopping.load(Ordering::Relaxed) {
+        // (HR2: the thread leaves its hart here; a point that switches nothing asks nothing)
+        #[cfg(debug_assertions)]
+        {
+            let was = irq::save_and_disable();
+            assert_holds_one("a switch at a preemption point");
+            irq::restore(was);
+        }
         // (the hart makes its own designation right, then switches: the settle a wake deferred)
         reschedule_this_hart();
+    } else {
+        // (nothing asked for: then nothing is owed either, or the flag was lost)
+        #[cfg(debug_assertions)]
+        {
+            let was = irq::save_and_disable();
+            assert_no_switch_owed("a preemption point with no switch asked for");
+            irq::restore(was);
+        }
     }
     // (IPF2: a change of a waiting thread's priority made under a lock is refiled here, with none held)
     drain_port_work();
@@ -2180,6 +2356,11 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
     me.running_rec
         .store(incoming as *const ThreadRec as usize, Ordering::Relaxed);
     me.prev.store(running, Ordering::Relaxed);
+    #[cfg(debug_assertions)]
+    incoming.last_in.store(
+        ((h as u64).wrapping_add(1) << 48) | (running & 0xffff_ffff_ffff),
+        Ordering::Relaxed,
+    );
     // (the lock-free FP return's copy of where the incoming thread's saved state is, B3: the record's, as `set_fp_bufs` stored it, for a thread that was parked)
     publish_run_fp_bufs(
         me,
@@ -2195,9 +2376,9 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 }
 
 /// Switch to whichever thread the core says should run, if it is not this one.
-/// Interrupts must be off.
+/// Interrupts must be off. Returns whether it switched away (and has now been switched back to); `false`: the designation is the running thread.
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
-fn reschedule() {
+fn reschedule() -> bool {
     crate::lockcheck::switch_point("schedule");
     debug_assert!(
         !crate::percpu::this().stopping.load(Ordering::Relaxed),
@@ -2218,7 +2399,7 @@ fn reschedule() {
     let leaving = crate::percpu::this().running.load(Ordering::Relaxed);
     let Some((old, new)) = pick_next() else {
         finish_switch();
-        return;
+        return false;
     };
     // A hart must never keep a user process's page table in `satp` across a switch: another hart
     // may tear that process down and free (and reuse) the root while this one is idle or running
@@ -2266,6 +2447,89 @@ fn reschedule() {
     }
     reap_prev();
     crate::latency::switch_in();
+    true
+}
+
+/// What `exit` knows when its `reschedule` comes back, formatted a few words at a time (KT13: no large frame).
+struct ScheduledAgain {
+    /// The hart, and the thread in transit there, read just before `exit_on`: one in transit means that `exit_on` acted on another thread.
+    exit_hart: usize,
+    transit_at_exit: Option<Tid>,
+    /// Whether that `reschedule` switched away.
+    switched: bool,
+}
+
+impl core::fmt::Display for ScheduledAgain {
+    /// Takes no lock that the scheduler's own lookups do not (the kernel is broken here, and no lock is held).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.exit(f)?;
+        ScheduledAgain::hart_now(f)?;
+        ScheduledAgain::thread_now(f)?;
+        ScheduledAgain::last_switch(f)
+    }
+}
+
+impl ScheduledAgain {
+    #[inline(never)]
+    fn exit(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (running, h) = (running_here(), hart());
+        write!(
+            f,
+            "thread {running} on hart {h} (exit on hart {}",
+            self.exit_hart
+        )?;
+        write!(
+            f,
+            ", in transit there before it: {:?})",
+            self.transit_at_exit
+        )?;
+        f.write_str(if self.switched {
+            "; the pick switched away, and the thread was switched back to"
+        } else {
+            "; the pick was the running thread: no switch"
+        })
+    }
+
+    #[inline(never)]
+    fn hart_now(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let h = hart();
+        let (designated, transit) = (sched().current_on(h), sched().in_transit(h));
+        let need = crate::percpu::this().need_resched.load(Ordering::Relaxed);
+        write!(f, "; designated {designated} in transit {transit:?}")?;
+        write!(f, " need_resched {need}")
+    }
+
+    #[inline(never)]
+    fn thread_now(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let running = running_here();
+        let state = sched().state(running);
+        write!(f, "; the thread's state {state:?}")?;
+        let home = sched().home(running);
+        let there = home.map(|g| sched().current_on(g));
+        write!(f, ", home hart {home:?}")?;
+        write!(f, " (which has {there:?} designated)")
+    }
+
+    /// Debug builds: who switched to the thread last.
+    #[inline(never)]
+    fn last_switch(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        #[cfg(debug_assertions)]
+        {
+            let last = running_rec().last_in.load(Ordering::Relaxed);
+            let (on, from) = ((last >> 48).wrapping_sub(1), last & 0xffff_ffff_ffff);
+            write!(f, "; last switched to on hart {on}")?;
+            write!(f, " from thread {from}")?;
+        }
+        let _ = f;
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::unreachable)] // INVARIANT: an exited thread is never scheduled again
+fn exited_thread_runs_again(report: ScheduledAgain) -> ! {
+    unreachable!("an exited thread was scheduled again: {report}");
 }
 
 /// Switch threads if the scheduler core has designated another one for this hart (no lock held, OSP7).
@@ -2436,8 +2700,38 @@ fn starvation_report(verdict: kcore::watchdog::Verdict, tid: Tid, started: usize
     );
 }
 
-/// The scheduler's half of the stall report (`stalldiag`): every hart's current thread, queue and next event, and the record of every thread that is not
-/// idle-ready (state, deadline, park word), one line each.
+/// The most threads, and the most thread names, that the stall report lists; the rest are counted. A report allocates a bounded amount however large the
+/// system is (a list that grew with it would be one block past the heap's stated order, and the report would stop the kernel it reports on).
+const STALL_THREADS: usize = 256;
+const STALL_NAMES: usize = 64;
+
+/// The first `cap` values given to it, and how many came after.
+pub struct Capped<T> {
+    pub kept: Vec<T>,
+    pub left: usize,
+    cap: usize,
+}
+
+impl<T> Capped<T> {
+    pub fn new(cap: usize) -> Capped<T> {
+        Capped {
+            kept: Vec::with_capacity(cap),
+            left: 0,
+            cap,
+        }
+    }
+
+    pub fn push(&mut self, v: T) {
+        if self.kept.len() < self.cap {
+            self.kept.push(v);
+        } else {
+            self.left = self.left.saturating_add(1);
+        }
+    }
+}
+
+/// The scheduler's half of the stall report (`stalldiag`): every hart's current thread, queue and next event, and the record of the first
+/// [`STALL_THREADS`] threads (state, deadline, park word), one line each.
 #[cold]
 #[inline(never)]
 pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
@@ -2447,13 +2741,29 @@ pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
         "harts (current, queued, marked, in transit, next event): {}",
         hart_states_text(started)
     ));
-    for tid in sc.tids() {
+    let tids = stall_tids();
+    for &tid in &tids.kept {
         if let Some(line) = sc.stall_line(tid) {
             v.push(line);
         }
     }
+    if tids.left > 0 {
+        v.push(alloc::format!("{} more threads not listed", tids.left));
+    }
     stall_names(&mut v);
     v
+}
+
+/// The threads of the report (a walk of the table under an epoch section, no lock, as `stall_names`). A frame of its own (KT13).
+#[inline(never)]
+fn stall_tids() -> Capped<Tid> {
+    let mut tids = Capped::new(STALL_THREADS);
+    let was = irq::save_and_disable();
+    let pin = klock::kdomain::pin();
+    tab().for_each(&pin, |tid, _| tids.push(tid));
+    drop(pin);
+    irq::restore(was);
+    tids
 }
 
 /// The names the programs gave their threads, as stall lines, to read the lines above by (OF6; display only). A frame of its own (KT13).
@@ -2462,7 +2772,7 @@ fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
     // (a walk of the table under an epoch section, no lock: a stall report may be written from an interrupt, and a thread inserted or removed meanwhile may be missed)
     let was = irq::save_and_disable();
     let pin = klock::kdomain::pin();
-    let mut named: Vec<(Tid, kcore::name::DisplayName)> = Vec::new();
+    let mut named: Capped<(Tid, kcore::name::DisplayName)> = Capped::new(STALL_NAMES);
     tab().for_each(&pin, |tid, t| {
         let name = kcore::name::DisplayName::from_words(core::array::from_fn(|i| {
             t.user_name.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
@@ -2473,8 +2783,14 @@ fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
     });
     drop(pin);
     irq::restore(was);
-    for (tid, name) in named {
+    for (tid, name) in named.kept {
         v.push(alloc::format!("thread {tid} is named {name:?}"));
+    }
+    if named.left > 0 {
+        v.push(alloc::format!(
+            "{} more named threads not listed",
+            named.left
+        ));
     }
 }
 
@@ -2720,11 +3036,60 @@ pub fn current() -> Tid {
     t
 }
 
+/// This hart, for a call that acts on the thread the hart **designates** (`prepare_block`, block, sleep, yield, exit), which must be the caller: a designation
+/// moved by an interrupt is followed by its switch before the thread runs on (INVARIANTS X7). One load in debug builds (nothing displaced is in transit).
+#[inline]
+fn my_hart() -> usize {
+    let h = hart();
+    debug_assert!(
+        sched().in_transit(h).is_none(),
+        "X7: a switch is owed, and the calling thread is about to block, yield or end"
+    );
+    h
+}
+
+/// Is a switch owed on this hart: its designation has moved from the running thread and the switch is not made (X7; a boot test's look). Interrupts off.
+pub fn switch_owed() -> bool {
+    sched().in_transit(hart()).is_some()
+}
+
+/// Debug builds: no switch is owed on this hart (INVARIANTS X7). A designation moves without its switch only under an interrupt taken in a window
+/// ([`irq::window`], [`irq::kept`]), whose caller switches before it goes on; so the points that follow ask this (T428). A hart that holds the others
+/// stopped is left out: it keeps its thread until the hold ends. So is the idle thread: its traps leave the switch to its loop, and it is never in
+/// transit itself, so a second move of the designation puts the first thread, which never ran, in transit with nothing asked. Interrupts off.
+#[cfg(debug_assertions)]
+#[track_caller]
+pub fn assert_no_switch_owed(what: &str) {
+    if !scheduler_ready() || crate::percpu::this().stopping.load(Ordering::Relaxed) {
+        return;
+    }
+    // (the lock-free look first: these sites are on every system call's path, and `idle` takes the hart's run-queue lock)
+    let h = hart();
+    let Some(left) = sched().in_transit(h) else {
+        return;
+    };
+    if sched().idle(h) != running_here() {
+        switch_still_owed(what, h, left);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: X7
+fn switch_still_owed(what: &str, h: usize, left: Tid) -> ! {
+    panic!(
+        "X7: a switch is still owed at {what}: hart {h} designates {} while thread {left} runs",
+        sched().current_on(h)
+    );
+}
+
 /// Give up the rest of the time slice.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_now() {
     irq::off(|| {
-        sched().yield_on(hart()).expect("running thread");
+        sched().yield_on(my_hart()).expect("running thread");
         reschedule();
     });
 }
@@ -2734,7 +3099,7 @@ pub fn yield_now() {
 /// `switch_if_designated`). Interrupts off.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_fast() -> bool {
-    let h = hart();
+    let h = my_hart();
     let switch = {
         let sc = sched();
         sc.yield_on(h).expect("running thread");
@@ -2754,7 +3119,7 @@ pub fn yield_fast() -> bool {
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn prepare_block() {
     irq::off(|| {
-        sched().prepare_block_on(hart()).expect("running thread");
+        sched().prepare_block_on(my_hart()).expect("running thread");
     });
 }
 
@@ -2772,7 +3137,7 @@ pub fn block() -> bool {
     // inside it would leave them so for as long as it sleeps
     crate::user::cow_sync();
     irq::off(|| {
-        let blocked = sched().block_on(hart()).expect("running thread");
+        let blocked = sched().block_on(my_hart()).expect("running thread");
         if blocked {
             reschedule();
         }
@@ -2810,7 +3175,7 @@ fn sleep_until(deadline: u64) {
                 return true;
             }
             if sched()
-                .sleep_until_on(hart(), deadline)
+                .sleep_until_on(my_hart(), deadline)
                 .expect("running thread")
             {
                 reschedule();
@@ -3243,7 +3608,12 @@ pub fn exit() -> ! {
     }
     drop(owed);
     irq::off(|| {
-        let h = hart();
+        let h = my_hart();
+        let transit_at_exit = sched().in_transit(h);
+        #[cfg(debug_assertions)]
+        if change_holds(|h| h & !UNCHARGED_BIT).is_some_and(|h| h & UNCHARGED_BIT != 0) {
+            UNCHARGED.fetch_sub(1, Ordering::Relaxed);
+        }
         {
             let sc = sched();
             sc.exit_on(h).expect("running thread");
@@ -3278,9 +3648,14 @@ pub fn exit() -> ! {
             // the kernel would die of a wild fault instead of the report)
             drop(crate::kstack::alloc());
         }
-        reschedule();
+        let switched = reschedule();
+        exited_thread_runs_again(ScheduledAgain {
+            exit_hart: h,
+            transit_at_exit,
+            switched,
+        });
     });
-    unreachable!("an exited thread was scheduled again");
+    unreachable!();
 }
 
 /// The `fault-early-reap` control's frames on a freed stack: `n + 1` frames of 256 bytes and more.
@@ -3327,7 +3702,7 @@ pub fn join(tid: Tid) -> bool {
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             // (prepared before the look, as every wait: a wake that comes after it counts)
-            sched().prepare_block_on(hart()).expect("running thread");
+            sched().prepare_block_on(my_hart()).expect("running thread");
             // (the state is read first: a guard in the scrutinee would live through every arm)
             let state = sched().state(tid);
             match state {
@@ -3346,7 +3721,7 @@ pub fn join(tid: Tid) -> bool {
                     Some(reap_thread(tid, false))
                 }
                 Some(_) => {
-                    let blocked = sched().block_on(hart()).expect("running thread");
+                    let blocked = sched().block_on(my_hart()).expect("running thread");
                     if blocked {
                         reschedule();
                     }
@@ -3381,7 +3756,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
     assert_no_hart_section();
     let mut slept = false;
     loop {
-        let _ = sched().prepare_block_on(hart());
+        let _ = sched().prepare_block_on(my_hart());
         if ready() {
             let _ = sched().cancel_block_on(hart());
             return true;
@@ -3392,7 +3767,7 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
         }
         count_sleep(&mut slept);
         if sched()
-            .sleep_until_on(hart(), deadline)
+            .sleep_until_on(my_hart(), deadline)
             .expect("running thread")
         {
             reschedule();
@@ -3476,7 +3851,7 @@ fn wait_at(
         }
         let result = irq::off(|| {
             // (2) prepared, (3) then the look
-            let _ = sched().prepare_block_on(hart());
+            let _ = sched().prepare_block_on(my_hart());
             if at_head != AtHead::Never && own_part().is_some() && crate::user::suspend_unrecorded()
             {
                 // (suspended after the look at the head of this wait: go round, the head stops the thread; a wake of the suspender's would be lost on a thread not yet prepared)
@@ -3514,7 +3889,7 @@ fn wait_at(
                 deadline.min(now_ns().saturating_add(MS))
             };
             if sched()
-                .sleep_until_on(hart(), until)
+                .sleep_until_on(my_hart(), until)
                 .expect("running thread")
             {
                 reschedule();

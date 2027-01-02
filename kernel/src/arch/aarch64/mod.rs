@@ -288,7 +288,16 @@ pub mod irq {
     pub fn window() {
         unimplemented!()
     }
-    pub fn let_interrupts_in() -> bool {
+    pub fn timer_pending() -> bool {
+        unimplemented!()
+    }
+    pub struct Kept;
+    impl Kept {
+        pub fn let_in(&mut self) {
+            unimplemented!()
+        }
+    }
+    pub fn kept<R>(f: impl FnOnce(&mut Kept) -> R) -> R {
         unimplemented!()
     }
 }

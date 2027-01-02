@@ -20,6 +20,8 @@
 //!   since its look).
 //! - **A charge against a lowering** that looks at usage before the charge lands: the job, above its new limit, stays marked. Negative control
 //!   `fault-ledger-charge-no-remark` (shuttle).
+//! - **A stale hint against a drain** (OD515): a lookup whose hint names a cell now another job's. Negative control `fault-ledger-hint-unchecked`.
+//! - **A busy hinted cell against a refill** (OD515, two cells a hart): the hint names a cell a drain holds while the job is filled elsewhere.
 //! - **A credit's merge against a drain**, and **an eviction against the evicted job's death**: nothing lost or doubled, no credit to a freed record.
 //! - **A job's last release against a drain of its stock** (T355): the release passes its check that the job has no usage while another hart is
 //!   moving the job's stock back to the counters (a check made of a report, the counter less the stock, read one after the other, saw the stock as
@@ -242,6 +244,71 @@ fn credit_against_drain() {
     assert_eq!(l.usage(JobId::ROOT).unwrap().objects, 1);
     l.drain_job(0, JobId::ROOT);
     assert_eq!(l.counted(JobId::ROOT, O), 1, "no charge lost or doubled");
+}
+
+/// OD515: a ledger of one cell a hart, so the hint always names it. Hart 0 charges B, which takes the cell A's stock was in (by an eviction, or
+/// into the cell a drain has emptied), and then charges A, whose lookup reads the hinted cell holding B's word (or, as the drain of A on hart 1
+/// goes, a busy or an empty one). Each job's counter is its usage and its stock, nothing else: a hinted cell is believed only for its own job.
+/// Negative control `fault-ledger-hint-unchecked`.
+fn a_stale_hint_against_a_drain() {
+    let l = Arc::new(Ledger::with_capacity(2, small(), 3));
+    let (a, b) = (JobId::from_index(1), JobId::from_index(2));
+    l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.create(0, b, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.charge(0, a, O, 1).unwrap();
+    let x = {
+        let l = l.clone();
+        thread::spawn(move || {
+            l.charge(0, b, O, 1).unwrap();
+            l.charge(0, a, O, 1).unwrap();
+        })
+    };
+    let y = {
+        let l = l.clone();
+        thread::spawn(move || l.drain_job(1, a))
+    };
+    x.join().unwrap();
+    y.join().unwrap();
+    for (j, used) in [(a, 2), (b, 1)] {
+        assert_eq!(l.usage(j).unwrap().objects, used, "the usage of {j:?}");
+        assert_eq!(
+            l.counted(j, O),
+            used + l.stocked(j, O),
+            "{j:?} counts its usage and its stock"
+        );
+    }
+}
+
+/// OD515: two cells a hart. A's hinted cell is busy in hart 1's drain while hart 0 charges A again and may fill A's other cell; the hint still
+/// names the first, busy or by then empty, and a lookup must go past it to the new one.
+fn a_busy_hinted_cell_against_a_refill() {
+    let l = Arc::new(Ledger::with_capacity(
+        2,
+        Config {
+            cells: 2,
+            batch: [2; 4],
+        },
+        2,
+    ));
+    let a = JobId::from_index(1);
+    l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.charge(0, a, O, 1).unwrap();
+    assert_eq!(l.looks(0, a, O), Some(1)); // (the first cell, which an untouched hint names)
+    let x = {
+        let l = l.clone();
+        thread::spawn(move || {
+            l.charge(0, a, O, 1).unwrap();
+            l.charge(0, a, O, 1).unwrap();
+        })
+    };
+    let y = {
+        let l = l.clone();
+        thread::spawn(move || l.drain_job(1, a))
+    };
+    x.join().unwrap();
+    y.join().unwrap();
+    assert_eq!(l.usage(a).unwrap().objects, 3);
+    assert_eq!(l.counted(a, O), 3 + l.stocked(a, O));
 }
 
 /// A miss of job B on hart 0 that evicts job A's cell (one cell a hart) against A's death on hart 1: no credit reaches A's freed record.
@@ -518,6 +585,30 @@ fn loom_credit_against_drain() {
 #[test]
 fn shuttle_credit_against_drain() {
     shuttle::check_pct(credit_against_drain, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_stale_hint_against_a_drain() {
+    bounded().check(a_stale_hint_against_a_drain);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_stale_hint_against_a_drain() {
+    shuttle::check_pct(a_stale_hint_against_a_drain, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_busy_hinted_cell_against_a_refill() {
+    bounded().check(a_busy_hinted_cell_against_a_refill);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_busy_hinted_cell_against_a_refill() {
+    shuttle::check_pct(a_busy_hinted_cell_against_a_refill, 20000, 3);
 }
 
 #[cfg(loom)]

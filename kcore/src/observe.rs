@@ -789,6 +789,19 @@ impl Answer {
         Ok(())
     }
 
+    /// Room for the references a call gives back, **alone**: for a call that goes on after its notes and buffers went to a section (`user::hot`'s
+    /// `finish_full`, HR2) and now ends its record, which can release and cannot be refused. The notes' room is not asked for: it is more than a frame,
+    /// and whatever takes handles next refits first, refusably. At most a frame (the assertion below), so it may be made where nothing is refused.
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room.
+    pub fn fit_releases(&mut self) -> Result<(), NoMem> {
+        const _: () = assert!(MAX_MSG_HANDLES * core::mem::size_of::<ObjId>() <= 4096);
+        self.release
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.release.len()))?;
+        Ok(())
+    }
+
     /// Has the answer any buffer?
     pub fn has_bufs(&self) -> bool {
         self.gone.capacity() != 0 || self.release.capacity() != 0
@@ -976,7 +989,8 @@ impl Answer {
 }
 
 /// The removed-handle notes a section's answer has room for (SCHED-SMP-SPEC X4: the most one section removes; a slice of a teardown's drain closes
-/// `TEARDOWN_HANDLES`, which is no more than this).
+/// `TEARDOWN_HANDLES`, which is no more than this). 256 entries of 32 bytes are one run of two frames; a few more would take four, and a thread is
+/// charged for what its section holds (HR2, `job::THREAD_SECTION_BYTES`).
 pub const SECTION_GONE: usize = 256;
 
 /// The notes [`Section::fit_notes`] makes room for: under one frame of them (a request of the reserve's is at most that).
@@ -1043,11 +1057,7 @@ impl Section {
     fn fit_gone(&mut self) -> Result<(), NoMem> {
         self.ans
             .gone
-            .try_reserve(
-                SECTION_GONE
-                    .saturating_add(3)
-                    .saturating_sub(self.ans.gone.len()),
-            )
+            .try_reserve(SECTION_GONE.saturating_sub(self.ans.gone.len()))
             .map_err(|_| NoMem)
     }
 
@@ -1069,8 +1079,10 @@ impl Section {
     /// Room for what one converted call (ORG4) can collect that needs it, **before any lock**: the removed-handle notes of the biggest section and the
     /// references owed. Allocates only to grow; `Err`: no memory (the call takes the legacy path).
     pub fn fit_call(&mut self) -> Result<(), NoMem> {
-        self.ans.fit()?;
+        // (the larger room of the notes first: asked for after `Answer::fit`'s, the few entries more would be a second run of frames, 8 KiB that
+        // the section's thread is charged for, HR2)
         self.fit_gone()?;
+        self.ans.fit()?;
         if !self.own_of_thread {
             self.ans.room = ReplyRoom::Made;
         }
@@ -2594,9 +2606,13 @@ impl<T: Object> Registry<T> {
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
     pub fn obs_registrations(&self) -> alloc::vec::Vec<(Tid, ObjId, ObsKind, Via)> {
+        self.obs_each().collect()
+    }
+
+    /// `obs_registrations` one at a time, with no list of them (the stall report, which must not allocate a block that grows with the system).
+    pub fn obs_each(&self) -> impl Iterator<Item = (Tid, ObjId, ObsKind, Via)> + '_ {
         self.used_recs()
             .filter_map(|(_, r)| r.on.map(|on| (r.thread, on.obj, on.kind, on.via)))
-            .collect()
     }
 
     /// How many threads wait on object `obj` now (registered in its observer list, so committed to sleep: the predicate was judged false in the registering take): for a

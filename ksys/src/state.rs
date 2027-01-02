@@ -583,7 +583,7 @@ impl ProcCx<'_> {
         code: Option<i32>,
     ) -> Option<Left> {
         let mut left = self.mark_ended(tid)?;
-        self.finish_leave(tid, &mut left, jobs, code);
+        self.finish_leave(tid, &mut left, jobs, code, None);
         Some(left)
     }
 
@@ -591,15 +591,17 @@ impl ProcCx<'_> {
     /// down by another of its threads, so what a leaving thread does to the process comes **before** this: OLF3), its room for exceptions goes back and
     /// its record forgets it. If it was the last one and `code` is given, the process's exit code is set (a kill's code wins) and its state goes
     /// `Running -> Ending` in the same hold of `PROC` as the removal (OLF1), so a spawn either joins before (and the process is not ending) or is
-    /// refused. `left.alive` is how many threads that hold left.
+    /// refused. `left.alive` is how many threads that hold left. `final_ns` is the thread's final CPU figure (HR2): asked, and stored in its object and
+    /// added to its process's, in that same hold, so a reader of the figure (which holds `PROC` while it reads a live thread's) never sees a lower one later.
     pub fn finish_leave(
         &mut self,
         tid: Tid,
         left: &mut Left,
         jobs: &mut dyn kcore::job::JobsAt,
         code: Option<i32>,
+        final_ns: Option<&dyn Fn() -> u64>,
     ) {
-        left.alive = self.unregister_rest(tid, left.pid, code);
+        left.alive = self.unregister_rest(tid, left.pid, code, final_ns.map(|f| (left.obj, f)));
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
             crate::exception::room_release(
@@ -644,10 +646,20 @@ impl ProcCx<'_> {
     /// The thread leaves its process's set under `PROC` (the threads left in it are returned), and its unit of the thread backstop goes back (a
     /// frame of its own: KT13).
     #[inline(never)]
-    fn unregister_rest(&mut self, tid: Tid, pid: u64, code: Option<i32>) -> usize {
+    fn unregister_rest(
+        &mut self,
+        tid: Tid,
+        pid: u64,
+        code: Option<i32>,
+        figure: Option<(Option<kcore::object::ObjId>, &dyn Fn() -> u64)>,
+    ) -> usize {
         let mut alive = 0;
         if let Some(p) = self.shared.procs.get(&pid) {
             let mut g = p.lock();
+            if let Some((obj, ns)) = figure {
+                let mut objs = kcore::ipc::Kobjs::new(&self.shared.reg, &mut *self.sec);
+                kcore::ipc::thread_cpu_final(&mut objs, obj, p.obj(), ns());
+            }
             alive = p.thread_leaves(&mut g, tid);
             if alive == 0 {
                 if let Some(code) = code {

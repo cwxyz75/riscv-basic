@@ -1,6 +1,8 @@
 //! Waking the waiters (the answer of a section's end, made after the lock), the cleanup of dead objects, the user-mode counters and the kill request.
 
 use super::*;
+use kcore::fbox::FBox;
+use kcore::observe::Section;
 
 /// An interrupt source fired (trap context, interrupts off): hand it to the interrupt object that owns it. OSP5 item 4 (OD316, SCHED-SMP-SPEC amendment
 /// 2026-12-06 (e)): **no `OBJ0` and no user state**. The owner is read from the source's word with no lock (`kcore::irqown`), and the claim, the flag and
@@ -124,17 +126,27 @@ pub fn notify() {
 /// (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's. (A pager whose request channel
 /// lost its reader is reaped by its payer's `pay_dying`, AVR1.)
 pub(super) fn reap_dead_peers() {
+    reap_dead_peers_with(None);
+}
+
+/// [`reap_dead_peers`] by a thread that holds a section: what the reaps leave to pay is paid on it.
+fn reap_dead_peers_with(held: Option<&mut FBox<Section>>) {
     let Some(shared) = obj_shared() else { return };
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) == 0 {
         return;
     }
+    // (`debug_stat` 456, a `fault-alloc` kernel's test: the reap is left for a later call of the armed thread's)
+    #[cfg(feature = "fault-alloc")]
+    if crate::heap::faultalloc::reap_left() {
+        return;
+    }
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
-    reap_dead_peers_in(shared);
+    reap_dead_peers_in(shared, held);
     crate::census::set_path_off(was);
 }
 
 #[inline(never)]
-fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
+fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>, held: Option<&mut FBox<Section>>) {
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0 {
         // (KLIM10: the stack of closed channels is taken once, and one step is one job's look, in a section and a pin of its own, a preemption point between two:
         // none is held there. The work is the number of closes, not the number of jobs)
@@ -154,7 +166,30 @@ fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
         }
     }
     // (the reaps close kernel ends: what they freed is on this thread's list)
-    pay_dying();
+    match held {
+        Some(sec) => pay_on(sec),
+        None => {
+            pay_dying();
+        }
+    }
+}
+
+/// [`notify`] for a thread that holds a section of a call's (HR2): it takes no second one.
+pub(super) fn notify_on(sec: &mut FBox<Section>) {
+    pay_on(sec);
+    reap_dead_peers_with(Some(sec));
+    crate::heap::service();
+}
+
+/// [`pay_dying`] on the section the thread holds, whose own list is paid.
+pub(super) fn pay_on(sec: &mut FBox<Section>) {
+    if thread::dying_get().is_quiet() {
+        return;
+    }
+    debug_assert!(sec.dying().is_quiet(), "a list would be written over");
+    sec.put_dying(thread::dying_get());
+    thread::dying_put(kcore::dying::Dying::new());
+    let _ = super::call::pay(sec, false);
 }
 
 /// Pay the calling thread's dying list to the end (ORG1; no object lock held): each slice is a section of its own (`Registry::dying_step`: up to `RELEASE_UNITS`
@@ -208,11 +243,11 @@ fn pay_dying_in(force: bool) -> u64 {
 /// What the destruction of one object calls for, **with no lock held** (the kernel's half of destroying: the registry cannot reach the frame database, the
 /// process table or the controllers). A frame of its own: the object is by value, and a registry object is large (KT13).
 #[inline(never)]
-pub(super) fn destroyed(obj: ipc::KObj) {
+pub(super) fn destroyed(obj: ipc::KObj, sec: &mut kcore::fbox::FBox<kcore::observe::Section>) {
     // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9; OMM1, M45: no `OBJ0`; the body is the
     // caller's, its waiters ended and woken, a swap area's I/O undone, the kernel's end closed under the kernel table's `HT`)
     if matches!(obj, ipc::KObj::Pager(_)) {
-        super::pagers::pager_destroyed(obj);
+        super::pagers::pager_destroyed(obj, sec);
         return;
     }
     destroyed_other(obj);
@@ -303,6 +338,9 @@ pub(super) static USER_MAX: core::sync::atomic::AtomicUsize =
 /// A hart is about to return to user mode.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: USER_NOW counts events, far below u64::MAX
 pub fn user_mode_entered() {
+    // (interrupts are off: every return to user mode is a defined point, X7)
+    #[cfg(debug_assertions)]
+    crate::thread::assert_no_switch_owed("the return to user mode");
     crate::latency::interrupts_on(); // (the return to user mode turns interrupts on: the span ends)
     crate::percpu::this().in_user.store(true, Ordering::SeqCst);
     let now = USER_NOW.fetch_add(1, Ordering::SeqCst) + 1;

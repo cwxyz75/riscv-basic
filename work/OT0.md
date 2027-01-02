@@ -24,6 +24,9 @@ there. The working directory travels only as the bundle's record. No kernel ABI 
 that sentence and it is in the spec. Draft 9 of `spec-drafts-2026-12-30-signals.md` (a program may write where it can see) lands before
 OT3, which writes the working-directory record with its rights.
 
+**Order of the epics (the owner, 2027-01-01, OD517).** DL4 goes first, as `epic/shared-images`, then this epic (`one-table`); CLK1 beside either. DL6 to DL9
+are placed after DL4.
+
 **Children, in order.** OT1; then OT2, OT3 and OT5 side by side; OT4 after OT3; OT6 after OT2, OT4 and OT5; OT7 last.
 
 | Item | What | Deletes |

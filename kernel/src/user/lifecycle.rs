@@ -11,9 +11,9 @@ pub(super) fn user_thread_main(_arg: usize) {
     // publication below kicks this hart.
     let _ = irq::save_and_disable();
     let (ts, killed) = take_start();
-    // Killed before it ever ran: it never runs user code.
+    // Killed before it ever ran: it never runs user code. It leaves as a kill met at a trap does, with interrupts off: `leave` restores the state it
+    // finds, and a teardown this thread makes, as its process's last, must not be preempted (T428).
     if let Some(code) = killed {
-        irq::enable();
         leave(code, true);
     }
     // (the return to user mode is a defined point for a switch a wake asked for, X7: taken before the look, so that there is no switch point between the
@@ -197,11 +197,32 @@ pub fn finish(pid: u64, tid: Tid) -> i32 {
 /// last thread, by `finish`, or by the teardown worker (a process that never ran); it first switches to the kernel page table, whose upper half
 /// every process shares.
 pub(crate) fn teardown(pid: u64) -> i32 {
+    teardown_as(pid, None)
+}
+
+/// [`teardown`], by the process's last thread when `leaving` is it: its charge goes back and its object is TERMINATED in the stretch that announces the
+/// process's end, and interrupts stay off from there to its `thread::exit` (HR2).
+fn teardown_as(pid: u64, leaving: Option<&Leaving>) -> i32 {
+    // (T428: a thread that ends its own process keeps interrupts off but in its windows, so it cannot be preempted and moved between a retire into one
+    // hart's epoch bag and the drain of it, `drain_epoch_bag`)
+    debug_assert!(
+        leaving.is_none() || !irq::enabled(),
+        "a process's last thread tears it down with interrupts on"
+    );
     // Back to the kernel's own page table before the process's root is freed.
     kmem::use_kernel_table();
     let Some(process) = teardown_take(pid) else {
         // Another killer got here first (two kills of a never-started process can race): it
-        // does the teardown.
+        // does the teardown. (A process whose last thread is ending it has no other: a process that never ran has the teardown worker, and `finish`
+        // tears down only what is not detached.)
+        debug_assert!(
+            leaving.is_none(),
+            "another teardown took a process whose last thread is ending it"
+        );
+        if let Some(m) = leaving {
+            irq::save_and_disable();
+            super::call::with_section(|s| thread_over(s, m));
+        }
         return i32::MIN;
     };
     // (KLIM8: the process holds its address-space cell until `teardown_memory` gives it back, so the cell's index is its slot in the tables of the
@@ -221,13 +242,20 @@ pub(crate) fn teardown(pid: u64) -> i32 {
     dying::note(index, pid, dying::Stage::Memory);
     teardown_memory(pid, process); // (ends the record of the process, `dying::done`, before the cell goes back)
                                    // (the handle directory's blocks were retired just now, after the last payment: they go back before TERMINATED is raised)
-    super::drain_epoch_bag();
+    let left = super::drain_epoch_bag();
     irq::window();
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
-    teardown_end(obj, code, job);
-    notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
+    if let Some(m) = leaving {
+        // (what the drain and the memory left to pay is paid first, charged)
+        notify();
+        irq::save_and_disable();
+        teardown_end(obj, code, job, Some(m), left);
+    } else {
+        teardown_end(obj, code, job, None, left);
+        notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
+    }
     code
 }
 
@@ -239,10 +267,19 @@ pub(crate) fn teardown(pid: u64) -> i32 {
 /// raised, and the process's count in its job's `direct` let go (JBO1, `ksys::process_left_job`): the job's object holds a use of its record while the
 /// process is counted, so the sync reads a live record and live objects, and the signal never rises before what the process was charged is back.
 #[inline(never)]
-fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
-    // (what the teardown leaves in this hart's bag as the process is declared over, `debug_stat` 460)
-    LEFT_AT_END.store(irq::off(klock::kdomain::queued_here), Ordering::Relaxed);
+fn teardown_end(
+    obj: Option<kcore::object::ObjId>,
+    code: i32,
+    job: kcore::job::JobId,
+    last: Option<&Leaving>,
+    left: u64,
+) {
+    // (what the teardown's drain left in the bag it drained, `debug_stat` 460)
+    LEFT_AT_END.store(left, Ordering::Relaxed);
     super::call::with_section(|s| {
+        if let Some(m) = last {
+            thread_over(s, m);
+        }
         // (the ledger's gate for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before the ledger's gate; the count the
         // signals are brought up to date from is read under each object's own lock)
         ksys::process_left_job(&mut s.objs(), &mut kmem::lazy_jobs(), job, |objs| {
@@ -443,22 +480,20 @@ fn close_kernel(s: &mut ksys::ProcCx<'_>, h: Handle) {
 /// `Some(mark)` when the table is drained, with the sweep number read in the section that finished it.
 #[inline(never)]
 fn drain_slice(process: &Process) -> Option<u64> {
-    super::call::with_section(|s| {
+    let done = super::call::with_section(|s| {
         // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
-        // (no more handles than there is room to note, less the kernel's ends closed after the last: a section made with the heap refusing has
-        // less than a whole slice's)
-        let budget = s
-            .sec
-            .note_room()
-            .saturating_sub(3)
-            .clamp(1, TEARDOWN_HANDLES);
-        let done = process.handles.lock().drain_some(&mut s.objs(), budget);
-        if done {
-            close_ends(s, process);
-            return Some(s.objs().sweep_epoch());
-        }
-        None
-    })
+        // (no more handles than there is room to note: a section made with the heap refusing has less than a whole slice's)
+        let budget = s.sec.note_room().clamp(1, TEARDOWN_HANDLES);
+        process.handles.lock().drain_some(&mut s.objs(), budget)
+    });
+    if !done {
+        return None;
+    }
+    // (the kernel's ends in a section of their own, HR2: their notes have no room beside a whole slice's in what a thread is charged for)
+    Some(super::call::with_section(|s| {
+        close_ends(s, process);
+        s.objs().sweep_epoch()
+    }))
 }
 
 /// The preemption points between two slices of a teardown's handle drain since boot (`debug_stat` 379, OLF3: a teardown is not the call that asked for
@@ -533,7 +568,7 @@ pub fn forget_hart(hart: usize) {
 /// The spaces `forget_hart` clears under one pin.
 const FORGET_SLICE: usize = 128;
 
-/// The items in the tearing hart's epoch bag when the last process ended (the suite reads it: a teardown leaves none).
+/// What the last teardown's drain left in the epoch bag it drained (`debug_stat` 460: the suite reads it, a teardown leaves none).
 pub(super) static LEFT_AT_END: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: at most 64; B1: a chunk of 32 is under 100 thousand instructions in the
@@ -995,48 +1030,53 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
         }
     }
     let me = super::call::with_section(|s| leave_record(s, code, whole));
-    if me.is_some() {
+    if let Some(m) = me.as_ref() {
         // (the rest of this thread's CPU timers, past the first batch of `leave_record`, with a preemption point between batches: KW1)
         let tid = thread::current();
         super::call::with_section(|s| {
             cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Thread(tid))
         });
-    }
-    match me {
-        Some((pid, _, alive, first)) if alive > 0 => {
-            // (the siblings first: this leave is now the only one that will wake them; the mark is set before the wakes, which go 16 at a time with a
-            // preemption point between batches when no lock is held (KW1), so a sibling that sleeps between two batches sees the mark first)
-            if first {
-                wake_threads_of(pid);
-            }
-            notify(); // waiters on this thread
-                      // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it), and only by the
-                      // leave that marked it so. A plain `thread_exit` changes nothing a sibling waits on; and once the process is marked (by a kill,
-                      // which wakes them all after it marked it, or by an earlier whole exit, which does the same) every sibling is woken and sees the
-                      // mark before it sleeps again. Waking all of them on every exit is quadratic in the thread count: 2047 exits took minutes at
-                      // four harts, and so did a kill of a process with 2000 suspended threads, each of which woke the rest as it died (T290)
+        // (the siblings first: this leave is now the only one that will wake them; the mark is set before the wakes, which go 16 at a time with a
+        // preemption point between batches when no lock is held (KW1), so a sibling that sleeps between two batches sees the mark first. Siblings only
+        // when the whole process is going (a futex sleeper is on no queue, and a kill must reach it), and only by the leave that marked it so. A plain
+        // `thread_exit` changes nothing a sibling waits on; and once the process is marked (by a kill, which wakes them all after it marked it, or by an
+        // earlier whole exit, which does the same) every sibling is woken and sees the mark before it sleeps again. Waking all of them on every exit is
+        // quadratic in the thread count: 2047 exits took minutes at four harts (T290))
+        if m.first {
+            wake_threads_of(m.left.pid);
         }
-        Some((pid, true, _, _)) => {
-            teardown(pid);
-        }
-        // the last thread of a kernel-started process: `finish` tears it down, but waiters
-        // on this thread must not have to wait for that poll
-        _ => notify(),
     }
+    // (what the thread's end released is paid **while it is still charged** (HR2, J15): the payment takes a section, has preemption points and may sleep)
+    notify();
+    // (from here to `thread::exit`, interrupts stay off, on the hart's section, but for a last thread's teardown, which is charged)
+    let was = irq::save_and_disable();
+    if let Some(mut m) = me {
+        let last = super::call::with_section(|s| leave_set(s, &mut m));
+        if last {
+            irq::restore(was);
+            teardown_as(m.left.pid, Some(&m));
+        }
+    }
+    orphan_dying();
     thread::exit()
 }
 
-/// `leave`'s section: the thread's record goes, its CPU time and end are recorded, and (with `whole`) its process is marked ending. **What the thread
-/// does to its process comes before it leaves the process's set** (OLF3): while it is counted the process cannot be torn down; once
-/// it has left, its last sibling may free the process at any moment. Its process's id, whether it is detached, how many of its threads are left, and
-/// whether this leave is the one that marked the process ending (a whole exit of a process no kill or earlier whole exit had marked: its siblings
-/// are to be woken); `None` for a thread with no record.
-#[inline(never)]
-fn leave_record(
-    s: &mut ksys::ProcCx<'_>,
+/// What an ending thread is between the two halves of its leave (`leave_record`, `leave_set`).
+struct Leaving {
+    /// What its record left: its process, its object, its exception room.
+    left: ksys::Left,
+    detached: bool,
+    /// This leave marked the process ending.
+    first: bool,
+    job: kcore::job::JobId,
     code: i32,
-    whole: bool,
-) -> Option<(u64, bool, usize, bool)> {
+}
+
+/// The first half of [`leave`]: everything of the thread's that may leave something to pay goes, and (with `whole`) its process is marked ending. It stays
+/// one of its process's threads, **charged**, until [`leave_set`]. `None` for a thread with no record. **What the thread does to its process comes before
+/// it leaves the process's set** (OLF3): while it is counted the process cannot be torn down.
+#[inline(never)]
+fn leave_record(s: &mut ksys::ProcCx<'_>, code: i32, whole: bool) -> Option<Leaving> {
     let tid = thread::current();
     // (a reader of its own process's record: no step below reaches a switch point)
     let _pin = klock::kdomain::pin();
@@ -1044,16 +1084,65 @@ fn leave_record(
     if let Some(mut p) = left.parked.take() {
         abandon_parked(s, &mut p);
     }
-    let (pid, tobj) = (left.pid, left.obj);
+    let pid = left.pid;
     pi_thread_gone(s.shared, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
-    let (detached, first, code) = account_leave(s, pid, tobj, code, whole)?;
+    let (detached, first, job, code) = account_leave(s, pid, left.obj, code, whole)?;
+    Some(Leaving {
+        left,
+        detached,
+        first,
+        job,
+        code,
+    })
+}
+
+/// The second half of [`leave`], interrupts off until the thread is gone: it leaves its process's set (from here its process may be torn down by another
+/// of its threads), its charge goes back and its object is TERMINATED, so that whoever that wakes finds the room. The last thread of a process it has to
+/// tear down itself (true) keeps both until the teardown is over ([`teardown_end`]).
+#[inline(never)]
+fn leave_set(s: &mut ksys::ProcCx<'_>, m: &mut Leaving) -> bool {
+    let tid = thread::current();
+    // (held to the end of this function: it keeps the job's record. Once the thread is out of the set a sibling may be the last one and tear the process
+    // down, but it waits a grace period before the process gives up its use of the job, and this thread's charge is given back in here)
+    let _pin = klock::kdomain::pin();
     // (its exception room goes back to its job: T257; OLF1: the process's last thread moves it to `Ending` in the same hold of `PROC` as the removal)
-    s.finish_leave(tid, &mut left, &mut kmem::lazy_jobs(), Some(code));
-    // (TERMINATED once the thread is out of its process's set: a waiter on it reads a count that no longer has it)
-    if let Some(o) = tobj {
-        ipc::thread_mark_terminated(&mut s.objs(), o, code);
+    // (with the thread's and its process's CPU figures, this thread's last interval counted: in the same hold of `PROC` as the removal, HR2)
+    s.finish_leave(
+        tid,
+        &mut m.left,
+        &mut kmem::lazy_jobs(),
+        Some(m.code),
+        Some(&thread::charge_and_cpu_ns),
+    );
+    let last = m.left.alive == 0 && m.detached;
+    if !last {
+        thread_over(s, m);
     }
-    Some((pid, detached, left.alive, first))
+    last
+}
+
+/// A thread's charge goes back to its job, and its object is TERMINATED: in one stretch with interrupts off, after which it runs nothing that needs memory
+/// (HR2, INVARIANTS J15). TERMINATED once the thread is out of its process's set: a waiter on it reads a count that no longer has it.
+fn thread_over(s: &mut ksys::ProcCx<'_>, m: &Leaving) {
+    thread::note_uncharged();
+    credit_thread(&mut kmem::lazy_jobs(), m.job);
+    if let Some(o) = m.left.obj {
+        ipc::thread_mark_terminated(&mut s.objs(), o, m.code);
+    }
+}
+
+/// What the end of a thread that has given back its charge still left on its dying list (the job object of a job's last process) is the collector's to pay:
+/// it takes no section for it (HR2). Interrupts off.
+fn orphan_dying() {
+    let mut d = thread::dying_get();
+    if d.is_quiet() {
+        return;
+    }
+    if let Some(sh) = obj_shared() {
+        d.orphan(sh);
+        thread::dying_put(kcore::dying::Dying::new());
+        super::collector::kick();
+    }
 }
 
 /// The calls the leaving thread kept parked end with it (CALL3): each record leaves its end, a reply staged in it is freed with its handles closed, and a later
@@ -1068,8 +1157,8 @@ fn abandon_parked(s: &mut ksys::ProcCx<'_>, parked: &mut kcore::parkedset::Parke
     }
 }
 
-/// The leaving thread's accounts in its process and its job, while it is still one of the process's threads: its process's `detached`, whether this
-/// leave marked the process ending, and the code the thread ends with. A frame of its own (KT13).
+/// The leaving thread's accounts in its process, while it is still one of the process's threads, and what the rest of its leave needs: whether its
+/// process is detached, whether this leave marked it ending, its job, and the code the thread ends with. A frame of its own (KT13).
 #[inline(never)]
 fn account_leave(
     s: &mut ksys::ProcCx<'_>,
@@ -1077,7 +1166,7 @@ fn account_leave(
     tobj: Option<kcore::object::ObjId>,
     code: i32,
     whole: bool,
-) -> Option<(bool, bool, i32)> {
+) -> Option<(bool, bool, kcore::job::JobId, i32)> {
     let tid = thread::current();
     let shared = s.shared;
     let p = shared.procs.get(&pid)?;
@@ -1088,19 +1177,21 @@ fn account_leave(
     }
     // A code the process was already given (by a kill, or by the exit that marked it) wins over this thread's own.
     let code = p.killed().unwrap_or(code);
-    let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
     let objs = &mut s.objs();
-    ipc::thread_cpu_final(objs, tobj, p.obj(), cpu);
+    // (HR2: a timer set on this thread's CPU clock from here on finds its subject gone and fires in the call: the sweep below, and the one that ends it
+    // in `leave`, run long before the thread is TERMINATED)
+    if let Some(o) = tobj {
+        ipc::thread_set_gone(objs, o);
+    }
     // (OF2: see `teardown_take`; one batch only: this is inside the epoch pin of `leave_record`, where no switch point may come, and the rest are fired by
     // the thread's exit once the pin is released)
     ipc::cpu_subject_gone_with(objs, kcore::timer::Subject::Thread(tid), &mut |_| false);
     shared.clocks.thread_ended(p.clock);
-    credit_thread(&mut kmem::lazy_jobs(), p.job);
     if whole {
         // (a whole-process exit leaves the stacks to the teardown)
         set_exit_code(p, code);
     }
-    Some((p.detached, first, code))
+    Some((p.detached, first, p.job, code))
 }
 
 /// The process's exit code, the first one (`exit_code`, and the cell's word for readers with no lock: ORG4). A frame of its own (KT13).

@@ -71,7 +71,7 @@ fn opposite_makers() {
 /// A donor to the head of a chain 2 to 3 to 4 while the middle edge ends and the head's base changes: a walk that crosses an edge that has ended must not
 /// carry anything over it (the generation it saw is not the edge's now).
 fn walk_crosses_an_ending_edge() {
-    let mut g = graph(&[50, 5, 6, 7]);
+    let g = graph(&[50, 5, 6, 7]);
     // the chain 2 -> 3 -> 4 stands before the threads start
     donate::donate(&g, (2, 3), Kind::Call, &mut |_| {}).unwrap();
     donate::donate(&g, (3, 4), Kind::Call, &mut |_| {}).unwrap();

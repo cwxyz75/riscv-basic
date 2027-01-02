@@ -11,21 +11,29 @@ const MASK: u32 = 1 << 24;
 
 thread_local! {
     static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// The same as the allocator charges it (`charged_bytes`: a slab class or a run of frames).
+    static CHARGED: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(bytes: usize, sign: isize) {
+    LIVE.with(|c| c.set(c.get() + sign * bytes as isize));
+    CHARGED.with(|c| c.set(c.get() + sign * kcore::job::charged_bytes(bytes as u64) as isize));
 }
 
 struct Bytes;
 // SAFETY: forwards to the system allocator; the count is per thread and allocates nothing.
 unsafe impl GlobalAlloc for Bytes {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        LIVE.with(|c| c.set(c.get() + l.size() as isize));
+        count(l.size(), 1);
         System.alloc(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.with(|c| c.set(c.get() - l.size() as isize));
+        count(l.size(), -1);
         System.dealloc(p, l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        LIVE.with(|c| c.set(c.get() + n as isize - l.size() as isize));
+        count(l.size(), -1);
+        count(n, 1);
         System.realloc(p, l, n)
     }
 }
@@ -96,4 +104,23 @@ fn what_a_hot_call_holds_is_a_fixed_size() {
     println!("the buffers a hot-path call holds are {bytes} bytes");
     // (no argument to vary: `fit` takes none and reads no registry; the bound keeps it from growing unnoticed)
     assert!(bytes > 0 && bytes <= 16 * 1024);
+}
+
+/// HR2: what a thread is charged, when it is made, for the section it can hold (`kcore::job::THREAD_SECTION_BYTES`) is what a section fitted for a call
+/// holds of the heap, the box it lives in included, as the allocator charges it. A thread holds one of these or a hot call's buffers, never both (a debug
+/// kernel asks it at every point a thread can leave its hart), and the buffers are the smaller.
+#[test]
+fn a_thread_is_charged_for_what_a_fitted_section_holds() {
+    let before = CHARGED.with(Cell::get);
+    let mut section = kcore::fbox::FBox::try_new_with(Section::new).ok().unwrap();
+    section.fit_call().unwrap();
+    let held = (CHARGED.with(Cell::get) - before) as u64;
+    drop(section);
+    let before = CHARGED.with(Cell::get);
+    let mut answer = kcore::observe::Answer::new();
+    answer.fit().unwrap();
+    let bufs = (CHARGED.with(Cell::get) - before) as u64;
+    println!("a fitted section is charged {held} bytes, a hot answer's buffers {bufs}");
+    assert_eq!(held, kcore::job::THREAD_SECTION_BYTES);
+    assert!(bufs <= held);
 }

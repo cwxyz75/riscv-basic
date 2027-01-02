@@ -27,7 +27,7 @@ use iommucore::PhysMem64;
 use kcore::handle::HandleTable;
 use kcore::iodomain::*;
 use kcore::iovec::{Harts, Moved, RState, Vectors};
-use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
+use kcore::ipc::{self, KObj, Quota, VectorRef};
 use kcore::job::{IoResource, JobId, Jobs};
 use kcore::msiid::{MsiIds, Place, Route, Slot};
 use kcore::object::{ObjId, Shared};
@@ -902,13 +902,20 @@ fn shuttle_destroy_waits_for_a_reader_that_read_the_route_before() {
     );
 }
 
-/// A memory that, at the grant's end, lets a message arrive in the middle of the arm: after the first change of the file (the enable bit) the message's
-/// pending bit is set and `msg` is raised (the notice that follows it is another thread's).
+/// A memory that, at the grant's end, lets a message arrive in the middle of the arm: after the enable bit is set the message's pending bit is set and `msg` is
+/// raised (the notice that follows it is another thread's). After the arm has switched the file off again (it took that message itself) it waits for the notice to
+/// end, so far as the notice can: the notice needs the object's lock, which an arm and fire in one take holds, and then the wait gives up; an arm and fire in two
+/// takes leaves the lock free and the notice runs whole between them. Left to the random scheduler that order came about once in 2,000 schedules, and the
+/// negative control was missed on a red epic although schedules known to show it were replayed first (every change to the code moved them).
 struct InjectMem<'a> {
     inner: &'a IoMem,
     done: AtomicBool,
     msg: &'a AtomicBool,
+    noticed: &'a AtomicBool,
 }
+
+/// The scheduling points the arm gives the notice before it goes on (a notice takes a few dozen; one blocked on the object's lock never ends in any number).
+const NOTICE_WAIT: usize = 500;
 
 impl InjectMem<'_> {
     fn after(&self, pa: u64) {
@@ -917,6 +924,18 @@ impl InjectMem<'_> {
             self.inner
                 .fetch_or(pa - 8, 1 << kcore::iodomain::VECTOR_DATA);
             self.msg.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `pa`, changed by a `fetch_and`, is the enable word (the arm's switching off) and not the pending word (its take of the bit).
+    fn after_and(&self, pa: u64) {
+        if pa & 8 != 0 && self.msg.load(Ordering::SeqCst) {
+            for _ in 0..NOTICE_WAIT {
+                if self.noticed.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::yield_now();
+            }
         }
     }
 }
@@ -938,20 +957,9 @@ impl PhysMem64 for InjectMem<'_> {
     }
     fn fetch_and(&self, pa: u64, bits: u64) -> u64 {
         thread::yield_now();
-        self.inner.fetch_and(pa, bits)
-    }
-}
-
-/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run, not on
-/// most (`fault-attach-split-takes` was missed on 2 of 15 runs). Each seed is one schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the
-/// fault, replayed with `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. When a change moves the schedules
-/// and the control is no longer caught (`scripts/neg_control.sh` says so), run the control's command with the fault, take the "failing seed" lines from its output
-/// and put them here.
-fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
-    let f = Arc::new(f);
-    for &seed in seeds {
-        let f = f.clone();
-        shuttle::check_random_with_seed(move || f(), seed, 1);
+        let old = self.inner.fetch_and(pa, bits);
+        self.after_and(pa);
+        old
     }
 }
 
@@ -963,16 +971,18 @@ fn shuttle_attach_with_a_message_in_the_arm() {
     let model = || {
         let s = setup_with(false);
         let msg = Arc::new(AtomicBool::new(false));
+        let noticed = Arc::new(AtomicBool::new(false));
         let (p, _) =
             s.k.with_obj(0, |o| o.vecs.current(&o.ids, s.v))
                 .expect("the vector has an identity");
         let notice = {
-            let (k, msg) = (s.k.clone(), msg.clone());
+            let (k, msg, noticed) = (s.k.clone(), msg.clone(), noticed.clone());
             thread::spawn(move || {
                 while !msg.load(Ordering::SeqCst) {
                     thread::yield_now();
                 }
                 notice_lockfree(&k, p);
+                noticed.store(true, Ordering::SeqCst);
             })
         };
         let ok = s.k.with_obj(0, |o| {
@@ -980,6 +990,7 @@ fn shuttle_attach_with_a_message_in_the_arm() {
                 inner: s.k.mem,
                 done: AtomicBool::new(false),
                 msg: &msg,
+                noticed: &noticed,
             };
             o.vecs.attach(&mut o.objs.cx().view(), &mem, s.v, s.obj)
         });
@@ -989,28 +1000,6 @@ fn shuttle_attach_with_a_message_in_the_arm() {
         notice.join().unwrap();
         d5(&s);
     };
-    known_schedules(
-        model,
-        &[
-            2800315620642176401,
-            7759713452976504287,
-            14708241751642529153,
-            10276446380192493814,
-            17446678913546414031,
-            17459181969329381623,
-            // (the io-vmo-async epic moved them again: ten more, found by replaying 30,000 seeds one schedule each, about one in 2,500)
-            10383044421002099391,
-            2327703059124228231,
-            12468069171038163068,
-            7717529270655269379,
-            5604237065121416995,
-            14569810502733388875,
-            7259220649779173507,
-            15894586620384190101,
-            4921939841627808740,
-            3400223118659728367,
-        ],
-    ); // (`fault-attach-split-takes`; taken again after ODV4's route words (`aim`) moved the schedules)
     shuttle::check_random(model, SCHEDULES);
 }
 
@@ -1023,7 +1012,7 @@ fn shuttle_leak_against_an_acknowledgement() {
             let mut m = spawn_machine(&s);
             m.push(spawn_acker(&s));
             thread::yield_now();
-            s.k.with_obj_iommu(1, |o, i, _| o.vecs.domain_leaked(s.k.mem, s.d));
+            s.k.with_obj_iommu(1, |o, _, _| o.vecs.domain_leaked(s.k.mem, s.d));
             s.k.stop.store(true, Ordering::Release);
             for t in m {
                 t.join().unwrap();

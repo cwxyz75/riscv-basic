@@ -291,7 +291,8 @@ impl World {
         };
         for obj in bodies {
             if let kcore::ipc::KObj::Pager(mut b) = obj {
-                pager_destroyed(&mut env, &mut mem, &mut b);
+                let end = pager_destroyed(&mut env, &mut mem, &mut b);
+                env.close_end(end);
             }
         }
         self.steps(&mut env, &mut mem);
@@ -358,7 +359,7 @@ fn code(s: Status) -> Outcome {
 /// The end of a schedule, in a world where the requests in `closed` were closed (the others are the owner's, closed now): each is complete with an outcome from `outcomes` (a request
 /// nobody closed), none is linked in the pager's index, and the ledger is where it began (every credit made once: a request freed twice credits twice and fails here).
 fn check(w: &Arc<World>, closed: &[bool], outcomes: &[Outcome], jobs0: kcore::job::Usage) {
-    let mut env = w.env();
+    let env = w.env();
     // (the pager's object may be gone: nothing of it is linked then, the destroyer ended its nodes)
     let left = kcore::ipc::with_pager(env.reg(), w.pobj, |p| {
         let mut c = 0usize;

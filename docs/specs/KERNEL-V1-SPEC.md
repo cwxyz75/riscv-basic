@@ -1449,3 +1449,12 @@ It changes section 3.6, as amended on 2026-12-03.
 
 8. **Checked by:** a reference model of the timer with a clock; the schedule explorers, with `clock_set` against set, take, cancel, close, expiry
    and a hart going offline; and suite tests in which the arming process ends before the step.
+
+## Amendment 2026-12-31: a thread is also charged for the section its own call runs with (HR2, OD499) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-31** ("Yes, add it", to the sentence below as
+shown). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+**Section 3.6**: the paragraph added by the amendment of 2026-12-29 ("A thread is made with everything it needs to wait: ...") gains, at its end:
+
+"A thread is also charged for the section a call of its own holds while it runs."
