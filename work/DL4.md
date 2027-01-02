@@ -6,7 +6,7 @@ area: fs
 horizon: long
 complexity: M
 change_risk: M
-epic: dynlink
+epic: shared-images
 blocked_by: []
 refs: [DL0, DL2, DL3, OD423, OD242, D21, S4-SPEC, MM8, MM9, OD454]
 ---
@@ -112,7 +112,11 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
 - **Slices:** A, a child's pages looked up a window at a time; B, the EXECUTE right and the exec form of `GetVmo`; C, `TEXT_BUSY`; D, spawn and launcher map from
   the File (not for writable files before C is in); E, every other starter, and the C library's check; F, D21 measured, the OD447 amendment, close
   DL4 and D21.
-- **Slice A is written**, on the branch `dl4/window-lookup-children` (b6dcb3446), no PR: merge `main` in, run the lock census, repeat OD512's figures.
+- **Slice A is in** (`epic/shared-images`): a read-only child that holds nothing of its own is looked up a window at a time and is frozen with its parent
+  (`Vmos::shown_root`). Figures, OD512's again on a rig of its own (not committed: four processes, each touching 512 pages of one sealed VMO mapped read-only,
+  ten rounds, QEMU on a host with a load of 13 to 17): through a read-only child at 4 harts, median per process 9.5-9.7 -> 4.7-4.8 ms and the family's lock
+  found held at 98-99% -> 70-71% of takes, which is what the parent itself gives (4.4-5.5 before, 4.7-4.8 after; 61-72%); 1 hart 3.3-3.8 -> 2.1 ms; 2 harts
+  too noisy to compare (medians 5 to 25 ms). 200 spawns by 4 threads after: 1.5-1.7 s at 4 harts (1.3 before; the boot image's path, which this hardly touches).
 - **Slice B:** `rights::ALL` goes from 31 to 63. `account_same_rights` (`rt/src/fs.rs`) asks for the rights held, not a list of probe bits (not checked whether the
   request can say that; otherwise a protocol change). Places found by grep, to check again:
   - follow by themselves: `fileserver` Open and Clone, fsd's account mask, registryd's views, sessiond's account roots, netsup, `sh.rs` `PROGRAM_RIGHTS`, read-write
