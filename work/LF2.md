@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: libc-falloc
-blocked_by: [LF1, DL8]
+blocked_by: [LF1]
 refs: [LF0, OD525, OD422]
 ---
 
