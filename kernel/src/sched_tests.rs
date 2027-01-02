@@ -392,10 +392,13 @@ const WBB_RESCUE_TICKS: u64 = 2_000;
 /// The second half's bound from the wake that counted to the woken thread running: the slack the old bound of `12 + LATE_TICKS`
 /// ticks over the whole window had beyond the waker's 3 ms sleep. The sleep itself is not judged here (`sleep_wakes_on_time`):
 /// its timer interrupt on a halted hart can be any amount late when the host does not run that hart's thread, and one hart alone
-/// being late is not a pause the detector excuses (T284: 3 ms asleep took 13 to 78 ms under load, hart 0 alone late). A host that
-/// stops hart 0 alone for longer than the bound between the wake call and the woken thread running (a few hundred microseconds of
-/// a running hart, not a halted one) still fails the test.
+/// being late is not a pause the detector excuses (T284: 3 ms asleep took 13 to 78 ms under load, hart 0 alone late). The same
+/// host can stop the woken hart alone between the wake call and the run (seen on CI: 11.5 ms), so the bound is on the
+/// second-worst of `WBB_SAMPLES` blocks: one late wake passes (and is said, `##SLOW`), a scheduler that delays every wake, or two of
+/// them, does not.
 const WBB_RESUME_NS: u64 = (9 + LATE_TICKS) * MS;
+/// How many blocks the second half takes.
+const WBB_SAMPLES: usize = 5;
 /// When the waker of the second half made its last wake call, and whether one counted.
 static WBB_WAKE_NS: AtomicU64 = AtomicU64::new(0);
 static WBB_COUNTED: AtomicBool = AtomicBool::new(false);
@@ -488,13 +491,27 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
     // Nothing is left over: now block for real, woken by a thread that wakes us after 3 ticks. A wake that finds us not yet blocked
     // (a pause of the host before our `block`) does not count and is not remembered, so the waker repeats it each tick until one
     // counts (one refused although it saw us blocked is recorded as lost); after a counted wake it waits for us to say we are awake, and if we do not within `WBB_RESCUE_TICKS` it records the wake
-    // as lost and wakes us again (a failure, not a hang). Judged: a wake counted (`block` did not return by itself), and we ran within
-    // `WBB_RESUME_NS` of the call that made it. A window that a pause of the host covered (T284: two harts' timer interrupts more than `WBB_PAUSE_US` late
-    // inside it) is taken again, at most three in a row.
+    // as lost and wakes us again (a failure, not a hang). Judged, for each of `WBB_SAMPLES` blocks: a wake counted (`block` did not
+    // return by itself) and none was lost; and over them all: at most one ran later than `WBB_RESUME_NS` after the call that made it.
+    // A window that a pause of the host covered (T284: two harts' timer interrupts more than `WBB_PAUSE_US` late inside it) is taken
+    // again, at most three in a row.
     crate::pause::watch(10_000 * 1_000_000);
-    WBB_LOST.store(false, SeqCst);
     let mut rs = kcore::pause::Resampler::new();
-    let resumed_after = loop {
+    let mut resumed = [0u64; WBB_SAMPLES];
+    let taken = resumed.iter_mut().try_for_each(|sample| {
+        *sample = wbb_block_once(me, &mut rs)?;
+        Ok::<(), String>(())
+    });
+    crate::pause::watch(0);
+    taken?;
+    wbb_judge_resumes(resumed)
+}
+
+/// One block of the second half, taken again while a pause of the host covers it: how long after the wake that counted the thread ran.
+#[inline(never)]
+fn wbb_block_once(me: kcore::sched::Tid, rs: &mut kcore::pause::Resampler) -> Result<u64, String> {
+    WBB_LOST.store(false, SeqCst);
+    loop {
         WBB_WOKEN.store(false, SeqCst);
         WBB_COUNTED.store(false, SeqCst);
         let n1 = thread::now_ns();
@@ -537,28 +554,44 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
         let resumed_after = n2.saturating_sub(WBB_WAKE_NS.load(SeqCst));
         WBB_WOKEN.store(true, SeqCst);
         thread::join(waker);
-        let pause = match crate::pause::covering(n1, n2, WBB_PAUSE_US) {
+        wbb_judge_wake()?;
+        let cover = crate::pause::covering(n1, n2, WBB_PAUSE_US);
+        let pause = match cover {
             kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
             _ => None,
         };
         match rs.judge(pause, WBB_PAUSE_US) {
-            kcore::pause::Verdict::Keep => break resumed_after,
+            kcore::pause::Verdict::Keep => {}
             kcore::pause::Verdict::Retake { hart, late_us } => {
-                crate::pause::report("wake_before_block_is_not_lost", hart, late_us)
+                crate::pause::report("wake_before_block_is_not_lost", hart, late_us);
+                continue;
             }
             kcore::pause::Verdict::GiveUp { hart, late_us } => {
                 crate::pause::report("wake_before_block_is_not_lost", hart, late_us);
-                break resumed_after; // (judged as it is: a host that never runs the harts is a failure too)
+                // (judged as it is: a host that never runs the harts is a failure too)
             }
         }
-    };
-    crate::pause::watch(0);
-    wbb_judge_block(resumed_after)
+        if resumed_after > WBB_RESUME_NS {
+            wbb_say_slow(resumed_after, cover);
+        }
+        return Ok(resumed_after);
+    }
 }
 
-/// The second half's verdict (a frame of its own, as `wbb_judge`).
+/// What a late wake of the second half is said with: what the pause detector saw in its window.
 #[inline(never)]
-fn wbb_judge_block(resumed_after: u64) -> Outcome {
+fn wbb_say_slow(resumed_after: u64, cover: kcore::pause::Cover) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        crate::console::Console,
+        "##SLOW wake_before_block_is_not_lost ran {} us after the wake that counted; the detector: {cover:?}",
+        resumed_after / 1000
+    );
+}
+
+/// Each block's verdict (a frame of its own, as `wbb_judge`).
+#[inline(never)]
+fn wbb_judge_wake() -> Outcome {
     ensure(
         !WBB_LOST.load(SeqCst),
         "a wake to a blocked thread was lost (refused, or counted and the thread stayed blocked)",
@@ -566,11 +599,19 @@ fn wbb_judge_block(resumed_after: u64) -> Outcome {
     ensure(
         WBB_COUNTED.load(SeqCst),
         "block returned although no wake had counted",
-    )?;
-    if resumed_after > WBB_RESUME_NS {
+    )
+}
+
+/// The second half's verdict over all its blocks.
+#[inline(never)]
+fn wbb_judge_resumes(mut resumed: [u64; WBB_SAMPLES]) -> Outcome {
+    resumed.sort_unstable();
+    let (second, worst) = (resumed[WBB_SAMPLES - 2], resumed[WBB_SAMPLES - 1]);
+    if second > WBB_RESUME_NS {
         return Err(format!(
-            "the woken thread ran {} us after the wake that counted (at most {} us)",
-            resumed_after / 1000,
+            "the woken thread ran {} us and {} us after the wake that counted (at most {} us for all but one of {WBB_SAMPLES})",
+            worst / 1000,
+            second / 1000,
             WBB_RESUME_NS / 1000
         ));
     }

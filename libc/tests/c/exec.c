@@ -288,6 +288,14 @@ static void *exec_six(void *arg) {
     _exit(127); /* (an `exec` that fails takes the process with it) */
 }
 
+/* Both threads of the pair exist before either execs: Linux refuses a `pthread_create` (EAGAIN) while a thread of the process is in `execve`. */
+static pthread_barrier_t both;
+
+static void *exec_six_together(void *arg) {
+    pthread_barrier_wait(&both);
+    return exec_six(arg);
+}
+
 static void *start_and_wait(void *arg) {
     char *av[] = {(char *)self, "exec", "exit", "0", NULL};
     (void)arg;
@@ -305,7 +313,8 @@ static void threads(void) {
         pid_t c = fork();
         if (c == 0) {
             pthread_t t[2];
-            if (pthread_create(&t[0], NULL, exec_six, NULL) || pthread_create(&t[1], NULL, exec_six, NULL)) _exit(1);
+            if (pthread_barrier_init(&both, NULL, 2)) _exit(1);
+            if (pthread_create(&t[0], NULL, exec_six_together, NULL) || pthread_create(&t[1], NULL, exec_six_together, NULL)) _exit(1);
             pthread_join(t[0], NULL);
             _exit(2);
         }
