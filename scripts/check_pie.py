@@ -244,6 +244,17 @@ FIXTURES = {
     "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_TPREL64),
                     # (the compiler's builtins are linked in statically, and must not take `mem*` from the library)
                     imports=(b"memcpy",)),
+    # DL7: `dlopen`'s test program and what it loads, and the two upstream oracles
+    "dltest": Fixture([b"libos.so"], program=True, init=False, fini=False, versions=[b"LIBOS_1", b"LIBOS_PRIVATE"]),
+    "libplugdep.so": Fixture([b"libos.so"]),
+    "libplug.so": Fixture([b"libplugdep.so", b"libos.so"], tls=True),
+    "libglob.so": Fixture([b"libos.so"], fini=False),
+    "libmiss.so": Fixture([b"libgone.so", b"libos.so"], init=False, fini=False, versions=[]),
+    "libbigtls.so": Fixture([b"libos.so"], tls=True, fini=False),
+    "lua-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
+    "lua-hello.so": Fixture([b"libos.so"], init=False, fini=False, versions=[]),
+    "sqlite3-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
+    "sqlite-double.so": Fixture([b"libos.so"], init=False, fini=False, versions=[]),
     # `apps/oshello` built without the `static` feature: Rust, on `os` alone
     "oshello-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
 }

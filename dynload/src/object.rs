@@ -397,6 +397,65 @@ impl<'a> Object<'a> {
         Ok(ok.then_some(s))
     }
 
+    /// How many entries the dynamic symbol table has: what the hash table says (`DT_HASH` counts them; `DT_GNU_HASH` ends at the last chain's end).
+    fn symbols(&self) -> Result<u32, Error<'a>> {
+        const BAD_HASH: Error<'static> = Error::Malformed("the hash table");
+        let t = match self.hash {
+            Hash::SysV(t) => return word(t, 4).ok_or(BAD_HASH),
+            Hash::Gnu(t) => t,
+        };
+        let field = |at: usize| word(t, at).ok_or(BAD_HASH);
+        let (buckets, first, bloom) = (field(0)?, field(4)?, field(8)?);
+        let bucket_at = (bloom as usize)
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(16))
+            .ok_or(BAD_HASH)?;
+        let chain_at = (buckets as usize)
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(bucket_at))
+            .ok_or(BAD_HASH)?;
+        let mut last = 0;
+        for b in 0..buckets as usize {
+            let at = b
+                .checked_mul(4)
+                .and_then(|o| o.checked_add(bucket_at))
+                .ok_or(BAD_HASH)?;
+            last = last.max(field(at)?);
+        }
+        if last < first {
+            return Ok(first);
+        }
+        // (ends at the chain's last word, or where the table's bytes do)
+        loop {
+            let at = (last.checked_sub(first).ok_or(BAD_HASH)? as usize)
+                .checked_mul(4)
+                .and_then(|o| o.checked_add(chain_at))
+                .ok_or(BAD_HASH)?;
+            let end = field(at)? & 1 != 0;
+            last = last.checked_add(1).ok_or(BAD_HASH)?;
+            if end {
+                return Ok(last);
+            }
+        }
+    }
+
+    /// The exported symbol with the greatest value at or below `vaddr` (a link address), for `dladdr`: code and data of the module, never a
+    /// thread-local's offset or an absolute value. It is a walk of the symbol table.
+    pub fn nearest(&self, vaddr: u64) -> Result<Option<Symbol<'a>>, Error<'a>> {
+        let mut best: Option<Symbol<'a>> = None;
+        for i in 1..self.symbols()? {
+            let s = self.symbol(i)?;
+            let value = match s.place() {
+                Place::Module(v) if s.exported() && !s.name.is_empty() => v,
+                _ => continue,
+            };
+            if value <= vaddr && best.is_none_or(|b| b.value < value) {
+                best = Some(s);
+            }
+        }
+        Ok(best)
+    }
+
     /// The module's definition of `name` for a reference that asks for `version`.
     pub fn lookup(
         &self,

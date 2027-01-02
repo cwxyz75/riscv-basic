@@ -6,6 +6,7 @@
 //! * [`Object`]: a module's dynamic section, its symbols (`DT_GNU_HASH`, or `DT_HASH` for `libsys.so`) and their versions;
 //! * [`resolve`] and [`relocate`]: binding over the modules in search order, and the relocations of one module;
 //! * [`LoadOrder`]: the `DT_NEEDED` closure, breadth-first, and the order the init arrays run in;
+//! * [`closure`], [`postorder`] and [`after`]: `dlopen`'s scopes and init order (DL7);
 //! * [`static_tls`]: each module's TLS id and offset from `tp` (the arithmetic is `kshared::tls`'s).
 //!
 //! **The order a loader uses.** Map a module and [`Object::parse`] it; ask [`LoadOrder`] what is next until there is nothing; [`static_tls`] over the
@@ -37,6 +38,7 @@ mod layout;
 mod object;
 mod order;
 mod reloc;
+mod scope;
 mod tls;
 
 pub use image::{headers, Headers, Segment};
@@ -44,6 +46,7 @@ pub use layout::{ehdr, layout, loads, Ehdr, Layout, Load, Piece, Source, EHDR, M
 pub use object::{Array, Object, Place, Symbol};
 pub use order::{LoadOrder, Loaded};
 pub use reloc::{relocate, resolve, Module, Relative, Words};
+pub use scope::{after, closure, postorder};
 pub use tls::{static_tls, StaticTls, TlsSlot};
 
 use falloc::NoMemory;

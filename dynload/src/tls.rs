@@ -9,8 +9,9 @@ use kshared::tls;
 pub struct TlsSlot {
     /// The `TLS_DTPMOD64` value: 1 up, over the modules that have a `PT_TLS`, in load order.
     pub id: u64,
-    /// The block's offset from `tp`.
-    pub offset: u64,
+    /// The block's offset from `tp`; `None` for a module added while the program runs (`dlopen`), whose block each thread has through its DTV
+    /// only: a `TLS_TPREL64` of it is refused.
+    pub offset: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -34,7 +35,7 @@ pub fn static_tls<'a>(
                 id = id.checked_add(1).ok_or(BIG)?;
                 Some(TlsSlot {
                     id,
-                    offset: offset as u64,
+                    offset: Some(offset as u64),
                 })
             }
             None => None,

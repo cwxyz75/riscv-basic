@@ -3,6 +3,7 @@
 use crate::object::{Object, Place, Symbol};
 use crate::tls::TlsSlot;
 use crate::{xword, Error};
+use core::borrow::Borrow;
 use kshared::tls::DTPREL_BIAS;
 
 const R_RISCV_NONE: u32 = 0;
@@ -40,12 +41,12 @@ pub enum Relative {
 }
 
 /// The first definition of `name` at `version` in search order: the module's index and the symbol.
-pub fn resolve<'a>(
-    modules: &[Module<'a>],
+pub fn resolve<'a, M: Borrow<Module<'a>>>(
+    modules: &[M],
     name: &[u8],
     version: Option<&[u8]>,
 ) -> Result<Option<(usize, Symbol<'a>)>, Error<'a>> {
-    for (i, m) in modules.iter().enumerate() {
+    for (i, m) in modules.iter().map(Borrow::borrow).enumerate() {
         if let Some(s) = m.object.lookup(name, version)? {
             return Ok(Some((i, s)));
         }
@@ -58,15 +59,16 @@ const NOT_TLS: Error<'static> = Error::Malformed("a TLS relocation of what is no
 const NOT_DATA: Error<'static> = Error::Malformed("an address relocation of a TLS symbol");
 
 /// What the symbol of a relocation is bound to: the defining module and the symbol, or nothing (an undefined weak one).
-fn bind<'a>(
-    modules: &[Module<'a>],
+fn bind<'a, M: Borrow<Module<'a>>>(
+    modules: &[M],
     which: usize,
     index: u32,
 ) -> Result<Option<(usize, Symbol<'a>)>, Error<'a>> {
-    let object = &modules
+    let module: &Module<'a> = modules
         .get(which)
         .ok_or(Error::Malformed("no such module"))?
-        .object;
+        .borrow();
+    let object = &module.object;
     let s = object.symbol(index)?;
     if s.own() {
         return Ok(Some((which, s)));
@@ -83,16 +85,17 @@ fn bind<'a>(
 }
 
 /// The value of one `R_RISCV_*` relocation of module `which` against symbol `index`.
-fn value<'a>(
-    modules: &[Module<'a>],
+fn value<'a, M: Borrow<Module<'a>>>(
+    modules: &[M],
     which: usize,
     kind: u32,
     index: u32,
     addend: u64,
 ) -> Result<u64, Error<'a>> {
-    let module = modules
+    let module: &Module<'a> = modules
         .get(which)
-        .ok_or(Error::Malformed("no such module"))?;
+        .ok_or(Error::Malformed("no such module"))?
+        .borrow();
     match kind {
         R_RISCV_RELATIVE if index == 0 => Ok(module.base.wrapping_add(addend)),
         R_RISCV_RELATIVE => Err(Error::Malformed("a relative relocation with a symbol")),
@@ -104,7 +107,7 @@ fn value<'a>(
                 return Ok(addend); // (an undefined weak symbol is 0)
             };
             let value = match s.place() {
-                Place::Module(v) => modules.get(d).ok_or(OUTSIDE)?.base.wrapping_add(v),
+                Place::Module(v) => modules.get(d).ok_or(OUTSIDE)?.borrow().base.wrapping_add(v),
                 Place::Absolute(v) => v,
                 Place::Tls(_) => return Err(NOT_DATA),
                 Place::Indirect(_) => return Err(Error::Unsupported("an indirect function")),
@@ -126,12 +129,16 @@ fn value<'a>(
                     None => return Ok(0),
                 }
             };
-            let slot = modules.get(d).and_then(|m| m.tls).ok_or(NOT_TLS)?;
+            let slot = modules.get(d).and_then(|m| m.borrow().tls).ok_or(NOT_TLS)?;
             let offset = offset.wrapping_add(addend);
             Ok(match kind {
                 R_RISCV_TLS_DTPMOD64 => slot.id,
                 R_RISCV_TLS_DTPREL64 => offset.wrapping_sub(DTPREL_BIAS as u64),
-                _ => slot.offset.wrapping_add(offset),
+                // (initial-exec code of a module that is not in the static TLS)
+                _ => slot
+                    .offset
+                    .ok_or(Error::Unsupported("initial-exec TLS in a loaded module"))?
+                    .wrapping_add(offset),
             })
         }
         kind => Err(Error::Relocation { kind }),
@@ -175,16 +182,17 @@ fn packed<'a>(table: &[u8], base: u64, words: &mut impl Words) -> Result<(), Err
 }
 
 /// Relocate module `which`: its packed table, `DT_RELA` and `DT_JMPREL`, once. An error leaves the words partly written, and the load is over.
-pub fn relocate<'a>(
-    modules: &[Module<'a>],
+pub fn relocate<'a, M: Borrow<Module<'a>>>(
+    modules: &[M],
     which: usize,
     words: &mut impl Words,
     relative: Relative,
 ) -> Result<(), Error<'a>> {
     const BAD: Error<'static> = Error::Malformed("the relocations");
-    let module = modules
+    let module: &Module<'a> = modules
         .get(which)
-        .ok_or(Error::Malformed("no such module"))?;
+        .ok_or(Error::Malformed("no such module"))?
+        .borrow();
     if relative == Relative::Apply {
         packed(module.object.relr, module.base, words)?;
     }

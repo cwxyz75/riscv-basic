@@ -1157,6 +1157,35 @@ pub(crate) fn cancel_reserved(slot: usize) {
     FDS.lock().cancel(slot);
 }
 
+/// A file to be mapped as code (`dlopen` of a path): a File of it, EXECUTE where the connection it was found on has the right, the extent of the
+/// file in it, and the server's ids of the volume and the node, by which two names of one file are known to be one. `errno` on a failure.
+pub struct Image {
+    pub handle: u64,
+    pub offset: u64,
+    pub len: u64,
+    pub id: (u64, u64),
+}
+
+/// Open `path` (the working directory's, if relative) as an [`Image`]. The process's own namespace: nothing it could not open and run.
+pub fn open_image(path: &[u8]) -> Result<Image, c_int> {
+    if path.len() >= pathres::PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    let (mut fs, _) = with_execute(rights::READ, |r| open_path(path, 0, r)).map_err(errno_of)?;
+    let found = fs.fstat().and_then(|st| {
+        let (handle, offset, len) = fs.get_vmo_exec()?;
+        Ok(Image {
+            handle,
+            offset,
+            len,
+            id: (st.info.dev, st.info.ino),
+        })
+    });
+    fs.close();
+    // (a directory's is no image: its `GETVMO` is refused)
+    found.map_err(|e| errno_of(e.status()))
+}
+
 /// `open`'s work without the descriptor: the open file description, or the `errno`. (`posix_spawn`'s `addopen` opens into a table of its own.)
 fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Result<Entry, c_int> {
     let access = flags & 3;

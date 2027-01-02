@@ -58,12 +58,13 @@ def by_offset(ctype, size, **fields):
 
 
 HEADERS = (
-    "dirent.h getopt.h glob.h grp.h locale.h netdb.h poll.h pthread.h pwd.h regex.h sched.h search.h semaphore.h setjmp.h signal.h "
+    "dlfcn.h dirent.h getopt.h glob.h grp.h locale.h netdb.h poll.h pthread.h pwd.h regex.h sched.h search.h semaphore.h setjmp.h signal.h "
     "sys/epoll.h sys/ioctl.h sys/select.h sys/signalfd.h sys/socket.h sys/stat.h sys/time.h sys/times.h sys/uio.h termios.h time.h "
     "ucontext.h wchar.h fcntl.h netinet/in.h spawn.h sys/resource.h sys/un.h sys/utsname.h"
 ).split()
 
 LAYOUTS = [
+    record("Dl_info", "crate::dlfcn::DlInfo", "dli_fname:fname dli_fbase:fbase dli_sname:sname dli_saddr:saddr"),
     # signals
     record("struct sigaction", "crate::sig::SigAction", "sa_handler:handler sa_mask:mask sa_flags:flags"),
     # (the signal frame, `sigframe`, and `waitid` write these by offset)

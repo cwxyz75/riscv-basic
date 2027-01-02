@@ -66,6 +66,12 @@ impl<'a> LoadOrder<'a> {
         self.entries.get(self.loaded).map(|e| e.name)
     }
 
+    /// The index of the library that `name` means, as [`LoadOrder::loaded`] decided it (`DT_NEEDED` edges are resolved by it).
+    /// (`None`: a preloaded one)
+    pub fn index(&self, name: &[u8]) -> Option<usize> {
+        self.index_of(name)
+    }
+
     /// The index of the library that `name` means (`None`: a preloaded one, or none yet): the one asked for under it, before one whose
     /// `DT_SONAME` says it is it.
     fn index_of(&self, name: &[u8]) -> Option<usize> {
