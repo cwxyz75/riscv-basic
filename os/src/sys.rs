@@ -2,6 +2,7 @@
 
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::fmt;
+use core::marker::PhantomData;
 use falloc::FVec;
 
 use crate::ffi;
@@ -14,6 +15,13 @@ const O_WRONLY: c_int = 1;
 const O_RDWR: c_int = 2;
 const O_CREAT: c_int = 0x40;
 const O_TRUNC: c_int = 0x200;
+const O_CLOEXEC: c_int = 0o2000000;
+const SOCK_CLOEXEC: c_int = 0o2000000;
+const EAGAIN: i32 = 11;
+const ENOMEM: i32 = 12;
+const EAI_AGAIN: c_int = -3;
+const EAI_MEMORY: c_int = -10;
+const EAI_SYSTEM: c_int = -11;
 const SEEK_SET: c_int = 0;
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
@@ -101,26 +109,31 @@ pub fn var(name: &[u8]) -> Result<Option<FVec<u8>>> {
     Ok(Some(v))
 }
 
-/// A descriptor of the program's one table, not closed by this type.
+/// A descriptor of the program's one table, not closed by this type; one borrowed from a [`File`] or a [`Socket`] lives no longer than it.
 #[derive(Debug, Clone, Copy)]
-pub struct Stream(c_int);
+pub struct Stream<'a>(c_int, PhantomData<&'a ()>);
 
 /// Descriptor 0.
-pub fn stdin() -> Stream {
-    Stream(0)
+pub fn stdin() -> Stream<'static> {
+    inherited(0)
 }
 
 /// Descriptor 1.
-pub fn stdout() -> Stream {
-    Stream(1)
+pub fn stdout() -> Stream<'static> {
+    inherited(1)
 }
 
 /// Descriptor 2.
-pub fn stderr() -> Stream {
-    Stream(2)
+pub fn stderr() -> Stream<'static> {
+    inherited(2)
 }
 
-impl Stream {
+/// Descriptor `fd`, as the starter gave it ([`Child::spawn`]'s `give`).
+pub fn inherited(fd: i32) -> Stream<'static> {
+    Stream(fd, PhantomData)
+}
+
+impl Stream<'_> {
     /// `read(2)`: 0 is the end of the input.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
         // SAFETY: `buf` is writable for its length.
@@ -164,7 +177,7 @@ impl Stream {
     }
 }
 
-impl fmt::Write for Stream {
+impl fmt::Write for Stream<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.write_all(s.as_bytes()).map_err(|_| fmt::Error)
     }
@@ -181,7 +194,7 @@ impl Drop for Owned {
     }
 }
 
-/// An open file. It reads and writes as a [`Stream`] does (`stream`).
+/// An open file, close-on-exec: a child gets it only by being given it ([`Child::spawn`]). It reads and writes as a [`Stream`] does (`stream`).
 #[derive(Debug)]
 pub struct File(Owned);
 
@@ -189,7 +202,8 @@ impl File {
     fn open_with(name: &[u8], flags: c_int) -> Result<File> {
         let p = path(name)?;
         // SAFETY: `p` is a NUL-terminated string.
-        let fd = check(unsafe { ffi::open(p.as_ptr().cast::<c_char>(), flags, 0o644) })?;
+        let fd =
+            check(unsafe { ffi::open(p.as_ptr().cast::<c_char>(), flags | O_CLOEXEC, 0o644) })?;
         Ok(File(Owned(fd)))
     }
 
@@ -208,8 +222,8 @@ impl File {
         Self::open_with(name, O_RDWR)
     }
 
-    pub fn stream(&self) -> Stream {
-        Stream((self.0).0)
+    pub fn stream(&self) -> Stream<'_> {
+        Stream((self.0).0, PhantomData)
     }
 
     /// Set the offset from the start.
@@ -230,7 +244,7 @@ pub fn remove_file(name: &[u8]) -> Result<()> {
     check(unsafe { ffi::unlink(p.as_ptr().cast::<c_char>()) }).map(drop)
 }
 
-/// A stream socket.
+/// A stream socket, close-on-exec as a [`File`] is.
 #[derive(Debug)]
 pub struct Socket(Owned);
 
@@ -239,11 +253,14 @@ impl Socket {
     pub fn pair() -> Result<(Socket, Socket)> {
         let mut fds = [0 as c_int; 2];
         // SAFETY: room for the two numbers.
-        check(unsafe { ffi::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr()) })?;
+        check(unsafe {
+            ffi::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.as_mut_ptr())
+        })?;
         Ok((Socket(Owned(fds[0])), Socket(Owned(fds[1]))))
     }
 
-    /// Resolve `host` and connect to `port` over TCP: the first address that takes the connection. A name that does not resolve is `EINVAL`.
+    /// Resolve `host` and connect to `port` over TCP: the first address that takes the connection. A name that does not resolve is `EINVAL` (`EAGAIN`,
+    /// `ENOMEM` or the resolver's `errno` where that is why).
     pub fn connect(host: &[u8], port: u16) -> Result<Socket> {
         let host = path(host)?;
         let service = port_string(port);
@@ -267,21 +284,27 @@ impl Socket {
                 &mut list,
             )
         };
-        if failed != 0 {
-            return Err(Error(crate::pure::EINVAL));
+        match failed {
+            0 => {}
+            EAI_AGAIN => return Err(Error(EAGAIN)),
+            EAI_MEMORY => return Err(Error(ENOMEM)),
+            EAI_SYSTEM => return Err(errno()),
+            _ => return Err(Error(crate::pure::EINVAL)),
         }
         let mut result = Err(Error(crate::pure::EINVAL));
         let mut at = list;
         // SAFETY: the list `getaddrinfo` made, until it is freed below.
         while let Some(a) = unsafe { at.as_ref() } {
             // SAFETY: a call on numbers.
-            result = check(unsafe { ffi::socket(a.ai_family, a.ai_socktype, a.ai_protocol) })
-                .and_then(|fd| {
-                    let s = Socket(Owned(fd));
-                    // SAFETY: the entry's address, of the entry's length.
-                    check(unsafe { ffi::connect(fd, a.ai_addr, a.ai_addrlen) })?;
-                    Ok(s)
-                });
+            result = check(unsafe {
+                ffi::socket(a.ai_family, a.ai_socktype | SOCK_CLOEXEC, a.ai_protocol)
+            })
+            .and_then(|fd| {
+                let s = Socket(Owned(fd));
+                // SAFETY: the entry's address, of the entry's length.
+                check(unsafe { ffi::connect(fd, a.ai_addr, a.ai_addrlen) })?;
+                Ok(s)
+            });
             if result.is_ok() {
                 break;
             }
@@ -293,8 +316,8 @@ impl Socket {
     }
 
     /// What reads and writes the socket.
-    pub fn stream(&self) -> Stream {
-        Stream((self.0).0)
+    pub fn stream(&self) -> Stream<'_> {
+        Stream((self.0).0, PhantomData)
     }
 }
 
@@ -305,22 +328,30 @@ pub struct Child {
 }
 
 impl Child {
-    /// `posix_spawn(path, args, env)`: `args` from the program's name on; `env` of `None` is this program's environment. The child gets the descriptors
-    /// that are open and the working directory, as a C program's does.
-    pub fn spawn(name: &[u8], args: &[&[u8]], env: Option<&[&[u8]]>) -> Result<Child> {
+    /// `posix_spawn(path, args, env)`: `args` from the program's name on; `env` of `None` is this program's environment. The child gets descriptors 0 to 2,
+    /// the working directory, and each descriptor of `give` at the number beside it (`inherited(number)` there). Nothing else that this crate opened.
+    pub fn spawn(
+        name: &[u8],
+        args: &[&[u8]],
+        env: Option<&[&[u8]]>,
+        give: &[(Stream<'_>, i32)],
+    ) -> Result<Child> {
         let name = path(name)?;
         let args = Strings::new(args)?;
         let env = env.map(Strings::new).transpose()?;
+        let actions = Actions::new(give)?;
         let mut pid = 0;
         // SAFETY: NUL-terminated strings and NULL-terminated arrays of them, which live over the call; `environ` is the library's own.
         let failed = unsafe {
+            let own = core::ptr::addr_of!(ffi::environ).read();
             let envp = env
                 .as_ref()
-                .map_or(ffi::environ.cast_const().cast(), Strings::as_ptr);
+                .map_or(own.cast_const().cast(), Strings::as_ptr);
+            let actions = core::ptr::addr_of!(actions.0).cast::<c_void>();
             ffi::posix_spawn(
                 &mut pid,
                 name.as_ptr().cast(),
-                core::ptr::null(),
+                actions,
                 core::ptr::null(),
                 args.as_ptr(),
                 envp,
@@ -347,6 +378,38 @@ impl Child {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+/// The file actions of a start, freed when dropped.
+struct Actions(ffi::FileActions);
+
+impl Actions {
+    fn new(give: &[(Stream<'_>, i32)]) -> Result<Actions> {
+        let mut made = ffi::FileActions {
+            actions: core::ptr::null_mut(),
+        };
+        // SAFETY: room for one `posix_spawn_file_actions_t`.
+        let failed = unsafe { ffi::posix_spawn_file_actions_init(&mut made) };
+        if failed != 0 {
+            return Err(Error(failed));
+        }
+        let mut made = Actions(made);
+        for &(Stream(fd, _), to) in give {
+            // SAFETY: the actions made above.
+            let failed = unsafe { ffi::posix_spawn_file_actions_adddup2(&mut made.0, fd, to) };
+            if failed != 0 {
+                return Err(Error(failed));
+            }
+        }
+        Ok(made)
+    }
+}
+
+impl Drop for Actions {
+    fn drop(&mut self) {
+        // SAFETY: the actions `init` made, destroyed once.
+        unsafe { ffi::posix_spawn_file_actions_destroy(&mut self.0) };
     }
 }
 

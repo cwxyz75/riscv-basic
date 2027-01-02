@@ -1,0 +1,2 @@
+# The exports of `libos.so` that a release has fixed, as `name@NODE`: each must stay in `symbols.txt` (`scripts/check_libos.py`). Empty: nothing is released
+# yet. A release adds its `LIBOS_N` lines here, and no line ever leaves.

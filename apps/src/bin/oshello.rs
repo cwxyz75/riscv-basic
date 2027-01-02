@@ -1,5 +1,6 @@
 //! `oshello [arg...]`: a program written on the `os` crate alone (DL6), which the suite runs (`a_program_built_on_os_alone_runs`). It prints its
-//! arguments, writes a file and reads it back, sends a line through a socket pair, and starts itself as a child with an environment of its own.
+//! arguments, writes a file and reads it back, sends a line through a socket pair, and starts itself as a child with an environment of its own, which is
+//! given one open file and not another.
 #![no_std]
 #![no_main]
 
@@ -24,7 +25,7 @@ fn run(args: Args) -> i32 {
 
 fn parent(args: Args) -> Result<i32> {
     let mut out = os::stdout();
-    let line = |out: &mut os::Stream, bytes: &[u8]| {
+    let line = |out: &mut os::Stream<'_>, bytes: &[u8]| {
         out.write_all(bytes).and_then(|()| out.write_all(b"\n"))
     };
     out.write_all(b"args:")?;
@@ -63,9 +64,20 @@ fn parent(args: Args) -> Result<i32> {
     // (a line on the debug output, for a program that has the resource: refused without it, which is no failure)
     let _ = os::debug_print("oshello: on the debug output\n");
 
+    // (two open files, at descriptors 3 and 4: the child is given the second, as its 5, and must not have the first)
+    let _kept = File::create(b"oshello.kept")?;
+    let gift = File::create(b"oshello.gift")?;
     let me = args.get(0).unwrap_or(b"oshello");
-    let status = Child::spawn(me, &[me, b"child"], Some(&[b"GREETING=hello"]))?.wait()?;
+    let give = [(gift.stream(), 5)];
+    let status = Child::spawn(me, &[me, b"child"], Some(&[b"GREETING=hello"]), &give)?.wait()?;
     writeln!(out, "child exited {}", status.code().unwrap_or(-1)).map_err(|_| Error(5))?;
+    let mut back = Default::default();
+    File::open(b"oshello.gift")?
+        .stream()
+        .read_to_end(&mut back)?;
+    line(&mut out, &back)?;
+    os::remove_file(b"oshello.kept")?;
+    os::remove_file(b"oshello.gift")?;
     Ok(0)
 }
 
@@ -74,5 +86,9 @@ fn child() -> Result<i32> {
     out.write_all(b"child: GREETING=")?;
     out.write_all(&os::var(b"GREETING")?.unwrap_or_default())?;
     out.write_all(b"\n")?;
+    os::inherited(5).write_all(b"from the child")?;
+    if let Err(e) = os::inherited(3).write_all(b"x") {
+        writeln!(os::stdout(), "child: 3 is not open: {e}").map_err(|_| Error(5))?;
+    }
     Ok(7)
 }

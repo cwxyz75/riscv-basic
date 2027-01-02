@@ -89,3 +89,6 @@ refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b, OD454]
   `scripts/check_os.py`; `docs/reference/LIBOS-ABI.md`. The Rust surface is the C calls with safe types (the plan's Q1): the only `os_*` calls are `os_panic` and
   `os_debug_print`. A call that answers a kernel handle (a startup handle by role or name, a File for a path) is added when a program can use a handle.
   Private pages: debug 38 to 15, release 19 to 13 (no panic locations in the library, 19 pages; the real-time signal batches on the heap, 4).
+- **Deviation from the acceptance text, for the owner:** "a unit test calls through the C ABI on the host where the function is pure" cannot be done: the C
+  library does not build for the host (`rt` is RISC-V). The pure cores the C calls are made of are tested on the host in `cfmt` and the other pure crates,
+  `os`'s own pure helpers in `os/tests/pure.rs`, and the C ABI is called through in QEMU (`a_program_built_on_os_alone_runs`).

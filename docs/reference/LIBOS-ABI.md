@@ -10,6 +10,8 @@ exactly that list.
 
 - `LIBOS_1` is the interface. It is not released yet, so a line may still move or go; once released it only grows, and a later addition may open
   `LIBOS_2`. An export is never changed in place: a new meaning is a new name or a new version.
+- What a release fixes is in `libos/released.txt` too (empty until then): the build fails if a line of it left `symbols.txt` or moved.
+- The check sees names, not signatures: a `#[no_mangle]` function with Rust's ABI would pass it. An export is `extern "C"`.
 - `LIBOS_PRIVATE` is the library's test hooks. No interface: they may change and go, and a program that is not a test of the library binds none.
 - A C name the library defines and does not export is in `libos/local.txt`. No Rust-ABI name is exported.
 - A Rust program declares exports only in `os/src/ffi.rs`; `scripts/check_os.py` fails a declaration that the list does not have at `LIBOS_1` or whose
@@ -36,11 +38,15 @@ exactly that list.
 - A handle is opaque: a descriptor number, a `FILE *`, a `pthread_t`. Kernel handles and the protocols are inside the library.
 - A failure to allocate is an answer (`NULL`, `ENOMEM`), never an abort.
 
+## The Rust crate
+
+A `File` and a `Socket` of `os` are close-on-exec: a child gets descriptors 0 to 2, the working directory, and what `Child::spawn` is told to give it.
+
 ## The start
 
 A program's entry calls `__libos_start_main(main)` once, with nothing of the library run before it. The call reads the startup message and the descriptor
-bundle, sets up the environment, the descriptor table (0 to 2 are never empty) and signals, calls `main(argc, argv)`, then runs the `atexit` handlers,
-flushes the streams and exits with `main`'s answer.
+bundle, sets up the environment, the descriptor table (0 to 2 are never empty) and signals, calls `main(argc, argv, envp)` and `exit`s with its answer. A
+second call ends the process. The startup message arrives once: what reads it before the start (the loader) leaves it with `rt::startup::hold`.
 
 A dynamic program's `_start` is only that call (`crt1` for C, `os::entry!` for Rust). A static program's entry is `rt`'s, which calls the same code.
 

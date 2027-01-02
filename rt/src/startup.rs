@@ -89,10 +89,22 @@ fn greet_exec(startup: &mut Startup, handles: &[u64]) {
     }
 }
 
+/// The message, read already and left for the program's start ([`hold`]).
+static HELD: crate::sync::Mutex<Option<Env>> = crate::sync::Mutex::new(None);
+
+/// Leave `env` for the next [`read`]: the message arrives once, and what runs before a program's start and has to read it (DL1: the loader, in a dynamic
+/// program) gives it back.
+pub fn hold(env: Env) {
+    *HELD.lock() = Some(env);
+}
+
 /// Block until the startup message arrives, read it, and validate it. Closes every handle
 /// that came with a message it refuses, so a bad parent cannot leak handles into us. A message whose strings are in a VMO is read in full and its handle
 /// closed (its slot in [`Env::handles`] is 0: the indices stay stable).
 pub fn read() -> Result<Env, EnvError> {
+    if let Some(env) = HELD.lock().take() {
+        return Ok(env);
+    }
     // (one buffer for the wait loop: a program that cannot have it never got its startup message, and says so)
     let mut bytes: FVec<u8> = FVec::new();
     if bytes.try_resize(MAX_MSG_BYTES, 0).is_err() {

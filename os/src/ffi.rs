@@ -4,7 +4,8 @@
 use core::ffi::{c_char, c_int, c_long, c_void};
 
 /// A program's `main`.
-pub type Main = unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char) -> c_int;
+pub type Main =
+    unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int;
 
 /// `struct addrinfo` (`<netdb.h>`).
 #[repr(C)]
@@ -17,6 +18,12 @@ pub struct AddrInfo {
     pub ai_addr: *mut c_void,
     pub ai_canonname: *mut c_char,
     pub ai_next: *mut AddrInfo,
+}
+
+/// `posix_spawn_file_actions_t` (`<spawn.h>`).
+#[repr(C)]
+pub struct FileActions {
+    pub actions: *mut c_void,
 }
 
 extern "C" {
@@ -49,9 +56,16 @@ extern "C" {
         argv: *const *const c_char,
         envp: *const *const c_char,
     ) -> c_int;
+    pub fn posix_spawn_file_actions_init(actions: *mut FileActions) -> c_int;
+    pub fn posix_spawn_file_actions_adddup2(
+        actions: *mut FileActions,
+        fd: c_int,
+        to: c_int,
+    ) -> c_int;
+    pub fn posix_spawn_file_actions_destroy(actions: *mut FileActions) -> c_int;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 
-    pub static environ: *mut *mut c_char;
+    pub static mut environ: *mut *mut c_char;
     pub fn getenv(name: *const c_char) -> *mut c_char;
 
     pub fn malloc(size: usize) -> *mut c_void;
