@@ -5,7 +5,7 @@
 
 #include <stddef.h>
 
-_Noreturn void __libos_start_main(int (*main)(int, char **));
+_Noreturn void __libos_start_main(int (*main)(int, char **, char **));
 int os_debug_print(const char *text, size_t len);
 _Noreturn void os_panic(const char *text, size_t len);
 

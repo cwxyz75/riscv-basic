@@ -47642,7 +47642,7 @@ fn a_program_built_on_os_alone_runs() -> Outcome {
         true,
         Given::Harness,
     )?;
-    const WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\n";
+    const WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
     if code != 0 || out != WANT.as_bytes() {
         print_lines(&out);
     }

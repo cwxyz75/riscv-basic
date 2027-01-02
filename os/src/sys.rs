@@ -17,6 +17,7 @@ const O_CREAT: c_int = 0x40;
 const O_TRUNC: c_int = 0x200;
 const O_CLOEXEC: c_int = 0o2000000;
 const SOCK_CLOEXEC: c_int = 0o2000000;
+const F_DUPFD_CLOEXEC: c_int = 1030;
 const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EAI_AGAIN: c_int = -3;
@@ -134,6 +135,11 @@ pub fn inherited(fd: i32) -> Stream<'static> {
 }
 
 impl Stream<'_> {
+    /// The descriptor's number.
+    pub fn number(&self) -> i32 {
+        self.0
+    }
+
     /// `read(2)`: 0 is the end of the input.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
         // SAFETY: `buf` is writable for its length.
@@ -347,7 +353,7 @@ impl Child {
             let envp = env
                 .as_ref()
                 .map_or(own.cast_const().cast(), Strings::as_ptr);
-            let actions = core::ptr::addr_of!(actions.0).cast::<c_void>();
+            let actions = core::ptr::addr_of!(actions.made).cast::<c_void>();
             ffi::posix_spawn(
                 &mut pid,
                 name.as_ptr().cast(),
@@ -381,11 +387,20 @@ impl Child {
     }
 }
 
-/// The file actions of a start, freed when dropped.
-struct Actions(ffi::FileActions);
+/// The file actions of a start, freed when dropped, and the descriptors they copy from.
+struct Actions {
+    made: ffi::FileActions,
+    /// Copies of the sources that an earlier action's target would have overwritten; close-on-exec, so the child does not get them.
+    _moved: FVec<Owned>,
+}
 
 impl Actions {
+    /// The actions that put each descriptor of `give` at its number. They run one after another on one table, so a source that is an earlier target is
+    /// copied out of the way first, above every target.
     fn new(give: &[(Stream<'_>, i32)]) -> Result<Actions> {
+        let above = give.iter().map(|&(_, to)| to).max().unwrap_or(0).max(2);
+        let above = usize::try_from(above).unwrap_or(0) + 1;
+        let mut moved = FVec::try_with_capacity(give.len()).map_err(nomem)?;
         let mut made = ffi::FileActions {
             actions: core::ptr::null_mut(),
         };
@@ -394,22 +409,32 @@ impl Actions {
         if failed != 0 {
             return Err(Error(failed));
         }
-        let mut made = Actions(made);
-        for &(Stream(fd, _), to) in give {
+        let mut actions = Actions {
+            made,
+            _moved: FVec::new(),
+        };
+        for (i, &(Stream(mut fd, _), to)) in give.iter().enumerate() {
+            if give.iter().take(i).any(|&(_, earlier)| earlier == fd) {
+                // SAFETY: a call on numbers.
+                fd = check(unsafe { ffi::fcntl(fd, F_DUPFD_CLOEXEC, above) })?;
+                moved.try_push(Owned(fd)).map_err(nomem)?;
+            }
             // SAFETY: the actions made above.
-            let failed = unsafe { ffi::posix_spawn_file_actions_adddup2(&mut made.0, fd, to) };
+            let failed =
+                unsafe { ffi::posix_spawn_file_actions_adddup2(&mut actions.made, fd, to) };
             if failed != 0 {
                 return Err(Error(failed));
             }
         }
-        Ok(made)
+        actions._moved = moved;
+        Ok(actions)
     }
 }
 
 impl Drop for Actions {
     fn drop(&mut self) {
         // SAFETY: the actions `init` made, destroyed once.
-        unsafe { ffi::posix_spawn_file_actions_destroy(&mut self.0) };
+        unsafe { ffi::posix_spawn_file_actions_destroy(&mut self.made) };
     }
 }
 

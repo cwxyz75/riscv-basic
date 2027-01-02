@@ -115,7 +115,7 @@ def declaration_problems(ffi, sources, symbols):
 
 
 # the numbers `os` copies from the headers
-CONSTANT = re.compile(r"^const ((?:O|SEEK|AF|SOCK|EAI|E)_?\w*):\s*\w+\s*=\s*(-?\w+);", re.M)
+CONSTANT = re.compile(r"^const ((?:O|SEEK|AF|SOCK|EAI|F|E)_?\w*):\s*\w+\s*=\s*(-?\w+);", re.M)
 DEFINE = re.compile(r"^#define\s+(\w+)\s+\(?(-?(?:0x[0-9A-Fa-f]+|\d+))\)?\s*$", re.M)
 
 
@@ -155,7 +155,7 @@ def struct_problems(ffi, sources):
 
 
 def c_type(t):
-    known = {"c_int": "int", "usize": "size_t", "*const u8": "const char *", "!": "void", "Main": "int (*)(int, char **)", "": "void"}
+    known = {"c_int": "int", "usize": "size_t", "*const u8": "const char *", "!": "void", "Main": "int (*)(int, char **, char **)", "": "void"}
     if t not in known:
         raise ValueError(f"os.h: no C type for {t!r}: add it to c_type")
     return known[t]

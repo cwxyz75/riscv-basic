@@ -10,11 +10,12 @@ use os::{Args, Child, Error, File, Result, Socket};
 os::entry!(run);
 
 fn run(args: Args) -> i32 {
-    match if args.get(1) == Some(b"child") {
-        child()
-    } else {
-        parent(args)
-    } {
+    let run = match args.get(1) {
+        Some(b"child") => child(),
+        Some(b"swapped") => swapped(args),
+        _ => parent(args),
+    };
+    match run {
         Ok(code) => code,
         Err(e) => {
             let _ = writeln!(os::stderr(), "oshello: {e}");
@@ -76,8 +77,33 @@ fn parent(args: Args) -> Result<i32> {
         .stream()
         .read_to_end(&mut back)?;
     line(&mut out, &back)?;
+    // (two files that trade numbers: each must arrive at the other's)
+    let one = File::create(b"oshello.kept")?;
+    let two = File::create(b"oshello.gift")?;
+    let (a, b) = (one.stream().number(), two.stream().number());
+    let give = [(one.stream(), b), (two.stream(), a)];
+    let mut at = [0u8; 2];
+    at[0] = b'0' + a as u8;
+    at[1] = b'0' + b as u8;
+    Child::spawn(me, &[me, b"swapped", &at], None, &give)?.wait()?;
+    for name in [&b"oshello.kept"[..], b"oshello.gift"] {
+        let mut back = Default::default();
+        File::open(name)?.stream().read_to_end(&mut back)?;
+        line(&mut out, &back)?;
+    }
     os::remove_file(b"oshello.kept")?;
     os::remove_file(b"oshello.gift")?;
+    Ok(0)
+}
+
+/// Write at each of the two numbers it was given the file that was there in the parent: the parent's first file is now at the second number.
+fn swapped(args: Args) -> Result<i32> {
+    let at = args.get(2).unwrap_or_default();
+    let (Some(&a), Some(&b)) = (at.first(), at.get(1)) else {
+        return Ok(2);
+    };
+    os::inherited(i32::from(b - b'0')).write_all(b"the first file")?;
+    os::inherited(i32::from(a - b'0')).write_all(b"the second file")?;
     Ok(0)
 }
 

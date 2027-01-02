@@ -89,7 +89,8 @@ fn greet_exec(startup: &mut Startup, handles: &[u64]) {
     }
 }
 
-/// The message, read already and left for the program's start ([`hold`]).
+/// The message, read already and left for the program's start ([`hold`]). Taken at a program's start alone (by `hold` and by `read`), never across the wait
+/// for the message; only the heap's lock is taken under it (a replaced message is freed).
 static HELD: crate::sync::Mutex<Option<Env>> = crate::sync::Mutex::new(None);
 
 /// Leave `env` for the next [`read`]: the message arrives once, and what runs before a program's start and has to read it (DL1: the loader, in a dynamic

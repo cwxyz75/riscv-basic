@@ -9,8 +9,8 @@
 //!
 //! Nothing here allocates but [`Queue::reserve`] and [`Queue::push_local`], so the signal thread, which must not, may call the rest.
 //!
-//! The server's batches are most of the queue's bytes, and are kept on the heap: [`Queue::reserve`] makes their room once, at a program's start, so that a
-//! static of this type costs no process its private pages (DL6: `libos.so`'s writable data is paid by every process).
+//! The server's batches are most of the queue's bytes, and are kept on the heap: [`Queue::reserve`] makes their room, written, once at a program's start
+//! (DL6: a static of this type is then small in `libos.so`'s writable data, which every process pays).
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

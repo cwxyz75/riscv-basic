@@ -40,7 +40,8 @@ exactly that list.
 
 ## The Rust crate
 
-A `File` and a `Socket` of `os` are close-on-exec: a child gets descriptors 0 to 2, the working directory, and what `Child::spawn` is told to give it.
+A `File` and a `Socket` that `os` opens are close-on-exec: of those, a child gets only what `Child::spawn` is told to give it (beside descriptors 0 to 2 and the
+working directory). A descriptor the program was itself given stays inheritable, as in C.
 
 ## The start
 
@@ -56,4 +57,5 @@ Panics inside the library have no file and line (`-Zlocation-detail=none` on the
 
 The library's writable segments (RELRO, data, bss) are private pages of every process that runs it. `libos/budget.txt` is the most a build may have, for
 each build profile, at the figure measured; `scripts/check_libos.py` fails a build over it. A rise changes the line in the same pull request, with the
-reason. Large state that a process may never use does not belong in a static: make its room on the heap at the start, as the real-time signal batches are.
+reason. Large state does not belong in a static: make its room on the heap at the start, as the real-time signal batches are, which takes it out of what
+the library charges every process (the heap's own pages hold it, and it is written at the start).
