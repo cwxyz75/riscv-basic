@@ -4,7 +4,7 @@ kind: slice
 title: The freeze: the last review, three green soak and long runs started by the owner, the declaration
 area: kernel
 horizon: long
-blocked_by: [DL0, LF0, LF9]
+blocked_by: [LF0, LF9]
 refs: [KERNEL-V1-SPEC, OD126, AC0]
 ---
 

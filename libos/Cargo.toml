@@ -1,0 +1,19 @@
+[package]
+name = "libos"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: libos.so (DL6), rt and the C library as one position-independent shared object; user target only, linked by scripts/build_libos.py"
+
+# A static archive, not a `cdylib`: rustc writes its own anonymous version script for a cdylib, which cannot hold a named node. The one link step is
+# `scripts/build_libos.py`'s.
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+rt = { path = "../rt", features = ["heap", "bundle"] }
+oslibc = { path = "../libc" }
+rtcore = { path = "../rtcore" }
+dynload = { path = "../dynload" }
+falloc = { path = "../falloc" }
+kshared = { path = "../kshared" }
+proto = { path = "../proto" }

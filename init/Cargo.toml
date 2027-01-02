@@ -14,18 +14,13 @@ pcicore = { path = "../pcicore" }
 virtio = { path = "../virtio" }
 oslibc = { path = "../libc" }
 fdbundle = { path = "../fdbundle" }
-basic = { path = "../home/basic" }
-basic-script = { path = "../home/basic-script" }
 fsfmt = { path = "../fsfmt" }
 mounts = { path = "../mounts" }
 pathres = { path = "../pathres" }
 rt = { path = "../rt", features = ["bundle"] }
-resolve = { path = "../resolve" }
 libsys = { path = "../libsys", default-features = false }
 abi = { path = "../abi" }
 kfuzz-gen = { path = "../kfuzz-gen" }
-shell-core = { path = "../shell-core" }
-ish = { path = "../ish" }
 profile = { path = "../profile" }
 # `initdemo` compiles the session manager's code (`daemons/src/session.rs`)
 auth = { path = "../auth" }
@@ -33,5 +28,3 @@ supervise = { path = "../supervise" }
 netring = { path = "../netring" }
 netwire = { path = "../netwire" }
 netcore = { path = "../netcore" }
-rngcore = { path = "../rngcore" }
-http1 = { path = "../http1" }

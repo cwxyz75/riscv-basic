@@ -4,9 +4,9 @@ use core::ffi::{c_char, c_int};
 
 #[repr(C)]
 pub struct Lconv {
-    decimal_point: *const c_char,
-    thousands_sep: *const c_char,
-    grouping: *const c_char,
+    pub(crate) decimal_point: *const c_char,
+    pub(crate) thousands_sep: *const c_char,
+    pub(crate) grouping: *const c_char,
 }
 
 static DOT: &[u8] = b".\0";

@@ -4,6 +4,9 @@
 //! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`); the boot image's files are children of the image's VMO (`image_lender`). What a client gets of a file, on
 //! `Open`, `Clone` and `GetVmo`, is a duplicate of a **lender**, a File of the file's VMO that the server keeps for as long as a connection needs it (STR17): the client makes its own
 //! stream from it, in its own job. Single-threaded: one port, every connection bound.
+//!
+//! **The loader service** (DL1, role `LoaderService`): a second service channel on which `/lib`'s files are served to dynamic programs by name
+//! (`proto::ldsvc`, `fileserver::Server::add_loader`).
 #![no_std]
 #![no_main]
 
@@ -547,7 +550,8 @@ impl Backend for Tree {
     }
 
     /// What `STAT` says about `id`: the kind, size, time and the advisory POSIX attributes (USER-VIEW-SPEC section 6). The
-    /// programs of the boot image (`/bin/*`, read-only image files that cannot carry attributes) are executable by default.
+    /// programs and shared libraries of the boot image (`/bin/*` and `/lib/*`, read-only image files that cannot carry attributes) are executable by
+    /// default: a loader maps a library's text from a File with EXECUTE (DL1).
     fn stat(&mut self, id: NodeId) -> Result<file::StatInfo, i32> {
         let e = |e| err_status(e, 0);
         // (what the streams wrote: the size and the time are the file's object's)
@@ -556,11 +560,12 @@ impl Backend for Tree {
         let attr = |name: &[u8]| self.fs.attr_get(id, name).ok().map(|(_, v)| v);
         let mut mode = file::attr_u32(attr(file::ATTR_POSIX_MODE));
         if mode == file::ABSENT && kind == memfs::Kind::Image {
-            let in_bin = self
-                .fs
-                .lookup(ROOT, b"bin")
-                .is_ok_and(|bin| self.fs.parent(id) == Ok(bin));
-            mode = if in_bin { 0o755 } else { 0o644 };
+            let runs = [&b"bin"[..], b"lib"].iter().any(|d| {
+                self.fs
+                    .lookup(ROOT, d)
+                    .is_ok_and(|dir| self.fs.parent(id) == Ok(dir))
+            });
+            mode = if runs { 0o755 } else { 0o644 };
         }
         Ok(file::StatInfo {
             kind: fileserver::kind_byte(kind_of(kind)),
@@ -1445,6 +1450,20 @@ pub fn app_main() -> i32 {
         .is_err()
     {
         return 9;
+    }
+    // DL1: the loader service over `/lib`, for the launcher (and, through its `Clone`s, for each dynamic program): the exec form of the libraries, and nothing
+    // else of the tree
+    if let Some(loader) = env.handle(Role::LoaderService) {
+        let Ok(lib) = server.srv.backend.fs.lookup(ROOT, b"lib") else {
+            return 6; // (the skeleton makes `lib`: a memfsd without it is broken)
+        };
+        server.srv.backend.fs.owner_hold(memfs::ROOT_OWNER);
+        let ext = Ext {
+            owner: memfs::ROOT_OWNER,
+        };
+        if server.srv.add_loader(svc::ROOT, loader, lib, ext).is_err() {
+            return 9;
+        }
     }
     if sys::port_bind(
         p.a1 as u64,

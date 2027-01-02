@@ -8,13 +8,15 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
 ## What is checked
 
 `scripts/alloc_check.py` (no network and no build: it reads every workspace `Cargo.toml` and `Cargo.lock`) computes the closure of the `daemons` package
-(`daemons/`: the 21 daemons, FA2) over normal dependencies with their features resolved, for the user target (dev-dependencies, build-dependencies and
+(`daemons/`: the 21 daemons, FA2) and of `sysinit` (`init`, a package of its own since DL8 8E; "a daemon" below is a binary of either) over normal dependencies with their features resolved, for the user target (dev-dependencies, build-dependencies and
 `cfg(loom)` or `cfg(shuttle)` dependencies are not part of it), and fails when:
 
 - **a workspace crate in the closure links alloc**: any file of its `src/` contains `extern crate alloc`, `#[macro_use] extern crate alloc`, `::alloc::` or
   `alloc::` as the first segment of a path (comments and string literals are not read; `core::alloc::Layout` and `falloc::` are not matches), and the crate
   is not `falloc`;
-- **a daemon links alloc** (its file in `daemons/src/bin/`, or a module it includes with `#[path]`);
+- **a crate in the loader's closure (`dynload`) or in the system surface's (`rtcore`, DL8: what every dynamic daemon runs in `libos.so`) links alloc**, or
+  `rtcore` depends on the C library;
+- **a daemon links alloc** (its file in `daemons/src/bin/` or `sysinit/src/bin/`, or a module it includes with `#[path]`);
 - **a whitelist line does not say "no alloc"**, or a third-party crate's source (in cargo's registry checkout, when it is there) declares `extern crate
   alloc` under no `cfg` that the features the closure enables turn off (with no source, the report says which crates were not verified; with `--strict`, the feature gate's form, that is a failure);
 - **a third-party crate is in the closure and not whitelisted**, or is at another version than its whitelist line says (a version bump is read, then written);
@@ -26,7 +28,7 @@ It runs in the commit hook (`scripts/hooks/pre-commit`, beside format, the docs 
 `alloc-check-strict`, `cargo fetch --locked` then `--strict`, which CI runs as a step of its `host` job on every pull request that changes code: the `docs` job has no
 cargo registry, so only the `host` step verifies every third-party crate from its source; a third-party name with no `source` in `Cargo.lock`, as a `[patch]` to a local path leaves it, fails either form) and
 by hand (`python3 scripts/alloc_check.py [--report]`; `--self-test` plants each fault in a temporary tree and checks that each one fails, and runs in `make docs-check`).
-There is no list of crates still to convert: FA13 emptied it and removed it, so any crate that links alloc in the closure fails. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` must be a daemon or be included by one with `#[path]`; the package has no lib target. `daemons/rust-toolchain.toml` must equal `init/`'s.
+There is no list of crates still to convert: FA13 emptied it and removed it, so any crate that links alloc in the closure fails. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` and `sysinit/src` must be a daemon or be included by one with `#[path]`; neither package has a lib target, and a `[[bin]]` table only to say what a file of `src/bin` requires (`name`, `required-features`). Their `rust-toolchain.toml` files must equal `init/`'s.
 
 ## The calls that hand out `alloc` types
 

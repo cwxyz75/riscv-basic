@@ -1,24 +1,35 @@
-// The link arguments of every user program (FA2: the same as `init/build.rs`'s, which also builds the C test programs, none of which is a daemon).
-// Every program is a static-PIE (HD2, DL2): lld's default layout with `-pie`, no interpreter, `-z relro -z now`, `-z pack-relative-relocs`, and
-// `-z text`: **the link fails if anything would relocate read-only memory**. `-z separate-code` keeps text and the headers on pages of their own,
-// which the loader (`kshared::elf`: no two segments share a page) needs. See `init/build.rs` for the reasons in full.
+// DL8: every daemon is a dynamic program (`libos.so` its interpreter), linked against the built library (`LIBOS_SO` names it, which
+// `scripts/build_dynamic.py` gives), with no copy relocation, as `apps/build.rs` links its dynamic programs. `systools/build.rs` includes this file.
+//
+// Every program is position-independent (HD2, DL2): lld's default layout with `-pie`, `-z relro -z now`, `-z pack-relative-relocs`, and `-z text`: **the
+// link fails if anything would relocate read-only memory**. `-z separate-code` keeps text and the headers on pages of their own, which the loader
+// (`kshared::elf`: no two segments share a page) needs. See `init/build.rs` for the reasons in full.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=LIBOS_SO");
+    // (without the library to link against, as under clippy, there is nothing to say about the link)
+    let Ok(libos) = std::env::var("LIBOS_SO") else {
+        return;
+    };
+    println!("cargo:rerun-if-changed={libos}");
     for arg in [
         "-pie",
-        "--no-dynamic-linker",
         "-zrelro",
         "-znow",
         "-ztext",
         "-zseparate-code",
         "-zpack-relative-relocs",
+        "--no-relax",
+        // (the programs are embedded in the boot image: no symbol tables, as `init/build.rs` says)
+        "--strip-all",
+        "--dynamic-linker=libos.so",
+        "-znocopyreloc",
+        "--hash-style=gnu",
+        &libos,
     ] {
         println!("cargo:rustc-link-arg={arg}");
     }
-    println!("cargo:rustc-link-arg=--no-relax");
-    // (the programs are embedded in the boot image: no symbol tables, as `init/build.rs` says)
-    println!("cargo:rustc-link-arg=--strip-all");
     link_maps();
-    println!("cargo:rerun-if-changed=build.rs");
 }
 
 /// A linker map beside each program (`<profile>/<name>.map`): the programs have no symbol tables, and `kernel/build.rs` takes from the maps the

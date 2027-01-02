@@ -7,7 +7,7 @@
 //! the walk reads the interrupted `pc`, `ra` and `s0` from the frame's `ucontext`. Stacks may change on the way (an alternate stack, a
 //! handler's), so the addresses need not rise: a walk is bounded in length instead.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::abi::status::Status;
 use crate::sys;
@@ -89,4 +89,60 @@ pub fn walk_from(ra: usize, fp: usize, f: &mut dyn FnMut(usize)) {
         f(ra);
         fp = up;
     }
+}
+
+/// A module of a dynamic program, for `##TRACE` (DL1): where it is mapped and what it is called.
+pub struct Module {
+    /// Where link address 0 is, and the end of what is mapped.
+    pub base: usize,
+    pub end: usize,
+    pub name: &'static [u8],
+}
+
+/// A [`Module`] on the list: the loader allocates it before it can no longer fail, and [`add_module`] then links it.
+pub struct Traced {
+    pub module: Module,
+    next: AtomicPtr<Traced>,
+}
+
+impl Traced {
+    pub const fn new(module: Module) -> Traced {
+        Traced {
+            module,
+            next: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+}
+
+/// The modules named so far, newest first. Only ever grows: a walk (also one from a panic) takes no lock.
+static MODULES: AtomicPtr<Traced> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Name a module a dynamic loader mapped: a return address in it is written as `name+0x<link address>`. Each `Traced` is added once.
+pub fn add_module(traced: &'static Traced) {
+    let mut head = MODULES.load(Ordering::Acquire);
+    loop {
+        traced.next.store(head, Ordering::Relaxed);
+        match MODULES.compare_exchange(
+            head,
+            core::ptr::from_ref(traced).cast_mut(),
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(now) => head = now,
+        }
+    }
+}
+
+/// The module that `at` is in.
+pub fn module_of(at: usize) -> Option<&'static Module> {
+    let mut p = MODULES.load(Ordering::Acquire);
+    // SAFETY: every pointer on the list was made from a `&'static Traced`.
+    while let Some(t) = unsafe { p.as_ref() } {
+        if t.module.base <= at && at < t.module.end {
+            return Some(&t.module);
+        }
+        p = t.next.load(Ordering::Relaxed);
+    }
+    None
 }

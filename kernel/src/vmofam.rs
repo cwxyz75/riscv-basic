@@ -32,7 +32,7 @@ use crate::kmem::{DirectMap, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use kcore::aspace::{AddressSpace, Hold, PagerNeed, VmoRef, VmoTotals, Vmos};
+use kcore::aspace::{AddressSpace, FrozenImage, Hold, PagerNeed, VmoRef, VmoTotals, Vmos};
 use kcore::frame::Pfn;
 use kcore::ipc;
 use kcore::job::{Jobs, JobsAt};
@@ -52,6 +52,11 @@ pub struct FamCell {
     store: Lock<Option<Vmos>>,
     /// Times a hart found this family's lock taken (T305 B's acceptance: unrelated families do not contend).
     spins: AtomicU64,
+    /// Times this family's lock was taken (`debug_stat` 480: the figure a fault or a spawn is judged by, as `spins` depends on the host's load).
+    takes: AtomicU64,
+    /// The family's frozen image (DL10, `kcore::aspace::FrozenImage`), null with none. Written under the family's lock (`publish_image`), read with
+    /// **no lock** by a fault that holds the address space of a region with a view of it (`Session::frozen_image`).
+    image: AtomicPtr<FrozenImage>,
     // published by every section with interrupts off, under the family's lock (`Session::end`; a frame operation's own, `frames_moved`)
     frames: AtomicU64,
     charged: AtomicU64,
@@ -111,6 +116,8 @@ impl FamCell {
             hdr: Hdr::new(tag, 1),
             store: empty_store(tag),
             spins: AtomicU64::new(0),
+            takes: AtomicU64::new(0),
+            image: AtomicPtr::new(core::ptr::null_mut()),
             frames: AtomicU64::new(0),
             charged: AtomicU64::new(0),
             dma: AtomicU64::new(0),
@@ -125,15 +132,80 @@ impl FamCell {
         self.hdr.tag()
     }
 
+    /// What the store's frozen image is now (the caller holds the family's lock): stored only when it changed. The image does not move or change
+    /// while it is there, and it goes only with its root VMO, which every region with a view of it keeps (`kcore::aspace::FrozenImage`).
+    fn publish_image(&self, image: Option<&FrozenImage>) {
+        let now = image.map_or(core::ptr::null_mut(), |i| core::ptr::from_ref(i).cast_mut());
+        if self.image.load(Ordering::Relaxed) != now {
+            self.image.store(now, Ordering::Release);
+        }
+    }
+
     /// Take the family's lock, counting a wait.
     fn lock(&'static self) -> Guard<Option<Vmos>> {
-        if let Some(g) = self.store.try_lock() {
-            return g;
-        }
-        self.spins.fetch_add(1, Ordering::Relaxed);
-        FAMILY_SPINS.fetch_add(1, Ordering::Relaxed);
-        self.store.lock()
+        let g = match self.store.try_lock() {
+            Some(g) => g,
+            None => {
+                self.spins.fetch_add(1, Ordering::Relaxed);
+                FAMILY_SPINS.fetch_add(1, Ordering::Relaxed);
+                self.store.lock()
+            }
+        };
+        self.takes.fetch_add(1, Ordering::Relaxed);
+        // (the lock is held, so interrupts are off and the hart's path is this code's)
+        watch::took(self.tag());
+        g
     }
+}
+
+/// One chosen family's takes by census path (`debug_stat` 478 and 479): which code comes to a lock many programs share. Only the takes a
+/// session makes (`FamCell::lock`) are counted, not a walk over every family's (`each_family`, `swap_mark_all_due`). A release kernel counts
+/// nothing, and its 478 says so.
+mod watch {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    mod on {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        /// The watched family's tag (`u32::MAX`: none, which no family's tag is).
+        static TAG: AtomicU32 = AtomicU32::new(u32::MAX);
+        /// One count for each path id (`census::path`).
+        static BY_PATH: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
+
+        pub fn set(tag: u32) -> bool {
+            TAG.store(u32::MAX, Ordering::SeqCst);
+            for c in &BY_PATH {
+                c.store(0, Ordering::Relaxed);
+            }
+            TAG.store(tag, Ordering::SeqCst);
+            true
+        }
+
+        pub fn took(tag: u32) {
+            if TAG.load(Ordering::Relaxed) == tag {
+                if let Some(c) = BY_PATH.get(usize::from(crate::census::path_now())) {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        pub fn takes(path: u64) -> u64 {
+            usize::try_from(path)
+                .ok()
+                .and_then(|p| BY_PATH.get(p))
+                .map_or(u64::MAX, |c| c.load(Ordering::Relaxed))
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    mod on {
+        pub fn set(_tag: u32) -> bool {
+            false
+        }
+        pub fn took(_tag: u32) {}
+        pub fn takes(_path: u64) -> u64 {
+            u64::MAX
+        }
+    }
+    pub use on::{set, takes, took};
 }
 
 /// A cell's address, kept by the store (`Send`: the cell is reached only under its lock or through atomics).
@@ -427,6 +499,17 @@ fn fill_store(cell: &mut FamCell, key: u64, zero: Option<Pfn>) {
         }
         v.set_first_generation(FIRST_VMO_GEN.load(Ordering::Relaxed));
     }
+}
+
+/// Is the family whose section this hart has open one with a frozen image (`debug_stat` 482's question, asked at a remote fence)?
+pub fn frozen_family_open() -> bool {
+    let cell = CellPtr(crate::percpu::this().mem_open.load(Ordering::Relaxed) as *const FamCell);
+    // SAFETY: `mem_open` names the cell of the section open on this hart, which keeps it alive (interrupts off while it is open).
+    cell != CellPtr::NONE
+        && !unsafe { cell.cell() }
+            .image
+            .load(Ordering::Relaxed)
+            .is_null()
 }
 
 /// The generation every family's VMO slots start at (0, except in a test build booted with `ff=vmogen:..`, set once by `init`).
@@ -784,6 +867,7 @@ impl Session {
             return;
         };
         let t: VmoTotals = vmos.totals();
+        cell.publish_image(vmos.frozen_record());
         cell.live.store(t.live, Ordering::Release);
         self.publish(cell, &t);
         let need = vmos.take_need();
@@ -1257,6 +1341,21 @@ impl MemAccess<DirectMap> for Session {
         self.view()
     }
 
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        let cell = CellPtr(key as usize as *const FamCell);
+        if cell == CellPtr::NONE {
+            return None;
+        }
+        // SAFETY: a region's key names its family's cell, and the caller holds the region's address space: the region's reference on its VMO
+        // keeps the family alive.
+        let cell = unsafe { cell.cell() };
+        // SAFETY: null, or the store's image (`publish_image`), which is not changed and stays while its root VMO does; the caller's region has a
+        // view of it, so holds a reference on that VMO or on a child of it (`kcore::aspace::FrozenImage`). The borrow is the session's, which the
+        // fault ends before it lets the address space go.
+        let image = unsafe { cell.image.load(Ordering::Acquire).as_ref() }?;
+        Some(image.frames())
+    }
+
     /// Interrupts off and the hart's view claimed, no gate: what an open family's section holds. Given back by `drop_tail`, as the rest.
     fn view_alone(&mut self) -> &mut Mm<DirectMap> {
         if self.claimed.is_none() {
@@ -1605,6 +1704,31 @@ pub fn spins_of(r: VmoRef) -> Option<u64> {
     Some(n)
 }
 
+/// The takes of the lock of the family of VMO `r` since it was made (`debug_stat` 480; `None`: no family has its tag). A statistic: no uid check.
+pub fn takes_of(r: VmoRef) -> Option<u64> {
+    let c = lookup(r.id)?;
+    // SAFETY: pinned by `lookup`.
+    let n = unsafe { c.cell() }.takes.load(Ordering::Relaxed);
+    unpin(c);
+    Some(n)
+}
+
+/// Count, from now and by path, the takes of the lock of the family of VMO `r` (`debug_stat` 478; one family at a time). `false`: no family has its tag.
+pub fn watch_family(r: VmoRef) -> bool {
+    let Some(c) = lookup(r.id) else {
+        return false;
+    };
+    // SAFETY: pinned by `lookup`.
+    let on = watch::set(unsafe { c.cell() }.tag());
+    unpin(c);
+    on
+}
+
+/// The takes of the watched family on path `path` (`debug_stat` 479; all ones past the last path).
+pub fn watched_takes(path: u64) -> u64 {
+    watch::takes(path)
+}
+
 /// For each family in turn, under its lock alone (no entry of the ledger's gate, no `FRAME`): `f` of its store (a debug count; a family made or gone meanwhile may
 /// be missed or seen once, never twice).
 pub fn each_family(mut f: impl FnMut(&Vmos)) {
@@ -1684,7 +1808,7 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
 }
 
 /// Seal VMO `id`, which the kernel has just made and filled and no handle names yet, against every change for the rest of its life: what a loader
-/// that maps it instead of copying it stands on (DL4).
+/// that maps it instead of copying it stands on (DL4). It becomes its family's frozen image (DL10): a fault on it takes no family lock.
 #[inline(never)]
 pub fn seal_for_good(id: VmoRef) -> Result<(), Status> {
     use abi::vmo_seals::{GROW, SEAL, SHRINK, WRITE};
@@ -1692,7 +1816,13 @@ pub fn seal_for_good(id: VmoRef) -> Result<(), Status> {
     let f = mem.fam(id);
     f.vmos
         .seal(id.id, SEAL | WRITE | SHRINK | GROW)
-        .map_err(|_| Status::BadState)
+        .map_err(|_| Status::BadState)?;
+    // (DL10: the bytes are fixed now, and every program maps them: their faults take no family lock)
+    match f.vmos.freeze_image(f.mm, id.id) {
+        Ok(()) => Ok(()),
+        Err(kcore::aspace::VmoError::NoMemory) => Err(Status::NoMemory),
+        Err(_) => Err(Status::BadState),
+    }
 }
 
 /// Let a reference on VMO `id` go (an object's, when its last handle went; a VMO made for a call that failed after). A frame of its own (KT13).

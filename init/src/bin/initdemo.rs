@@ -13,7 +13,7 @@ use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
-#[path = "../../../daemons/src/init_stack.rs"]
+#[path = "../../../sysinit/src/init_stack.rs"]
 mod init_stack;
 #[path = "../../../daemons/src/session.rs"]
 mod session;
@@ -62,6 +62,21 @@ fn read_image(vmo: u64) -> Option<Vec<u8>> {
     Some(img)
 }
 
+/// A program of the boot image where it lies in the image's VMO: it is started from this, never from the bytes read into memory (DL4: its text is
+/// mapped shared; DL8: a dynamic one finds the image's `libos.so`).
+fn program(
+    image_vmo: u64,
+    entries: &[proto::bootimg::Entry],
+    name: &[u8],
+) -> Option<rt::spawn::ImageRef> {
+    let e = entries.iter().find(|e| e.name == name)?;
+    Some(rt::spawn::ImageRef {
+        vmo: image_vmo,
+        offset: u64::from(e.offset),
+        len: u64::from(e.size),
+    })
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -95,11 +110,9 @@ pub fn app_main() -> i32 {
     }
     let programs = programs.a1 as u64;
     // Start the launcher with `rt::spawn` (the first services cannot use one).
-    let Some(launcher_entry) = entries.iter().find(|e| e.name == b"bin/launcher") else {
+    let Some(launcher_img) = program(image_vmo, &entries, b"bin/launcher") else {
         return 9;
     };
-    let launcher_img = &img
-        [launcher_entry.offset as usize..(launcher_entry.offset + launcher_entry.size) as usize];
     let (launch_ch, launcher_end) = {
         let c = rt::sys::channel_create();
         if c.status != 0 {
@@ -111,21 +124,28 @@ pub fn app_main() -> i32 {
         &[b"launcher"],
         &[],
         &[],
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+        // (the boot image: where the launcher takes `libos.so` from for the dynamic programs its clients ask it to start, DL8)
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+        ],
     )
     .or_abort("startup message");
     let Ok(lbytes) = launcher_startup.encode_inline() else {
         return 11;
     };
-    let Ok(_launcher_proc) = rt::spawn::spawn(launcher_img, &lbytes, &[launcher_end, programs])
+    let Ok(launcher_image) = rt::spawn::interpreter_image(image_vmo) else {
+        return 11;
+    };
+    let Ok(_launcher_proc) = launcher_img.spawn(&lbytes, &[launcher_end, programs, launcher_image])
     else {
         return 12;
     };
     // Start the filesystem server the same way: it gets its root channel and the boot image.
-    let Some(fs_entry) = entries.iter().find(|e| e.name == b"bin/memfsd") else {
+    let Some(fs_img) = program(image_vmo, &entries, b"bin/memfsd") else {
         return 13;
     };
-    let fs_img = &img[fs_entry.offset as usize..(fs_entry.offset + fs_entry.size) as usize];
     let (fs_mine, fs_theirs) = {
         let c = rt::sys::channel_create();
         if c.status != 0 {
@@ -147,8 +167,7 @@ pub fn app_main() -> i32 {
     let Ok(fbytes) = fs_startup.encode_inline() else {
         return 16;
     };
-    let Ok(_fs_proc) = rt::spawn::spawn(fs_img, &fbytes, &[fs_theirs, fs_image_dup.a1 as u64])
-    else {
+    let Ok(_fs_proc) = fs_img.spawn(&fbytes, &[fs_theirs, fs_image_dup.a1 as u64]) else {
         return 17;
     };
     let mut fsroot = rt::fs::Fs::new(fs_mine);
@@ -186,7 +205,7 @@ pub fn app_main() -> i32 {
                 if line.as_slice() == b"console" {
                     // test aid for S4d: hand the serial line to the console server and act as
                     // the shell's stand-in on its terminal socket
-                    return console_session(serial, &img, &entries);
+                    return console_session(serial, image_vmo, &entries);
                 }
                 if line.as_slice() == b"sessions" {
                     // test aid for UV5: sessions of two profiles side by side, each on a terminal socket
@@ -508,10 +527,10 @@ fn fs_write(root: &mut rt::fs::Fs, path: &[u8], text: &[u8]) -> String {
 /// foreground group is the shell test's: this stand-in is no process of the process server.)
 /// UV4: `raw`, `cbreak` and `size` switch the terminal's mode (see `terminal_demo`), `resize` sets the window size
 /// and reads it back.
-fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -> i32 {
+fn console_session(serial: u64, image_vmo: u64, entries: &[proto::bootimg::Entry]) -> i32 {
     use rt::abi::status::Status;
     use rt::sys;
-    let Some(cimg) = image_entry(img, entries, b"bin/consoled") else {
+    let Some(cimg) = program(image_vmo, entries, b"bin/consoled") else {
         return 20;
     };
     let (tty, ctl_pair) = (sys::socket_create(), sys::channel_create());
@@ -530,7 +549,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
     let Ok(sbytes) = startup.encode_inline() else {
         return 23;
     };
-    let Ok(consoled) = rt::spawn::spawn(cimg, &sbytes, &[serial, tty_theirs, ctl_theirs]) else {
+    let Ok(consoled) = cimg.spawn(&sbytes, &[serial, tty_theirs, ctl_theirs]) else {
         return 24;
     };
     let _ = io::write_all(tty_mine, b"console ready\n");

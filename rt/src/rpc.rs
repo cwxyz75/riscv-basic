@@ -187,14 +187,16 @@ fn exchange(
     })
 }
 
-/// The calling thread's poke word (`SignalState`), or a word that is never set for a thread with no block.
+/// The calling thread's poke word (`SignalState`), or a word that is never set for a thread with no block. (A dynamic program of the system set never
+/// enters the C library, which alone sets one.)
 fn poke_word() -> *const u32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    match crate::tls::current() {
+    #[cfg(not(feature = "system"))]
+    if let Some(t) = crate::tls::current() {
         // SAFETY: the block lives as long as the calling thread.
-        Some(t) => unsafe { core::ptr::addr_of!((*t.as_ptr()).signal.poke) }.cast(),
-        None => NEVER.as_ptr(),
+        return unsafe { core::ptr::addr_of!((*t.as_ptr()).signal.poke) }.cast();
     }
+    NEVER.as_ptr()
 }
 
 fn finish(r: crate::Ret) -> Result<(usize, usize), CallError> {

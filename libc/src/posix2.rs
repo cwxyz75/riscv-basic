@@ -159,8 +159,6 @@ pub extern "C" fn mknodat(_dirfd: c_int, _path: *const c_char, _mode: u32, _dev:
 
 #[no_mangle]
 pub static mut error_message_count: u32 = 0;
-#[no_mangle]
-pub static mut error_print_progname: *const c_void = core::ptr::null();
 
 /// `error`: `program: message[: strerror]\n` on standard error; ends the program when `status` is not 0.
 #[no_mangle]

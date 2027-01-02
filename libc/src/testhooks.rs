@@ -156,6 +156,48 @@ pub extern "C" fn __os_test_debug_stat(which: u64, arg: u64) -> u64 {
     sys::debug_stat2(which, arg)
 }
 
+/// DL1: of the mapping at `addr`, what it may be raised to (`*max_perms`) and how many handles of this process's table name its memory: every handle
+/// value a young process can hold is asked for its koid. -1: nothing is mapped there; -2: the scan does not find a VMO it is holding.
+///
+/// # Safety
+/// `max_perms` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_mapping_handles(addr: usize, max_perms: *mut u64) -> c_int {
+    fn holding(koid: u64) -> c_int {
+        let mut n = 0;
+        // (`generation << 24 | slot + 1`)
+        for generation in 0..256u64 {
+            for slot in 1..=256u64 {
+                if sys::handle_basic(generation << 24 | slot).is_ok_and(|b| b.koid == koid) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+    let me = sys::process_self();
+    if me.status != 0 {
+        return -2;
+    }
+    let mut rec = [0u64; 8];
+    let r = sys::process_map_info(me.a1 as u64, addr as u64, &mut rec);
+    sys::handle_close(me.a1 as u64);
+    let [base, len, _, ceiling, koid, ..] = rec;
+    if r.status != 0 || len == 0 || (addr as u64) < base || koid == 0 {
+        return -1;
+    }
+    // SAFETY: the caller's.
+    unsafe { *max_perms = ceiling };
+    // (the control: a VMO this process does hold is found)
+    let v = sys::vmo_create(1);
+    let known = v.status == 0 && sys::handle_basic(v.a1 as u64).is_ok_and(|b| holding(b.koid) == 1);
+    sys::handle_close(v.a1 as u64);
+    if !known {
+        return -2;
+    }
+    holding(koid)
+}
+
 /// Whether `pc` is in the system library this process has mapped.
 #[no_mangle]
 pub extern "C" fn __os_test_in_library(pc: usize) -> c_int {
@@ -517,4 +559,11 @@ pub(crate) fn at_hand_over() -> bool {
         );
     }
     hit
+}
+
+/// How many modules the dynamic loader has (DL7): what a `dlopen` that failed must not have changed.
+#[no_mangle]
+pub extern "C" fn __os_test_dl_modules() -> c_int {
+    let _entry = crate::sig::enter();
+    crate::dlfcn::modules() as c_int
 }

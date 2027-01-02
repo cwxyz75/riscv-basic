@@ -1,28 +1,46 @@
 [workspace]
 resolver = "2"
 members = [
-    "falloc", "failalloc", "fileserver", "filelock", "kshared", "pidtable",
-    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "daemons", "data", "dhcp", "doofs", "doofs-tools", "fdbundle", "fdtable", "fsfmt", "heapcore", "init", "ish", "iommucore", "kcore", "klock", "libc", "mapcore", "pcicore", "virtio", "libsys", "kernel", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "profile", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "stdiocore", "unixshim", "waitcore", "proto", "rt", "resolve", "shell-core", "sigframe", "sigwords", "supervise", "svc",
+    "dynload", "falloc", "failalloc", "fileserver", "filelock", "kshared", "pidtable",
+    "abi", "apps", "os", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "daemons", "sysinit", "systools", "data", "dhcp", "doofs", "doofs-tools", "fdbundle", "fdtable", "fsfmt", "heapcore", "init", "ish", "iommucore", "kcore", "klock", "libc", "libos", "mapcore", "pcicore", "virtio", "libsys", "kernel", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "profile", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "stdiocore", "unixshim", "waitcore", "proto", "rt", "rtcore", "resolve", "shell-core", "sigframe", "sigwords", "supervise", "svc",
     "home/basic", "home/basic-script", "home/cartfs", "home/console", "home/kernel", "home/logo", "home/rv64", "home/turtle",
 ]
 # Plain `cargo test` / `cargo build` at the root only touches the host-testable
 # host-testable crates. The two kernels target bare-metal RISC-V and are built from
 # inside kernel/ and home/kernel/ (see Makefile), which pick up their .cargo/config.toml.
 default-members = [
-    "falloc", "failalloc", "fileserver", "filelock", "kshared", "pidtable",
-    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "data", "dhcp", "doofs", "doofs-tools", "fdbundle", "fdtable", "fsfmt", "heapcore", "ish", "iommucore", "kcore", "klock", "libsys", "mapcore", "pcicore", "virtio", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "stdiocore", "unixshim", "waitcore", "proto", "shell-core", "sigframe", "sigwords", "supervise", "svc",
+    "dynload", "falloc", "failalloc", "fileserver", "filelock", "kshared", "pidtable",
+    "abi", "os", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "data", "dhcp", "doofs", "doofs-tools", "fdbundle", "fdtable", "fsfmt", "heapcore", "ish", "iommucore", "kcore", "klock", "libsys", "mapcore", "pcicore", "virtio", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "stdiocore", "unixshim", "waitcore", "proto", "shell-core", "sigframe", "sigwords", "supervise", "svc",
     "home/basic", "home/basic-script", "home/cartfs", "home/console", "home/logo", "home/rv64", "home/turtle",
 ]
 
 # The user programs are embedded in the boot image and must stay small (the launcher accepts
 # images up to 4 MiB): no debug info for the packages that make them. (The kernels keep theirs.)
+[profile.dev.package.apps]
+debug = 0
+opt-level = 2
+[profile.dev.package.os]
+debug = 0
+opt-level = 2
+[profile.dev.package.libos]
+debug = 0
+opt-level = 2
 [profile.dev.package.init]
 debug = 0
 opt-level = 2
 [profile.dev.package.daemons]
 debug = 0
 opt-level = 2
+[profile.dev.package.sysinit]
+debug = 0
+opt-level = 2
+[profile.dev.package.systools]
+debug = 0
+opt-level = 2
 [profile.dev.package.rt]
+debug = 0
+opt-level = 2
+[profile.dev.package.rtcore]
 debug = 0
 opt-level = 2
 [profile.dev.package.memfs]
@@ -43,6 +61,9 @@ opt-level = 2
 debug = 0
 opt-level = 2
 [profile.dev.package.svc]
+debug = 0
+opt-level = 2
+[profile.dev.package.dynload]
 debug = 0
 opt-level = 2
 [profile.dev.package.auth]

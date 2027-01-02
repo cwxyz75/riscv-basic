@@ -1,0 +1,8 @@
+# The exports of `libos.so` that a release has fixed, as `name@NODE`: each must stay in `symbols.txt` (`scripts/check_libos.py`). Nothing is released
+# yet, and what is here are the names a stored program in the tree binds. A release adds its `LIBOS_N` lines here, and no line ever leaves.
+# DL9 9A (OD534): what the stored binary `tests/dyncat/dyncat` binds.
+__libos_start_main@LIBOS_1
+open@LIBOS_1
+read@LIBOS_1
+strlen@LIBOS_1
+write@LIBOS_1

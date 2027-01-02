@@ -6,17 +6,17 @@ pub type TimeT = i64;
 
 #[repr(C)]
 pub struct Tm {
-    sec: c_int,
-    min: c_int,
-    hour: c_int,
-    mday: c_int,
-    mon: c_int,
-    year: c_int,
-    wday: c_int,
-    yday: c_int,
-    isdst: c_int,
-    gmtoff: c_long,
-    zone: *const c_char,
+    pub(crate) sec: c_int,
+    pub(crate) min: c_int,
+    pub(crate) hour: c_int,
+    pub(crate) mday: c_int,
+    pub(crate) mon: c_int,
+    pub(crate) year: c_int,
+    pub(crate) wday: c_int,
+    pub(crate) yday: c_int,
+    pub(crate) isdst: c_int,
+    pub(crate) gmtoff: c_long,
+    pub(crate) zone: *const c_char,
 }
 
 static ZONE: &[u8] = b"UTC\0";

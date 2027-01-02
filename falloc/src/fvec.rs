@@ -152,6 +152,13 @@ impl<T> FVec<T> {
         self.0.retain(f)
     }
 
+    /// The elements for the rest of the process's life, where they are (nothing is allocated or moved).
+    pub fn leak(self) -> &'static mut [T]
+    where
+        T: 'static,
+    {
+        self.0.leak()
+    }
     pub fn as_slice(&self) -> &[T] {
         &self.0
     }

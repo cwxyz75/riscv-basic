@@ -1,5 +1,6 @@
 //! `getaddrinfo` and friends (S9 step 7, S9-SPEC 11.2): IPv4 only, numeric services only, answers from the stub resolver of
-//! `resolve` over `/svc/net`. `RESOLVER=ADDR:PORT` in the environment replaces the configured DNS server (the test hook).
+//! `resolve` over `/svc/net`. `RESOLVER=ADDR:PORT` in the environment replaces the configured DNS server (the test hook); `RES_OPTIONS`
+//! (`timeout:N attempts:M`) bounds the lookup, at 12 s at most.
 use crate::errno;
 use alloc::boxed::Box;
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -19,14 +20,14 @@ const AI_NUMERICHOST: c_int = 4;
 
 #[repr(C)]
 pub struct AddrInfo {
-    ai_flags: c_int,
-    ai_family: c_int,
-    ai_socktype: c_int,
-    ai_protocol: c_int,
-    ai_addrlen: u32,
-    ai_addr: *mut c_void,
-    ai_canonname: *mut c_char,
-    ai_next: *mut AddrInfo,
+    pub(crate) ai_flags: c_int,
+    pub(crate) ai_family: c_int,
+    pub(crate) ai_socktype: c_int,
+    pub(crate) ai_protocol: c_int,
+    pub(crate) ai_addrlen: u32,
+    pub(crate) ai_addr: *mut c_void,
+    pub(crate) ai_canonname: *mut c_char,
+    pub(crate) ai_next: *mut AddrInfo,
 }
 
 fn parse_server(s: &[u8]) -> Option<([u8; 4], u16)> {
@@ -94,7 +95,15 @@ pub unsafe extern "C" fn getaddrinfo(
                     parse_server(CStr::from_ptr(v).to_bytes())
                 }
             };
-            let deadline = rt::sys::clock_get() + 12_000;
+            let bound = {
+                let v = crate::stdlib::getenv(c"RES_OPTIONS".as_ptr());
+                if v.is_null() {
+                    12_000
+                } else {
+                    sockshim::resolve_bound_ms(CStr::from_ptr(v).to_bytes(), 12_000)
+                }
+            };
+            let deadline = rt::sys::clock_get() + bound;
             match crate::socket::with_net_pub(|n| Ok(resolve::resolve(n, name, server, deadline))) {
                 Ok(Ok(a)) => a,
                 Ok(Err(resolve::ResolveError::Timeout)) => return EAI_AGAIN,

@@ -14,6 +14,10 @@
 //! job and the copied VMO, in that order; there is no flag, no interrupt and no thread to wait for. The answer carries the process and the program's job
 //! (MANAGE and TRANSFER only), for the asker to name as the payer of what it reads on the program's behalf.
 //!
+//! **Dynamic programs** (DL1): a program whose `PT_INTERP` names `libos.so` is started as the boot image's `libos.so` (role `BootImage`) and given a
+//! loader-service channel: the one its asker named, else a new one of the launcher's (role `LoaderService`). That one call (`Clone`) is the only thing the
+//! loop waits for a server for in a load: it is to `memfsd`, which answers at once, and never to the client.
+//!
 //! **PIDs** (SGN6): a request with a bind token (`OP_SPAWN_BOUND`) is for a program `pidd` knows. The launcher binds it (role `ServicePid`, a connection
 //! that can only bind) **before it starts**, with the strings `/proc` shows, tags the program's `/proc` connection with its PID, and names the PID in the
 //! answer. A program it cannot bind is not started; a token given to a launcher with no `ServicePid` is refused.
@@ -818,6 +822,18 @@ pub fn app_main() -> i32 {
     };
     if launcher.core.add_conn(ch, svc::ROOT, ()).is_none() {
         return 9;
+    }
+    // (DL1: the boot image's `libos.so` is what a dynamic program is started as; a launcher given no image starts static programs alone)
+    if let Some(image) = env.handle(Role::BootImage) {
+        if !spawn::set_interpreter(image) {
+            sys::debug_write(b"launcher: no lib/libos.so: dynamic programs are refused\n");
+        }
+    }
+    // (DL1: the session's loader service, `memfsd`'s `/lib`; each dynamic program is given a channel of its own of it)
+    if let Some(ch) = env.handle(Role::LoaderService) {
+        if !spawn::set_loader_service(ch) {
+            return 9;
+        }
     }
     // (a second client, when the starter gave one: each connection has one start at a time, and a start waiting on one's pager stalls that connection alone)
     if let Some(second) = env.handle(Role::ServiceLaunchSecond) {

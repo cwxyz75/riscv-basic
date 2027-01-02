@@ -6,7 +6,9 @@
 #![no_std]
 
 use abi::status::Status;
-use core::arch::{asm, global_asm};
+use core::arch::asm;
+#[cfg(not(feature = "system"))]
+use core::arch::global_asm;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -22,12 +24,14 @@ pub mod bundle;
 pub mod clock;
 #[cfg(feature = "heap")]
 pub mod fs;
-#[cfg(feature = "heap")]
+#[cfg(all(feature = "heap", not(feature = "system")))]
 pub mod heap;
 #[cfg(feature = "heap")]
 pub mod io;
 #[cfg(feature = "heap")]
 pub mod launch;
+#[cfg(feature = "heap")]
+pub mod ldsvc;
 pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
@@ -47,6 +51,16 @@ pub mod spawn;
 #[cfg(feature = "heap")]
 pub mod startup;
 pub mod svc;
+#[cfg(feature = "system")]
+mod system;
+/// What a program of the system set has of the heap's test hooks: its own allocator refuses (`system.rs`).
+#[cfg(all(feature = "system", feature = "fault-alloc-refuse-every"))]
+pub mod heap {
+    pub fn fault_refuse(on: bool) {
+        super::system::FAULT_REFUSE.store(on, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[cfg(not(feature = "system"))]
 pub mod tls;
 /// A backtrace by frame pointers.
 pub mod trace;
@@ -103,6 +117,31 @@ pub mod roots {
     }
 }
 pub mod sync;
+
+/// The system surface of `libos.so` (DL8 8C): what the static `rt` of a dynamic program of the system set takes from the library, as `$with` is given it.
+/// `system.rs` declares these, `rtcore` defines them and `libos/symbols.txt` lists them at `LIBOS_SYSTEM`. The two sides are of one build: the surface is
+/// version-locked to the boot image and is no interface.
+#[macro_export]
+macro_rules! system_surface {
+    ($with:ident) => {
+        $with! {
+            /// The heap's `alloc`, `dealloc` and `realloc` (`GlobalAlloc`'s, the layout as a size and an alignment); null is no memory.
+            fn __libos_sys_alloc(size: usize, align: usize) -> *mut u8;
+            fn __libos_sys_free(block: *mut u8, size: usize, align: usize);
+            fn __libos_sys_realloc(block: *mut u8, size: usize, align: usize, new_size: usize) -> *mut u8;
+            /// Move the startup message the loader read into `env`, an `rt::startup::Env` of `size` bytes: 0; 1 if there is none to take; -1 for a
+            /// `size` that is not the library's.
+            fn __libos_sys_startup(env: *mut u8, size: usize) -> i32;
+            /// The handle of the startup message's namespace entry `prefix` (0: none), asked before the C library's start, which the message is left for. A
+            /// program of the system set that starts as a C program (`ping`, `netinfo`) has its services from it.
+            fn __libos_sys_namespace(prefix: *const u8, len: usize) -> u64;
+            /// Where the system library is mapped (`rt::library::base`).
+            fn __libos_sys_libsys_base() -> usize;
+            /// A program's end on a panic (`rt::die`), with the modules the loader named in its `##TRACE`.
+            fn __libos_sys_panic(text: *const u8, len: usize) -> !;
+        }
+    };
+}
 
 /// The argument record of `process_start` (SYSCALLS.md; `abi::start_record`): 40 bytes, little endian.
 #[repr(C)]
@@ -188,6 +227,10 @@ static SYSCALLS: AtomicU64 = AtomicU64::new(0);
 /// there or not with the timing of a signal, are not counted.
 #[cold]
 fn count_one() {
+    // (a program of the system set has no thread of the C library's)
+    #[cfg(feature = "system")]
+    let library = false;
+    #[cfg(not(feature = "system"))]
     let library = tls::current()
         // SAFETY: the block lives as long as the calling thread.
         .is_some_and(|t| unsafe { (*t.as_ptr()).signal.library.load(Ordering::Relaxed) != 0 });
@@ -2499,7 +2542,7 @@ pub mod sys {
     }
     pub fn thread_exit(code: i32) -> ! {
         // (the cached blocks of a thread that entered at `rt_start` go back, LSC1; the C library retires its own threads' blocks itself)
-        #[cfg(feature = "heap")]
+        #[cfg(all(feature = "heap", not(feature = "system")))]
         crate::tls::retire_entry_thread();
         syscall(THREAD_EXIT, [code as usize, 0, 0, 0, 0, 0]);
         loop {
@@ -2749,10 +2792,12 @@ pub fn report(name: &str, result: Result<(), Detail>) -> bool {
     }
 }
 
+#[cfg(not(feature = "system"))]
 extern "Rust" {
     fn app_main() -> i32;
 }
 
+#[cfg(not(feature = "system"))]
 global_asm!(
     r#"
     .section .text._start
@@ -2764,8 +2809,9 @@ _start:
 "#
 );
 
-/// The first Rust code of every program: call the program's `app_main` and exit with
+/// The first Rust code of every static program: call the program's `app_main` and exit with
 /// its result. (The kernel starts a process with `a0` = its start argument.)
+#[cfg(not(feature = "system"))]
 #[no_mangle]
 extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! {
     // (AB7: the system library first: no call can be made before its entry points are known)
@@ -2799,12 +2845,14 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
 }
 
 /// The program's `app_main`, then the exit with its result.
+#[cfg(not(feature = "system"))]
 extern "C" fn run_app() -> ! {
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
 }
 
+#[cfg(not(feature = "system"))]
 fn thread_pointer() -> usize {
     let tp: usize;
     // SAFETY: reads the thread pointer register.
@@ -2812,6 +2860,7 @@ fn thread_pointer() -> usize {
     tp
 }
 
+#[cfg(not(feature = "system"))]
 fn set_thread_pointer(tp: usize) {
     // SAFETY: writes the thread pointer register, which only thread-local accesses use; the kernel saves and restores it for each thread.
     unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nostack)) };
@@ -2820,17 +2869,24 @@ fn set_thread_pointer(tp: usize) {
 /// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
 pub const EXIT_ABI_MISMATCH: i32 = -3003;
 
-/// The ABI note (AC1b, `abi::version`): the version pair this program was built against, as a standard ELF note in the section the linker scripts
+/// The exit code of a dynamic program whose load failed (DL1): a library not found, a symbol or a version missing, no memory. Beside [`EXIT_ABI_MISMATCH`],
+/// outside the ranges libc reads as a signal.
+pub const EXIT_LOAD_FAILED: i32 = -3004;
+
+/// The ABI note (AC1b, `abi::version`; a dynamic program carries none, `libos.so`'s is its check): the version pair this program was built against, as a standard ELF note in the section the linker scripts
 /// collect into a `PT_NOTE`. Every program links `rt`, so every program carries it; the kernel's loader and `rt::spawn` read it from the file.
+#[cfg(not(feature = "system"))]
 #[repr(C, align(4))]
 struct AbiNote([u8; abi::version::NOTE_BYTES]);
 
+#[cfg(not(feature = "system"))]
 #[used]
 #[link_section = ".note.sysabi"]
 static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
 /// The start argument the kernel passed in `a0` to the calling thread when it entered at the program's entry (`rt_start`): each thread's own, however many were
 /// started with other arguments (T244). 0 for a thread that did not enter there, or that was started with a `tp` of its own.
+#[cfg(not(feature = "system"))]
 pub fn start_arg() -> usize {
     // SAFETY: the calling thread's own block.
     tls::current().map_or(0, |t| unsafe { (*t.as_ptr()).start_arg })
@@ -2838,13 +2894,14 @@ pub fn start_arg() -> usize {
 
 /// `##TRACE`: the return addresses from here out, as addresses in the program's file. `start` and `main` say which file it is
 /// (`scripts/os_boot_test.py` names the functions from it).
+#[cfg(not(feature = "system"))]
 fn print_trace() {
     use core::fmt::Write as _;
     extern "C" {
         static __ehdr_start: u8;
     }
     let base = core::ptr::addr_of!(__ehdr_start) as usize;
-    let mut line = Buf::<{ 32 * 20 }>::new();
+    let mut line = Buf::<{ 32 * 32 }>::new();
     let _ = write!(
         line,
         "##TRACE rt_start={:#x} app_main={:#x}",
@@ -2854,7 +2911,16 @@ fn print_trace() {
     let mut n = 0;
     trace::walk(trace::frame_pointer(), &mut |ra| {
         if n < 24 {
-            let _ = write!(line, " {:#x}", ra.wrapping_sub(base));
+            // (DL1: an address in a module of a dynamic program is that module's; any other is this program's, `libos.so` there)
+            let _ = match trace::module_of(ra) {
+                Some(m) => write!(
+                    line,
+                    " {}+{:#x}",
+                    core::str::from_utf8(m.name).unwrap_or("?"),
+                    ra.wrapping_sub(m.base)
+                ),
+                None => write!(line, " {:#x}", ra.wrapping_sub(base)),
+            };
             n += 1;
         }
     });
@@ -2863,7 +2929,32 @@ fn print_trace() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("##PANIC user program: {}", info);
-    print_trace();
-    sys::exit(101)
+    die(format_args!("{info}"))
+}
+
+/// A program's end on a panic: the `##PANIC` line, the `##TRACE` line and exit status 101. The panic handler, and the library's `os_panic` (DL6) for a
+/// program with a handler of its own.
+pub fn die(why: fmt::Arguments<'_>) -> ! {
+    // (in a dynamic program of the system set the library ends it: it adds the prefix, so none is written here)
+    #[cfg(feature = "system")]
+    let mut line = Buf::<511>::new();
+    #[cfg(feature = "system")]
+    let _ = write!(line, "{why}");
+    // (cut to leave room for the newline: without it the `##TRACE` line would follow on this one)
+    #[cfg(not(feature = "system"))]
+    let mut line = Buf::<511>::new();
+    #[cfg(not(feature = "system"))]
+    let _ = write!(line, "##PANIC user program: {why}");
+    let text = match core::str::from_utf8(line.as_bytes()) {
+        Ok(t) => t,
+        Err(e) => core::str::from_utf8(&line.as_bytes()[..e.valid_up_to()]).unwrap_or(""),
+    };
+    #[cfg(feature = "system")]
+    system::panic(text);
+    #[cfg(not(feature = "system"))]
+    {
+        println!("{text}");
+        print_trace();
+        sys::exit(101)
+    }
 }

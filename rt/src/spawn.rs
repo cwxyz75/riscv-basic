@@ -7,13 +7,19 @@
 //! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
 //! `svc::aload`, tested on the host.
 //!
+//! **A dynamic program** (DL1: its `PT_INTERP` names `libos.so`) is started as this process's image of `libos.so` ([`set_interpreter`]; DL8: a one-shot
+//! start by a spawner that holds none takes the `lib/libos.so` of the boot image the program itself lies in, so every starter from the boot image starts
+//! one), which is given the
+//! program and the loader service in the startup message: the channel its asker named, else a new one of this process's loader service ([`set_loader_service`]).
+//!
 //! **What is shared** (DL4, `svc::aload::segment_plan`): text and plain read-only data of the boot image, and of a File of the file protocol's exec form given to [`Load`], are
 //! mapped from it into the new process; the rest is copied into ordinary memory of the process's job.
 
 use crate::sys;
 use abi::rights::{Rights, VmoRights};
-use kshared::elf::{self, Backing, Source};
-use svc::aload;
+use core::sync::atomic::{AtomicU64, Ordering};
+use kshared::elf::{self, Backing, Origin, Source};
+use svc::aload::{self, LoaderRole, RoleFault};
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
 /// what it can hold). The VMO handle is the caller's; it is only read.
@@ -58,6 +64,150 @@ impl Source for VmoSource {
     /// What [`image_backing`] says. (This source reads with `vmo_read`, which refuses a File: a File is [`Load`]'s.)
     fn backing(&self) -> Option<Backing> {
         image_backing(self.vmo, self.base)
+    }
+    fn origin(&self) -> Option<Origin> {
+        Some(Origin {
+            vmo: self.vmo,
+            offset: self.base,
+            len: self.len,
+        })
+    }
+}
+
+// ---- the interpreter of dynamic programs (DL1) ----
+
+/// The boot-image VMO `lib/libos.so` is an entry of (ours; 0: none), where in it and how long. Set once, at a program's start.
+static INTERPRETER_VMO: AtomicU64 = AtomicU64::new(0);
+static INTERPRETER_AT: AtomicU64 = AtomicU64::new(0);
+static INTERPRETER_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Give this process's spawns their interpreter: `lib/libos.so` of the boot image held in `image` (READ, MAP, EXECUTE, DUPLICATE, INSPECT: the
+/// handle is taken, and kept for as long as the process runs). It is for a spawner whose programs are not entries of a boot image that has one (a
+/// client's File or VMO: [`Load`]); without it such a dynamic program is refused (`BadElf`). `false`, with the handle closed: the
+/// image has no such entry, or an interpreter is held already.
+pub fn set_interpreter(image: u64) -> bool {
+    // (TRANSFER was for getting the handle here: it is not kept)
+    let kept = rights_of(image).map(|r| r & view_rights() & !Rights::TRANSFER.0);
+    let image = match kept.map(|keep| sys::handle_replace(image, keep)) {
+        Ok(r) if r.status == 0 => r.a1 as u64,
+        _ => {
+            sys::handle_close(image);
+            return false;
+        }
+    };
+    let found = boot_entry(image, INTERPRETER_ENTRY);
+    let set = found.is_some_and(|e| {
+        let first = INTERPRETER_VMO.load(Ordering::Acquire) == 0;
+        if first {
+            INTERPRETER_AT.store(e.offset, Ordering::Release);
+            INTERPRETER_LEN.store(e.len, Ordering::Release);
+            INTERPRETER_VMO.store(e.vmo, Ordering::Release);
+        }
+        first
+    });
+    if !set {
+        sys::handle_close(image);
+    }
+    set
+}
+
+/// This process's channel of the loader service its spawns' dynamic programs are served by (0: none). Set once, at a program's start.
+static LOADER_SERVICE: AtomicU64 = AtomicU64::new(0);
+
+/// Give this process's spawns their loader service: a new channel of the one on `ch` is made for each dynamic program whose asker named none
+/// (`proto::ldsvc::Request::Clone`, a call the service answers at once; the service is **trusted**, as whoever gave this process the role is: it is waited on
+/// with no deadline). The handle is taken, and kept for as long as the process runs. `false`, with it
+/// closed: one is held already.
+pub fn set_loader_service(ch: u64) -> bool {
+    let set = LOADER_SERVICE
+        .compare_exchange(0, ch, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if !set {
+        sys::handle_close(ch);
+    }
+    set
+}
+
+/// The boot image's entry of [`svc::aload::INTERPRETER`].
+const INTERPRETER_ENTRY: &[u8] = b"lib/libos.so";
+
+fn interpreter() -> Option<ImageRef> {
+    let vmo = INTERPRETER_VMO.load(Ordering::Acquire);
+    (vmo != 0).then(|| ImageRef {
+        vmo,
+        offset: INTERPRETER_AT.load(Ordering::Acquire),
+        len: INTERPRETER_LEN.load(Ordering::Acquire),
+    })
+}
+
+/// The rights of `h`, or the kernel's status.
+fn rights_of(h: u64) -> Result<u32, i32> {
+    let b = sys::handle_basic(h).map_err(|r| r.status)?;
+    Ok(b.rights as u32)
+}
+
+/// A duplicate of the boot-image handle `image` with no more than a holder of the interpreter needs ([`set_interpreter`]), and TRANSFER to be sent on.
+pub fn interpreter_image(image: u64) -> Result<u64, i32> {
+    let keep = view_rights() & rights_of(image)?;
+    let d = sys::handle_duplicate(image, keep);
+    if d.status != 0 {
+        return Err(d.status);
+    }
+    Ok(d.a1 as u64)
+}
+
+/// What a loader does with an image's handle: read it, map it (to execute), duplicate it narrowed, ask what it is, and send it.
+fn view_rights() -> u32 {
+    Rights::READ.0
+        | VmoRights::MAP.bits()
+        | VmoRights::EXECUTE.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0
+}
+
+/// The program's handle for its interpreter (`Role::ProgramImage`): the handle itself narrowed, if the program is at its start; else a read-only child
+/// of the extent, its content size the program's length, charged to `job` (a VMO's only: nothing gives a part of a File but a private copy of it, and a
+/// File's program starts at its start). A program at offset 0 is taken to be all that its handle names: what follows it there is given with it (it is the
+/// asker's own handle, so nothing is widened beyond what the asker chose).
+fn program_view(program: Origin, job: u64) -> Result<u64, i32> {
+    let keep = view_rights();
+    if program.offset == 0 {
+        let d = sys::handle_duplicate(program.vmo, keep & rights_of(program.vmo)?);
+        return if d.status != 0 {
+            Err(d.status)
+        } else {
+            Ok(d.a1 as u64)
+        };
+    }
+    let c = sys::vmo_create_child(
+        program.vmo,
+        program.offset,
+        program.len,
+        job,
+        abi::child_flags::PRIVATE,
+    );
+    if c.status != 0 {
+        return Err(c.status);
+    }
+    let child = c.a1 as u64;
+    let narrowed = rights_of(child).and_then(|had| {
+        let r = sys::handle_replace(child, keep & had);
+        if r.status != 0 {
+            Err(r.status)
+        } else {
+            Ok(r.a1 as u64)
+        }
+    });
+    narrowed.inspect_err(|_| {
+        sys::handle_close(child);
+    })
+}
+
+fn startup_role(role: LoaderRole) -> proto::startup::Role {
+    match role {
+        LoaderRole::ProgramImage => proto::startup::Role::ProgramImage,
+        LoaderRole::LoaderService => proto::startup::Role::LoaderService,
     }
 }
 
@@ -362,6 +512,44 @@ pub struct SysEnv {
 }
 
 impl aload::Env for SysEnv {
+    type Interpreter = VmoSource;
+    fn interpreter(&mut self) -> Option<VmoSource> {
+        interpreter().and_then(|i| VmoSource::new(i.vmo, i.offset, i.len))
+    }
+    fn interpreter_beside(&mut self, program: Origin) -> Result<Option<VmoSource>, i32> {
+        let Some(i) = try_boot_entry(program.vmo, INTERPRETER_ENTRY)? else {
+            return Ok(None);
+        };
+        Ok(VmoSource::new(i.vmo, i.offset, i.len))
+    }
+    fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32> {
+        program_view(program, job)
+    }
+    fn loader_service(&mut self, job: u64) -> Result<Option<u64>, i32> {
+        match LOADER_SERVICE.load(Ordering::Acquire) {
+            0 => Ok(None),
+            ch => crate::ldsvc::clone_of(ch, job).map(Some),
+        }
+    }
+    fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool {
+        proto::startup::Startup::decode_head(startup, handles)
+            .is_ok_and(|h| h.handle_of(startup_role(role)).is_some())
+    }
+    fn with_role(
+        &mut self,
+        startup: &[u8],
+        handles: &[u64],
+        role: LoaderRole,
+        h: u64,
+    ) -> Result<(falloc::FVec<u8>, falloc::FVec<u64>), RoleFault> {
+        use proto::startup::{with_required_role, RoleRefused};
+        match with_required_role(startup, handles, startup_role(role), || Some(h)) {
+            Ok((bytes, hs)) if hs.len() > handles.len() => Ok((bytes, hs)),
+            // (a message that does not decode is given back as it was: there is nowhere in it to name the program)
+            Ok(_) | Err(RoleRefused::NoRoom) => Err(RoleFault::NoRoom),
+            Err(RoleRefused::NoMemory | RoleRefused::NoHandle) => Err(RoleFault::NoMemory),
+        }
+    }
     fn running_abi(&mut self) -> Option<(u32, u32)> {
         running_abi()
     }
@@ -493,9 +681,9 @@ impl aload::Env for SysEnv {
 
 /// Where the kernel would put `bytes` of address space in `proc`: map a RESERVE VMO ANYWHERE and note the address; the caller unmaps it (the reservation
 /// stands until then). A RESERVE VMO is charged nothing until it is committed and this one never is (OD192: an ordinary VMO would be charged its whole size
-/// to `job` for as long as the reservation stands). Only for a process that has not started (nobody else maps into it between this and the mappings that
-/// follow).
-fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
+/// to `job` for as long as the reservation stands). Only where nobody else maps between this and the mappings that follow: a process that has not started,
+/// or the caller's own if each mapping that follows is a `REPLACE` of part of the reservation, which is still there (the dynamic loader, DL1, DL7).
+pub fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
     let v = sys::vmo_create_flags(bytes / 4096, job, abi::vmo_flags::RESERVE);
     if v.status != 0 {
         return Err(v.status);
@@ -577,7 +765,12 @@ impl Load {
         let mut load = Load {
             // (DL4: what can be shared is mapped from the image's File, in the new process, and never read)
             machine: aload::Machine::new(image.len, job, st, hs)
-                .backed(image_backing(image.vmo, image.offset)),
+                .backed(image_backing(image.vmo, image.offset))
+                .program(Some(Origin {
+                    vmo: image.vmo,
+                    offset: image.offset,
+                    len: image.len,
+                })),
             reader: None,
             image,
             job,
@@ -641,10 +834,16 @@ impl Load {
                     aload::Sink::Vec => crate::aread::Sink::to_vec(w.len),
                     aload::Sink::Vmo { vmo, at } => Ok(crate::aread::Sink::ToVmo { vmo, at }),
                 };
+                // (DL1: a dynamic program's segments are its interpreter's, which this process holds)
+                let from = match w.of {
+                    aload::Of::Program => Some(self.image),
+                    aload::Of::Interpreter => interpreter(),
+                };
                 let r = sink.and_then(|sink| {
+                    let from = from.ok_or(abi::status::Status::BadState.code())?;
                     crate::aread::Reader::start(
-                        self.image.vmo,
-                        self.image.offset + w.offset,
+                        from.vmo,
+                        from.offset + w.offset,
                         w.len,
                         self.job,
                         sink,
@@ -744,34 +943,78 @@ impl ImageRef {
 /// The boot image's entry `name`, from the VMO `bi` that holds the image: the table is read (its first 128 KiB, or the whole image if it is smaller) and
 /// parsed, and the entry's extent is returned; nothing of the entry itself is read.
 pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
-    let table = boot_entries(bi)?;
-    let entries = table.entries()?;
-    let e = entries.iter().find(|e| e.name == name)?;
-    Some(ImageRef {
-        vmo: bi,
-        offset: u64::from(e.offset),
-        len: u64::from(e.size),
-    })
+    try_boot_entry(bi, name).ok().flatten()
 }
 
-/// The table of the boot image in the VMO `bi`: a prefix of 64 KiB is read and parsed, and the prefix doubles while the table does not fit in it (the image has
-/// no cap on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
+/// [`boot_entry`] that says a refusal for room apart from an absence: `Err(NO_MEMORY)` if the table could not be held, `Ok(None)` if `bi` is no boot
+/// image or has no such entry.
+fn try_boot_entry(bi: u64, name: &[u8]) -> Result<Option<ImageRef>, i32> {
+    let found = read_table(bi, |entries| {
+        entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| (u64::from(e.offset), u64::from(e.size)))
+    })?;
+    Ok(found.and_then(|(_, at)| {
+        at.map(|(offset, len)| ImageRef {
+            vmo: bi,
+            offset,
+            len,
+        })
+    }))
+}
+
+/// The table of the boot image in the VMO `bi`: a prefix is read and parsed, and the prefix doubles while the table does not fit in it (the image has no cap
+/// on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
 pub fn boot_entries(bi: u64) -> Option<BootTable> {
-    let total = sys::vmo_size(bi).a1 as u64;
-    let mut take = total.min(64 * 1024);
+    let (table, ()) = read_table(bi, |_| ()).ok().flatten()?;
+    Some(table)
+}
+
+/// The first prefix of a boot image that [`read_table`] reads (today's table is about 9 KiB).
+const FIRST_TABLE_BYTES: u64 = 16 * 1024;
+
+/// The table of `bi` and what `look` says of its entries, which are parsed once. `Ok(None)`: no boot image; `Err(NO_MEMORY)`: no room to look.
+fn read_table<T>(
+    bi: u64,
+    look: impl Fn(&[proto::bootimg::Entry<'_>]) -> T,
+) -> Result<Option<(BootTable, T)>, i32> {
+    let no_room = abi::status::Status::NoMemory.code();
+    // (a File tells its size by another call than a VMO's, and holds no boot image)
+    let size = sys::vmo_size(bi);
+    if size.status != 0 {
+        return Ok(None);
+    }
+    let total = size.a1 as u64;
+    let mut take = total.min(FIRST_TABLE_BYTES);
     loop {
-        let prefix = read_bytes(bi, 0, take)?;
-        match proto::bootimg::parse_prefix(&prefix, total as usize) {
-            Ok(_) => {
-                return Some(BootTable {
+        if take == 0 {
+            return Ok(None);
+        }
+        let len = usize::try_from(take).map_err(|_| no_room)?;
+        let mut prefix = falloc::FVec::try_with_capacity(len).map_err(|_| no_room)?;
+        prefix.try_resize(len, 0).map_err(|_| no_room)?;
+        // (in the pieces the kernel takes: one `vmo_read` is refused above `MAX_MSG_BYTES`)
+        match sys::vmo_read_all(bi, 0, &mut prefix) {
+            0 => {}
+            st if st == no_room => return Err(no_room),
+            _ => return Ok(None),
+        }
+        let looked = match proto::bootimg::parse_prefix(&prefix, total as usize) {
+            Ok(entries) => Some(look(&entries)),
+            Err(proto::bootimg::BootImageError::Truncated) if take < total => None,
+            Err(proto::bootimg::BootImageError::NoMemory) => return Err(no_room),
+            Err(_) => return Ok(None),
+        };
+        match looked {
+            Some(found) => {
+                let table = BootTable {
                     prefix,
                     total: total as usize,
-                })
+                };
+                return Ok(Some((table, found)));
             }
-            Err(proto::bootimg::BootImageError::Truncated) if take < total => {
-                take = take.saturating_mul(2).min(total);
-            }
-            Err(_) => return None,
+            None => take = take.saturating_mul(2).min(total),
         }
     }
 }

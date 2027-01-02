@@ -535,6 +535,37 @@ fn a_static_pie_with_no_relocations_is_accepted() {
     assert!(parse(&b).unwrap().pie);
 }
 
+/// DL6: `libos.so` is a shared object that needs nothing from anyone: it names itself (`DT_SONAME`), binds its own symbols (`DT_SYMBOLIC`) and defines the
+/// versions of what it exports (`DT_VERSYM`, `DT_VERDEF`, `DT_VERDEFNUM`). The loader of it reads none of them, and relocates it as any static-PIE. A version it
+/// would need from another object is still refused, as a needed object is.
+#[test]
+fn a_self_contained_shared_object_parses() {
+    const DT_SONAME: u64 = 14;
+    const DT_SYMBOLIC: u64 = 16;
+    const DT_VERSYM: u64 = 0x6fff_fff0;
+    const DT_VERDEF: u64 = 0x6fff_fffc;
+    const DT_VERDEFNUM: u64 = 0x6fff_fffd;
+    const DT_VERNEED: u64 = 0x6fff_fffe;
+    const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
+    let mut dynamic = vec![
+        (DT_SONAME, 1),
+        (DT_SYMBOLIC, 0),
+        (DT_VERSYM, 0x2100),
+        (DT_VERDEF, 0x2100),
+        (DT_VERDEFNUM, 2),
+    ];
+    dynamic.extend(good_dyn());
+    let img = parse(&pie(&dynamic, &[(0x2200, 3, 0x40), (0x2208, 3, 0x1000)])).unwrap();
+    assert!(img.pie);
+    for needs in [DT_NEEDED, DT_VERNEED, DT_VERNEEDNUM] {
+        assert_eq!(
+            parse(&pie(&[(needs, 1), (DT_NULL, 0)], &[])),
+            Err(ElfError::Dynamic),
+            "tag {needs:#x}"
+        );
+    }
+}
+
 #[test]
 fn every_static_pie_rule_has_a_rejection() {
     let bad = |dynamic: &[(u64, u64)], relas: &[(u64, u64, u64)], want: ElfError| {
@@ -1262,4 +1293,67 @@ fn a_refused_allocation_is_no_memory_in_a_static_pie_with_relocations() {
         pie_sized(&dynamic, &relas, &[], &[], &[], 0x2000 + 0x400),
         6,
     );
+}
+
+/// DL1 1B: what the spawner asks of a program's `PT_INTERP`, and nothing else of the image.
+#[test]
+fn the_interpreter_a_program_names_is_told() {
+    let with = |name: &[u8], pie: bool, filesz: u64| {
+        let phs = [
+            load(PF_R | PF_X, 0x1000, 0, 0x800, 0x800),
+            Ph {
+                kind: 3,
+                flags: PF_R,
+                offset: 0x1000,
+                vaddr: 0,
+                filesz,
+                memsz: filesz,
+            },
+        ];
+        let mut b = build(0x10, &phs, 0x2000);
+        if pie {
+            b[16] = 3;
+        }
+        b[0x1000..0x1000 + name.len()].copy_from_slice(name);
+        b
+    };
+    let ask = |b: &[u8]| interpreter_source(b, b"libos.so");
+    assert_eq!(ask(&with(b"libos.so\0", true, 9)), Ok(Interpreter::Named));
+    for (b, n) in [
+        (&b"ld-musl\0\0"[..], 9),
+        (b"libos.so!", 9),
+        (b"libos.so\0", 8),
+        (b"libos.so\0\0", 10),
+    ] {
+        assert_eq!(ask(&with(b, true, n)), Ok(Interpreter::Other), "{b:?} {n}");
+    }
+    // only a position-independent program has one
+    assert_eq!(ask(&with(b"libos.so\0", false, 9)), Ok(Interpreter::Other));
+    assert_eq!(ask(&good()), Ok(Interpreter::Static));
+    // a name outside the file, and two of them
+    let mut b = with(b"libos.so\0", true, 9);
+    b[64 + 56 + 8..64 + 56 + 16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    assert_eq!(ask(&b), Err(ElfError::Dynamic));
+    let two = [
+        Ph {
+            kind: 3,
+            flags: PF_R,
+            offset: 0,
+            vaddr: 0,
+            filesz: 9,
+            memsz: 9,
+        },
+        Ph {
+            kind: 3,
+            flags: PF_R,
+            offset: 0,
+            vaddr: 0,
+            filesz: 9,
+            memsz: 9,
+        },
+    ];
+    let mut b = build(0x10, &two, 16);
+    b[16] = 3;
+    assert_eq!(ask(&b), Err(ElfError::Dynamic));
+    assert_eq!(ask(b"\x7fEL"), Err(ElfError::TooShort));
 }

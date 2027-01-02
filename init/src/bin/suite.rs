@@ -15094,6 +15094,1243 @@ fn exit_code_of(p: u64, ticks: u64) -> Result<i64, Detail> {
     Ok(sys::process_exit_code(p).a1 as i64)
 }
 
+// --- The loader services (DL1 slice 1E) ------------------------------------------------------
+
+/// `Load(name)` on the loader channel `ch`: the status, and for an `OK` the image's handle, offset and length.
+fn ld_load(ch: u64, name: &[u8]) -> Result<(i32, u64, u64, u64), Detail> {
+    // (a call with a deadline of the test's own, so that a service that does not answer fails the test and does not hang the boot)
+    let request = proto::ldsvc::Request::Load(name);
+    let mut msg = falloc::FVec::new();
+    request
+        .encode_into(&mut msg, 1)
+        .map_err(|_| msg_at(line!()))?;
+    let mut rep = [0u8; proto::ldsvc::REPLY_LEN];
+    let mut got = [0u64; 1];
+    let deadline = sys::clock_get() + 5000;
+    let (n, handles) = rt::rpc::call(ch, &msg, &[], &mut rep, &mut got, deadline)
+        .map_err(|e| detail(&format!("ask the loader service: {e:?}")))?;
+    let r = proto::ldsvc::decode_reply(&rep[..n], 1, request, handles)
+        .ok_or_else(|| msg_at(line!()))?;
+    let h = if handles == 0 { 0 } else { got[0] };
+    Ok((r.status, h, r.offset, r.len))
+}
+
+/// What both services answer: `libos.so` with its length and no right that changes it, and NOT_FOUND at once for a name they do not serve; and the same on a
+/// cloned channel, which outlives the one it was cloned from. The handle the library came as, and the clone.
+fn serves_libos(ch: u64, bi: u64) -> Result<(u64, u64), Detail> {
+    use proto::ldsvc::status;
+    let (_, len) = image_entry(bi, b"lib/libos.so")?;
+    let (st, h, offset, got) = ld_load(ch, b"libos.so")?;
+    ensure_eq!((st, offset, got), (status::OK, 0, len), "the library");
+    let rights = sys::handle_basic(h).map_err(|_| msg_at(line!()))?.rights as u32;
+    let runs = Rights::READ.0 | VmoRights::MAP.bits() | VmoRights::EXECUTE.bits();
+    ensure_eq!(rights & runs, runs, "read, map and execute");
+    ensure_eq!(rights & Rights::WRITE.0, 0, "no write");
+    // (names that are no library of the service: one of `bin`, the boot image's own spelling, and nothing at all)
+    for name in [&b"memfsd"[..], b"launcher", b"nope.so"] {
+        let (st, none, ..) = ld_load(ch, name)?;
+        ensure_eq!((st, none), (status::NOT_FOUND, 0), "not served");
+    }
+    let second = rt::ldsvc::clone_of(ch, 0).map_err(|s| detail(&format!("clone: {s}")))?;
+    Ok((h, second))
+}
+
+/// The clone still serves once the channel it came from is closed.
+fn clone_outlives(ch: u64, second: u64) -> Result<(), Detail> {
+    sys::handle_close(ch);
+    let (st, h, ..) = ld_load(second, b"libos.so")?;
+    ensure_eq!(st, proto::ldsvc::status::OK, "the clone");
+    sys::handle_close(h);
+    Ok(())
+}
+
+fn loader_service_of_memfsd_serves_its_lib() -> Outcome {
+    let (ch, theirs) = channel()?;
+    let (_p, root, bi) = start_memfsd_with(None, &[], Some(theirs))?;
+    let (h, second) = serves_libos(ch, bi)?;
+    let basic = sys::handle_basic(h).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(basic.kind, rt::abi::info::kind::FILE, "a File");
+    let (_, len) = image_entry(bi, b"lib/libos.so")?;
+    ensure_eq!(sys::bytes_held(h).a1 as u64 >= len, true, "its size");
+    sys::handle_close(h);
+    clone_outlives(ch, second)?;
+    sys::handle_close(second);
+    root.close();
+    Ok(())
+}
+
+static LD_BOOT_IMAGE: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn ld_boot_service(ch: usize) {
+    rt::ldsvc::serve_boot_image(LD_BOOT_IMAGE.load(Ordering::SeqCst), ch as u64);
+}
+
+fn loader_service_of_the_boot_image_serves_by_offset() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (ch, theirs) = channel()?;
+    let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
+    let thread = rt::tls::spawn(ld_boot_service, theirs as usize).map_err(|_| msg_at(line!()))?;
+    let (h, second) = serves_libos(ch, bi)?;
+    // it can be passed on, mapped and read, and nothing that would change it, whatever the image's handle may do
+    let allowed = Rights::READ.0
+        | VmoRights::MAP.bits()
+        | VmoRights::EXECUTE.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0;
+    let rights = sys::handle_basic(h).map_err(|_| msg_at(line!()))?.rights as u32;
+    ensure_eq!(rights & !allowed, 0, "no other right");
+    // it is that library's pages and no more of the image, byte for byte
+    let (off, len) = image_entry(bi, b"lib/libos.so")?;
+    let basic = sys::handle_basic(h).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(basic.kind, rt::abi::info::kind::VMO, "a VMO");
+    ensure_eq!(
+        sys::vmo_size(h).a1 as u64,
+        len.next_multiple_of(4096),
+        "the library's extent alone"
+    );
+    let want = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let got = rt::spawn::read_bytes(h, 0, len).ok_or_else(|| msg_at(line!()))?;
+    ensure!(want[..] == got[..], "the library's bytes");
+    sys::handle_close(h);
+    clone_outlives(ch, second)?;
+    sys::handle_close(second);
+    // its last channel closed, the service ends
+    ok(
+        sys::object_wait(thread, sig::TERMINATED, sys::clock_get() + 5000),
+        "the service ended",
+    )?;
+    sys::handle_close(thread);
+    Ok(())
+}
+
+// ---- `dlopen` (DL7) ----
+
+/// `dltest <mode>` with the boot image's loader service and a job of at most `pages` pages: exit 0 and `want`.
+fn dlopen_case(mode: &[u8], pages: u64, want: &str) -> Outcome {
+    let ran = dynamic_start_served(b"bin/dltest", &[mode], pages)?;
+    let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// DL7: a module with what it needs, a function, a global and a thread-local: looked up by handle, by version, by address; `dlerror` says each
+/// failure once; its RELRO cannot be written; its destructors run at `exit`.
+fn dlopen_dlsym_dladdr_and_dlclose() -> Outcome {
+    dlopen_case(
+        b"basic",
+        u64::MAX,
+        "plugdep init\nplug init\nadd: 36, value: 5\nadd after a write: 38\nof what it needs: 30, who: 3\n\
+         local: 1\nlocal: undefined symbol: plug_add\nmissing: 1\nmissing: undefined symbol: plug_nothing\n\
+         version: 1\nversion: undefined symbol: plug_add@NONE_1\nlibrary's: 1 1\nagain: 1\nself: 1\n\
+         dladdr: libplug.so plug_add 1\ndladdr: libplug.so plug_value\ndladdr: dltest\ndladdr of no module: 0\n\
+         relro: SIGSEGV\ntls: 101 101\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: `dlclose` counts and unloads nothing: the module's function still runs, it is still loaded, and its destructors run at `exit`.
+fn dlclose_keeps_the_module_mapped() -> Outcome {
+    dlopen_case(
+        b"close",
+        u64::MAX,
+        "plugdep init\nplug init\nclose: 0 0\nclose once more: 1\nclose once more: not a handle of an open object\n\
+         still: 36, modules: 0\nnoload: 1\nno handle: 1\nno handle: not a handle of an open object\ndone\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: threads made before the `dlopen` and after it each have the module's thread-local from its initial value.
+fn dlopen_of_a_tls_module_gives_every_existing_thread_its_block() -> Outcome {
+    dlopen_case(
+        b"tls",
+        u64::MAX,
+        "plugdep init\nplug init\nmain: 101\nthread before 0: 101 then 102\nthread before 1: 101 then 102\n\
+         thread after 0: 101 then 102\nthread after 1: 101 then 102\nmain: 102\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: a module whose dependency is not served fails the `dlopen`, by name, and leaves nothing loaded.
+fn a_module_with_a_missing_dependency_fails_dlopen_with_dlerror() -> Outcome {
+    dlopen_case(
+        b"missing",
+        u64::MAX,
+        "missing dependency: 1\nmissing dependency: libgone.so: not found\nmissing: 1\nmissing: libnone.so: not found\n\
+         missing file: 1\nnoload: 1, modules: 0\nplugdep init\nplug init\nafter: loaded\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: 32 MiB of thread-local storage in a job that cannot pay for it: `dlopen` says no memory, loads nothing and runs no constructor, and the
+/// process goes on.
+fn dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing() -> Outcome {
+    dlopen_case(
+        b"nomem",
+        6000,
+        "refused: 1\nrefused: libbigtls.so: no memory\nmodules: 0, symbol: 1\nplugdep init\nplug init\nafter: loaded\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: `RTLD_GLOBAL` and `RTLD_LOCAL`, `RTLD_NEXT`, and a constructor that loads a module itself.
+fn dlopen_global_local_and_next() -> Outcome {
+    dlopen_case(
+        b"global",
+        u64::MAX,
+        "plugdep init\nplug init\nlocal: 1\nglob init: 30\ndefault: 1, next: -1\ndefault: 1, next: 3\nhandle: 3\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// One of the dynamic programs with a root namespace of its own: `memfsd`'s, read-only and executable, which is where `dlopen` of a path opens.
+fn dlopen_in_a_namespace(bin: &[u8], args: &[&[u8]], want: &str) -> Outcome {
+    let (_fsd, mut root, bi) = start_memfsd()?;
+    let slash = root
+        .clone_conn(RO_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let loader = loader_for_children(bi)?;
+    let end = rt::ldsvc::clone_of(loader.0, 0).map_err(|_| msg_at(line!()))?;
+    let (offset, len) = image_entry(bi, bin)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        args,
+        &[],
+        &[(b"/", 2)],
+        &[(Role::Descriptors, 0), (Role::LoaderService, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let p = image
+        .spawn(&bytes, &[bundle, end, slash.ch])
+        .map_err(|_| detail("not started"))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    sys::handle_close(out_theirs);
+    loader_done(loader)?;
+    root.close();
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// What a test that is `dltest`'s loader service answers: every name is the one File it has.
+struct OneLibrary {
+    file: u64,
+    len: u64,
+}
+
+impl proto::ldsvc::Libraries for OneLibrary {
+    fn load(&mut self, _name: &[u8]) -> Result<proto::ldsvc::Image, i32> {
+        let d = sys::handle_duplicate(self.file, Rights::SAME.0);
+        if d.status != 0 {
+            return Err(proto::ldsvc::status::NO_MEMORY);
+        }
+        Ok(proto::ldsvc::Image {
+            handle: d.a1 as u64,
+            offset: 0,
+            len: self.len,
+        })
+    }
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        sys::handle_close(end);
+        Err(proto::ldsvc::status::NO_MEMORY)
+    }
+    fn close(&mut self, handle: u64) {
+        sys::handle_close(handle);
+    }
+}
+
+/// DL7: a `dlopen` whose reads wait for a slow pager goes through while another thread of the process keeps signalling the loading one. The test is
+/// the loader service and the pager: each page of `libplugdep.so` comes a while after it was asked for, so that the loader sleeps for it.
+fn dlopen_goes_on_under_signals() -> Outcome {
+    let (_, _, bi) = start_memfsd()?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (at, len) = image_entry(bi, b"lib/libplugdep.so")?;
+    let (pager, requests, pv) = pager_vmo_of(len.div_ceil(4096))?;
+    let file = own_exec_file(pv)?;
+    let mut library = OneLibrary { file, len };
+    let (service, theirs_service) = channel()?;
+    let (offset, size) = image_entry(bi, b"bin/dltest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len: size,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"dltest", b"signals"],
+        &[],
+        &[],
+        &[(Role::Descriptors, 0), (Role::LoaderService, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let p = image
+        .spawn(&bytes, &[bundle, theirs_service])
+        .map_err(|_| detail("not started"))?;
+    let end = sys::clock_get() + 60_000;
+    let mut served = 0;
+    while sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0 {
+        ensure!(sys::clock_get() < end, "the process ended");
+        let mut msg = [0u8; 512];
+        let mut got = [0u64; 1];
+        let r = sys::channel_read(service, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 1);
+        if r.status == 0 {
+            let handle = (r.a2 != 0).then_some(got[0]);
+            if let Some(a) = proto::ldsvc::answer(&mut library, &msg[..r.a1], handle) {
+                let h = a.handle.unwrap_or(0);
+                let n = usize::from(a.handle.is_some());
+                ok(
+                    sys::channel_reply(
+                        service,
+                        r.a3 as u64,
+                        a.bytes.as_ptr(),
+                        a.bytes.len(),
+                        &h,
+                        n,
+                    ),
+                    "the answer",
+                )?;
+            }
+        }
+        if sys::object_wait(requests, sig::READABLE, sys::clock_get() + 1).status != 0 {
+            continue;
+        }
+        let (_, off, n, kind) = pager_request(requests)?;
+        ensure_eq!(kind, rt::abi::pager::READ, "a read request");
+        // (the loader is asleep by now, and signals keep arriving)
+        let _ = sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 20);
+        let src = sys::vmo_create(n / 4096).a1 as u64;
+        for page in 0..n / 4096 {
+            let from = off + page * 4096;
+            let mut buf = [0u8; 4096];
+            let have = len.saturating_sub(from).min(4096) as usize;
+            if have != 0 {
+                ensure_eq!(
+                    sys::vmo_read(bi, at + from, buf.as_mut_ptr(), have).status,
+                    0,
+                    "the library's page"
+                );
+            }
+            sys::vmo_write(src, page * 4096, buf.as_ptr(), 4096);
+        }
+        ok(
+            sys::pager_supply(pager, pv, off, n, src, 0),
+            "supply the page",
+        )?;
+        sys::handle_close(src);
+        served += 1;
+    }
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let out = read_to_end(out_mine)?;
+    for h in [out_mine, out_theirs, service, file, pv, requests, pager] {
+        sys::handle_close(h);
+    }
+    if code != 0 {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(served > 0, "the library's pages were asked for");
+    ensure!(
+        out == b"plugdep init\nloaded under signals\nplugdep fini\n",
+        "the transcript"
+    );
+    Ok(())
+}
+
+/// DL7, the oracle: Lua's own loader (`LUA_USE_DLOPEN`) requires a C module, which calls the interpreter's API.
+fn lua_requires_a_c_module() -> Outcome {
+    dlopen_in_a_namespace(
+        b"bin/lua",
+        &[
+            b"lua",
+            b"-e",
+            b"package.cpath='/lib/lua/?.so' local h = require('hello') print(h.greet('suite')) \
+              print(type(package.loadlib('/lib/lua/hello.so', 'luaopen_hello'))) \
+              print(select(2, package.loadlib('/lib/lua/hello.so', 'nothing')))",
+        ],
+        "hello, suite, from a C module\nfunction\nundefined symbol: nothing\tinit\n",
+    )
+}
+
+/// DL7, the oracle: SQLite's own loader (`.load`) loads an extension and its SQL function runs.
+fn sqlite_loads_an_extension() -> Outcome {
+    dlopen_in_a_namespace(
+        b"bin/sqlite3",
+        &[
+            b"sqlite3",
+            b":memory:",
+            b".load /lib/sqlite/double",
+            b"select double_it(21);",
+        ],
+        "42\n",
+    )
+}
+
+// ---- the loader in `libos.so` (DL1, slice 1D) ----
+
+/// The boot image's dynamic programs.
+const DYNAMIC_BINS: &[&[u8]] = &[
+    b"bin/cdyn",
+    b"bin/dyntest",
+    b"bin/dynmissing",
+    b"bin/dynversion",
+    b"bin/oshello",
+    b"bin/dltest",
+    b"bin/lua",
+    b"bin/sqlite3",
+];
+
+/// What the dynamic programs of these tests are started by: the suite's `libos.so` (set once), and the boot image's loader service on a thread of
+/// ours: a channel of it and the thread.
+fn loader_for_children(bi: u64) -> Result<(u64, u64), Detail> {
+    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    // (a second time finds it held already, and closes the handle)
+    let _ = rt::spawn::set_interpreter(image);
+    let (ch, theirs) = channel()?;
+    let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
+    let thread = rt::tls::spawn(ld_boot_service, theirs as usize).map_err(|_| msg_at(line!()))?;
+    // (the thread has taken the image once it answers)
+    let (st, h, ..) = ld_load(ch, b"libos.so")?;
+    ensure_eq!(st, proto::ldsvc::status::OK, "the loader service answers");
+    sys::handle_close(h);
+    Ok((ch, thread))
+}
+
+fn loader_done((ch, thread): (u64, u64)) -> Outcome {
+    sys::handle_close(ch);
+    ok(
+        sys::object_wait(thread, sig::TERMINATED, sys::clock_get() + 5000),
+        "the loader service ended",
+    )?;
+    sys::handle_close(thread);
+    Ok(())
+}
+
+/// One of the dynamic programs, run with the harness's output captured, its spawns served, and held to `want` and exit status `code`.
+fn dynamic_case(bin: &[u8], args: &[&[u8]], code: i64, want: &str) -> Outcome {
+    let (got, out) = image_case(bin, args, u64::MAX, None, true, true, Given::Harness)?;
+    if got != code || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(got, code, "the exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// DL1: a program linked against `libos.so` runs: one in C (with a library) and one in Rust on the `os` crate, which starts a child of itself.
+fn a_dynamic_hello_runs() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"hello"],
+        0,
+        "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
+    )?;
+    dynamic_case(
+        b"bin/oshello",
+        &[b"/bin/oshello", b"one", b"two"],
+        0,
+        OSHELLO_WANT,
+    )
+}
+
+/// DL1: the diamond (`cdyn` and its two libraries): relocations, data of another module, TLS, constructors and destructors in dependency order,
+/// `atexit`. The transcript is what a host's own loader makes the same sources print.
+fn a_dynamic_program_with_two_libraries_runs() -> Outcome {
+    dynamic_case(
+        b"bin/cdyn",
+        &[b"/bin/cdyn"],
+        0,
+        include_str!("../../../libc/tests/c/dyn/cdyn.expected"),
+    )
+}
+
+/// DL8: a process that was given no interpreter, only the boot image it starts programs from (as `pidd`'s starter, `sessiond`, `netsup`, `volmgr` and
+/// `devmgr` are), starts a dynamic program of it with either one-shot call: the interpreter is that image's `lib/libos.so`. From an image that has none
+/// the start is refused, as before. The starter is `probe start`, a fresh process (the suite's own has an interpreter once a test has set one).
+fn a_dynamic_program_starts_from_every_starter() -> Outcome {
+    const RAN: &str =
+        "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\nexit 0\n";
+    let bi = boot_image_vmo()?;
+    let loader = loader_for_children(bi)?;
+    starter_case(loader.0, bi, &[RAN, RAN].concat())?;
+    let (off, len) = image_entry(bi, b"bin/dyntest")?;
+    let program = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let bare = proto::bootimg::build(&[(&b"bin/dyntest"[..], &program[..])])
+        .map_err(|_| msg_at(line!()))?;
+    let v = ok(sys::vmo_create((bare.len() as u64).div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write_all(v, 0, &bare),
+        0,
+        "the image with no library"
+    );
+    starter_case(loader.0, v, "refused\nrefused\n")?;
+    sys::handle_close(v);
+    // (a table longer than one read may take: its last entry is found)
+    let names: Vec<Vec<u8>> = (0..3000)
+        .map(|i| format!("etc/many/entry-{i:05}").into_bytes())
+        .collect();
+    let many: Vec<(&[u8], &[u8])> = names.iter().map(|n| (n.as_slice(), &b"x"[..])).collect();
+    let long = proto::bootimg::build(&many).map_err(|_| msg_at(line!()))?;
+    ensure!(long.len() > 64 * 1024, "a long table: {} bytes", long.len());
+    let v = ok(sys::vmo_create((long.len() as u64).div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write_all(v, 0, &long),
+        0,
+        "the image of many entries"
+    );
+    ensure!(
+        rt::spawn::boot_entry(v, &names[2999]).is_some_and(|e| e.len == 1),
+        "the last entry of a long table"
+    );
+    sys::handle_close(v);
+    loader_done(loader)
+}
+
+/// The file [`a_stored_program_survives_a_changed_file_protocol`] reads.
+const DYNCAT_FILE: &str = include_str!("../../../bootfs/home/hello.txt");
+
+/// A read-only connection to the root of the file server `fs`, as a program gets one for its `/`.
+fn dyncat_root(fs: &mut Fs) -> Result<u64, Detail> {
+    fs.clone_conn(prt::READ | prt::ENUMERATE)
+        .map(|c| c.ch)
+        .map_err(|e| msg_e(e, line!()))
+}
+
+/// The stored `dyncat` (`tests/dyncat/`), under the `libos.so` of the boot image `image`, reading from the server `fs`: its exit status and what it said.
+fn stored_dyncat(image: u64, fs: &mut Fs) -> Result<(i64, Vec<u8>), Detail> {
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let dup = ok(sys::handle_duplicate(image, Rights::SAME.0), "dup")?.a1 as u64;
+    let root = dyncat_root(fs)?;
+    let s = Startup::with(
+        &[b"probe", b"stored", b"/home/hello.txt"],
+        &[],
+        &[(b"/", 2)],
+        &[(Role::Descriptors, 0), (Role::BootImage, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, dup, root])
+        .map_err(|_| msg_at(line!()))?;
+    dyncat_ended(p, out_mine, out_theirs)
+}
+
+/// The static `dyncat` of this build (`probe dyncat`) reading from the server `fs`.
+fn static_dyncat(fs: &mut Fs) -> Result<(i64, Vec<u8>), Detail> {
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let root = dyncat_root(fs)?;
+    let s = Startup::with(
+        &[b"probe", b"dyncat", b"/home/hello.txt"],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, root])
+        .map_err(|_| msg_at(line!()))?;
+    dyncat_ended(p, out_mine, out_theirs)
+}
+
+/// The end of a `dyncat`: its status and its output. A refusal is an answer, so one that waits instead fails here.
+fn dyncat_ended(p: u64, out_mine: u64, out_theirs: u64) -> Result<(i64, Vec<u8>), Detail> {
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_theirs);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    Ok((code, out))
+}
+
+/// `got`, held to have printed the file, or to have been refused at its open.
+fn dyncat_held(what: &str, got: (i64, Vec<u8>), reads: bool) -> Outcome {
+    let (code, want): (i64, &[u8]) = if reads {
+        (0, DYNCAT_FILE.as_bytes())
+    } else {
+        (1, b"dyncat: cannot open\n")
+    };
+    if got.0 != code || got.1 != want {
+        println!("  {what}: status {}, want {code}", got.0);
+        print_lines(&got.1);
+        return Err(detail("a dyncat did not end as it should"));
+    }
+    Ok(())
+}
+
+/// DL9 9A, the epic's acceptance: **a dynamic program built before a change to a server protocol it never sees keeps running after it.** The second
+/// `memfsd` and `libos.so` (`proto/variant`) speak a file protocol in which `OPEN` and `READ` are renumbered and a field moved. The stored `dyncat`,
+/// not rebuilt, prints the file under that pair. The negative control, the same source linked statically (into `probe`), carries the protocol itself and is refused.
+/// (A regular file of `memfsd` is read through the File its `OPEN` gives, so of the two changes `OPEN`'s is what a read of it meets.)
+fn a_stored_program_survives_a_changed_file_protocol() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (at, len) = image_entry(bi, b"lib/variant/image")?;
+    let image = rt::spawn::read_bytes(bi, at, len).ok_or_else(|| msg_at(line!()))?;
+    let changed = ok(sys::vmo_create(len.div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write_all(changed, 0, &image),
+        0,
+        "the variant's image"
+    );
+    drop(image);
+    let (old_server, mut old, _) = start_memfsd()?;
+    let (new_server, mut new, _) = start_memfsd_of(b"lib/variant/memfsd", None, &[], None)?;
+    // (the programs as built, before the change: both read)
+    dyncat_held("static, before", static_dyncat(&mut old)?, true)?;
+    dyncat_held("stored, before", stored_dyncat(bi, &mut old)?, true)?;
+    // (after it: the stored program runs on, and the static one does not)
+    dyncat_held("stored, after", stored_dyncat(changed, &mut new)?, true)?;
+    dyncat_held(
+        "static, after (the negative control)",
+        static_dyncat(&mut new)?,
+        false,
+    )?;
+    // (and it is the library that carries the change: with the other half of the pair the stored program is refused too)
+    dyncat_held(
+        "old library, new server",
+        stored_dyncat(bi, &mut new)?,
+        false,
+    )?;
+    dyncat_held(
+        "new library, old server",
+        stored_dyncat(changed, &mut old)?,
+        false,
+    )?;
+    sys::handle_close(changed);
+    old.close();
+    new.close();
+    for p in [old_server, new_server] {
+        wait_ended(p, 30_000)?;
+    }
+    Ok(())
+}
+
+/// `probe start` with `image` as its boot image and a channel of the loader service on `ld`, held to print `want`.
+fn starter_case(ld: u64, image: u64, want: &str) -> Outcome {
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let dup = ok(sys::handle_duplicate(image, Rights::SAME.0), "dup")?.a1 as u64;
+    let service = rt::ldsvc::clone_of(ld, 0).map_err(|_| msg_at(line!()))?;
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let s = Startup::with(
+        &[b"probe", b"start"],
+        &[],
+        &[],
+        &[
+            (Role::Descriptors, 0),
+            (Role::BootImage, 1),
+            (Role::LoaderService, 2),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, dup, service])
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_theirs);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the starter's exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// A dynamic program's start with `service` as its loader service and `pages` as its job's page limit; `None`: it was not started. Its exit status
+/// and what it printed.
+fn dynamic_start(
+    bin: &[u8],
+    mode: &[&[u8]],
+    service: u64,
+    pages: u64,
+) -> Result<Option<(i64, Vec<u8>)>, Detail> {
+    let bi = boot_image_vmo()?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (offset, len) = image_entry(bi, bin)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let name = bin.get(4..).ok_or_else(|| msg_at(line!()))?;
+    dynamic_start_image(image, name, mode, service, pages)
+}
+
+/// [`dynamic_start`] of the program in `image`, the interpreter's image held already.
+fn dynamic_start_image(
+    image: rt::spawn::ImageRef,
+    name: &[u8],
+    mode: &[&[u8]],
+    service: u64,
+    pages: u64,
+) -> Result<Option<(i64, Vec<u8>)>, Detail> {
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let debug = ok(
+        sys::handle_duplicate(rt::debug::handle(), Rights::SAME.0),
+        "dup",
+    )?
+    .a1 as u64;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
+    sys::handle_close(root);
+    let mut args = vec![name];
+    args.extend_from_slice(mode);
+    let s = Startup::with(
+        &args,
+        &[],
+        &[],
+        &[
+            (Role::Descriptors, 0),
+            (Role::LoaderService, 1),
+            (Role::Debug, 2),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let handles = [bundle, service, debug];
+    // (a File's image is read by requests, as the launcher reads one; a refusal of it is an error here, never "not started")
+    let basic = sys::handle_basic(image.vmo).map_err(|_| msg_at(line!()))?;
+    let started = if basic.kind == rt::abi::info::kind::FILE {
+        Some(load_file(image.vmo, image.len, &bytes, &handles, j)?)
+    } else {
+        image.spawn_in(&bytes, &handles, j).ok()
+    };
+    let ran = match started {
+        Some(p) => {
+            wait_ended(p, 30_000)?;
+            let code = sys::process_exit_code(p).a1 as i64;
+            sys::handle_close(p);
+            Some((code, read_to_end(out_mine)?))
+        }
+        None => None,
+    };
+    sys::handle_close(out_mine);
+    sys::handle_close(out_theirs);
+    sys::handle_close(j);
+    Ok(ran)
+}
+
+/// A dynamic program given a clone of the boot image's service, which is closed after it: as [`dynamic_start`].
+fn dynamic_start_served(
+    bin: &[u8],
+    mode: &[&[u8]],
+    pages: u64,
+) -> Result<Option<(i64, Vec<u8>)>, Detail> {
+    let loader = loader_for_children(boot_image_vmo()?)?;
+    let end = rt::ldsvc::clone_of(loader.0, 0).map_err(|_| msg_at(line!()))?;
+    let ran = dynamic_start(bin, mode, end, pages)?;
+    loader_done(loader)?;
+    Ok(ran)
+}
+
+/// What a dynamic program whose load fails exits with (`rt::EXIT_LOAD_FAILED`).
+const LOAD_FAILED: i64 = rt::EXIT_LOAD_FAILED as i64;
+
+fn ensure_load_failed(ran: Option<(i64, Vec<u8>)>, want: &str) -> Outcome {
+    let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+    if code != LOAD_FAILED || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, LOAD_FAILED, "the exit status");
+    ensure!(
+        out == want.as_bytes(),
+        "the error alone: no code of the program ran"
+    );
+    Ok(())
+}
+
+/// DL1: a library that no service has ends the load, by name, before any code of the program runs (its constructor would print).
+fn a_missing_library_ends_the_load_with_its_name() -> Outcome {
+    ensure_load_failed(
+        dynamic_start_served(b"bin/dynmissing", &[], u64::MAX)?,
+        "dynmissing: cannot load: libgone.so: not found\n",
+    )
+}
+
+/// DL1: a versioned symbol that no module has ends the load, naming the symbol and the version, before any code of the program runs.
+fn a_missing_symbol_version_ends_the_load_with_its_name() -> Outcome {
+    ensure_load_failed(
+        dynamic_start_served(b"bin/dynversion", &[], u64::MAX)?,
+        "dynversion: cannot load: dynversion: no symbol a_extra@VERS_2\n",
+    )
+}
+
+/// DL1: an `exit` runs the destructors of the modules whose turn to initialise has come and no others (one in a library's constructor leaves the
+/// program's unrun), and one in a destructor goes on with the rest.
+fn a_dynamic_programs_destructors_run_for_what_was_initialised() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"early"],
+        3,
+        "liba init\nliba fini\n",
+    )?;
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"dtor-exit"],
+        5,
+        "liba init\nprogram fini\nliba fini\n",
+    )
+}
+
+/// DL1: a program and its libraries that are **Files** (`memfsd`'s, as a launcher has them) load: the program's own image, and what the session's
+/// loader service hands out.
+fn a_dynamic_program_loads_from_files() -> Outcome {
+    let (ch, theirs) = channel()?;
+    let (_p, mut root, bi) = start_memfsd_with(None, &[], Some(theirs))?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (file, len) = exec_file(&mut root, b"bin/dyntest")?.map_err(|_| msg_at(line!()))?;
+    let basic = sys::handle_basic(file).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(basic.kind, rt::abi::info::kind::FILE, "a File");
+    let image = rt::spawn::ImageRef {
+        vmo: file,
+        offset: 0,
+        len,
+    };
+    let ran = dynamic_start_image(image, b"dyntest", &[b"tls"], ch, u64::MAX)?;
+    let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+    if code != 0 {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(out == TLS_WANT.as_bytes(), "the transcript");
+    sys::handle_close(file);
+    sys::handle_close(ch);
+    root.close();
+    Ok(())
+}
+
+/// The libraries a sandbox's loader service serves: `libos.so`'s boot image entries but for `libdynb.so`.
+struct Sandbox(u64);
+
+impl proto::ldsvc::Libraries for Sandbox {
+    fn load(&mut self, name: &[u8]) -> Result<proto::ldsvc::Image, i32> {
+        use proto::ldsvc::status;
+        if name != b"libdyna.so" {
+            return Err(status::NOT_FOUND);
+        }
+        let (offset, len) =
+            image_entry(self.0, b"lib/libdyna.so").map_err(|_| status::NOT_FOUND)?;
+        let c = sys::vmo_create_child(self.0, offset, len, 0, rt::abi::child_flags::PRIVATE);
+        if c.status != 0 {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(proto::ldsvc::Image {
+            handle: c.a1 as u64,
+            offset: 0,
+            len,
+        })
+    }
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        sys::handle_close(end);
+        Err(proto::ldsvc::status::BAD_REQUEST)
+    }
+    fn close(&mut self, handle: u64) {
+        sys::handle_close(handle);
+    }
+}
+
+extern "C" fn ld_sandbox(ch: usize) {
+    let ch = ch as u64;
+    let mut service = Sandbox(LD_BOOT_IMAGE.load(Ordering::SeqCst));
+    loop {
+        sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut msg = [0u8; proto::ldsvc::MAX_REQUEST];
+        let mut got = [0u64; 1];
+        let r = sys::channel_read(ch, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 1);
+        if r.status != 0 {
+            if r.status() == Some(S::ShouldWait) {
+                continue;
+            }
+            break;
+        }
+        let came = (r.a2 == 1).then_some(got[0]);
+        if let Some(a) = proto::ldsvc::answer(&mut service, &msg[..r.a1], came) {
+            let (hs, n) = ([a.handle.unwrap_or(0)], usize::from(a.handle.is_some()));
+            sys::channel_reply(
+                ch,
+                r.a3 as u64,
+                a.bytes.as_ptr(),
+                a.bytes.len(),
+                hs.as_ptr(),
+                n,
+            );
+        }
+    }
+    sys::handle_close(ch);
+}
+
+/// DL1: a program loads what its loader service serves and no more: a service without `libdynb.so` starts no `cdyn`, and does start a program that
+/// needs the one library it has.
+fn a_program_loads_only_what_its_loader_service_serves() -> Outcome {
+    for (bin, want) in [
+        (
+            &b"bin/cdyn"[..],
+            "cdyn: cannot load: libdynb.so: not found\n",
+        ),
+        (&b"bin/dyntest"[..], "liba init\nprogram fini\nliba fini\n"),
+    ] {
+        let bi = boot_image_vmo()?;
+        let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+        LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
+        let (ch, theirs) = channel()?;
+        let thread = rt::tls::spawn(ld_sandbox, theirs as usize).map_err(|_| msg_at(line!()))?;
+        let ran = dynamic_start(bin, &[], ch, u64::MAX)?;
+        if bin == b"bin/cdyn" {
+            ensure_load_failed(ran, want)?;
+        } else {
+            // (with no mode it does nothing and answers 2)
+            let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+            ensure_eq!(code, 2, "dyntest with what it needs");
+            ensure!(out == want.as_bytes(), "dyntest's transcript");
+        }
+        ok(
+            sys::object_wait(thread, sig::TERMINATED, sys::clock_get() + 5000),
+            "the sandbox's service ended",
+        )?;
+        sys::handle_close(thread);
+        sys::handle_close(image);
+    }
+    Ok(())
+}
+
+/// DL1 (OD446): after the load no RELRO, the program's or a library's, can be written: its mapping's ceiling has no write, `mprotect` is EACCES, a
+/// store faults, and no handle in the process's table names its memory.
+fn relro_cannot_be_made_writable_after_load() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"relro"],
+        0,
+        "liba init\nprogram: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\n\
+         library: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\nprogram fini\nliba fini\n",
+    )
+}
+
+/// What `dyntest tls` prints.
+const TLS_WANT: &str = "liba init\nmain: 41\nthread 0: 41 then 42\nthread 1: 41 then 43\nthread 2: 41 then 44\nmain: 42\nsame: 1\nprogram fini\nliba fini\n";
+
+/// DL1: a library's thread-local is each thread's own, from its initial value.
+fn a_librarys_thread_local_is_per_thread() -> Outcome {
+    dynamic_case(b"bin/dyntest", &[b"/bin/dyntest", b"tls"], 0, TLS_WANT)
+}
+
+/// DL1: a dynamic program forks (the child has its own data and TLS) and the child `exec`s a dynamic program, which is loaded anew.
+fn a_dynamic_program_forks_and_execs() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"fork"],
+        0,
+        "liba init\nparent: 41\nchild: data=9 tls=42\nliba init\nexeced: data=7 tls=41\nprogram fini\nliba fini\nparent: data=8 tls=42 child exited 7\nprogram fini\nliba fini\n",
+    )
+}
+
+/// DL1: at every page limit a dynamic program either is not started, or does not get as far as the loader, or ends its load with the status of a
+/// failed load, or runs whole. Some limit must be the loader's to refuse, and one must be enough.
+fn a_load_refused_for_memory_ends_with_its_line() -> Outcome {
+    let mut refused = 0u32;
+    for pages in (8..4000u64).step_by(4) {
+        match dynamic_start_served(b"bin/cdyn", &[], pages)? {
+            Some((0, _)) => {
+                ensure!(refused > 0, "no limit was the loader's to refuse");
+                println!("suite: {refused} limits refused the load, {pages} pages ran it");
+                return Ok(());
+            }
+            Some((LOAD_FAILED, out)) => {
+                ensure!(out.is_empty(), "no code of the program ran");
+                refused += 1;
+            }
+            // (the program ran, and was short of memory itself: `cdyn` answers 1 when it has no thread)
+            Some((1, out)) if !out.is_empty() => {}
+            // (short of memory outside the loader: the runtime's start before it, or the library's after it)
+            None => {}
+            Some((101, _)) => {}
+            Some((code, _))
+                if code == i64::from(rt::startup::EXIT_BAD_STARTUP)
+                    || code == i64::from(rt::startup::EXIT_NO_STARTUP) => {}
+            Some((code, out)) => {
+                print_lines(&out);
+                println!("suite: at {pages} pages the exit status is {code}");
+                return Err(detail("an end that is no lack of memory's"));
+            }
+        }
+    }
+    Err(detail("no limit ran the program"))
+}
+
+/// DL1: `##TRACE` names the functions of each module of a dynamic program (`scripts/os_boot_test.py` reads the line).
+fn a_dynamic_programs_trace_names_its_modules() -> Outcome {
+    let ran = dynamic_start_served(b"bin/dyntest", &[b"trace"], u64::MAX)?;
+    let (code, _) = ran.ok_or_else(|| detail("not started"))?;
+    ensure_eq!(code, 101, "the panic's exit status");
+    Ok(())
+}
+
+/// The launcher, given a loader service (this test plays it) and the boot image, asks a new channel of it for each dynamic program it starts, and none for a
+/// static one; the end it makes goes with the program, and a service that refuses ends the start.
+fn loader_service_channel_is_cloned_by_the_launcher_for_each_child() -> Outcome {
+    use proto::ldsvc::{decode_request, reply_bytes, status, Request};
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/launcher")?;
+    let launcher = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (ch, theirs) = channel()?;
+    let (service, launchers) = channel()?;
+    let root = root_job()?;
+    let programs = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    let s = Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+            (Role::LoaderService, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    launcher
+        .spawn(&bytes, &[theirs, programs, image, launchers])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    let elf = dynamic_program();
+    let v = ok(sys::vmo_create(1), "the program's VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write(v, 0, elf.as_ptr(), elf.len()).status,
+        0,
+        "write"
+    );
+    let startup = Startup::of(&[b"dyn"], &[])
+        .ok()
+        .and_then(|s| s.encode_inline().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    for (txid, refuse) in [(1u32, false), (2, false), (3, true)] {
+        send_launcher(ch, v, txid, 0, elf.len() as u64, &startup, &[], 0)?;
+        // the launcher's `Clone`, a call with the end it made
+        let w = sys::object_wait(
+            service,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 5000,
+        );
+        ensure_eq!(w.status, 0, "the launcher asked");
+        let mut msg = [0u8; 64];
+        let mut got = [0u64; 2];
+        let r = sys::channel_read(service, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 2);
+        ensure_eq!((r.status, r.a2), (0, 1), "a request with one handle");
+        let (ld_txid, request) = decode_request(&msg[..r.a1]).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(request, Request::Clone, "a Clone");
+        let st = if refuse {
+            status::NO_MEMORY
+        } else {
+            status::OK
+        };
+        let rep = reply_bytes(ld_txid, st, 0, 0);
+        ensure_eq!(
+            sys::channel_reply(
+                service,
+                r.a3 as u64,
+                rep.as_ptr(),
+                rep.len(),
+                core::ptr::null(),
+                0
+            )
+            .status,
+            0,
+            "answer it"
+        );
+        let (status, proc) = launcher_reply(ch, txid, 10_000)?;
+        if refuse {
+            // (the kernel's status for the service's refusal of memory, which is negative; the reply's own codes are not)
+            ensure!(status < 0 && proc.is_none(), "the start is refused");
+        } else {
+            ensure_eq!(status, 0, "started");
+            let p = proc.ok_or_else(|| msg_at(line!()))?;
+            wait_ended(p, 5000)?;
+            sys::handle_close(p);
+            // nothing holds the other end of what the launcher sent once the program is gone
+            ok(
+                sys::object_wait(got[0], sig::PEER_CLOSED, sys::clock_get() + 5000),
+                "the other end closed with the program",
+            )?;
+        }
+        sys::handle_close(got[0]);
+    }
+    // a static program needs no loader
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 4, off, len, &bytes, &[std])?;
+    ensure_eq!(status, 0, "the static program started");
+    ensure!(
+        sys::object_wait(service, sig::READABLE, 0).status != 0,
+        "no request for it"
+    );
+    sys::handle_close(in_w);
+    sys::handle_close(out_r);
+    if let Some(p) = proc {
+        sys::handle_close(p);
+    }
+    sys::handle_close(v);
+    sys::handle_close(ch);
+    sys::handle_close(service);
+    Ok(())
+}
+
+/// The bytes of a [`dynamic_program`].
+const DYNAMIC_PROGRAM_LEN: usize = 64 + 2 * 56 + b"libos.so\0".len();
+
+/// The header, a loadable segment and `PT_INTERP`: all that a spawner reads of a dynamic program.
+fn dynamic_program() -> [u8; DYNAMIC_PROGRAM_LEN] {
+    const NAME: &[u8] = b"libos.so\0";
+    let mut elf = [0u8; DYNAMIC_PROGRAM_LEN];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16] = 3; // ET_DYN
+    elf[18] = 243;
+    elf[20] = 1;
+    elf[32] = 64; // e_phoff
+    elf[54] = 56;
+    elf[56] = 2;
+    let name_at = (64 + 2 * 56) as u64;
+    elf[64] = 1; // PT_LOAD
+    elf[68] = 4;
+    for (ph, kind) in [(64usize, 1u8), (64 + 56, 3)] {
+        elf[ph] = kind;
+        elf[ph + 4] = 4;
+        let at = if kind == 3 { name_at } else { 0 };
+        let len = if kind == 3 {
+            NAME.len() as u64
+        } else {
+            name_at
+        };
+        elf[ph + 8..ph + 16].copy_from_slice(&at.to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&at.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&len.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&len.to_le_bytes());
+    }
+    elf[name_at as usize..].copy_from_slice(NAME);
+    elf
+}
+
+/// DL1 (slice 1B): a program whose `PT_INTERP` names `libos.so` is started as `libos.so`, given the program, by the spawner's two routes: the one-shot
+/// loader, for a program at its VMO's start (the handle is narrowed) and part way in (a read-only child of the extent), and the resumable one (`Load`, the
+/// launcher's). The program is its headers only: the loader ends with the status of a failed load, which only a process that reached it can.
+fn a_dynamic_program_is_started_as_libos() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    // (a second run finds it held already, and closes the handle)
+    let _ = rt::spawn::set_interpreter(image);
+    let elf = dynamic_program();
+    let v = ok(sys::vmo_create(2), "the programs' VMO")?.a1 as u64;
+    for at in [0, 4096] {
+        ensure_eq!(
+            sys::vmo_write(v, at, elf.as_ptr(), elf.len()).status,
+            0,
+            "write the program at {}",
+            at
+        );
+    }
+    let startup = Startup::of(&[b"dyn"], &[])
+        .ok()
+        .and_then(|s| s.encode_inline().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    let unusable = LOAD_FAILED;
+    for at in [0u64, 4096] {
+        let p = rt::spawn::spawn_from_vmo_exact(v, at, elf.len() as u64, &startup, &[], 0)
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            exit_code_of(p, 2000)?,
+            unusable,
+            "libos ran for the program at {}",
+            at
+        );
+        sys::handle_close(p);
+        let program = rt::spawn::ImageRef {
+            vmo: v,
+            offset: at,
+            len: elf.len() as u64,
+        };
+        let mut load =
+            rt::spawn::Load::start(program, &startup, &[], 0, None).map_err(|_| msg_at(line!()))?;
+        let p = loop {
+            let Some(request) = load.handle() else {
+                return Err(msg_at(line!()));
+            };
+            ok(
+                sys::object_wait(request, sig::READABLE, sys::clock_get() + 2000),
+                "a read of the load",
+            )?;
+            match load.advance() {
+                rt::spawn::LoadStep::Waiting { .. } => {}
+                rt::spawn::LoadStep::Done(r) => break r.map_err(|_| msg_at(line!()))?,
+            }
+        };
+        ensure_eq!(
+            exit_code_of(p, 2000)?,
+            unusable,
+            "libos ran for the load at {}",
+            at
+        );
+        sys::handle_close(p);
+    }
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// T261 A5 (CNT1, OD158 (2)): the end-of-range counter boot's one test (`shard=e`, `make os-ktest-counters-end`, a soak target), with the kernel's
 /// counters started near their ends (`ff=` on the kernel line, which the harness checks through `##FF`). In order: processes that keep FP and vector
 /// patterns across preemption run with the token counters at their end (each state then gets the token that matches nothing, so it is always
@@ -42585,12 +43822,19 @@ fn start_launcher_with_jobs_limited(
         &[b"launcher"],
         &[],
         &[],
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+        ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (DL8: the programs it starts are dynamic: their `libos.so`)
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
     let p = image
-        .spawn(&bytes, &[theirs, theirs_jobs])
+        .spawn(&bytes, &[theirs, theirs_jobs, interpreter])
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -42659,12 +43903,20 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
             (Role::ServicePid, 3),
+            (Role::BootImage, 4),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (DL8: the programs it starts are dynamic: their `libos.so`)
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
     let lp = image
-        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2, binder], own)
+        .spawn_in(
+            &bytes,
+            &[theirs, theirs_jobs, theirs2, binder, interpreter],
+            own,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -43140,8 +44392,27 @@ fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
 
 /// `start_memfsd_in` with `env` in the startup message: none is the server as a boot starts it, with its ceilings from the machine's RAM.
 fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
+    start_memfsd_with(job, env, None)
+}
+
+/// [`start_memfsd_env`], giving the server `loader` to serve the loader service of its `/lib` on (DL1), as a session does.
+fn start_memfsd_with(
+    job: Option<u64>,
+    env: &[&str],
+    loader: Option<u64>,
+) -> Result<(u64, Fs, u64), Detail> {
+    start_memfsd_of(b"bin/memfsd", job, env, loader)
+}
+
+/// [`start_memfsd_with`] of the server that is the boot image's entry `server`.
+fn start_memfsd_of(
+    server: &[u8],
+    job: Option<u64>,
+    env: &[&str],
+    loader: Option<u64>,
+) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/memfsd")?;
+    let (off, len) = image_entry(bi, server)?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -43149,16 +44420,22 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
     };
     let (mine, theirs) = channel()?;
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    let mut roles = vec![(Role::ServiceFs, 0), (Role::BootImage, 1)];
+    let mut handles = vec![theirs, image_dup];
+    if let Some(l) = loader {
+        roles.push((Role::LoaderService, 2));
+        handles.push(l);
+    }
     let s = startup_of_vecs(
         vec![b"memfsd".to_vec()],
         env.iter().map(|e| e.as_bytes().to_vec()).collect(),
         vec![],
-        vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
+        roles,
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
-        Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
-        None => image.spawn(&bytes, &[theirs, image_dup]),
+        Some(j) => image.spawn_in(&bytes, &handles, j),
+        None => image.spawn(&bytes, &handles),
     };
     let p = spawned.map(track).map_err(|e| {
         let mut d = Detail::new();
@@ -43670,6 +44947,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"bomb".to_vec(),
             b"busybox".to_vec(),
             b"cat".to_vec(),
+            b"cdyn".to_vec(),
             b"clockd".to_vec(),
             b"consoled".to_vec(),
             b"crash".to_vec(),
@@ -43677,6 +44955,10 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"devd".to_vec(),
             b"devmgr".to_vec(),
             b"dhcpc".to_vec(),
+            b"dltest".to_vec(),
+            b"dynmissing".to_vec(),
+            b"dyntest".to_vec(),
+            b"dynversion".to_vec(),
             b"echo".to_vec(),
             b"fetch".to_vec(),
             b"forkbomb".to_vec(),
@@ -43699,6 +44981,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"netinfo".to_vec(),
             b"netsup".to_vec(),
             b"nproc".to_vec(),
+            b"oshello".to_vec(),
             b"pidd".to_vec(),
             b"ping".to_vec(),
             b"probe".to_vec(),
@@ -46409,80 +47692,124 @@ fn a_large_request_is_read_with_no_memory(
 }
 
 fn clockd_and_rngd_out_of_memory() -> Outcome {
-    let requests = [
-        (
-            &b"clockd"[..],
-            proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?,
-        ),
-        (
-            b"rngd",
-            proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?,
-        ),
-    ];
-    for (name, probe) in requests {
-        let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
-        let j = server_job()?;
-        // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
-        let (dm, dm_theirs) = channel()?;
-        sys::handle_close(dm);
-        // the test is the registry: it takes the listener the server publishes
-        let (reg, reg_theirs) = channel()?;
-        let s = Startup::with(
-            &[name],
-            &[],
-            &[],
-            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        )
-        .unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
-        let mut procs = KillProcsOnDrop(vec![p]);
-        ensure_eq!(
-            st(sys::object_wait(
-                reg,
-                sig::READABLE,
-                sys::clock_get() + 10_000
-            )),
-            Some(S::Ok),
-            "the server publishes its name"
-        );
-        let mut buf = [0u8; 256];
-        let mut hs = [0u64; 1];
-        let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
-        ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
-        let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
-        let reply = proto::file::Reply {
-            txid: req.txid,
-            status: 0,
-            a: 0,
-            payload: &[],
-        }
-        .encode()
-        .map_err(|_| msg_at(line!()))?;
-        // (a publish is a call: it is answered by the reply id the read gave)
-        ensure_eq!(
-            st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
-            Some(S::Ok),
-            "the publish is answered"
-        );
-        let want = if name == b"clockd" {
-            proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
-                .map_err(|_| msg_at(line!()))?
-                .to_vec()
-        } else {
-            proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
-                .map_err(|_| msg_at(line!()))?
-                .to_vec()
-        };
-        a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
-        fill_a_listener(what, p, j, hs[0], &probe)?;
-        procs.done(p);
-        kill_process_and_wait(p, -1);
-        sys::handle_close(p);
-        for h in [hs[0], reg, j] {
-            sys::handle_close(h);
-        }
+    server_with_no_device_out_of_memory(b"clockd")?;
+    server_with_no_device_out_of_memory(b"rngd")
+}
+
+/// `name` (`clockd` or `rngd`), started with no device, in a job whose pages are capped: it serves, refuses for memory and serves again.
+fn server_with_no_device_out_of_memory(name: &[u8]) -> Outcome {
+    let probe = if name == b"clockd" {
+        proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?
+    } else {
+        proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?
+    };
+    let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
+    let (dm, dm_theirs) = channel()?;
+    sys::handle_close(dm);
+    // the test is the registry: it takes the listener the server publishes
+    let (reg, reg_theirs) = channel()?;
+    let s = Startup::with(
+        &[name],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
+    let mut procs = KillProcsOnDrop(vec![p]);
+    ensure_eq!(
+        st(sys::object_wait(
+            reg,
+            sig::READABLE,
+            sys::clock_get() + 10_000
+        )),
+        Some(S::Ok),
+        "the server publishes its name"
+    );
+    let mut buf = [0u8; 256];
+    let mut hs = [0u64; 1];
+    let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
+    ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
+    let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    let reply = proto::file::Reply {
+        txid: req.txid,
+        status: 0,
+        a: 0,
+        payload: &[],
     }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    // (a publish is a call: it is answered by the reply id the read gave)
+    ensure_eq!(
+        st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
+        Some(S::Ok),
+        "the publish is answered"
+    );
+    let want = if name == b"clockd" {
+        proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
+            .map_err(|_| msg_at(line!()))?
+            .to_vec()
+    } else {
+        proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
+            .map_err(|_| msg_at(line!()))?
+            .to_vec()
+    };
+    if name == b"clockd" {
+        let c = MemdRig::client(hs[0])?;
+        let got = answer_of(c, &probe)?.ok_or_else(|| msg_at(line!()))?;
+        sys::handle_close(c);
+        ensure_eq!(
+            proto::clock::decode_reply(&got).map(|(txid, status, ..)| (txid, status)),
+            Some((1, proto::clock::status::OK)),
+            "clockd answers Now"
+        );
+    }
+    a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
+    fill_a_listener(what, p, j, hs[0], &probe)?;
+    procs.done(p);
+    kill_process_and_wait(p, -1);
+    sys::handle_close(p);
+    for h in [hs[0], reg, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DL8 8C: `clockd` is a dynamic program (its interpreter is `libos.so`, whose system surface, `LIBOS_SYSTEM`, is its heap, its startup message and its
+/// panic), and as one it answers `Now`, refuses for memory in a capped job and serves again.
+fn a_daemon_linked_dynamically_serves_and_refuses_for_memory() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/clockd")?;
+    let program = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    ensure!(
+        matches!(
+            kshared::elf::interpreter_source(program.as_slice(), b"libos.so"),
+            Ok(kshared::elf::Interpreter::Named)
+        ),
+        "bin/clockd does not name libos.so as its interpreter"
+    );
+    server_with_no_device_out_of_memory(b"clockd")?;
+    // (and it ends on a panic as every dynamic program does: `scripts/os_boot_test.py` holds the `##TRACE` line to name `clockd`'s own `app_main`)
+    let s = startup_of_vecs(
+        vec![b"clockd".to_vec()],
+        vec![b"FAULT=panic".to_vec()],
+        vec![],
+        vec![],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    let p = spawn_in_job(b"clockd", &bytes, &[], j)?;
+    wait_ended(p, 10_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit status"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -47543,6 +48870,66 @@ fn a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2() -> Outcome {
 /// OT1: and one started with no bundle has them at 0, 1 and 2.
 fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
     dead_end_case("none", false, Given::Nothing)
+}
+
+/// What `oshello` prints, linked either way.
+const OSHELLO_WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
+
+/// famlock F3: the loader in `libos.so` reads an image that is a VMO with `vmo_read`, straight into the mapped piece: a dynamic program's start makes no
+/// read request (`vmo_read_async`, kept for a File, which has no `vmo_read`). By the census's entries of the two calls across a run of `dyntest` (the
+/// program, `libos.so` and a library of the loader service), after a first run. Skipped, with a line, on a kernel whose census is off.
+fn a_dynamic_start_from_a_vmo_makes_no_read_request() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::VMO_READ_ASYNC, 0) == u64::MAX {
+        println!("a_dynamic_start_from_a_vmo_makes_no_read_request: skipped, the census is off");
+        return Ok(());
+    }
+    let run = || {
+        dynamic_case(
+            b"bin/dyntest",
+            &[b"/bin/dyntest", b"hello"],
+            0,
+            "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
+        )
+    };
+    run()?;
+    let calls = [
+        nr::VMO_READ_ASYNC,
+        nr::VMO_READ_RESULT,
+        nr::VMO_READ,
+        nr::VMO_WRITE,
+    ];
+    let before = calls.map(|c| census_cell(353, c, 0));
+    run()?;
+    let after = calls.map(|c| census_cell(353, c, 0));
+    let d: [u64; 4] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+    println!(
+        "famlock: a dynamic start: vmo_read_async {}, vmo_read_result {}, vmo_read {}, vmo_write {}",
+        d[0], d[1], d[2], d[3]
+    );
+    ensure_eq!(d[0], 0, "read requests of a start from VMOs");
+    ensure!(d[2] > 0, "the census counted no vmo_read");
+    Ok(())
+}
+
+/// DL6: `oshello` (`apps/`) depends on the `os` crate alone: its entry, arguments and environment, a file written and read back in the working directory, a
+/// socket pair, and a child it starts with `posix_spawn` and waits for, all through the C ABI of the library.
+fn a_program_built_on_os_alone_runs() -> Outcome {
+    let (code, out) = image_case(
+        b"bin/oshello",
+        &[b"/bin/oshello", b"one", b"two"],
+        u64::MAX,
+        None,
+        true,
+        true,
+        Given::Harness,
+    )?;
+    if code != 0 || out != OSHELLO_WANT.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "oshello");
+    ensure!(out == OSHELLO_WANT.as_bytes(), "the transcript");
+    Ok(())
 }
 
 /// OT1: the fill happens once, at start: a running program that closes 0 or 1 gets that number from its next `open` or `dup`; what it starts (`posix_spawn`, with descriptors
@@ -50375,9 +51762,8 @@ fn a_start_from_a_silent_pager_stops_nobody() -> Outcome {
     }
 
     // a pager that holds back one page in the middle of the text
-    let parsed = kshared::elf::parse(&image).map_err(|e| detail(&format!("parse ctest: {e:?}")))?;
-    let text = parsed
-        .segments
+    let segments = program_segments(&image[..])?;
+    let text = segments
         .iter()
         .find(|s| s.perms.exec)
         .ok_or_else(|| msg_at(line!()))?;
@@ -52403,8 +53789,8 @@ impl BlkRig {
 
     /// The same for the disk at `slot` of bus 0.
     fn spawn_at(&self, slot: u64) -> Result<BlkDriver, Detail> {
+        // (DL8: `blkd` is dynamic, and is started from the image's VMO: its loader is given the program as a view of it, which bytes have none of)
         let (off, len) = image_entry(self.bi, b"bin/blkd")?;
-        let image = rt::spawn::read_bytes(self.bi, off, len).ok_or_else(|| msg_at(line!()))?;
         let conn = devmgr_connect(self.mgr_ch, 1)?;
         let dj = match job(self.job, u64::MAX, u64::MAX, u64::MAX) {
             Ok(j) => j,
@@ -52474,7 +53860,7 @@ impl BlkRig {
             let (mine, theirs) = channel()?;
             hs.push(theirs);
             // (exactly these handles: a driver gets no debug resource; spawn consumes them whatever happens)
-            match rt::spawn::spawn_in_exact(&image, &bytes, &hs, dj) {
+            match rt::spawn::spawn_from_vmo_exact(self.bi, off, len, &bytes, &hs, dj) {
                 Ok(p) => Ok((p, mine)),
                 Err(e) => {
                     sys::handle_close(mine);
@@ -61055,13 +62441,16 @@ fn a_sessions_services_share_their_text() -> Outcome {
     for name in [&b"bin/sh"[..], b"bin/memfsd", b"bin/launcher"] {
         let (off, len) = image_entry(bi, name)?;
         let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read a service"))?;
-        let parsed = kshared::elf::parse(&bytes).map_err(|_| msg_at(line!()))?;
-        shared += parsed
-            .segments
-            .iter()
-            .filter(|s| !s.perms.write && s.memsz == s.filesz)
-            .map(|s| s.pages().1 - s.pages().0)
-            .sum::<u64>();
+        // (the program headers by hand: the services are dynamic programs, which the spawner's parser refuses, and the loader's is not the suite's)
+        let (phoff, phnum) = (le(&bytes, 32, 8) as usize, le(&bytes, 56, 2) as usize);
+        for ph in bytes[phoff..].as_chunks::<56>().0.iter().take(phnum) {
+            let (flags, va) = (le(ph, 4, 4), le(ph, 16, 8));
+            let (filesz, memsz) = (le(ph, 32, 8), le(ph, 40, 8));
+            // (PT_LOAD, not writable, all of it in the file)
+            if le(ph, 0, 4) == 1 && flags & 2 == 0 && memsz == filesz {
+                shared += (va + memsz).div_ceil(4096) - va / 4096;
+            }
+        }
     }
     ensure!(
         shared > 100,
@@ -72391,16 +73780,71 @@ fn child_footprint() -> Result<u64, Detail> {
     })
 }
 
-/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows).
+/// The `PT_LOAD` segments of the program `src` holds. A dynamic program's too, which `kshared::elf` refuses (its loader is `libos.so`).
+fn program_segments<S: kshared::elf::Source + ?Sized>(
+    src: &S,
+) -> Result<Vec<kshared::elf::Segment>, Detail> {
+    let mut head = [0u8; 64];
+    ensure!(
+        src.read(0, &mut head) && head.starts_with(b"\x7fELF"),
+        "an ELF header"
+    );
+    let (phoff, count) = (le(&head, 32, 8), le(&head, 56, 2));
+    let mut out = Vec::new();
+    for i in 0..count {
+        let mut ph = [0u8; 56];
+        ensure!(src.read(phoff + i * 56, &mut ph), "a program header");
+        // (PT_LOAD)
+        if le(&ph, 0, 4) != 1 {
+            continue;
+        }
+        let flags = le(&ph, 4, 4);
+        out.push(kshared::elf::Segment {
+            offset: le(&ph, 8, 8),
+            vaddr: le(&ph, 16, 8),
+            filesz: le(&ph, 32, 8),
+            memsz: le(&ph, 40, 8),
+            perms: kshared::perms::Perms {
+                read: flags & 4 != 0,
+                write: flags & 2 != 0,
+                exec: flags & 1 != 0,
+                user: true,
+            },
+        });
+    }
+    ensure!(!out.is_empty(), "a segment to load");
+    Ok(out)
+}
+
+/// Whether the program `src` holds is dynamic.
+fn is_dynamic<S: kshared::elf::Source + ?Sized>(src: &S) -> Result<bool, Detail> {
+    kshared::elf::interpreter_source(src, b"libos.so")
+        .map(|i| i == kshared::elf::Interpreter::Named)
+        .map_err(|e| detail(&format!("the image's interpreter: {e:?}")))
+}
+
+/// The pages of `libos.so` that each process running it has of its own: its writable segments (`libos/budget.txt`).
+fn libos_private_pages() -> Result<u64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"lib/libos.so")?;
+    let src = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("read libos.so"))?;
+    let segments = program_segments(&src)?;
+    let own = segments.iter().filter(|s| s.perms.write);
+    Ok(own.map(|s| s.pages().1 - s.pages().0).sum())
+}
+
+/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows);
+/// of a dynamic program, `libos.so`'s private pages too.
 fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed =
-        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
-    for seg in &parsed.segments {
+    for seg in &program_segments(&src)? {
         let (first, end) = seg.pages();
         pages += end - first;
+    }
+    if is_dynamic(&src)? {
+        pages += libos_private_pages()?;
     }
     Ok(pages)
 }
@@ -72409,10 +73853,8 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
 fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed =
-        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut shared = 0;
-    for seg in &parsed.segments {
+    for seg in &program_segments(&src)? {
         if !seg.perms.write && seg.memsz == seg.filesz {
             let (first, end) = seg.pages();
             shared += end - first;
@@ -72556,7 +73998,12 @@ fn serve_spawns(
         }
         for &(role, h, rights) in given {
             roles.push((role, give.len() as u32));
-            give.push(ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64);
+            // (a loader service is a channel of its own for each program, cloned as a launcher clones one)
+            give.push(if role == Role::LoaderService {
+                rt::ldsvc::clone_of(h, 0).map_err(|_| msg_at(line!()))?
+            } else {
+                ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64
+            });
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -72665,6 +74112,263 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     )
 }
 
+/// The file server's job holds at most this much more after the last start than after the first (measured: no page more). A copy of two pages a start,
+/// paid by it, is 38.
+const OWNER_NOISE_PAGES: u64 = 8;
+
+/// The file server is a program with a heap of its own, which grows by a chunk (`heapcore::CHUNK_PAGES`) where its records of a second instance no longer
+/// fit what it has: allowed once, between the first start and the second, and never again (a copy paid a start would show from the second on).
+const SERVER_HEAP_CHUNK_PAGES: u64 = 64;
+
+/// The instances of each program that [`n_instances_share_their_images`] has alive at once.
+const SHARERS: usize = 20;
+
+/// What each start of [`sharers`] left charged, in pages: the instance's own job, the file server's (the owner of the program's File), and what the
+/// machine's commit fell by, which counts every owner, `libos.so`'s image among them.
+struct Sharing {
+    own: [u64; SHARERS],
+    owner: [u64; SHARERS],
+    machine: [u64; SHARERS],
+}
+
+fn commit_room() -> Result<u64, Detail> {
+    sys::machine()
+        .map(|m| m.commit_room)
+        .map_err(|_| detail("the machine's commit"))
+}
+
+/// Start [`SHARERS`] instances of `name` in `dir` with `args`, each from a File of its own and in a job of its own, read what each start charged once
+/// the instance has said it is running (`ready`), and end them all when the last is up. `service`: the loader service of a dynamic program.
+fn sharers(
+    dir: &mut Fs,
+    name: &[u8],
+    args: &[&[u8]],
+    service: Option<u64>,
+    owner_job: u64,
+    ready: impl Fn(&Running) -> Outcome,
+) -> Result<Sharing, Detail> {
+    let mut seen = Sharing {
+        own: [0; SHARERS],
+        owner: [0; SHARERS],
+        machine: [0; SHARERS],
+    };
+    let mut alive = Vec::new();
+    let root = root_job()?;
+    for i in 0..SHARERS {
+        // (read before the File is asked for, so that a copy the file server made in answering is in the fall)
+        let before = commit_room()?;
+        let (x, len) = exec_file(dir, name)?.map_err(|s| detail(&format!("the exec form: {s}")))?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        // (a failure below ends every instance started so far: their jobs are killed as `alive` is dropped)
+        let guard = KillOnDrop(j);
+        let (in_w, in_r) = socket()?;
+        let (out_r, out_w) = socket()?;
+        let mut roles = vec![(Role::Descriptors, 0)];
+        let mut handles = vec![stdio_bundle(Some(in_r), out_w)?];
+        if let Some(ch) = service {
+            roles.push((Role::LoaderService, 1));
+            handles.push(rt::ldsvc::clone_of(ch, 0).map_err(|_| msg_at(line!()))?);
+        }
+        let s = startup_of_vecs(
+            args.iter().map(|a| a.to_vec()).collect(),
+            vec![],
+            vec![],
+            roles,
+        );
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let proc = load_file(x, len, &bytes, &handles, j)?;
+        sys::handle_close(x);
+        let p = Running {
+            proc,
+            input: in_w,
+            output: out_r,
+        };
+        ready(&p)?;
+        seen.own[i] = job_use(j, R::Pages)?.0;
+        seen.owner[i] = job_use(owner_job, R::Pages)?.0;
+        seen.machine[i] = before.saturating_sub(commit_room()?);
+        alive.push((p, guard));
+    }
+    for (p, mut guard) in alive {
+        p.end(false)?;
+        sys::handle_close(guard.0);
+        guard.0 = 0;
+    }
+    sys::handle_close(root);
+    Ok(seen)
+}
+
+/// The pages of the segments of the boot image's `name` that an instance does not share (what it writes, or what is not whole pages of the file) and of
+/// those it does, from its program headers (read here: the loaders under test have their own readers).
+fn private_and_shared_pages(bi: u64, name: &[u8]) -> Result<(u64, u64), Detail> {
+    let (off, len) = image_entry(bi, name)?;
+    let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the image"))?;
+    let word = |at: usize, n: usize| -> Result<u64, Detail> {
+        let b = bytes.get(at..at + n).ok_or_else(|| msg_at(line!()))?;
+        Ok(b.iter().rev().fold(0, |v, &b| v << 8 | u64::from(b)))
+    };
+    let (table, size, count) = (word(32, 8)?, word(54, 2)?, word(56, 2)?);
+    let (mut private, mut shared) = (0, 0);
+    for i in 0..count {
+        let h = (table + i * size) as usize;
+        // (PT_LOAD; PF_W)
+        if word(h, 4)? != 1 {
+            continue;
+        }
+        let write = word(h + 4, 4)? & 2 != 0;
+        let (vaddr, filesz, memsz) = (word(h + 16, 8)?, word(h + 32, 8)?, word(h + 40, 8)?);
+        let pages = (vaddr + memsz).div_ceil(4096) - vaddr / 4096;
+        if !write && memsz == filesz {
+            shared += pages;
+        } else {
+            private += pages;
+        }
+    }
+    Ok((private, shared))
+}
+
+/// What a dynamic instance's job is charged beyond its modules' own pages and the committed top of its stack, at most: its first heap, thread blocks and
+/// page tables (64 pages measured). Far under `libos.so`'s text, so that a copy of it does not fit; a copy of `dyntest`'s or `libdyna.so`'s two text
+/// pages, charged to the instance, would fit.
+const DYNAMIC_OVERHEAD_PAGES: u64 = 96;
+
+/// What a start may move in the machine's commit beside the instance's own job (25 pages measured): this suite's own sockets and job, and the server's
+/// records of one more File and connection. Judged on the median of the starts, as a single start can take a chunk of a cache.
+const START_NOISE_PAGES: u64 = 48;
+
+/// What the job of one instance of the program `bytes` is charged when nothing of it can be shared: started from a VMO that can be written.
+fn copied_instance(bytes: &[u8]) -> Result<u64, Detail> {
+    let copy = vmo((bytes.len() as u64).div_ceil(4096))?;
+    ensure_eq!(sys::vmo_write_all(copy, 0, bytes), 0, "the copy");
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let mut guard = KillOnDrop(j);
+    let (start, input, output, std) = hello_startup(&[b"hello"])?;
+    let proc = load_file(copy, bytes.len() as u64, &start, &[std], j)?;
+    sys::handle_close(copy);
+    let p = Running {
+        proc,
+        input,
+        output,
+    };
+    p.answers()?;
+    let own = job_use(j, R::Pages)?.0;
+    p.end(false)?;
+    sys::handle_close(j);
+    guard.0 = 0;
+    Ok(own)
+}
+
+/// DL9: twenty instances of a program, and of one that uses `libos.so` (`dyntest`, with `libdyna.so` of the file server's `/lib`), share their images,
+/// by the charges: each instance's job is charged its private pages alone, the owner of the program's File is charged no more after the first, and the
+/// machine's commit falls by what the instance's job is charged, whoever else might have paid for a copy.
+fn n_instances_share_their_images() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let root = root_job()?;
+    let mj = job(root, 1, 16, 8192)?;
+    sys::handle_close(root);
+    let (ch, theirs) = channel()?;
+    let (_p, mut fsroot, _bi) = start_memfsd_with(
+        Some(mj),
+        &[
+            "TMP_NODES=8192",
+            "TMP_BYTES=8388608",
+            "TMP_FILE=4194304",
+            "TMP_META=2097152",
+        ],
+        Some(theirs),
+    )?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let mut tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let hello = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read hello"))?;
+    write_file(&mut tmp, b"s", &hello)?;
+    let (off, len) = image_entry(bi, b"bin/dyntest")?;
+    let dyntest = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read dyntest"))?;
+    write_file(&mut tmp, b"d", &dyntest)?;
+    let copied = copied_instance(&hello)?;
+    let plain = sharers(&mut tmp, b"s", &[b"hello"], None, mj, Running::answers)?;
+    let linked = sharers(&mut tmp, b"d", &[b"dyntest", b"hold"], Some(ch), mj, |p| {
+        let mut said = Vec::new();
+        let mut buf = [0u8; 64];
+        while !said.ends_with(b"ready\n") {
+            let n = rt::io::read(p.output, &mut buf).map_err(|_| msg_at(line!()))?;
+            ensure!(
+                n != 0,
+                "the program ended: {:?}",
+                String::from_utf8_lossy(&said)
+            );
+            said.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    })?;
+    sys::handle_close(ch);
+
+    let (hello_private, hello_shared) = private_and_shared_pages(bi, b"bin/hello")?;
+    let mut dyn_private = 0;
+    let mut dyn_shared = 0;
+    for name in [&b"bin/dyntest"[..], b"lib/libos.so", b"lib/libdyna.so"] {
+        let (p, s) = private_and_shared_pages(bi, name)?;
+        dyn_private += p;
+        dyn_shared += s;
+    }
+    println!(
+        "share: {SHARERS} of hello: {hello_private} private and {hello_shared} shared pages of image; one copied {copied}; each job {:?}; the owner {:?}; the machine {:?}",
+        plain.own, plain.owner, plain.machine
+    );
+    println!(
+        "share: {SHARERS} of dyntest: {dyn_private} private and {dyn_shared} shared pages of image; each job {:?}; the owner {:?}; the machine {:?}",
+        linked.own, linked.owner, linked.machine
+    );
+    // (`hello` grows its heap, so its private pages are said against an instance of it that shares nothing; a dynamic program cannot be made to share
+    // nothing, so its own are said against its modules' writable segments)
+    for (seen, shared, floor, most) in [
+        (
+            &plain,
+            hello_shared,
+            START_NOISE_PAGES,
+            copied.saturating_sub(hello_shared) + 8,
+        ),
+        (
+            &linked,
+            dyn_shared,
+            START_NOISE_PAGES + DYNAMIC_OVERHEAD_PAGES,
+            dyn_private + abi::user::STACK_COMMIT_INITIAL + DYNAMIC_OVERHEAD_PAGES,
+        ),
+    ] {
+        ensure!(
+            shared > floor,
+            "there is enough to share to be told apart: {shared} pages"
+        );
+        for (i, &own) in seen.own.iter().enumerate().skip(1) {
+            ensure!(
+                own <= most,
+                "instance {i} is charged {own} pages, more than its private ones ({most})"
+            );
+        }
+        let mut beside: Vec<u64> = (1..SHARERS)
+            .map(|i| seen.machine[i].saturating_sub(seen.own[i]))
+            .collect();
+        beside.sort_unstable();
+        ensure!(
+            beside[beside.len() / 2] <= START_NOISE_PAGES,
+            "a start takes of the machine what its job is charged: {beside:?} beside it"
+        );
+        ensure!(
+            seen.owner[1] <= seen.owner[0] + SERVER_HEAP_CHUNK_PAGES + OWNER_NOISE_PAGES
+                && seen.owner[SHARERS - 1] <= seen.owner[1] + OWNER_NOISE_PAGES,
+            "the owner of the program's file is charged no more after the first: {:?}",
+            seen.owner
+        );
+    }
+    Ok(())
+}
+
 /// DL4: the same of a program started from a file: from a File of the exec form its text and plain read-only data are the file's pages, and from the same
 /// bytes in a VMO anyone can write they are a copy. The second start from the exec File charges its job for no page of them, and the
 /// file's owner for none either.
@@ -72742,7 +74446,8 @@ fn programs_of_one_file_share_their_text() -> Outcome {
 /// read-only data executable.
 fn two_instances_of_a_program_share_their_text() -> Outcome {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    // (a static program: this test maps it by hand, as the loader of a static program does)
+    let (off, len) = image_entry(bi, b"bin/probe")?;
     let boot = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
     // (the same bytes where this process could write them: an ordinary VMO)
     let writable = vmo(len.div_ceil(4096))?;
@@ -72760,7 +74465,7 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
         .filter(|s| !s.perms.write && s.memsz == s.filesz)
         .map(|s| s.pages().1 - s.pages().0)
         .sum();
-    ensure!(shared > 100, "ctest has text to share: {shared} pages");
+    ensure!(shared > 100, "probe has text to share: {shared} pages");
     // (what is shared, and what is a copy of the process's own that ends read-only, RELRO)
     let read_only: u64 = parsed
         .segments
@@ -72861,6 +74566,220 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
     let _ = sys::process_unmap(me, at);
     sys::handle_close(v);
     programs_of_one_file_share_their_text()
+}
+
+/// A program of the boot image started with `words`, its standard output read to the end, and seen to exit 0 (DL10).
+fn boot_program_ran(image: rt::spawn::ImageRef, words: &[&[u8]]) -> Outcome {
+    let (out_mine, out_theirs) = socket()?;
+    let s =
+        Startup::with(words, &[], &[], &[(Role::Descriptors, 0)]).map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(&bytes, &[std_bundle(None, Some(out_theirs), None)?])
+        .map_err(|_| msg_at(line!()))?;
+    let ran = read_to_end(out_mine).and_then(|_| wait_ended(p, 60_000));
+    let code = sys::process_exit_code(p).a1 as i64;
+    if ran.is_err() {
+        sys::process_kill(p, 0);
+    }
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    ran?;
+    ensure_eq!(code, 0, "the program exits 0");
+    Ok(())
+}
+
+static SPAWNERS_IMAGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SPAWNERS_LEFT: AtomicU64 = AtomicU64::new(0);
+static SPAWNERS_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// One of the four threads that spawn at once: `arg` 0 is `echo`, 1 `busybox true`, 50 times.
+extern "C" fn spawner_of_programs(arg: usize) -> ! {
+    let image = rt::spawn::ImageRef {
+        vmo: SPAWNERS_IMAGE[0].load(Ordering::SeqCst),
+        offset: SPAWNERS_IMAGE[1].load(Ordering::SeqCst),
+        len: SPAWNERS_IMAGE[2].load(Ordering::SeqCst),
+    };
+    let words: &[&[u8]] = if arg == 0 {
+        &[b"echo", b"x"]
+    } else {
+        &[b"busybox", b"true"]
+    };
+    for _ in 0..50 {
+        if boot_program_ran(image, words).is_err() {
+            SPAWNERS_FAILED.fetch_add(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    SPAWNERS_LEFT.fetch_sub(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A program `boot_family_takes_per_spawn` measures: its name, its image and the words it is started with.
+type MeasuredProgram = (&'static [u8], rt::spawn::ImageRef, &'static [&'static [u8]]);
+
+/// DL10: what starting and ending a dynamic program of the boot image does to the lock of the boot image's family, which every program comes to:
+/// takes by census path (`debug_stat` 478, 479), takes found held (248), instruction-cache syncs (111), remote TLB fences (481) and, where the counter is exact
+/// (one hart under `-icount`), instructions.
+fn boot_family_takes_per_spawn() -> Outcome {
+    const SPAWNS: u64 = 20;
+    let bi = boot_image_vmo()?;
+    let mut programs: Vec<MeasuredProgram> = Vec::new();
+    let (off, len) = image_entry(bi, b"bin/echo")?;
+    programs.push((
+        b"echo",
+        rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        },
+        &[b"echo", b"x"],
+    ));
+    let (off, len) = image_entry(bi, b"bin/busybox")?;
+    // (a stub of a few hundred bytes where the third-party sources are not fetched, as in CI)
+    if len > 100 * 1024 {
+        programs.push((
+            b"busybox",
+            rt::spawn::ImageRef {
+                vmo: bi,
+                offset: off,
+                len,
+            },
+            &[b"busybox", b"true"],
+        ));
+    } else {
+        println!("famlock: busybox is a stub here: not measured");
+    }
+    let stat = |which: u64, a: u64| {
+        rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                a as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+        .a1 as u64
+    };
+    for (name, image, words) in &programs {
+        let name = core::str::from_utf8(name).unwrap_or("?");
+        for _ in 0..3 {
+            boot_program_ran(*image, words)?;
+        }
+        nap_ticks(20);
+        ensure_eq!(stat(478, bi), 1, "the boot image's family is watched");
+        let before = (
+            stat(480, bi),
+            family_spins_of(bi),
+            sys::debug_stat(111),
+            sys::debug_stat(481),
+            instret(),
+        );
+        let frozen_flushes = sys::debug_stat(482);
+        for _ in 0..SPAWNS {
+            boot_program_ran(*image, words)?;
+        }
+        // (a hart's own counter: it says something only on one hart, under `-icount`)
+        let instructions = instret().wrapping_sub(before.4);
+        // (the memory worker's drain of what the last child left)
+        nap_ticks(20);
+        let after = (
+            stat(480, bi),
+            family_spins_of(bi),
+            sys::debug_stat(111),
+            sys::debug_stat(481),
+        );
+        println!(
+            "famlock: {name}: per spawn and exit over {SPAWNS}: takes {}, found held {}, icache syncs {}, remote fences {}, instructions {}",
+            (after.0 - before.0) / SPAWNS,
+            (after.1 - before.1) / SPAWNS,
+            (after.2 - before.2) / SPAWNS,
+            (after.3 - before.3) / SPAWNS,
+            instructions / SPAWNS,
+        );
+        let mut sum = 0;
+        for path in 0..512 {
+            let n = stat(479, path);
+            if n != 0 {
+                sum += n;
+                // (past the calls: `census::path` of the kernel)
+                let call = rt::abi::syscall::name(path as usize).unwrap_or_else(|| {
+                    match path.checked_sub(rt::abi::syscall::LIMIT as u64) {
+                        Some(2) => "page_fault_quiet",
+                        Some(3) => "page_fault_full",
+                        Some(6) => "return_tail",
+                        Some(13) => "reclaim_pass",
+                        Some(16) => "object_cleanup",
+                        Some(19) => "teardown_worker",
+                        Some(21) => "first_run",
+                        Some(15) => "thread_end",
+                        Some(18) => "memory_worker",
+                        _ => "another path",
+                    }
+                });
+                println!("famlock: {name}:   path {path} ({call}): {n} takes in {SPAWNS}");
+            }
+        }
+        ensure!(sum > 0, "no take of the boot image's family was counted");
+        // (a process's end lets the boot image's family go before it flushes, and so before it asks any other hart to fence)
+        ensure_eq!(
+            sys::debug_stat(482).wrapping_sub(frozen_flushes),
+            0,
+            "teardown flushes made with the boot image's family locked"
+        );
+        // (a program's text and read-only data are the boot image's frozen frames: a fault on them takes no lock of its family)
+        let limit = rt::abi::syscall::LIMIT as u64;
+        ensure_eq!(
+            stat(479, limit + 2) + stat(479, limit + 3),
+            0,
+            "page faults took the boot image's family's lock"
+        );
+    }
+    // (four threads at once: how often the lock is found held)
+    for (i, (name, image, _)) in programs.iter().enumerate() {
+        SPAWNERS_IMAGE[0].store(image.vmo, Ordering::SeqCst);
+        SPAWNERS_IMAGE[1].store(image.offset, Ordering::SeqCst);
+        SPAWNERS_IMAGE[2].store(image.len, Ordering::SeqCst);
+        SPAWNERS_FAILED.store(0, Ordering::SeqCst);
+        SPAWNERS_LEFT.store(4, Ordering::SeqCst);
+        let before = (stat(480, bi), family_spins_of(bi));
+        let mut threads = Vec::new();
+        let mut refused = None;
+        for _ in 0..4 {
+            match new_thread(spawner_of_programs, i) {
+                Ok(t) => threads.push(t),
+                // (the threads already made are waited for before the test ends)
+                Err(e) => {
+                    SPAWNERS_LEFT.fetch_sub(1, Ordering::SeqCst);
+                    refused = Some(e);
+                }
+            }
+        }
+        let mut waited = 0;
+        while SPAWNERS_LEFT.load(Ordering::SeqCst) != 0 {
+            ensure!(waited < 12_000, "the spawners did not finish");
+            waited += 1;
+            nap_ticks(10);
+        }
+        for t in threads {
+            wait_signal(t, sig::TERMINATED, 60_000, "a spawner thread ended")?;
+            sys::handle_close(t);
+        }
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        ensure_eq!(SPAWNERS_FAILED.load(Ordering::SeqCst), 0, "a spawn failed");
+        println!(
+            "famlock: {}: 200 spawns by 4 threads: takes {}, found held {}",
+            core::str::from_utf8(name).unwrap_or("?"),
+            stat(480, bi) - before.0,
+            family_spins_of(bi) - before.1,
+        );
+    }
+    Ok(())
 }
 
 /// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
@@ -75249,8 +77168,29 @@ fn ctest_case_bundle(
     capture: bool,
     given: Given,
 ) -> Result<(i64, Vec<u8>), Detail> {
+    image_case(
+        b"bin/ctest",
+        args,
+        extra_pages,
+        ipc_bytes,
+        spawns,
+        capture,
+        given,
+    )
+}
+
+/// [`ctest_case_bundle`] for the program `bin` of the boot image.
+fn image_case(
+    bin: &[u8],
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+    capture: bool,
+    given: Given,
+) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let (off, len) = image_entry(bi, bin)?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -75305,6 +77245,24 @@ fn ctest_case_bundle(
         roles.push((Role::ServiceSpawn, give.len() as u32));
         give.push(spawn_theirs);
     }
+    // (DL1: a dynamic program is started as `libos.so`, asks its libraries of a channel of its own, and says a failed load on the debug line)
+    let loader = match DYNAMIC_BINS.contains(&bin) {
+        true => {
+            let loader = loader_for_children(bi)?;
+            roles.push((Role::LoaderService, give.len() as u32));
+            give.push(rt::ldsvc::clone_of(loader.0, 0).map_err(|_| msg_at(line!()))?);
+            roles.push((Role::Debug, give.len() as u32));
+            give.push(
+                ok(
+                    sys::handle_duplicate(rt::debug::handle(), Rights::SAME.0),
+                    "dup",
+                )?
+                .a1 as u64,
+            );
+            Some(loader)
+        }
+        false => None,
+    };
     // (what it prints is captured by a bundle of the harness's own, so a test that brings a bundle captures nothing)
     ensure!(
         !capture || matches!(given, Given::Harness),
@@ -75335,6 +77293,7 @@ fn ctest_case_bundle(
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
         | (Some(&b"sigctx"), Some(&b"server"))
         | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
+        (Some(&b"fork"), _) if bin == b"bin/dyntest" => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -75363,7 +77322,16 @@ fn ctest_case_bundle(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &[])?;
+        let given: Vec<(Role, u64, u32)> = loader
+            .iter()
+            .flat_map(|l| {
+                [
+                    (Role::LoaderService, l.0, Rights::SAME.0),
+                    (Role::Debug, rt::debug::handle(), Rights::SAME.0),
+                ]
+            })
+            .collect();
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &given)?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
@@ -75381,6 +77349,9 @@ fn ctest_case_bundle(
     }
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
+    if let Some(loader) = loader {
+        loader_done(loader)?;
+    }
     let printed = if capture {
         read_to_end(out_mine)?
     } else {
@@ -85800,8 +87771,17 @@ pub fn app_main() -> i32 {
             a_c_program_waits_for_200_children_by_events,
         ),
         (
+            "n_instances_share_their_images",
+            n_instances_share_their_images,
+        ),
+        ("boot_family_takes_per_spawn", boot_family_takes_per_spawn),
+        (
             "two_instances_of_a_program_share_their_text",
             two_instances_of_a_program_share_their_text,
+        ),
+        (
+            "a_dynamic_start_from_a_vmo_makes_no_read_request",
+            a_dynamic_start_from_a_vmo_makes_no_read_request,
         ),
         (
             "a_fork_bomb_stops_at_the_allowance",
@@ -85905,6 +87885,118 @@ pub fn app_main() -> i32 {
         (
             "a_launched_program_holds_no_root",
             a_launched_program_holds_no_root,
+        ),
+        (
+            "a_dynamic_program_is_started_as_libos",
+            a_dynamic_program_is_started_as_libos,
+        ),
+        (
+            "a_missing_symbol_version_ends_the_load_with_its_name",
+            a_missing_symbol_version_ends_the_load_with_its_name,
+        ),
+        (
+            "a_dynamic_programs_destructors_run_for_what_was_initialised",
+            a_dynamic_programs_destructors_run_for_what_was_initialised,
+        ),
+        (
+            "a_dynamic_program_loads_from_files",
+            a_dynamic_program_loads_from_files,
+        ),
+        (
+            "dlopen_dlsym_dladdr_and_dlclose",
+            dlopen_dlsym_dladdr_and_dlclose,
+        ),
+        (
+            "dlclose_keeps_the_module_mapped",
+            dlclose_keeps_the_module_mapped,
+        ),
+        (
+            "dlopen_of_a_tls_module_gives_every_existing_thread_its_block",
+            dlopen_of_a_tls_module_gives_every_existing_thread_its_block,
+        ),
+        (
+            "a_module_with_a_missing_dependency_fails_dlopen_with_dlerror",
+            a_module_with_a_missing_dependency_fails_dlopen_with_dlerror,
+        ),
+        (
+            "dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing",
+            dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing,
+        ),
+        (
+            "dlopen_global_local_and_next",
+            dlopen_global_local_and_next,
+        ),
+        (
+            "dlopen_goes_on_under_signals",
+            dlopen_goes_on_under_signals,
+        ),
+        (
+            "lua_requires_a_c_module",
+            lua_requires_a_c_module,
+        ),
+        (
+            "sqlite_loads_an_extension",
+            sqlite_loads_an_extension,
+        ),
+        (
+            "a_dynamic_hello_runs",
+            a_dynamic_hello_runs,
+        ),
+        (
+            "a_dynamic_program_starts_from_every_starter",
+            a_dynamic_program_starts_from_every_starter,
+        ),
+        (
+            "a_stored_program_survives_a_changed_file_protocol",
+            a_stored_program_survives_a_changed_file_protocol,
+        ),
+        (
+            "a_daemon_linked_dynamically_serves_and_refuses_for_memory",
+            a_daemon_linked_dynamically_serves_and_refuses_for_memory,
+        ),
+        (
+            "a_dynamic_program_with_two_libraries_runs",
+            a_dynamic_program_with_two_libraries_runs,
+        ),
+        (
+            "a_missing_library_ends_the_load_with_its_name",
+            a_missing_library_ends_the_load_with_its_name,
+        ),
+        (
+            "a_program_loads_only_what_its_loader_service_serves",
+            a_program_loads_only_what_its_loader_service_serves,
+        ),
+        (
+            "relro_cannot_be_made_writable_after_load",
+            relro_cannot_be_made_writable_after_load,
+        ),
+        (
+            "a_librarys_thread_local_is_per_thread",
+            a_librarys_thread_local_is_per_thread,
+        ),
+        (
+            "a_dynamic_program_forks_and_execs",
+            a_dynamic_program_forks_and_execs,
+        ),
+        (
+            "a_load_refused_for_memory_ends_with_its_line",
+            a_load_refused_for_memory_ends_with_its_line,
+        ),
+        (
+            "a_dynamic_programs_trace_names_its_modules",
+            a_dynamic_programs_trace_names_its_modules,
+        ),
+        (
+            "loader_service_of_memfsd_serves_its_lib",
+            loader_service_of_memfsd_serves_its_lib,
+        ),
+        (
+            "loader_service_of_the_boot_image_serves_by_offset",
+            loader_service_of_the_boot_image_serves_by_offset,
+        ),
+        (
+            "loader_service_channel_is_cloned_by_the_launcher_for_each_child",
+            loader_service_channel_is_cloned_by_the_launcher_for_each_child,
         ),
         (
             "debug_calls_need_a_debug_resource",
@@ -86815,6 +88907,10 @@ pub fn app_main() -> i32 {
         (
             "cat_of_an_image_file_sends_no_read_message",
             cat_of_an_image_file_sends_no_read_message,
+        ),
+        (
+            "a_program_built_on_os_alone_runs",
+            a_program_built_on_os_alone_runs,
         ),
         (
             "a_boot_image_file_is_streamed_without_a_copy",
@@ -88873,6 +90969,10 @@ pub fn app_main() -> i32 {
             net_tests::net_static_config_and_ping_the_gateway,
         ),
         (
+            "net_ping_and_netinfo_run_as_programs",
+            net_tests::net_ping_and_netinfo_run_as_programs,
+        ),
+        (
             "net_driver_attaches_and_exchanges_a_frame",
             net_tests::net_driver_attaches_and_exchanges_a_frame,
         ),
@@ -90538,6 +92638,13 @@ pub fn app_main() -> i32 {
             || name.starts_with("fetch_")
             || (slice_hash(name) % (slice >> 8)) == (slice & 0xff)
     };
+    // DL8: the programs of the boot image are dynamic. A start from the image finds `libos.so` there; one from a File or from bytes, as the
+    // tests that stand for a shell or a launcher make, is given the one this process holds.
+    if let Ok(image) = boot_image_vmo().and_then(|bi| {
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))
+    }) {
+        rt::spawn::set_interpreter(image);
+    }
     // (the tests that need a fresh machine first, then the rest, each in the order of the list: `FRESH_MACHINE`)
     for (name, test) in tests
         .iter()

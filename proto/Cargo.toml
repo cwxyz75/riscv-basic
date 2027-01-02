@@ -11,6 +11,10 @@ console = { path = "../home/console" }
 svc = { path = "../svc" }
 falloc = { path = "../falloc" }
 
+[features]
+# DL9 9A: the file protocol changed incompatibly, as a real protocol change would: `OPEN` and `READ` renumbered and a field of theirs moved. Only the test's
+# second `libos.so` and `memfsd` are built with it (`scripts/build_dynamic.py`), each in a target directory of its own; nothing else may turn it on.
+variant = []
 
 [dev-dependencies]
 failalloc = { path = "../failalloc" }

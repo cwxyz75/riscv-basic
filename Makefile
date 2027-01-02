@@ -15,7 +15,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-prebuild os-prebuild-release os-prebuild-abi os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party suite-sources libc-gap
-.PHONY: compile-tests compile-tests-kcore compile-tests-rest compile-models os-ktest-heap-refusal os-models-pager-swap-2 os-models-objects-holds-2 os-count-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-boot-test-smoke-m os-boot-test-fail-demo-2 os-boot-test-fail-demo-3 os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-loom-observers os-count-neg os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c os-boot-test-smoke-g os-boot-test-smoke-h os-boot-test-smoke-i os-boot-test-smoke-j os-boot-test-smoke-l docs-check alloc-check alloc-check-strict os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-shell-image os-repl-image os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-boot-test-smoke-f os-ktest-4-2 os-ktest-4-swap-2 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-3 os-ktest-4-4 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-small-2
+.PHONY: compile-tests compile-tests-kcore compile-tests-rest compile-models os-ktest-heap-refusal os-ktest-heap-refusal-neg os-models-pager-swap-2 os-models-objects-holds-2 os-count-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-boot-test-smoke-m os-boot-test-fail-demo-2 os-boot-test-fail-demo-3 os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-loom-observers os-count-neg os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c os-boot-test-smoke-g os-boot-test-smoke-h os-boot-test-smoke-i os-boot-test-smoke-j os-boot-test-smoke-l docs-check alloc-check alloc-check-strict os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-shell-image os-repl-image os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-boot-test-smoke-f os-ktest-4-2 os-ktest-4-swap-2 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-swap-3 os-ktest-4-swap-4 os-ktest-4-3 os-ktest-4-4 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-small-2
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -38,7 +38,7 @@ help:
 # CI's two halves stay inside a job's budget (TESTING.md, "Budgets"): `kcore` and the crates whose tests build it (`host`), and every other crate
 # (`build (release)`). A crate of `test` goes in exactly one of the two lists (`scripts/check_job_coverage.py`).
 COMPILE_PKGS_KCORE := -p kcore -p ksys -p klock -p unixshim
-COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p os -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 compile-tests: compile-tests-kcore compile-tests-rest
 
@@ -47,6 +47,7 @@ compile-tests-kcore:
 
 compile-tests-rest:
 	cargo test --no-run $(COMPILE_PKGS_REST)
+	cargo test --no-run -p proto --features variant --test variant
 
 # The loom and shuttle model tests, which `compile-tests` builds to nothing (Q-MODELGATE, OD519): `cargo check`, warnings as errors, no test run. The
 # list is derived from the test files and this Makefile's model targets (`scripts/check_models.py --list`).
@@ -54,9 +55,11 @@ compile-models:
 	python3 scripts/check_models.py
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p os -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
 	cargo test -p falloc --release --test insert_reserved
+	# (DL9: the changed file protocol's wire form, which only the `variant` build has)
+	cargo test -p proto --features variant --test variant
 	python3 home/scripts/verify_demo_images.py
 
 fmt:
@@ -70,15 +73,24 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p os -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
 	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
+	# (DL6: `os` and the programs written on it)
+	scripts/user_cargo.sh -C apps clippy --no-deps -p apps -p os -- -D warnings
+	# (DL6: `libos.so`'s package, the same)
+	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -p rtcore -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
 	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
+	# (FA13's fault build, which only the soak boots: `rt`'s system half refuses allocations in it)
+	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons --features fault-alloc-refuse-every -- -D warnings
+	scripts/user_cargo.sh -C sysinit clippy --no-deps -p sysinit -- -D warnings
+	# (DL8: the system set's tools, and `rt` as the system set builds it)
+	scripts/user_cargo.sh -C systools clippy --no-deps -p systools -p rt -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
@@ -872,7 +884,7 @@ os-models-shuttle-runs:
 os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test frozen_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --test seal_concurrency --target-dir target/shuttle
@@ -1093,6 +1105,8 @@ os-ktest-release-content: suite-sources
 	scripts/user_cargo.sh build --release
 	python3 scripts/check_pie.py --self-test
 	python3 scripts/check_pie.py $(USER_DIR)/release
+	# DL1: the dynamic programs are all there, as the loader's tests need them
+	python3 scripts/check_pie.py $(USER_DIR)/release --fixtures
 	# AB7: no program makes a system call of its own (only the test programs `crash` and `suite` plant them)
 	python3 scripts/check_ecall.py --self-test
 	python3 scripts/check_ecall.py $(USER_DIR)/release
@@ -1162,33 +1176,41 @@ os-boot-avr45:
 # SFU6 (red smoke 47539347817): the negative control of #836. A kernel whose `irq::window` reads the hart's lock record with the caller's interrupts on
 # (`fault-window-irq-on`: the order before the fix, where a tick between the hart read and the record read can resume the thread on another hart) must
 # stop at its first window taken by a kernel thread, on `HeldCell::with`'s assertion, not only on the rare boot where the record read is a wrong one.
-# (built into the 4 GiB boot's target directory (`os-kbig`): the feature reaches no dependency, so their crates are not compiled a second time, 30 to 40 s on the runner; it
-# is the job `kernel (ktest window control)` since 2026-12-27 (it was the second step of `kernel (ktest 4 GiB, threads)`; TESTING.md, Budgets), and every target that boots `os-kbig` builds it again first)
-OS_WINDOW_ELF := $(OS_KBIG_ELF)
+# (built into the heap-refusal kernels' target directory, which the job `kernel (ktest window control)` builds next: neither feature reaches a dependency, so the
+# dependencies are compiled once; it had the 4 GiB boot's directory while it was a step of that job, and built them twice after it left, TESTING.md, Budgets)
+OS_WINDOW_ELF = $(HEAP_REFUSAL_ELF)
 os-ktest-window-neg: os-user
-	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-kbig
+	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-fault-alloc
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py --expect-panic "read with interrupts on" $(OS_WINDOW_ELF)
 
 # WN4, WN2, WN3: the suite's heap-refusal tests (`port_wait_many`'s delivery; a thread's first wait; a call kept at its park; the waits) alone, on a `fault-alloc`
-# kernel at two and four harts, and the negative controls: WN3's (`fault-wait-on-hart-section`: a wait on the hart's section must fail), WN5's (`fault-nothing-entry-refuses`: a call that makes nothing refused at entry must fail) and WN6's (`fault-wake-waits-for-room`: a woken `channel_call` that waits for memory must fail) (the suite built for those tests; the last line puts the ordinary user programs back where this `make` goes on to other targets).
+# kernel at two and four harts. `os-ktest-heap-refusal-neg` (a CI job of its own) holds the negative controls: WN3's (`fault-wait-on-hart-section`: a wait on the hart's section must fail), WN5's (`fault-nothing-entry-refuses`: a call that makes nothing refused at entry must fail) and WN6's (`fault-wake-waits-for-room`: a woken `channel_call` that waits for memory must fail) (the suite built for those tests; the last line of each target puts the ordinary user programs back where this `make` goes on to other targets).
 HEAP_REFUSAL_ELF := target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
 HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_call_never_waits_for_memory_after_its_reply_came,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call,a_supervisor_loop_survives_a_refusing_heap,a_signal_is_delivered_with_the_heap_refusing,a_caught_fault_with_the_signal_thread_refused_ends_the_process,an_interrupted_call_is_restarted_with_the_heap_refusing,a_call_that_waited_for_a_page_is_refused_only_with_nothing_done,a_pager_close_needs_no_memory,a_call_that_reaps_at_its_send_takes_no_second_section,a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section,a_spawn_round_makes_its_wakes_before_its_preemption_point
 # (no `os-user` first: the narrowed build below builds all of user space. The ordinary programs are put back only when more targets were
 # asked for in this `make`, which builds `os-user` once: alone, the next `make` that wants them builds them, the variable having changed.)
 # (a hang ends by the harness's stall report well inside the CI job's limit: these few tests are never silent for long)
-os-ktest-heap-refusal: export OS_BOOT_STALL ?= 90
+define HEAP_REFUSAL_USER
+OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
+touch target/user/riscv64gc-unknown-riscv-os/debug/suite
+endef
+HEAP_REFUSAL_RESTORE = $(if $(filter-out os-ktest-heap-refusal os-ktest-heap-refusal-neg,$(MAKECMDGOALS)),scripts/user_cargo.sh build)
+os-ktest-heap-refusal os-ktest-heap-refusal-neg: export OS_BOOT_STALL ?= 90
 os-ktest-heap-refusal: suite-sources
-	OS_SUITE_ONLY=$(HEAP_REFUSAL_TESTS) scripts/user_cargo.sh build
-	touch target/user/riscv64gc-unknown-riscv-os/debug/suite
+	$(HEAP_REFUSAL_USER)
 	cd kernel && cargo build --features fault-alloc --target-dir ../target/os-fault-alloc
 	for n in 2 4; do OS_REQUIRE_LINE="port polls ran with the heap refusing" OS_SMP=$$n python3 scripts/os_boot_test.py --one $(HEAP_REFUSAL_ELF) $(HEAP_REFUSAL_TESTS) || exit 1; done
+	$(HEAP_REFUSAL_RESTORE)
+
+os-ktest-heap-refusal-neg: suite-sources
+	$(HEAP_REFUSAL_USER)
 	cd kernel && cargo build --features fault-alloc,fault-wait-on-hart-section --target-dir ../target/os-fault-alloc
 	OS_SMP=2 python3 scripts/os_boot_test.py --one-fails $(HEAP_REFUSAL_ELF) a_wait_is_never_refused_for_memory
 	cd kernel && cargo build --features fault-alloc,fault-wake-waits-for-room --target-dir ../target/os-fault-alloc
 	OS_SMP=2 python3 scripts/os_boot_test.py --one-fails $(HEAP_REFUSAL_ELF) a_call_never_waits_for_memory_after_its_reply_came
 	cd kernel && cargo build --features fault-alloc,fault-nothing-entry-refuses --target-dir ../target/os-fault-alloc
 	OS_SMP=2 python3 scripts/os_boot_test.py --one-fails $(HEAP_REFUSAL_ELF) calls_that_make_nothing_are_never_refused
-	$(if $(filter-out os-ktest-heap-refusal,$(MAKECMDGOALS)),scripts/user_cargo.sh build)
+	$(HEAP_REFUSAL_RESTORE)
 
 # The window control's kernel stops long before the suite runs, so when it is the only goal (CI's job, which goes on to
 # `os-ktest-heap-refusal`) it is built with that target's narrowed suite, and user space is compiled once for the two.
@@ -1603,11 +1625,18 @@ libc-gap: fetch-third-party
 # Contract-document checks (work item T55): known-stale statements and the decision log's bookkeeping.
 docs-check:
 	python3 scripts/check_docs.py
+	# DL6: the check of `libos.so`'s own rules (the built library is checked by every user build, `scripts/build_libos.py`)
+	python3 -I scripts/check_libos.py --self-test
 	# the shards' name rules agree between the harness and the suite, and every test of the suite runs in exactly one job of each boot (TESTING.md, Budgets)
 	python3 scripts/check_shard_rules.py
 	python3 scripts/check_job_coverage.py
 	# FA2 (OD422): the check's own self-test (the check itself is the `alloc-check` target: the hook and the feature gate run it)
 	python3 -I scripts/alloc_check.py --self-test
+	# DL6: the C library surface check reports planted faults (the check itself is part of `build`: it needs the built library and clang)
+	python3 scripts/check_libc_surface.py --self-test
+	# DL6: the `os` crate's declarations are the library's exports and signatures, `os.h` is generated, and `apps/` depends on `os` alone
+	python3 -I scripts/check_os.py --self-test
+	python3 -I scripts/check_os.py
 	# LA2 (OD326 (3)): the take sites of the covered lock classes may not grow (docs/reference/LOCK-ALLOW.md), and the checker's own tests
 	python3 -I scripts/lock_census.py sites
 	python3 -I scripts/lock_census.py --self-test
@@ -1631,6 +1660,8 @@ docs-check:
 # (The optimised build is `os-release`; CI builds it in its own job.)
 build: kernel-main home-kernel
 	python3 scripts/check_vector_codegen.py
+	# (DL6: the C library as built against its headers: every export declared or a listed test hook, the layouts programs compile in)
+	python3 scripts/check_libc_surface.py
 
 # The commit hook (scripts/hooks/pre-commit): format, the docs check, the alloc check and clippy, on every commit; no tests. Once per clone
 # (worktrees share the setting).
@@ -1664,7 +1695,7 @@ feature: $(FEATURE_TARGETS)
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and
 # the model checkers, then the boots: the suite on the default machine at four harts, the kernel-only boots, the instruction counts, the home computer's boot,
 # the release smoke.
-SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-fence-hview os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-aread os-models-aread-host os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-loom-observers-controls os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-heap-refusal os-ktest-shuffle os-count os-release-smoke os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-count-2 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-session-scripts
+SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-fence-hview os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-aread os-models-aread-host os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-loom-observers-controls os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-heap-refusal os-ktest-heap-refusal-neg os-ktest-shuffle os-count os-release-smoke os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-count-2 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-session-scripts
 smoke: suite-sources $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the

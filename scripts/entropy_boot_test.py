@@ -20,11 +20,11 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
 RNGD_SEEDED = "entropy: rngd seeded from the PCI device through the IOMMU"
-RAM = "256M"
+RAM = "256M"  # (the tree dumped and the boot must agree; the harness's `DEFAULT_RAM`)
 
 
 def boot(kernel, extra_env):
-    env = dict(os.environ, OS_SHARD="k", OS_SMP="1", OS_DISK="0", OS_SHOW="entropy:", **extra_env)
+    env = dict(os.environ, OS_SHARD="k", OS_SMP="1", OS_DISK="0", OS_SHOW="entropy:", OS_RAM=RAM, **extra_env)
     r = subprocess.run([sys.executable, os.path.join(HERE, "os_boot_test.py"), kernel], env=env, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 

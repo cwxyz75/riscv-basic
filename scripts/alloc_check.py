@@ -32,6 +32,9 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALLOW = os.path.join("docs", "reference", "ALLOC-ALLOW.md")
 PACKAGE = "daemons"  # the package whose closure is checked
+INIT = "sysinit"  # (DL8 8E) `init`'s package, checked as the daemons are: the same closure rules, and its binary is a daemon of the table
+LOADER = "dynload"  # (DL1) the loader's crate, a second root
+CORE = "rtcore"  # (DL8) the system surface of `libos.so`, which every dynamic daemon runs: a third root
 EXEMPT = "falloc"  # the one crate that may declare `extern crate alloc`
 SKIP_CFG = re.compile(r"^cfg\(\s*(?:(?:loom|shuttle)|any\(\s*(?:loom|shuttle)(?:\s*,\s*(?:loom|shuttle))*\s*,?\s*\))\s*\)$")
 SKIP_TARGETS = ("loom", "shuttle")  # a `[target.'cfg(...)'.dependencies]` table that names one of these is not linked into the user target
@@ -369,9 +372,9 @@ class Workspace:
             res.append((pkg, key, d))
         return res
 
-    def closure(self, top):
-        """Workspace crates reachable from `top` with their features resolved, and the third-party package names they ask for."""
-        want = {top: (set(), True)}  # crate -> (features asked for, default features on)
+    def closure(self, *tops):
+        """Workspace crates reachable from `tops` with their features resolved, and the third-party package names they ask for."""
+        want = {top: (set(), True) for top in tops}  # crate -> (features asked for, default features on)
         third, enabled = set(), {}
         self.sigs = {}
         self.requests = []
@@ -636,13 +639,15 @@ def check(root, report=False, registry=None, strict=False):
     errs += bad
     rel = lambda p: os.path.relpath(p, root)
 
-    pins = [os.path.join(root, d, "rust-toolchain.toml") for d in ("init", PACKAGE)]
-    if all(os.path.exists(x) for x in pins) and read(pins[0]) != read(pins[1]):
-        errs.append("daemons/rust-toolchain.toml differs from init/rust-toolchain.toml: `scripts/user_cargo.sh` installs init's pin, so the two must be the same file")
+    packages = [q for q in (PACKAGE, INIT) if q in ws.crates]  # (a tree without `init`'s fails on the table's row for it)
+    for d in (*packages, "libos", "apps", "systools"):  # (DL6: `libos/` is user space's third package)
+        pins = [os.path.join(root, x, "rust-toolchain.toml") for x in ("init", d)]
+        if all(os.path.exists(x) for x in pins) and read(pins[0]) != read(pins[1]):
+            errs.append("%s/rust-toolchain.toml differs from init/rust-toolchain.toml: `scripts/user_cargo.sh` installs init's pin, so the two must be the same file" % d)
 
     # 1. the workspace crates in the closure
-    want, third = ws.closure(PACKAGE)
-    members = sorted(c for c in want if c != PACKAGE)
+    want, third = ws.closure(*packages)
+    members = sorted(c for c in want if c not in packages)
     rep.append("")  # the summary, filled in at the end
     linking = {}
     for c in members:
@@ -662,37 +667,58 @@ def check(root, report=False, registry=None, strict=False):
         if hatch:
             errs.append("crate `%s` uses `into_box`, `from_box` or `try_to_vec` (%s): they hand out `alloc` types" % (c, rel(hatch[0])))
 
+    # (DL1) the second root: the dynamic loader, which runs in the start of every dynamic program. Its pure half is the crate `dynload` and all it links;
+    # the other half is `libos/src` (`libos` also holds the C library, which may allocate, so its dependencies are not walked).
+    if LOADER in ws.crates:
+        for c in sorted(ws.closure(LOADER)[0]):
+            if c != EXEMPT and scan(rust_files(os.path.join(ws.crates[c]["dir"], "src")))[0]:
+                errs.append("crate `%s` links alloc and is in the loader's closure: convert it to `falloc`" % c)
+    if CORE in ws.crates:
+        core = ws.closure(CORE)[0]
+        if "oslibc" in core:
+            errs.append("`%s` (the system surface of libos.so) depends on the C library, which allocates: it must not" % CORE)
+        for c in sorted(core):
+            if c != EXEMPT and c != "oslibc" and scan(rust_files(os.path.join(ws.crates[c]["dir"], "src")))[0]:
+                errs.append("crate `%s` links alloc and is in the system surface's closure (`%s`): convert it to `falloc`" % (c, CORE))
+    alloc = scan(rust_files(os.path.join(root, "libos", "src")))[0]
+    if alloc:
+        errs.append("the loader's own file %s links alloc: use `falloc`" % rel(alloc[0]))
+    ws.closure(*packages)  # (the third-party requests below are the daemons' closure's)
+
     # 2. the daemons' own files
-    pdir = ws.crates[PACKAGE]["dir"]
-    bins = sorted(rust_files(os.path.join(pdir, "src", "bin")))
     names = set()
-    pman = ws.crates[PACKAGE]["man"]
-    if "lib" in pman or "bin" in pman or os.path.exists(os.path.join(pdir, "src", "lib.rs")) or os.path.exists(os.path.join(pdir, "src", "main.rs")):
-        errs.append("the `%s` package is its binaries in src/bin and the modules they include with `#[path]`: no `[lib]`, `[[bin]]`, src/lib.rs or src/main.rs" % PACKAGE)
-    reached = set()
-    for b in bins:
-        reached.update(module_files(b))
-    for f in rust_files(os.path.join(pdir, "src")):
-        if f not in reached:
-            errs.append("%s is not a daemon and no daemon includes it with `#[path]` (a plain `mod x;` is not followed): the check could not read what links it" % rel(f))
-    for b in bins:
-        d = os.path.splitext(os.path.basename(b))[0]
-        names.add(d)
-        alloc, hatch, aborts = scan(module_files(b))
-        rep.append("daemon %-9s alloc=%-3s or_abort=%d" % (d, "yes" if alloc else "no", aborts))
-        if alloc:
-            errs.append("daemon `%s` links alloc (%s): use `falloc`" % (d, rel(alloc[0])))
-        if hatch:
-            errs.append("daemon `%s` uses `into_box`, `from_box` or `try_to_vec` (%s): they hand out `alloc` types" % (d, rel(hatch[0])))
-        if d not in table:
-            errs.append("daemon `%s` has no row in the or_abort table of %s (it has %d sites)" % (d, ALLOW, aborts))
-        elif aborts > table[d]:
-            errs.append("daemon `%s` has %d `or_abort` sites, the table of %s says %d: each is a startup site to review; update the table in the same change" % (d, aborts, ALLOW, table[d]))
-        elif aborts < table[d]:
-            errs.append("daemon `%s` has %d `or_abort` sites, fewer than the table of %s says (%d): lower the table" % (d, aborts, ALLOW, table[d]))
+    for package in packages:
+        pdir = ws.crates[package]["dir"]
+        bins = sorted(rust_files(os.path.join(pdir, "src", "bin")))
+        pman = ws.crates[package]["man"]
+        # (DL8: a `[[bin]]` may say of a binary of src/bin only what it requires: a daemon that is dynamic requires the `system` feature. It names no path.)
+        stray = [b for b in pman.get("bin", []) if set(b) - {"name", "required-features"} or not os.path.exists(os.path.join(pdir, "src", "bin", "%s.rs" % b.get("name")))]
+        if "lib" in pman or stray or os.path.exists(os.path.join(pdir, "src", "lib.rs")) or os.path.exists(os.path.join(pdir, "src", "main.rs")):
+            errs.append("the `%s` package is its binaries in src/bin and the modules they include with `#[path]`: no `[lib]`, no `[[bin]]` but one of `name` and `required-features` for a file of src/bin, no src/lib.rs or src/main.rs" % package)
+        reached = set()
+        for b in bins:
+            reached.update(module_files(b))
+        for f in rust_files(os.path.join(pdir, "src")):
+            if f not in reached:
+                errs.append("%s is not a daemon and no daemon includes it with `#[path]` (a plain `mod x;` is not followed): the check could not read what links it" % rel(f))
+        for b in bins:
+            d = os.path.splitext(os.path.basename(b))[0]
+            names.add(d)
+            alloc, hatch, aborts = scan(module_files(b))
+            rep.append("daemon %-9s alloc=%-3s or_abort=%d" % (d, "yes" if alloc else "no", aborts))
+            if alloc:
+                errs.append("daemon `%s` links alloc (%s): use `falloc`" % (d, rel(alloc[0])))
+            if hatch:
+                errs.append("daemon `%s` uses `into_box`, `from_box` or `try_to_vec` (%s): they hand out `alloc` types" % (d, rel(hatch[0])))
+            if d not in table:
+                errs.append("daemon `%s` has no row in the or_abort table of %s (it has %d sites)" % (d, ALLOW, aborts))
+            elif aborts > table[d]:
+                errs.append("daemon `%s` has %d `or_abort` sites, the table of %s says %d: each is a startup site to review; update the table in the same change" % (d, aborts, ALLOW, table[d]))
+            elif aborts < table[d]:
+                errs.append("daemon `%s` has %d `or_abort` sites, fewer than the table of %s says (%d): lower the table" % (d, aborts, ALLOW, table[d]))
     for d in sorted(table):
         if d not in names:
-            errs.append("%s names daemon `%s`, which has no file in daemons/src/bin" % (ALLOW, d))
+            errs.append("%s names daemon `%s`, which has no file in daemons/src/bin or sysinit/src/bin" % (ALLOW, d))
 
     # 3. the third-party crates
     pk, bad = ws.third_party(third)
@@ -800,6 +826,24 @@ def build(root, fault=None):
             f.write(text)
 
     members = ["daemons", "falloc", "good", "bad", "gated"]
+    if fault in ("init-alloc", "init-crate"):
+        members.append("sysinit")
+        dep = '\nbad = { path = "../bad" }' if fault == "init-crate" else ""
+        w("sysinit/Cargo.toml", '[package]\nname = "sysinit"\nversion = "0.1.0"\n\n[dependencies]%s\n' % dep)
+        w("sysinit/src/bin/d3.rs", "#![no_std]\n" + ("extern crate alloc;\n" if fault == "init-alloc" else "") + "fn main() {}\n")
+    if fault in ("core-crate", "core-libc"):
+        members += ["rtcore", "oslibc"]
+        on = "bad" if fault == "core-crate" else "oslibc"
+        w("rtcore/Cargo.toml", '[package]\nname = "rtcore"\nversion = "0.1.0"\n\n[dependencies]\n%s = { path = "../%s" }\n' % (on, on))
+        w("rtcore/src/lib.rs", "#![no_std]\n")
+        w("oslibc/Cargo.toml", '[package]\nname = "oslibc"\nversion = "0.1.0"\n')
+        w("oslibc/src/lib.rs", "extern crate alloc;\n")
+    if fault == "loader-crate":
+        members.append("dynload")
+        w("dynload/Cargo.toml", '[package]\nname = "dynload"\nversion = "0.1.0"\n\n[dependencies]\nbad = { path = "../bad" }\n')
+        w("dynload/src/lib.rs", "#![no_std]\n")
+    if fault == "loader-file":
+        w("libos/src/loader.rs", "use alloc::vec::Vec;\n")
     w("Cargo.toml", "[workspace]\nmembers = [%s]\n" % ", ".join('"%s"' % m for m in members))
     lock = LOCK
     deps = '\ngood = { path = "../good" }\nfalloc = { path = "../falloc" }\ntp = { version = "1", default-features = false }\n'
@@ -848,6 +892,12 @@ def build(root, fault=None):
         d2 += "fn h() { y.or_abort(); }\n"
     if fault == "or-abort-fall":
         d2 = d2.replace("x.or_abort()", "x")
+    if fault == "bin-required":
+        tables += '\n[[bin]]\nname = "d1"\nrequired-features = ["f"]\n'
+    if fault == "bin-path":
+        tables += '\n[[bin]]\nname = "d1"\npath = "src/elsewhere.rs"\n'
+    if fault == "bin-no-file":
+        tables += '\n[[bin]]\nname = "d9"\n'
     w("daemons/Cargo.toml", '[package]\nname = "daemons"\nversion = "0.1.0"\n\n[dependencies]' + deps + tables)
     w("daemons/src/bin/d1.rs", d1)
     w("daemons/src/bin/d2.rs", d2)
@@ -866,6 +916,8 @@ def build(root, fault=None):
     w("gated/Cargo.toml", '[package]\nname = "gated"\nversion = "0.1.0"\n\n' + gated_dep)
     w("gated/src/lib.rs", "pub fn f() {}\n")
     w("Cargo.lock", lock)
+    if fault in ("init-alloc", "init-crate"):
+        allow += "| d3 | 0 |\n"
     if fault == "tp-says-nothing":
         allow = allow.replace("- `tpleaf 0.1.0` \u2014 no alloc", "- `tpleaf 0.1.0` \u2014 small")
     w(ALLOW, allow)
@@ -917,7 +969,16 @@ def self_test():
             ok = False
 
     expect(None, None)  # the clean tree passes: prose, strings, `core::alloc`, a `cfg(loom)` dependency, a dev-dependency and an unset feature are nothing
+    expect("bin-required", None)
+    expect("bin-path", "no `[lib]`")
+    expect("bin-no-file", "no `[lib]`")
     expect("alloc-crate", "crate `bad` links alloc")
+    expect("loader-crate", "in the loader's closure")
+    expect("core-crate", "in the system surface's closure")
+    expect("core-libc", "depends on the C library")
+    expect("init-alloc", "daemon `d3` links alloc")  # (`init`'s package is checked as the daemons' is)
+    expect("init-crate", "crate `bad` links alloc")
+    expect("loader-file", "the loader's own file")
     expect("not-loom", "names loom or shuttle in a form")  # `cfg(not(loom))` is linked: refused, not skipped (only `cfg(loom)`, `cfg(shuttle)` and `any` of them are)
     expect("ghost", "not a workspace member")
     expect("tp-features", "[direct: default-features=off features=std]")

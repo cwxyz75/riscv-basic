@@ -1078,6 +1078,24 @@ fn open_path_in(
     .map_err(status_of)
 }
 
+/// [`open_path_in`] that follows no link: the one the server meets is `ELOOP` (`O_NOFOLLOW_ANY`).
+fn open_path_no_links(
+    table: &pathres::Table,
+    path: &[u8],
+    flags: u16,
+    rights: u32,
+) -> Result<(Fs, pathres::Comps), i32> {
+    pathres::open_following(table, path, |h, rel| {
+        dir_view(h)
+            .open_stop(rel, flags, rights)
+            .map_err(|s| match s {
+                rt::fs::Stopped::Link { .. } => pathres::Stop::Status(proto::file::status::SYMLINK),
+                status => stop_of(status),
+            })
+    })
+    .map_err(status_of)
+}
+
 /// The bytes of the C string `p`, or `ENAMETOOLONG` when it is `PATH_MAX` (4096) bytes or more, NUL counted (IOL1: Linux's rule; no other
 /// count or length is ours).
 pub(crate) unsafe fn path_arg<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
@@ -1108,6 +1126,8 @@ macro_rules! path_or {
 }
 
 pub const O_DIRECTORY: c_int = 0x10000;
+/// A symbolic link anywhere in the path is `ELOOP` (macOS's): the server's report of the first link is the answer, not followed.
+pub const O_NOFOLLOW_ANY: c_int = 0x20000000;
 pub const AT_FDCWD: c_int = -100;
 
 #[no_mangle]
@@ -1157,6 +1177,35 @@ pub(crate) fn cancel_reserved(slot: usize) {
     FDS.lock().cancel(slot);
 }
 
+/// A file to be mapped as code (`dlopen` of a path): a File of it, EXECUTE where the connection it was found on has the right, the extent of the
+/// file in it, and the server's ids of the volume and the node, by which two names of one file are known to be one. `errno` on a failure.
+pub struct Image {
+    pub handle: u64,
+    pub offset: u64,
+    pub len: u64,
+    pub id: (u64, u64),
+}
+
+/// Open `path` (the working directory's, if relative) as an [`Image`]. The process's own namespace: nothing it could not open and run.
+pub fn open_image(path: &[u8]) -> Result<Image, c_int> {
+    if path.len() >= pathres::PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    let (mut fs, _) = with_execute(rights::READ, |r| open_path(path, 0, r)).map_err(errno_of)?;
+    let found = fs.fstat().and_then(|st| {
+        let (handle, offset, len) = fs.get_vmo_exec()?;
+        Ok(Image {
+            handle,
+            offset,
+            len,
+            id: (st.info.dev, st.info.ino),
+        })
+    });
+    fs.close();
+    // (a directory's is no image: its `GETVMO` is refused)
+    found.map_err(|e| errno_of(e.status()))
+}
+
 /// `open`'s work without the descriptor: the open file description, or the `errno`. (`posix_spawn`'s `addopen` opens into a table of its own.)
 fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Result<Entry, c_int> {
     let access = flags & 3;
@@ -1186,9 +1235,14 @@ fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Resu
         f |= pf::DIRECTORY;
         r |= rights::ENUMERATE;
     }
-    let one = |r: u32| match table {
-        Some(t) => open_path_in(t, path, f, r),
-        None => open_path(path, f, r),
+    let one = |r: u32| match (table, flags & O_NOFOLLOW_ANY != 0) {
+        (Some(t), false) => open_path_in(t, path, f, r),
+        (Some(t), true) => open_path_no_links(t, path, f, r),
+        (None, false) => open_path(path, f, r),
+        (None, true) => {
+            let table = TABLE.lock().clone();
+            open_path_no_links(&table, path, f, r)
+        }
     };
     // (a directory's descriptor is handed on to children, which run files below it)
     let opened = if f & pf::DIRECTORY != 0 {

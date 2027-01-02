@@ -178,6 +178,12 @@ pub enum Role {
     /// The console server's end of its terminal's channel to the process server (SGN10, `proto::pid::ttysig`): it may set the
     /// signal bits there and nothing else.
     Terminal = 70,
+    /// DL1: **the program itself**, for its interpreter (`libos.so`) to load: a File with EXECUTE, or a VMO, holding the program from its first byte. The
+    /// starter gives it to a program that has a `PT_INTERP`, and no asker may name it (`svc::aload`).
+    ProgramImage = 71,
+    /// DL1: a channel of the loader service ([`crate::ldsvc`]), which the program's libraries are asked of. The starter chooses it; a program without one
+    /// loads nothing beyond its interpreter.
+    LoaderService = 72,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -260,6 +266,8 @@ impl Role {
             Role::ClockStep => 68,
             Role::ProcessExec => 69,
             Role::Terminal => 70,
+            Role::ProgramImage => 71,
+            Role::LoaderService => 72,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -324,6 +332,8 @@ impl Role {
             68 => Role::ClockStep,
             69 => Role::ProcessExec,
             70 => Role::Terminal,
+            71 => Role::ProgramImage,
+            72 => Role::LoaderService,
             _ => return None,
         })
     }
@@ -348,6 +358,8 @@ pub fn valid_prefix(prefix: &[u8]) -> bool {
 /// A decoded startup message. Handle indices index the message's handle array. Every part is a fallible vector: a message is built with
 /// the `push_*` methods (each reserves, and answers `NoMemory`), or in one go with [`Startup::of`].
 #[derive(Debug, PartialEq, Eq, Default)]
+// (`repr(C)`: it crosses from `libos.so` to a dynamic program of the system set inside `rt::startup::Env`, DL8)
+#[repr(C)]
 pub struct Startup {
     pub args: FVec<FVec<u8>>,
     pub env: FVec<FVec<u8>>,

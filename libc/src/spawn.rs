@@ -1067,6 +1067,8 @@ fn wait_status(code: i32) -> c_int {
     match code {
         -130 => 2,
         -1 => 9,
+        // (DL1: a dynamic program whose load failed exits with 127, as a dynamic loader's does)
+        rt::EXIT_LOAD_FAILED => 127 << 8,
         c if c < crate::sig::SIGNALED_BASE && c > crate::sig::SIGNALED_BASE - 65 => {
             crate::sig::SIGNALED_BASE - c
         }
@@ -1573,7 +1575,6 @@ unsafe fn current_env() -> Vec<Vec<u8>> {
 /// Where `vfork` was called (the `setjmp` layout, the whole of a `jmp_buf`: `setjmp` and `longjmp` use its last words), and which thread is a `vfork` child now (its owner id; 0 for none).
 #[no_mangle]
 pub static mut VFORK_BUF: JmpBuf = [0; JMP_BUF_WORDS];
-#[no_mangle]
 pub static VFORK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// One `vfork` child at a time in a process: where it comes back to and what its end restores are single. Held from `vfork` until
 /// the child has started a program or ended; another thread's `vfork` meanwhile waits for that.
@@ -1583,6 +1584,7 @@ core::arch::global_asm!(
     r#"
     .section .text.vfork,"ax",@progbits
     .globl vfork
+    .type vfork,@function
 vfork:
     addi sp, sp, -16
     sd ra, 8(sp)
@@ -1591,6 +1593,7 @@ vfork:
     addi sp, sp, 16
     la a0, VFORK_BUF
     tail setjmp
+    .size vfork, .-vfork
 "#
 );
 
@@ -1884,7 +1887,7 @@ pub unsafe extern "C" fn execvpe(
 // ---- posix_spawn ----
 
 /// One file action, kept until the spawn.
-enum Action {
+pub(crate) enum Action {
     Dup2(c_int, c_int),
     Close(c_int),
     Open(c_int, Vec<u8>, c_int),
@@ -1894,13 +1897,20 @@ enum Action {
 /// `posix_spawn_file_actions_t` is `{ void *actions }`: a boxed list of actions.
 #[repr(C)]
 pub struct FileActions {
-    list: *mut Vec<Action>,
+    pub(crate) list: *mut Vec<Action>,
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawn_file_actions_init(fa: *mut FileActions) -> c_int {
     let _entry = crate::sig::enter();
-    (*fa).list = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Vec::new()));
+    // (`Box::new` would end the process where there is no memory: this answers ENOMEM)
+    let layout = core::alloc::Layout::new::<Vec<Action>>();
+    let list = alloc::alloc::alloc(layout).cast::<Vec<Action>>();
+    (*fa).list = list;
+    if list.is_null() {
+        return 12;
+    }
+    list.write(Vec::new());
     0
 }
 

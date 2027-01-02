@@ -1,0 +1,17 @@
+# The user programs that are linked statically (DL8), each with its reason. Every other program of a user build is dynamic: its PT_INTERP names
+# `libos.so`. `scripts/check_pie.py` holds a build to this list in both directions and `kernel/build.rs` reads it too. A line is `name: reason`.
+
+# what the kernel starts, before there is any loader service
+init: started by the kernel; it cannot load libraries before it has a loader service
+suite: test: the kernel starts it first in a test boot
+# tests of the kernel's ABI and of the static start
+abi_conformance: test: the kernel's ABI, call by call
+kfuzz: test: random kernel calls
+crash: test: misbehaves towards the kernel and the servers on purpose
+# tests written on `rt` and `proto`, which are not the system set's and have no use of its surface
+hello: test: drives the launcher's and the process service's protocols and takes resources for the suite
+probe: test: speaks the file and spawn protocols to check what a program's view lets it do
+bomb: test: exhausts kernel objects
+ipchog: test: exhausts channel and port room
+initdemo: test: compiles the session manager's code and drives it
+waitkid: test: reads its startup message and streams as the kernel ABI gives them
