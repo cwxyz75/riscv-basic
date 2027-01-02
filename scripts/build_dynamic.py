@@ -76,7 +76,9 @@ def build_builtins(out, work):
     at = os.path.join(work, "builtins")
     shutil.rmtree(at, ignore_errors=True)
     os.makedirs(at)
-    whole = os.path.join(out, "liblibos.a")
+    # (`build_libos.py` builds the library's archive in a target directory of its own)
+    target_dir = os.path.dirname(os.path.dirname(out))
+    whole = os.path.join(target_dir, "libos-build", build_libos.TARGET, os.path.basename(out), "liblibos.a")
     names = [n for n in quiet([ar, "t", whole]).stdout.split() if n.startswith("compiler_builtins-")]
     if not names:
         sys.exit(f"build_dynamic: no compiler_builtins member in {whole}")
