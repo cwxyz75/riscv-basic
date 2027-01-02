@@ -44,6 +44,10 @@ impl kcore::timer::QueueLocks for KQueues {
         }
     }
 
+    fn clock_chunks(&self) -> usize {
+        self.1.len()
+    }
+
     fn clock_chunk(&self, i: usize) -> Option<&ClockChunk> {
         let p = self.1.get(i)?.load(Ordering::Acquire);
         // SAFETY: null, or a chunk `clock_chunk_or_make` leaked into this slot, which is never changed or freed after it (the queues live for good).
@@ -85,7 +89,7 @@ fn queues() -> Option<&'static kcore::timer::Queues> {
 
 /// Give the registry the queues of every hart that was started, and the CPU clocks (boot, with the user state, after the secondaries are up).
 #[allow(clippy::expect_used)] // INVARIANT: boot only, before any timer is made
-pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
+pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>, objects: usize) {
     let harts = crate::smp::started().max(1);
     let locks: alloc::boxed::Box<[KQueue]> = (0..harts)
         .map(|h| {
@@ -96,7 +100,7 @@ pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
             )
         })
         .collect();
-    let chunks = (0..kcore::wallclock::CHUNKS)
+    let chunks = (0..kcore::wallclock::chunks_for(objects))
         .map(|_| core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
         .collect();
     let qs = alloc::sync::Arc::new(kcore::timer::Queues::new(alloc::boxed::Box::new(KQueues(

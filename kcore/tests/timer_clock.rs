@@ -1,7 +1,7 @@
 //! A timer armed on a clock object (D41, CLK1) against a reference model: the object calls `kcore::ipc` runs (`clock_set`'s publish and walk, `timer_set`
 //! on a clock, take, cancel, close of a timer or of its clock, expiry, a hart's queue moved to another) in random order. The model holds no queue, no
-//! generation of an entry and no cached setting: a clock is an offset and a count of steps, a timer a wall deadline, an expiry not taken and the step count
-//! it last answered for. (No rate correction here: the conversion's arithmetic is `clockmodel`'s, tested there.)
+//! generation of an entry and no cached setting: a clock is an offset, a rate correction and a count of steps, a timer a wall deadline, an expiry not taken
+//! and the step count it last answered for. The wall time is worked out here, by the model's own sum, not by `clockmodel`.
 
 mod common;
 use abi::signals;
@@ -17,12 +17,14 @@ const TIMERS: usize = 5;
 #[derive(Clone, Copy, Debug, Default)]
 struct Clock {
     offset: i64,
+    ppb: i64,
     steps: u64,
 }
 
 impl Clock {
     fn wall(&self, mono: u64) -> u64 {
-        mono.saturating_add_signed(self.offset)
+        let correction = i128::from(mono) * i128::from(self.ppb) / 1_000_000_000;
+        u64::try_from((i128::from(mono) + i128::from(self.offset) + correction).max(0)).unwrap()
     }
 }
 
@@ -178,19 +180,20 @@ impl World {
         };
     }
 
-    fn clock_set(&mut self, c: usize, offset: i64, step: bool) {
+    fn clock_set(&mut self, c: usize, offset: i64, ppb: i64, step: bool) {
         let (h, number) = self.live[c];
         clock_set_in(
             &mut self.reg.cx(),
             &self.table,
             h,
             offset,
-            0,
+            ppb,
             step,
             self.env.now,
         )
         .unwrap();
         self.clocks[number].offset = offset;
+        self.clocks[number].ppb = ppb;
         self.clocks[number].steps += u64::from(step);
         // (every timer armed on it fires by the new setting by the time the call returns; no tick runs here)
         for i in 0..TIMERS {
@@ -297,7 +300,13 @@ fn timers_on_clocks_agree_with_the_reference() {
                 2 => w.set_mono(i, rng.next() % 2_000),
                 3 | 4 => {
                     let offset = (rng.next() % 10_000) as i64 - 5_000;
-                    w.clock_set(c, offset, !rng.next().is_multiple_of(3));
+                    // (half without a correction, half anywhere in what is believed)
+                    let ppb = if rng.next().is_multiple_of(2) {
+                        0
+                    } else {
+                        (rng.next() % 1_000_001) as i64 - 500_000
+                    };
+                    w.clock_set(c, offset, ppb, !rng.next().is_multiple_of(3));
                 }
                 5 => w.take(i),
                 6 => w.cancel(i),
@@ -384,4 +393,35 @@ fn a_clock_that_ends_during_its_walk_has_said_what_it_published() {
         signals_of(&w.reg.reg, &w.table, h).unwrap() & signals::SIGNALED,
         signals::SIGNALED
     );
+}
+
+/// A wall timer popped on a hart that then goes offline, before its raise: the move is a new arming, so the old pop raises nothing and the new hart's tick
+/// fires it, once.
+#[test]
+fn a_wall_timer_carried_after_its_pop_fires_once_from_its_new_hart() {
+    let mut w = World::new();
+    let (ch, _) = w.live[0];
+    let h = w.timers[0].0;
+    let spec = Spec {
+        clock: abi::timer::CLOCK_WALL,
+        deadline: w.env.now + 10,
+        period: 0,
+        slack: Some(0),
+    };
+    let env = Env { hart: 1, ..w.env };
+    timer_set_wall_in(&mut w.reg.cx(), &w.table, h, &env, (spec, ch.0, false)).unwrap();
+    let qs = w.reg.reg.timers.queues().unwrap().clone();
+    let due = w.env.now + 10;
+    let mut popped = [None; kcore::timer::BATCH];
+    assert_eq!(qs.pop(1, due, &mut popped), 1);
+    {
+        let mut k = w.reg.cx();
+        let mut v = k.view();
+        assert_eq!(timers_migrate_in(&mut v, 1, 0, TIMERS), 0);
+    }
+    let mut fired = [None; kcore::timer::BATCH];
+    assert_eq!(timers_raise(&w.reg.reg, &popped[..1], due, &mut fired), 0);
+    assert_eq!(timers_expire(&mut w.reg.cx(), 0, due), 1);
+    assert_eq!(timers_expire(&mut w.reg.cx(), 0, due), 0);
+    timers_audit(&w.reg.reg).unwrap();
 }

@@ -6,8 +6,9 @@
 //! reference** to the clock object. When the object ends the cell is retired (its generation moves on), a timer that names it reads nothing any more and
 //! keeps the last reading it had, so it fires when the clock last said.
 //!
-//! **What stays.** A job is charged its live clocks' cells; a chunk, once made for the most clocks that were alive at a time, is kept (at most [`CHUNKS`] of
-//! them, about 16 MiB of heap in the worst case).
+//! **What stays.** A job is charged a clock's cell while the clock lives. A chunk is the kernel's table, as a chunk of object slots or of the job table is: made
+//! when a clock that was already charged finds no free cell, and kept, so the chunks there are hold the most clocks that were ever alive at once (their heap
+//! pages are in the kernel's own charge against the commit). A refused `clock_create` makes none.
 //!
 //! **Reading.** The cell is the clock page's type (`clockmodel::page::Page`: two copies under a count), so the kernel and a program convert by the same
 //! arithmetic, and a reader waits for nobody: it looks again only when the writer published during the look. There is one writer at a time, the holder of
@@ -20,10 +21,17 @@ use falloc::{FVec, NoMemory};
 
 /// The cells of a chunk (one bit each in its free word).
 pub const CHUNK: usize = 64;
-/// The most chunks (the directory's length): 262,144 clocks, each charged to its job, before a `clock_create` is refused for the want of one.
-pub const CHUNKS: usize = 4096;
-const SLOT_BITS: u32 = 18;
-const _: () = assert!(CHUNK * CHUNKS == 1 << SLOT_BITS);
+const SLOT_BITS: u32 = 28;
+/// What of a cell's generation a name holds (the bits left beside the slot).
+const GEN_MASK: u64 = u64::MAX >> SLOT_BITS;
+/// The most chunks a directory can have: what a [`ClockRef`]'s slot can name.
+const MAX_CHUNKS: usize = (1 << SLOT_BITS) / CHUNK;
+
+/// The length of the directory of chunks for a machine whose live-objects backstop is `objects`: a clock is an object, so the directory never refuses one
+/// the backstop would allow (no fixed count of clocks: KERNEL-V1-SPEC 2.5, the amendment of 2026-12-15).
+pub fn chunks_for(objects: usize) -> usize {
+    objects.div_ceil(CHUNK).min(MAX_CHUNKS)
+}
 
 /// A clock's cell by name: its slot and the slot's generation (odd: a live cell), so a retired cell's name reads nothing. Never 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +53,11 @@ impl ClockRef {
 
     fn gen(self) -> u64 {
         self.0 >> SLOT_BITS
+    }
+
+    /// Does a cell at generation `gen` answer to this name?
+    fn names(self, gen: u64) -> bool {
+        gen & GEN_MASK == self.gen()
     }
 }
 
@@ -125,11 +138,12 @@ impl ClockChunk {
     /// Give `at`'s cell back (its clock object has ended).
     pub fn retire(&self, at: ClockRef) {
         let Some(cell) = self.cell(at) else { return };
-        if cell.gen.load(Ordering::Relaxed) != at.gen() {
+        let gen = cell.gen.load(Ordering::Relaxed);
+        if !at.names(gen) {
             debug_assert!(false, "a clock's cell retired twice");
             return;
         }
-        cell.gen.store(at.gen().wrapping_add(1), Ordering::Release);
+        cell.gen.store(gen.wrapping_add(1), Ordering::Release);
         self.free
             .fetch_or(1u64 << (at.slot() % CHUNK), Ordering::AcqRel);
     }
@@ -137,12 +151,13 @@ impl ClockChunk {
     /// The clock `at` as it is; `None` once its cell is retired.
     pub fn read(&self, at: ClockRef) -> Option<Setting> {
         let cell = self.cell(at)?;
-        if cell.gen.load(Ordering::Acquire) != at.gen() {
+        if !at.names(cell.gen.load(Ordering::Acquire)) {
             return None;
         }
         let (params, version) = cell.page.read_versioned();
         fence(Ordering::Acquire);
-        (cell.gen.load(Ordering::Relaxed) == at.gen()).then_some(Setting { params, version })
+        at.names(cell.gen.load(Ordering::Relaxed))
+            .then_some(Setting { params, version })
     }
 
     /// Publish a new setting of `at` (`step`: the time jumped, counted in `generation`); what was published. The caller holds the clock object's `OBJ`.

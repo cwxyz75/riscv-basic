@@ -21,6 +21,7 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, KObj, Quota};
 use kcore::object::ObjId;
+use kcore::observe::{Answer, View};
 use kcore::sync::{AtomicBool, AtomicU64, Ordering};
 use kcore::timer::{Env, Queues, Spec, BATCH};
 use kcore::wallclock::ClockRef;
@@ -531,7 +532,7 @@ fn set_wall(c: &Clocked, hart: usize, now: u64, cancel_on_set: bool) -> bool {
     .unwrap_or(false)
 }
 
-/// `clock_set` with a step, at monotonic time `now`.
+/// `clock_set` with a step, at monotonic time `now`: its publish, then the walk the kernel runs, step by step (`ipc::clock_walk_step`).
 fn clock_set(c: &Clocked, offset: i64, now: u64) {
     let published = {
         let g = c.s.w.read().unwrap();
@@ -547,20 +548,17 @@ fn clock_set(c: &Clocked, offset: i64, now: u64) {
         };
         published
     };
-    for hart in 0..2 {
-        let (mut cursor, mut end) = (0, None);
-        loop {
-            let mut named = [None; BATCH];
-            let (n, done) =
-                c.s.qs
-                    .wall_slice(hart, c.at, &mut cursor, &mut end, &mut named);
-            for &id in named.iter().take(n).flatten() {
-                let g = c.s.w.read().unwrap();
-                on_timer(&g.reg, id, |t, qs| t.turn(qs, id, c.at, published, now));
-            }
-            if done {
-                break;
-            }
+    let mut walk = ipc::ClockWalk::new(c.at, published);
+    let mut ans = Answer::new();
+    ans.fit().unwrap();
+    loop {
+        let g = c.s.w.read().unwrap();
+        let mut v = View::new(g.reg.reg.shared(), &g.reg.reg.timers, &mut ans);
+        let step = ipc::clock_walk_step(&mut v, &mut walk, now);
+        // (no waiter here: what a step wakes is taken from the answer and dropped)
+        ans.drain_wakes(g.reg.reg.shared().recs(), &mut |_| {});
+        if step.done {
+            break;
         }
     }
 }

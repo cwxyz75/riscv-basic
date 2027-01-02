@@ -44,7 +44,7 @@ pub use crate::cpuclock::{ClockTag, CpuSource, Subject};
 use crate::fmap::{self, FMap, NoMem};
 use crate::object::ObjId;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering};
-use crate::wallclock::{ClockChunk, ClockRef, Setting, CHUNKS};
+use crate::wallclock::{ClockChunk, ClockRef, Setting};
 use abi::status::Status;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -971,7 +971,9 @@ pub trait QueueLocks: Send + Sync {
     fn harts(&self) -> usize;
     /// Run `f` with hart `hart`'s queue locked.
     fn with(&self, hart: usize, f: &mut dyn FnMut(&mut HartQueue));
-    /// Chunk `i` of the clocks' cells (`i < wallclock::CHUNKS`), if it has been made. Read with no lock.
+    /// The length of the directory of the clocks' chunks (`wallclock::chunks_for` the live-objects backstop).
+    fn clock_chunks(&self) -> usize;
+    /// Chunk `i` of the clocks' cells (`i < clock_chunks()`), if it has been made. Read with no lock.
     fn clock_chunk(&self, i: usize) -> Option<&ClockChunk>;
     /// Chunk `i`, made now if it was not (`None`: no memory). Once made it stays where it is for as long as the queues live.
     fn clock_chunk_or_make(&self, i: usize) -> Option<&ClockChunk>;
@@ -1092,13 +1094,21 @@ impl Queues {
 
     /// A new clock's cell, its setting 0 (no lock; NO_MEMORY when a chunk cannot be made, or every cell of every chunk has an owner).
     pub fn clock_new(&self) -> Result<ClockRef, Status> {
-        for c in 0..CHUNKS {
+        for c in 0..self.locks.clock_chunks() {
             let chunk = self.locks.clock_chunk_or_make(c).ok_or(Status::NoMemory)?;
             if let Some(at) = chunk.take(c) {
                 return Ok(at);
             }
         }
         Err(Status::NoMemory)
+    }
+
+    /// The chunks of clocks' cells made so far (the tests' look).
+    #[doc(hidden)]
+    pub fn clock_chunks_made(&self) -> usize {
+        (0..self.locks.clock_chunks())
+            .filter(|&c| self.locks.clock_chunk(c).is_some())
+            .count()
     }
 
     /// The clock object of `at` has ended.
@@ -1265,11 +1275,15 @@ impl Timer {
         if self.hart() != from || to == from {
             return false;
         }
-        // (the words as they are, so a pop that came first stays good: its raise finds the same generation. A wall timer's are worked out again under the
-        // new hart's `TIMERQ`: a `clock_set` may have looked at that queue before the entry arrived and at the old one after it left)
+        // (a monotonic timer's words as they are, so a pop that came first stays good: its raise finds the same generation. A wall timer's are worked out
+        // again under the new hart's `TIMERQ` (a `clock_set` may have looked at that queue before the entry arrived and at the old one after it left), so
+        // they are a new arming's, with a new generation: a pop that came first raises nothing, and the new entry, due, is popped again where it is)
         let Some(old) = qs.leave(from, self.ent, obj) else {
             return false;
         };
+        if self.wall.is_some() {
+            self.gen = self.gen.wrapping_add(1);
+        }
         let (h, e) = qs.enter(to, obj, || match self.wall {
             Some(_) => self.keys(qs),
             None => old,
