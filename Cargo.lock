@@ -468,7 +468,6 @@ dependencies = [
  "profile",
  "proto",
  "rt",
- "shell-core",
  "supervise",
  "svc",
  "virtio",
