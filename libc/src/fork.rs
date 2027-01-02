@@ -87,6 +87,7 @@ fork:
     fsd fs10, 208(sp)
     fsd fs11, 216(sp)
     mv a0, sp
+    .hidden os_fork_parent
     call os_fork_parent
     ld ra, 0(sp)
     addi sp, sp, 240
@@ -94,6 +95,8 @@ fork:
     .size fork, .-fork
 
     .globl os_fork_child_entry
+    .hidden os_fork_child_entry
+    .hidden os_fork_child_main
     .type os_fork_child_entry,@function
 os_fork_child_entry:
     ld tp, 16(a0)

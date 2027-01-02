@@ -32,6 +32,7 @@ mod fork;
 mod forkframes;
 mod glob;
 mod jobctl;
+mod layout;
 mod lowat;
 mod math;
 mod misc;

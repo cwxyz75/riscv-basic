@@ -13,20 +13,20 @@ use sockshim::errno::*;
 /// `struct msghdr` (Linux, LP64).
 #[repr(C)]
 pub struct MsgHdr {
-    msg_name: *mut c_void,
-    msg_namelen: u32,
-    msg_iov: *mut [u64; 2],
-    msg_iovlen: usize,
-    msg_control: *mut c_void,
-    msg_controllen: usize,
-    msg_flags: c_int,
+    pub(crate) msg_name: *mut c_void,
+    pub(crate) msg_namelen: u32,
+    pub(crate) msg_iov: *mut [u64; 2],
+    pub(crate) msg_iovlen: usize,
+    pub(crate) msg_control: *mut c_void,
+    pub(crate) msg_controllen: usize,
+    pub(crate) msg_flags: c_int,
 }
 
 /// `struct mmsghdr`.
 #[repr(C)]
 pub struct MMsgHdr {
-    msg_hdr: MsgHdr,
-    msg_len: u32,
+    pub(crate) msg_hdr: MsgHdr,
+    pub(crate) msg_len: u32,
 }
 
 /// `UIO_MAXIOV`: the most segments of one message.

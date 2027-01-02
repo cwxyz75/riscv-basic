@@ -242,10 +242,10 @@ pub unsafe extern "C" fn getopt(
 /// A long option as the C caller declares it (`struct option`).
 #[repr(C)]
 pub struct COption {
-    name: *const c_char,
-    has_arg: c_int,
-    flag: *mut c_int,
-    val: c_int,
+    pub(crate) name: *const c_char,
+    pub(crate) has_arg: c_int,
+    pub(crate) flag: *mut c_int,
+    pub(crate) val: c_int,
 }
 
 static GETOPT_LONG: crate::sync::Mutex<cfmt::getopt_long::GetOptLong> =
@@ -1450,11 +1450,11 @@ pub extern "C" fn futimens(_fd: c_int, _times: *const c_void) -> c_int {
 
 #[repr(C)]
 pub struct Dirent {
-    d_ino: u64,
-    d_off: i64,
-    d_reclen: u16,
-    d_type: u8,
-    d_name: [u8; 256],
+    pub(crate) d_ino: u64,
+    pub(crate) d_off: i64,
+    pub(crate) d_reclen: u16,
+    pub(crate) d_type: u8,
+    pub(crate) d_name: [u8; 256],
 }
 
 /// `DIR`: the entries read when it was opened, and where `readdir` is in them.
@@ -1579,15 +1579,15 @@ pub extern "C" fn _exit(code: c_int) -> ! {
 
 #[repr(C)]
 pub struct RegexT {
-    re_nsub: usize,
+    pub(crate) re_nsub: usize,
     /// A `Box<pregex::Regex>` while compiled.
-    private: *mut c_void,
+    pub(crate) private: *mut c_void,
 }
 
 #[repr(C)]
 pub struct RegMatch {
-    rm_so: i64,
-    rm_eo: i64,
+    pub(crate) rm_so: i64,
+    pub(crate) rm_eo: i64,
 }
 
 fn reg_error_code(e: pregex::Error) -> c_int {
@@ -2225,10 +2225,10 @@ const CLK_TCK: u64 = 100;
 
 #[repr(C)]
 pub struct Tms {
-    utime: i64,
-    stime: i64,
-    cutime: i64,
-    cstime: i64,
+    pub(crate) utime: i64,
+    pub(crate) stime: i64,
+    pub(crate) cutime: i64,
+    pub(crate) cstime: i64,
 }
 
 /// `times`: the process's CPU time (AB6) as `tms_utime` (the kernel does not split user from system time), in `CLK_TCK` ticks; the return value is
@@ -2313,21 +2313,21 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const [u64; 2]) -> c_
 
 #[repr(C)]
 pub struct Passwd {
-    pw_name: *mut c_char,
-    pw_passwd: *mut c_char,
-    pw_uid: u32,
-    pw_gid: u32,
-    pw_gecos: *mut c_char,
-    pw_dir: *mut c_char,
-    pw_shell: *mut c_char,
+    pub(crate) pw_name: *mut c_char,
+    pub(crate) pw_passwd: *mut c_char,
+    pub(crate) pw_uid: u32,
+    pub(crate) pw_gid: u32,
+    pub(crate) pw_gecos: *mut c_char,
+    pub(crate) pw_dir: *mut c_char,
+    pub(crate) pw_shell: *mut c_char,
 }
 
 #[repr(C)]
 pub struct Group {
-    gr_name: *mut c_char,
-    gr_passwd: *mut c_char,
-    gr_gid: u32,
-    gr_mem: *mut *mut c_char,
+    pub(crate) gr_name: *mut c_char,
+    pub(crate) gr_passwd: *mut c_char,
+    pub(crate) gr_gid: u32,
+    pub(crate) gr_mem: *mut *mut c_char,
 }
 
 static mut PW: Passwd = Passwd {

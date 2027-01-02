@@ -1583,6 +1583,9 @@ core::arch::global_asm!(
     r#"
     .section .text.vfork,"ax",@progbits
     .globl vfork
+    .hidden vfork_prepare
+    .hidden VFORK_BUF
+    .hidden VFORK_ACTIVE
 vfork:
     addi sp, sp, -16
     sd ra, 8(sp)

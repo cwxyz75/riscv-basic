@@ -43,7 +43,7 @@ fn wait_bits(w: &AtomicU32, expected: u32, deadline: u64, flags: u64, bits: u32)
 
 #[repr(C)]
 pub struct PsAttr {
-    pshared: c_uint,
+    pub(crate) pshared: c_uint,
 }
 
 /// The bits of an attribute's word, and of the `flags` of a barrier or read-write lock made from it: process-shared, and (a read-write lock's) its kind,
@@ -125,13 +125,13 @@ pub unsafe extern "C" fn pthread_rwlockattr_getkind_np(
 /// and the others sleep until it does.
 #[repr(C)]
 pub struct Barrier {
-    in_use: AtomicU32,
-    lock: AtomicU32,
-    arrived: u32,
-    count: u32,
-    gen: AtomicU32,
-    flags: u32,
-    reserved: u64,
+    pub(crate) in_use: AtomicU32,
+    pub(crate) lock: AtomicU32,
+    pub(crate) arrived: u32,
+    pub(crate) count: u32,
+    pub(crate) gen: AtomicU32,
+    pub(crate) flags: u32,
+    pub(crate) reserved: u64,
 }
 
 const DESTROYING: u32 = 1 << 31;
@@ -241,12 +241,12 @@ fn unlock(w: &AtomicU32, flags: u64) {
 /// is writer preference).
 #[repr(C)]
 pub struct RwLock {
-    word: AtomicU64,
-    flags: u32,
+    pub(crate) word: AtomicU64,
+    pub(crate) flags: u32,
     /// The kernel's id of the thread that has the write lock (0: none has it), so that the holder's next lock call is `EDEADLK`, as glibc's. A thread
     /// writes its own id here after it has the lock, and the unlock that releases a write lock clears it first (whoever calls it), so a thread that
     /// reads its own id holds the lock. The low 32 bits of the id: ids are never used again, and two alike are 2^32 threads apart.
-    writer: AtomicU32,
+    pub(crate) writer: AtomicU32,
 }
 
 // (the futex word is the low half of `word`)
@@ -414,10 +414,10 @@ pub unsafe extern "C" fn pthread_rwlock_unlock(l: *mut RwLock) -> c_int {
 /// nobody waiting makes no call. `flags` 1: the semaphore is process-shared (`sem_init` with a non-zero `pshared`, and every named semaphore).
 #[repr(C)]
 pub struct Sem {
-    word: AtomicU64,
-    flags: u32,
-    magic: AtomicU32,
-    reserved: [u64; 2],
+    pub(crate) word: AtomicU64,
+    pub(crate) flags: u32,
+    pub(crate) magic: AtomicU32,
+    pub(crate) reserved: [u64; 2],
 }
 
 const SEM_VALUE_MAX: u32 = 2_147_483_647;

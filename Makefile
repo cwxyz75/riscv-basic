@@ -1608,6 +1608,8 @@ docs-check:
 	python3 scripts/check_job_coverage.py
 	# FA2 (OD422): the check's own self-test (the check itself is the `alloc-check` target: the hook and the feature gate run it)
 	python3 -I scripts/alloc_check.py --self-test
+	# DL6: the C library surface check reports planted faults (the check itself is part of `build`: it needs the built library and clang)
+	python3 scripts/check_libc_surface.py --self-test
 	# LA2 (OD326 (3)): the take sites of the covered lock classes may not grow (docs/reference/LOCK-ALLOW.md), and the checker's own tests
 	python3 -I scripts/lock_census.py sites
 	python3 -I scripts/lock_census.py --self-test
@@ -1631,6 +1633,8 @@ docs-check:
 # (The optimised build is `os-release`; CI builds it in its own job.)
 build: kernel-main home-kernel
 	python3 scripts/check_vector_codegen.py
+	# (DL6: the C library as built against its headers: every export declared or a listed test hook, the layouts programs compile in)
+	python3 scripts/check_libc_surface.py
 
 # The commit hook (scripts/hooks/pre-commit): format, the docs check, the alloc check and clippy, on every commit; no tests. Once per clone
 # (worktrees share the setting).

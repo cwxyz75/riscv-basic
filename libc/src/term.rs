@@ -29,22 +29,22 @@ pub static TERM_RAWISH: AtomicU8 = AtomicU8::new(0);
 
 #[repr(C)]
 pub struct Termios {
-    c_iflag: u32,
-    c_oflag: u32,
-    c_cflag: u32,
-    c_lflag: u32,
-    c_line: u8,
-    c_cc: [u8; 32],
-    c_ispeed: u32,
-    c_ospeed: u32,
+    pub(crate) c_iflag: u32,
+    pub(crate) c_oflag: u32,
+    pub(crate) c_cflag: u32,
+    pub(crate) c_lflag: u32,
+    pub(crate) c_line: u8,
+    pub(crate) c_cc: [u8; 32],
+    pub(crate) c_ispeed: u32,
+    pub(crate) c_ospeed: u32,
 }
 
 #[repr(C)]
 pub struct Winsize {
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
+    pub(crate) ws_row: u16,
+    pub(crate) ws_col: u16,
+    pub(crate) ws_xpixel: u16,
+    pub(crate) ws_ypixel: u16,
 }
 
 fn need_tty(fd: c_int) -> bool {
