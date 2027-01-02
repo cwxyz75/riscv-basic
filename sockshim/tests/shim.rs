@@ -722,6 +722,8 @@ fn res_options_bound_a_lookup() {
     assert_eq!(bound(b"timeout:3 attempts:2", 12_000), 6_000);
     assert_eq!(bound(b"attempts:2 timeout:30", 12_000), 12_000);
     assert_eq!(bound(b"timeout:x", 12_000), 12_000);
+    assert_eq!(bound(b"timeout:0", 12_000), 1_000);
+    assert_eq!(bound(b"timeout:2\tattempts:0", 12_000), 2_000);
     assert_eq!(
         bound(b"timeout:18446744073709551615 attempts:9", 12_000),
         12_000

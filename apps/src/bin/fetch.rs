@@ -134,9 +134,19 @@ fn run(argv: os::Args) -> i32 {
     req.extend_from_slice(b" HTTP/1.0\r\nHost: ");
     req.extend_from_slice(hostport);
     req.extend_from_slice(b"\r\nUser-Agent: riscv-os-fetch\r\nAccept: */*\r\n\r\n");
-    if s.set_write_timeout(left(overall)).is_err() || s.send_all(&req).is_err() {
-        let _ = common::out(b"fetch: the request could not be sent\n");
-        return 6;
+    // (each send has what is left of the whole: a peer that takes it slowly does not stretch `-m`)
+    let mut rest = &req[..];
+    while !rest.is_empty() {
+        match s
+            .set_write_timeout(left(overall))
+            .and_then(|()| s.send(rest))
+        {
+            Ok(n) if n > 0 && (n == rest.len() || left(overall) > 0) => rest = &rest[n..],
+            _ => {
+                let _ = common::out(b"fetch: the request could not be sent\n");
+                return 6;
+            }
+        }
     }
     let read = |tmp: &mut [u8]| {
         s.set_read_timeout(left(overall))?;

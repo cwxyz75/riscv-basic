@@ -1,4 +1,4 @@
-//! `httpd [-p PORT]` (S9-SPEC 10.1): the demo web server. It serves the directory of its `/www` namespace entry on `PORT`
+//! `httpd [-p PORT]` (S9-SPEC 10.1): the demo web server. It serves the path `/www` of its namespace (with whatever is mounted below it) on `PORT`
 //! (default 8080) on TCP sockets, one thread, one listener and as many connections as its job has room for, each a
 //! small state machine. HTTP/1.0 semantics (one request per connection, `Connection: close`), `GET` and `HEAD` only, every failure a
 //! status and a close, a file that cannot be finished after its head was sent is **aborted** (a reset), never left looking
@@ -455,7 +455,8 @@ fn run(argv: os::Args) -> i32 {
     // the largest backlog: the stack queues the connections
     let listener = match Listener::bind(port) {
         Ok(l) => l,
-        Err(os::Error(EACCES)) => return no_view(),
+        // (below 1024 the refusal is the stack's, of a view that has no `net-priv`)
+        Err(os::Error(EACCES)) if port == 0 || port >= 1024 => return no_view(),
         Err(os::Error(ENETDOWN)) => return 4,
         Err(e) => {
             let _ = common::out(alloc::format!("httpd: cannot listen on {port}: {e}\n").as_bytes());

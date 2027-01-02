@@ -23,6 +23,8 @@ REFERENCE = os.path.join(ROOT, "docs", "reference", "LIBOS-ABI.md")
 LIST_HEADING = "## The programs of `init/`"
 # what no program written on `os` may reach
 FORBIDDEN = ("rt", "proto", "svc", "oslibc", "libsys")
+# (a dependency the walk cannot follow: refused)
+WORKSPACE = "a `workspace = true` dependency"
 
 WIDTH = {
     "c_int": "i32", "i32": "i32", "c_uint": "u32", "u32": "u32", "c_long": "i64", "i64": "i64", "isize": "i64", "usize": "u64", "u64": "u64",
@@ -214,6 +216,8 @@ def dependencies(manifest):
                 p = re.match(r'path\s*=\s*"([^"]+)"', line)
                 if p:
                     deps[m.group(1)] = (line, p.group(1))
+                elif re.match(r"workspace\s*=\s*true", line):
+                    deps[m.group(1)] = (line, None)
             elif "=" in line:
                 name = line.split("=")[0].strip().split(".")[0]
                 p = re.search(r'\bpath\s*=\s*"([^"]+)"', line)
@@ -233,11 +237,24 @@ def reached(directory, manifests):
         seen.add(at)
         if at not in manifests:
             manifests[at] = open(os.path.join(ROOT, at, "Cargo.toml")).read()
-        for name, (_, path) in dependencies(manifests[at]).items():
+        # (the crate's own name: a dependency may be renamed where it is taken)
+        own = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', manifests[at], re.M)
+        if own and at != directory:
+            names.add(own.group(1))
+        for name, (line, path) in dependencies(manifests[at]).items():
             names.add(name)
+            if re.search(r"\bworkspace\s*=\s*true", line):
+                names.add(WORKSPACE)
             if path:
                 todo.append(os.path.normpath(os.path.join(at, path)))
     return names
+
+
+def package_name(directory, manifests):
+    if directory not in manifests:
+        manifests[directory] = open(os.path.join(ROOT, directory, "Cargo.toml")).read()
+    own = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', manifests[directory], re.M)
+    return {own.group(1)} if own else set()
 
 
 def closure_problems(manifests, sources):
@@ -250,7 +267,8 @@ def closure_problems(manifests, sources):
         if name in FORBIDDEN:
             bad.append(f"apps/Cargo.toml: depends on {name}")
         elif path:
-            through = reached(os.path.normpath(os.path.join("apps", path)), manifests) & set(FORBIDDEN)
+            # (`[name]` is seen by walking from `apps`: the crate's own name too)
+            through = (reached(os.path.normpath(os.path.join("apps", path)), manifests) | package_name(os.path.normpath(os.path.join("apps", path)), manifests)) & set(FORBIDDEN + (WORKSPACE,))
             bad += [f"apps/Cargo.toml: {name} depends on {d}" for d in sorted(through)]
         else:
             bad.append(f"apps/Cargo.toml: {name} is not a crate of this repository")
@@ -284,7 +302,13 @@ def list_problems(reference, programs):
 
 
 def init_programs():
-    return [os.path.basename(p)[:-3] for p in glob.glob(os.path.join(ROOT, "init", "src", "bin", "*.rs"))]
+    at = os.path.join(ROOT, "init", "src", "bin")
+    names = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(at, "*.rs"))}
+    names |= {os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(at, "*", "main.rs"))}
+    # (and what the manifest declares itself)
+    manifest = open(os.path.join(ROOT, "init", "Cargo.toml")).read()
+    names |= set(re.findall(r'^\[\[bin\]\][^\[]*?^name\s*=\s*"([^"]+)"', manifest, re.M))
+    return sorted(names)
 
 
 def tree():
@@ -324,6 +348,8 @@ def self_test():
         ({**ok, "pure": '[dependencies]\nmiddle = { path = "../middle" }\n', "middle": '[dependencies]\nproto = { path = "../proto" }\n', "proto": ""}, src, "depends on proto"),
         ({**ok, "pure": '[dependencies.svc]\npath = "../svc"\n', "svc": ""}, src, "depends on svc"),
         ({**ok, "pure": '[dependencies]\nx = { path = "../x", package = "rt" }\n', "x": ""}, src, "depends on rt"),
+        ({**ok, "pure": '[dependencies.wire]\npackage = "odd"\npath = "../odd"\n', "odd": '[package]\nname = "svc"\n'}, src, "depends on svc"),
+        ({**ok, "pure": "[dependencies]\nhelper.workspace = true\n"}, src, "workspace = true"),
         ({**ok, "os": "[dependencies]\nrt = {}\n"}, src, "not optional"),
         (ok, {"apps/src/a.rs": "fn f() { rt::sys::exit(0) }"}, "names rt"),
         (ok, {"apps/src/a.rs": "use proto::file::rights;"}, "names proto"),

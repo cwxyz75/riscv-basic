@@ -7,7 +7,7 @@
 //! `EINTR` (unless it was installed with `SA_RESTART` and the program set no timeout, as on Linux), and `EAGAIN` is the answer only when the program's own
 //! `SO_RCVTIMEO` or `SO_SNDTIMEO` passes. A blocking call may wait for ever on the program's own objects (as a pipe read does). A request to the stack
 //! carries no deadline of the library's own (NR13): it waits for the stack's answer, which is the stack dying (`Closed`: ENETDOWN, or ECONNRESET for a
-//! stream).
+//! stream). The program's `SO_SNDTIMEO` is the one deadline it can give `bind`, `listen` and `connect`: their calls carry it.
 //!
 //! **A stream's state is not kept here** (SKT1): whether it is connected, failed, finished or reset is the bits of its socket, which every holder sees;
 //! the addresses, the options and the pending error are the stack's, asked with `Query`.
@@ -796,7 +796,9 @@ pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int
     }
     if !sock.stream {
         // a UDP socket opens its endpoint now
-        match with_net_for(port, |n| n.open_udp(port, 0, NEVER)) {
+        let (_, _, ms) = SockObj::half(&sock.tx);
+        let deadline = deadline_of(ms);
+        match with_net_for(port, |n| n.open_udp(port, 0, deadline)) {
             Ok(ep) => {
                 sock.shared.lock().bound = Some((a, ep.port));
                 sock.publish(Some(Arc::new(Ep::Udp(ep))));
@@ -894,6 +896,9 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         let s = sock.shared.lock();
         (s.snd_buf, s.rcv_buf, s.nodelay, s.linger, s.opt_gen)
     };
+    // (the program's own SO_SNDTIMEO bounds the calls to the stack too, not only the wait for the outcome: a stack that is not there yet answers none)
+    let (_, _, ms) = SockObj::half(&sock.tx);
+    let deadline = deadline_of(ms);
     let begun = with_net(|n| {
         n.begin_connect(
             a,
@@ -905,7 +910,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
             },
             snd,
             rcv,
-            NEVER,
+            deadline,
         )
     });
     let ep = match begun {
@@ -943,8 +948,6 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
     if sock.nonblocking() {
         return fail(EINPROGRESS);
     }
-    let (_, _, ms) = SockObj::half(&sock.tx);
-    let deadline = deadline_of(ms);
     // (a wait for a bit: the connect's outcome. A handler ends it with EINTR and the connect goes on, as on Linux; the program's own SO_SNDTIMEO is
     // EAGAIN, POSIX's)
     loop {
@@ -1033,6 +1036,8 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     // Linux: a backlog of 0 or less is 1, and a larger one than `net.core.somaxconn` is clamped to it. The connections wait in the
     // stack's accept queue, and `accept` is a call that takes one.
     let n = (backlog.max(1) as usize).min(proto::net::limits::SOMAXCONN as usize);
+    let (_, _, ms) = SockObj::half(&sock.tx);
+    let deadline = deadline_of(ms);
     let made = with_net_for(port, |net| {
         net.listen_stream_with(
             port,
@@ -1043,7 +1048,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
                 0
             },
             (snd, rcv),
-            NEVER,
+            deadline,
         )
     });
     match made {

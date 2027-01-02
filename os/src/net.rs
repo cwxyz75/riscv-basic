@@ -260,6 +260,9 @@ impl Socket {
     }
 }
 
+/// How long a bind waits for a network stack that does not answer (`EAGAIN`), in milliseconds; a socket it bound keeps this as its `SO_SNDTIMEO`.
+const BIND_MS: u64 = 5000;
+
 /// A TCP socket that listens, on which `accept` does not wait (an [`EventSet`] says when it will not).
 #[derive(Debug)]
 pub struct Listener(Owned);
@@ -268,6 +271,7 @@ impl Listener {
     /// Listen on `port` (0: any) of every address, with the largest backlog.
     pub fn bind(port: u16) -> Result<Listener> {
         let s = new_socket(SOCK_STREAM | SOCK_NONBLOCK)?;
+        set_timeout(s.0, SO_SNDTIMEO, BIND_MS)?;
         bind_any(s.0, port)?;
         // SAFETY: a call on numbers.
         check(unsafe { ffi::listen(s.0, SOMAXCONN) })?;
@@ -317,6 +321,7 @@ impl UdpSocket {
     /// Bound to `port` (0: any). A port below 1024 needs `/svc/net-priv` in the program's view (`EACCES`).
     pub fn bind(port: u16) -> Result<UdpSocket> {
         let s = new_socket(SOCK_DGRAM)?;
+        set_timeout(s.0, SO_SNDTIMEO, BIND_MS)?;
         bind_any(s.0, port)?;
         Ok(UdpSocket(s))
     }

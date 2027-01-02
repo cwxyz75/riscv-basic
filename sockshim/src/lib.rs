@@ -128,14 +128,16 @@ pub fn format_sockaddr_in(addr: [u8; 4], port: u16) -> [u8; SOCKADDR_IN_LEN] {
 pub fn resolve_bound_ms(options: &[u8], most: u64) -> u64 {
     let value = |name: &[u8]| {
         options
-            .split(|&c| c == b' ')
+            .split(u8::is_ascii_whitespace)
             .filter_map(|o| o.strip_prefix(name))
             .filter_map(|v| core::str::from_utf8(v).ok()?.parse::<u64>().ok())
             .next_back()
     };
     match value(b"timeout:") {
+        // (a zero is one, as glibc has it: no bound of nothing)
         Some(t) => t
-            .saturating_mul(value(b"attempts:").unwrap_or(1))
+            .max(1)
+            .saturating_mul(value(b"attempts:").unwrap_or(1).max(1))
             .saturating_mul(1000)
             .min(most),
         None => most,
