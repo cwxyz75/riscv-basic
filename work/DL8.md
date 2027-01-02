@@ -82,3 +82,7 @@ Left static: `init` and the tests of `init/` (`scripts/static_programs.txt`). Fi
 **2027-01-02 (left by the dynlink epic's smoke fix, OD538).** The suite boots run with 272M (`DEFAULT_RAM`, `scripts/os_boot_test.py`) because the boot image,
 resident twice (kernel bytes and the suite's VMO), holds both the static programs and `libos.so` with the dynamic ones. Part of DL8's work: when the programs
 are dynamic, set it back to 256M and see the 200 children test, the two fence tests and `memd_connection_classes_are_enforced` pass.
+
+**2027-01-02, 256M again.** With the system set dynamic the suite boots are back at 256M (`DEFAULT_RAM`). At 256M, on the combined branch at four harts on a
+developer's machine: the 200 children test passed (`os-ktest-4-2`, and smoke c), both fence tests and `memd_connection_classes_are_enforced` passed (`os-ktest-4`,
+`os-ktest-4-2`), and `a_sessions_services_share_their_text` passed (smoke a).

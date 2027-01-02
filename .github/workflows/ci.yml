@@ -1694,8 +1694,39 @@ jobs:
       # (the SFU6 negative control, a step of `kernel (ktest release content)` and then of `kernel (ktest 4 GiB, threads)`: a job of its own since 2026-12-27, when the
       # threads job's two steps were 563 s of its 600 on the sockets epic's gate; TESTING.md, Budgets. It uses the 4 GiB boot's cache and target directory)
       - run: make os-ktest-window-neg
-      # (WN4: the suite's heap-refusal test of `port_wait_many`, a `fault-alloc` kernel at two and four harts)
+      # (WN4: the suite's heap-refusal test of `port_wait_many`, a `fault-alloc` kernel at two and four harts; its negative controls are the next job's: with
+      # them this job ran 616 s and was cancelled, epic/dynlink gate 53307684697; TESTING.md, Budgets)
       - run: make os-ktest-heap-refusal
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-heap-neg:
+    name: kernel (ktest heap refusal controls)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktestbig
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      # (the negative controls of `make os-ktest-heap-refusal`, three `fault-alloc` mutants at two harts: steps of `kernel (ktest window control)` until
+      # 2027-01-02; TESTING.md, Budgets)
+      - run: make os-ktest-heap-refusal-neg
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

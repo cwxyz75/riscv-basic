@@ -406,6 +406,8 @@ Still building their own, because no other job boots their image: `kernel (entry
 
 `host (rest, 2)` (598 s) keeps `doofs` and `doofs-tools`, about six minutes of tests; the other crates went to `host (kcore, part 2)` and the C transcripts to `host (controls)`. `init`'s build script compiles its C sources side by side (88 s to 12 s on a 10-core Mac, about 20 s saved on the runner).
 
+`kernel (ktest window control)` was split (2027-01-02): the `epic/dynlink` gate (run 53307684697) cancelled it at 616 s, in the kernel build of its fourth mutant; it had run 539 to 563 s on `main`. Of the 616: 40 s of set-up, 335 s of `make os-ktest-window-neg` (user space 255 s, the kernel and its dependencies 75 s), then 237 s of `make os-ktest-heap-refusal`, whose first kernel built the same dependencies again in another target directory (75 s). Both now build into `target/os-fault-alloc` (about 50 s saved), and the three negative controls are `make os-ktest-heap-refusal-neg`, the job `kernel (ktest heap refusal controls)`. Expected from that run's step times, **not yet measured on the runner**: about 450 s and 475 s. **The new job is a check a ruleset must name**, a boot job, so the main gate's (the owner adds it once it is on `main`).
+
 ## What enforces this
 
 `scripts/check_docs.py` (part of the commit hook and of tier 0) refuses:
