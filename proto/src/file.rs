@@ -47,6 +47,15 @@ pub fn entries_after<'e, 'n>(
         .filter(move |e| floor.is_none_or(|n| number(e.name).is_none_or(|m| m > n)))
 }
 
+/// DL9 9A's changed protocol (feature `variant`, test builds alone): what `OPEN`'s and `READ`'s numbers have added to them on the wire. Their layout changes
+/// too: `a` moves from after `rights` to before it.
+const RENUMBERED: u16 = 0x100;
+
+/// Is `op` one that the `variant` build changes?
+fn changed(op: u16) -> bool {
+    cfg!(feature = "variant") && matches!(op, op::OPEN | op::READ)
+}
+
 /// Protocol rights (not kernel rights).
 pub mod rights {
     pub const READ: u32 = 1;
@@ -489,12 +498,16 @@ impl Request<'_> {
         }
         out.clear();
         let mut e = Enc::new(out, REQUEST_HEADER + self.payload.len())?;
-        e.u32(self.txid)
-            .u16(self.op)
-            .u16(self.flags)
-            .u32(self.rights)
-            .u64(self.a)
-            .u64(self.b)
+        e.u32(self.txid);
+        if changed(self.op) {
+            e.u16(self.op | RENUMBERED)
+                .u16(self.flags)
+                .u64(self.a)
+                .u32(self.rights);
+        } else {
+            e.u16(self.op).u16(self.flags).u32(self.rights).u64(self.a);
+        }
+        e.u64(self.b)
             .u32(self.payload.len() as u32)
             .bytes(self.payload);
         Ok(e.done()?)
@@ -517,17 +530,26 @@ pub fn decode_request(b: &[u8]) -> Result<Request<'_>, FrameError> {
     if len > MAX_IO {
         return Err(FrameError::TooBig);
     }
+    let wire = rd_u16(b, 4).ok_or(FrameError::TooShort)?;
+    // (`variant`: the old numbers of the two changed operations name no operation, so that an old client is refused at once)
+    let (op, rights_at, a_at) = if changed(wire & !RENUMBERED) && wire & RENUMBERED != 0 {
+        (wire & !RENUMBERED, 16, 8)
+    } else if changed(wire) {
+        (0, 8, 12)
+    } else {
+        (wire, 8, 12)
+    };
     let flags = rd_u16(b, 6).ok_or(FrameError::TooShort)?;
-    let rights = rd_u32(b, 8).ok_or(FrameError::TooShort)?;
+    let rights = rd_u32(b, rights_at).ok_or(FrameError::TooShort)?;
     if flags & !flags::ALL != 0 || rights & !rights::ALL != 0 {
         return Err(FrameError::BadBits);
     }
     Ok(Request {
         txid: rd_u32(b, 0).ok_or(FrameError::TooShort)?,
-        op: rd_u16(b, 4).ok_or(FrameError::TooShort)?,
+        op,
         flags,
         rights,
-        a: rd_u64(b, 12).ok_or(FrameError::TooShort)?,
+        a: rd_u64(b, a_at).ok_or(FrameError::TooShort)?,
         b: rd_u64(b, 20).ok_or(FrameError::TooShort)?,
         payload: &b[REQUEST_HEADER..],
     })

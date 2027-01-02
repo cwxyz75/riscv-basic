@@ -15607,6 +15607,140 @@ fn a_dynamic_program_starts_from_every_starter() -> Outcome {
     loader_done(loader)
 }
 
+/// The file [`a_stored_program_survives_a_changed_file_protocol`] reads.
+const DYNCAT_FILE: &str = include_str!("../../../bootfs/home/hello.txt");
+
+/// A read-only connection to the root of the file server `fs`, as a program gets one for its `/`.
+fn dyncat_root(fs: &mut Fs) -> Result<u64, Detail> {
+    fs.clone_conn(prt::READ | prt::ENUMERATE)
+        .map(|c| c.ch)
+        .map_err(|e| msg_e(e, line!()))
+}
+
+/// The stored `dyncat` (`tests/dyncat/`), under the `libos.so` of the boot image `image`, reading from the server `fs`: its exit status and what it said.
+fn stored_dyncat(image: u64, fs: &mut Fs) -> Result<(i64, Vec<u8>), Detail> {
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let dup = ok(sys::handle_duplicate(image, Rights::SAME.0), "dup")?.a1 as u64;
+    let root = dyncat_root(fs)?;
+    let s = Startup::with(
+        &[b"probe", b"stored", b"/home/hello.txt"],
+        &[],
+        &[(b"/", 2)],
+        &[(Role::Descriptors, 0), (Role::BootImage, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, dup, root])
+        .map_err(|_| msg_at(line!()))?;
+    dyncat_ended(p, out_mine, out_theirs)
+}
+
+/// The static `dyncat` of this build (`probe dyncat`) reading from the server `fs`.
+fn static_dyncat(fs: &mut Fs) -> Result<(i64, Vec<u8>), Detail> {
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let root = dyncat_root(fs)?;
+    let s = Startup::with(
+        &[b"probe", b"dyncat", b"/home/hello.txt"],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, root])
+        .map_err(|_| msg_at(line!()))?;
+    dyncat_ended(p, out_mine, out_theirs)
+}
+
+/// The end of a `dyncat`: its status and its output. A refusal is an answer, so one that waits instead fails here.
+fn dyncat_ended(p: u64, out_mine: u64, out_theirs: u64) -> Result<(i64, Vec<u8>), Detail> {
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_theirs);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    Ok((code, out))
+}
+
+/// `got`, held to have printed the file, or to have been refused at its open.
+fn dyncat_held(what: &str, got: (i64, Vec<u8>), reads: bool) -> Outcome {
+    let (code, want): (i64, &[u8]) = if reads {
+        (0, DYNCAT_FILE.as_bytes())
+    } else {
+        (1, b"dyncat: cannot open\n")
+    };
+    if got.0 != code || got.1 != want {
+        println!("  {what}: status {}, want {code}", got.0);
+        print_lines(&got.1);
+        return Err(detail("a dyncat did not end as it should"));
+    }
+    Ok(())
+}
+
+/// DL9 9A, the epic's acceptance: **a dynamic program built before a change to a server protocol it never sees keeps running after it.** The second
+/// `memfsd` and `libos.so` (`proto/variant`) speak a file protocol in which `OPEN` and `READ` are renumbered and a field moved. The stored `dyncat`,
+/// not rebuilt, prints the file under that pair. The negative control, the same source linked statically (into `probe`), carries the protocol itself and is refused.
+/// (A regular file of `memfsd` is read through the File its `OPEN` gives, so of the two changes `OPEN`'s is what a read of it meets.)
+fn a_stored_program_survives_a_changed_file_protocol() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (at, len) = image_entry(bi, b"lib/variant/image")?;
+    let image = rt::spawn::read_bytes(bi, at, len).ok_or_else(|| msg_at(line!()))?;
+    let changed = ok(sys::vmo_create(len.div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write_all(changed, 0, &image),
+        0,
+        "the variant's image"
+    );
+    drop(image);
+    let (old_server, mut old, _) = start_memfsd()?;
+    let (new_server, mut new, _) = start_memfsd_of(b"lib/variant/memfsd", None, &[], None)?;
+    // (the programs as built, before the change: both read)
+    dyncat_held("static, before", static_dyncat(&mut old)?, true)?;
+    dyncat_held("stored, before", stored_dyncat(bi, &mut old)?, true)?;
+    // (after it: the stored program runs on, and the static one does not)
+    dyncat_held("stored, after", stored_dyncat(changed, &mut new)?, true)?;
+    dyncat_held(
+        "static, after (the negative control)",
+        static_dyncat(&mut new)?,
+        false,
+    )?;
+    // (and it is the library that carries the change: with the other half of the pair the stored program is refused too)
+    dyncat_held(
+        "old library, new server",
+        stored_dyncat(bi, &mut new)?,
+        false,
+    )?;
+    dyncat_held(
+        "new library, old server",
+        stored_dyncat(changed, &mut old)?,
+        false,
+    )?;
+    sys::handle_close(changed);
+    old.close();
+    new.close();
+    for p in [old_server, new_server] {
+        wait_ended(p, 30_000)?;
+    }
+    Ok(())
+}
+
 /// `probe start` with `image` as its boot image and a channel of the loader service on `ld`, held to print `want`.
 fn starter_case(ld: u64, image: u64, want: &str) -> Outcome {
     let (out_mine, out_theirs) = socket()?;
@@ -44267,8 +44401,18 @@ fn start_memfsd_with(
     env: &[&str],
     loader: Option<u64>,
 ) -> Result<(u64, Fs, u64), Detail> {
+    start_memfsd_of(b"bin/memfsd", job, env, loader)
+}
+
+/// [`start_memfsd_with`] of the server that is the boot image's entry `server`.
+fn start_memfsd_of(
+    server: &[u8],
+    job: Option<u64>,
+    env: &[&str],
+    loader: Option<u64>,
+) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/memfsd")?;
+    let (off, len) = image_entry(bi, server)?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -87779,6 +87923,10 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_starts_from_every_starter",
             a_dynamic_program_starts_from_every_starter,
+        ),
+        (
+            "a_stored_program_survives_a_changed_file_protocol",
+            a_stored_program_survives_a_changed_file_protocol,
         ),
         (
             "a_daemon_linked_dynamically_serves_and_refuses_for_memory",

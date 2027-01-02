@@ -270,6 +270,33 @@ fn main() {
         // walk() prefixes every name with "/": drop it
         image_files.push((n[1..].to_vec(), d));
     }
+    // DL9 9A: the protocol-change test's files, in every kernel that runs the suite and not in the interactive ones, the shipped one among them. The stored `dyncat` is committed
+    // and never built (`tests/dyncat/PROVENANCE.txt`). `image` is a boot image of its own: the stored program with the changed `libos.so`.
+    // (the same condition as `main.rs`'s choice between the suite and the interactive boot)
+    let suite = std::env::var_os("CARGO_FEATURE_INTERACTIVE").is_none()
+        || std::env::var_os("CARGO_FEATURE_RELEASE_SUITE").is_some();
+    if suite {
+        let stored = PathBuf::from(&dir).join("../tests/dyncat/dyncat");
+        println!("cargo:rerun-if-changed={}", stored.display());
+        let stored = std::fs::read(&stored).expect("read tests/dyncat/dyncat");
+        let read = |name: &str| {
+            let path = built.join(name);
+            println!("cargo:rerun-if-changed={}", path.display());
+            std::fs::read(path).unwrap_or_default()
+        };
+        let variant = proto::bootimg::build(&[
+            (&b"lib/variant/dyncat"[..], &stored[..]),
+            (&b"lib/libos.so"[..], &read("variant/libos.so")),
+        ])
+        .expect("build the variant's boot image");
+        for (name, bytes) in [
+            ("lib/variant/dyncat", stored),
+            ("lib/variant/memfsd", read("variant/memfsd")),
+            ("lib/variant/image", variant.to_vec()),
+        ] {
+            image_files.push((name.as_bytes().to_vec(), bytes));
+        }
+    }
     let refs: Vec<(&[u8], &[u8])> = image_files
         .iter()
         .map(|(n, d)| (n.as_slice(), d.as_slice()))
