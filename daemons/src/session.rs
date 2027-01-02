@@ -24,6 +24,21 @@ pub fn image_entry<'a>(
     img.get(e.offset as usize..(e.offset + e.size) as usize)
 }
 
+/// A program of the boot image where it lies in the image's VMO `image_vmo`. A program is started from this, never from bytes read into memory:
+/// from the sealed image its text and plain read-only data are mapped, one copy for every process that runs it (DL4).
+fn image_program(
+    image_vmo: u64,
+    entries: &[proto::bootimg::Entry],
+    name: &[u8],
+) -> Option<rt::spawn::ImageRef> {
+    let e = entries.iter().find(|e| e.name == name)?;
+    Some(rt::spawn::ImageRef {
+        vmo: image_vmo,
+        offset: u64::from(e.offset),
+        len: u64::from(e.size),
+    })
+}
+
 /// Bytes shown as text, with U+FFFD for what is not UTF-8: a `Display`, so that a message takes no room of its own.
 pub struct Lossy<'a>(pub &'a [u8]);
 
@@ -244,7 +259,7 @@ impl Drop for Build {
 
 /// What every service of a session is started with.
 struct Services<'a> {
-    img: &'a [u8],
+    image_vmo: u64,
     entries: &'a [proto::bootimg::Entry<'a>],
     session: u64,
     memfsd_job: u64,
@@ -283,7 +298,7 @@ impl Services<'_> {
         }
         path[..4].copy_from_slice(b"bin/");
         path[4..n].copy_from_slice(name);
-        let Some(image) = image_entry(self.img, self.entries, &path[..n]) else {
+        let Some(image) = image_program(self.image_vmo, self.entries, &path[..n]) else {
             return Err(StartError::Code(31));
         };
         // (the services that log their start-up to the serial line stay quiet in a user's session)
@@ -308,8 +323,8 @@ impl Services<'_> {
             build.give(h); // (a spawn consumes them whether it succeeds or not)
         }
         let spawned = match gate {
-            Some(g) => rt::spawn::spawn_in_gated(image, &bytes, handles, job, g),
-            None => rt::spawn::spawn_in_exact(image, &bytes, handles, job),
+            Some(g) => image.spawn_gated_exact(&bytes, handles, job, g),
+            None => image.spawn_exact(&bytes, handles, job),
         };
         match spawned {
             Ok(p) => Ok(build.hold(p)),
@@ -478,7 +493,6 @@ pub fn start_stack(
     powers: &Powers,
     term: Term,
     image_vmo: u64,
-    img: &[u8],
     entries: &[proto::bootimg::Entry],
     who: &Loaded,
 ) -> Result<Stack, StartError> {
@@ -555,7 +569,7 @@ pub fn start_stack(
         }
     };
     let mut services = Services {
-        img,
+        image_vmo,
         entries,
         session,
         memfsd_job,
@@ -1155,7 +1169,7 @@ pub fn supervise(
         .unwrap_or("");
     let autologin_enabled = manifest.lines().any(|l| l.trim() == "autologin=on");
     // `authd`: the only process that holds credential verifiers; this manager asks it and never sees one
-    let Some(authd) = start_authd(image_vmo, img, entries, recovery) else {
+    let Some(authd) = start_authd(image_vmo, entries, recovery) else {
         rt::sys::debug_write(b"sessiond: authd could not start\n");
         return 46;
     };
@@ -1194,7 +1208,7 @@ pub fn supervise(
             continue;
         }
         let port = port.a1 as u64;
-        let stack = match start_stack(powers, Term::Serial(serial), image_vmo, img, entries, who) {
+        let stack = match start_stack(powers, Term::Serial(serial), image_vmo, entries, who) {
             Ok(s) => s,
             Err(e) => {
                 sys::handle_close(port);
@@ -1334,12 +1348,11 @@ pub struct Authd {
 /// **Start-up**: a refusal of the manager's own memory aborts.
 pub fn start_authd(
     image_vmo: u64,
-    img: &[u8],
     entries: &[proto::bootimg::Entry],
     recovery: bool,
 ) -> Option<Authd> {
     use rt::abi::rights::Rights;
-    let bin = image_entry(img, entries, b"bin/authd")?;
+    let bin = image_program(image_vmo, entries, b"bin/authd")?;
     let c = rt::sys::channel_create();
     if c.status != 0 {
         return None;
@@ -1357,7 +1370,7 @@ pub fn start_authd(
     )
     .or_abort("authd's startup message");
     let bytes = startup.encode_inline().ok()?;
-    rt::spawn::spawn(bin, &bytes, &[theirs, image.a1 as u64]).ok()?;
+    bin.spawn(&bytes, &[theirs, image.a1 as u64]).ok()?;
     Some(Authd {
         ch: mine,
         next_id: core::cell::Cell::new(1),

@@ -60659,6 +60659,127 @@ fn serial_until(sock: u64, seen: &mut Vec<u8>, wants: &[&[u8]], ms: u64) -> Resu
     }
 }
 
+/// DL4 item 5: what the session manager starts shares its text and plain read-only data too. A session's job is charged at its first prompt; with
+/// the sealed boot image it is charged less than with the same bytes in a VMO anyone could write (which every loader copies), by at least what the
+/// shell, memfsd and the launcher have to share.
+fn a_sessions_services_share_their_text() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let mut shared = 0u64;
+    for name in [&b"bin/sh"[..], b"bin/memfsd", b"bin/launcher"] {
+        let (off, len) = image_entry(bi, name)?;
+        let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read a service"))?;
+        let parsed = kshared::elf::parse(&bytes).map_err(|_| msg_at(line!()))?;
+        shared += parsed
+            .segments
+            .iter()
+            .filter(|s| !s.perms.write && s.memsz == s.filesz)
+            .map(|s| s.pages().1 - s.pages().0)
+            .sum::<u64>();
+    }
+    ensure!(
+        shared > 100,
+        "the services have text to share: {shared} pages"
+    );
+    let size = ok(sys::vmo_size(bi), "the image's size")?.a1 as u64;
+    let copy = vmo(size.div_ceil(4096))?;
+    let mut piece = vec![0u8; 32 * 1024];
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(piece.len() as u64) as usize;
+        ensure_eq!(
+            sys::vmo_read(bi, at, piece.as_mut_ptr(), n).status,
+            0,
+            "read the image"
+        );
+        ensure_eq!(
+            sys::vmo_write(copy, at, piece.as_ptr(), n).status,
+            0,
+            "the copy of the image"
+        );
+        at += n as u64;
+    }
+    let sealed = session_pages_at_its_prompt(bi)?;
+    let copied = session_pages_at_its_prompt(copy)?;
+    sys::handle_close(copy);
+    println!("share: a session holds {sealed} pages from the boot image and {copied} from a copy of it; {shared} pages of three services are shareable");
+    ensure!(
+        copied >= sealed + shared,
+        "the session's services are copies: {sealed} pages against {copied}, {shared} shareable"
+    );
+    Ok(())
+}
+
+/// Start `sessiond` with `image` as its boot image, log in nobody beyond what the development image does by itself, and read what the job of its
+/// sessions is charged at the first prompt; then halt it.
+fn session_pages_at_its_prompt(image: u64) -> Result<u64, Detail> {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    let own = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    let sessions = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let mut guard_own = KillOnDrop(own);
+    let mut guard = KillOnDrop(sessions);
+    let s = ok(sys::socket_create(), "socket_create")?;
+    let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
+    let dup = |h: u64| ok(sys::handle_duplicate(h, Rights::SAME.0), "dup").map(|r| r.a1 as u64);
+    let pids = PidRig::start()?;
+    let mut registered = rt::pid::reserve(pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let hs = [
+        dup(image)?,
+        theirs,
+        dup(sessions)?,
+        dup(res)?,
+        registered.take_conn(),
+    ];
+    let (off, len) = image_entry(bi, b"bin/sessiond")?;
+    let program = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let startup = Startup::with(
+        &[b"sessiond"],
+        &[],
+        &[],
+        &[
+            (Role::BootImage, 0),
+            (Role::Serial, 1),
+            (Role::Job, 2),
+            (Role::Resource, 3),
+            (Role::Process, 4),
+        ],
+    )
+    .unwrap();
+    let p = program
+        .spawn_in(
+            &startup.encode_inline().map_err(|_| msg_at(line!()))?,
+            &hs,
+            own,
+        )
+        .map_err(|_| msg_at(line!()))?;
+    rt::pid::bind(pids.conn, registered.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    let mut seen = Vec::new();
+    serial_until(mine, &mut seen, &[b"$ "], 60_000)?;
+    let pages = job_use(sessions, R::Pages)?.0;
+    ensure_eq!(rt::io::write_all(mine, b"halt\r"), Ok(()), "type halt");
+    wait_ended(p, 60_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "sessiond's exit code after halt"
+    );
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    for g in [&mut guard_own, &mut guard] {
+        sys::job_kill(g.0, -1);
+        job_settled(g.0, R::Processes, 0)?;
+        sys::handle_close(g.0);
+        g.0 = 0;
+    }
+    Ok(pages)
+}
+
 fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
@@ -88977,6 +89098,10 @@ pub fn app_main() -> i32 {
         (
             "a_login_refused_for_memory_leaves_sessiond_running",
             a_login_refused_for_memory_leaves_sessiond_running,
+        ),
+        (
+            "a_sessions_services_share_their_text",
+            a_sessions_services_share_their_text,
         ),
         (
             "volmgr_serves_volumes_by_the_table",

@@ -203,18 +203,6 @@ pub fn spawn_in_exact(
     spawn_src_exact(image, startup, handles, job)
 }
 
-/// [`spawn_in_exact`] of a process that is bound to the process server through `gate` before it starts: the process handle.
-pub fn spawn_in_gated(
-    image: &[u8],
-    startup: &[u8],
-    handles: &[u64],
-    job: u64,
-    gate: crate::pid::Gate,
-) -> Result<u64, SpawnError> {
-    let mut env = SysEnv { gate: Some(gate) };
-    aload::spawn_sync(&mut env, image, startup, handles, job)
-}
-
 /// Create a process from the ELF image in `len` bytes of `vmo` from `offset`, streamed segment by segment from the VMO (KLIM4): `spawn` for an image that is
 /// not in memory. The image has no size of its own: the job's quota refuses what it cannot hold, where the segment's memory is made. A VMO that does not hold
 /// the extent is `BadElf`. The handles are consumed as `spawn` consumes them.
@@ -715,15 +703,26 @@ impl ImageRef {
         job: u64,
         gate: crate::pid::Gate,
     ) -> Result<u64, SpawnError> {
+        let (bytes, hs) = with_debug(startup, handles)?;
+        self.spawn_gated_exact(&bytes, &hs, job, gate)
+    }
+
+    /// [`ImageRef::spawn_gated`] with exactly the startup message and handles given, as [`spawn_in_exact`].
+    pub fn spawn_gated_exact(
+        &self,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+        gate: crate::pid::Gate,
+    ) -> Result<u64, SpawnError> {
         let Some(src) = VmoSource::new(self.vmo, self.offset, self.len) else {
             for &h in handles {
                 sys::handle_close(h);
             }
             return Err(SpawnError::BadElf);
         };
-        let (bytes, hs) = with_debug(startup, handles)?;
         let mut env = SysEnv { gate: Some(gate) };
-        aload::spawn_sync(&mut env, &src, &bytes, &hs, job)
+        aload::spawn_sync(&mut env, &src, startup, handles, job)
     }
 
     /// [`spawn_from_vmo_exact`] of this image.
