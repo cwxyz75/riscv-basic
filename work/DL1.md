@@ -95,7 +95,10 @@ know about) is DL9.
 **2027-01-02: the slices** (`docs/records/dynlink-plan.md`, which also says what of this ticket's text is out of date).
 - **1A, the crate `dynload`**: pure and host-tested: the dynamic section, GNU hash (and `DT_HASH` for libsys), versions, the relocations, load and init
   order, static TLS offsets.
-- **1B, `proto::ldsvc`, the two roles and the spawner's half** (needs DL6's 6A).
+- **1B, `proto::ldsvc`, the two roles and the spawner's half: done** (OD521; this ticket stays open). `svc::aload` starts a program that names `libos.so` as
+  the spawner's image of it (`rt::spawn::set_interpreter`; the launcher has it from `sessiond`) with `Role::ProgramImage` and `Role::LoaderService`;
+  `Env::loader_service` answers none until 1E. The boot image holds `lib/libos.so`, memfsd shows `/lib/*` as 0755, and `check_pie.py` has the dynamic rule.
+  The library has no loader yet: a dynamic program ends at once (1D).
 - **1C, dynamic programs exist**: `crt1`, the build rules and the fixtures, `check_pie.py`'s dynamic rule (needs 6A).
 - **1D, the loader in libos** (needs 1A, 1B, 1C and DL6's 6C): its own pull request and Fable review.
 - **1E, the loader services** (needs 1B).

@@ -4,9 +4,12 @@
 //! is refused with the same error; and a failure of any read, of any call, or an abort at any step, leaves nothing open.
 use abi::version::{note, MAJOR, MINOR};
 use falloc::FVec;
-use kshared::elf::{self, Backing, Source};
+use kshared::elf::{self, Backing, Origin, Source};
+use proto::startup::{Role, Startup};
 use std::collections::BTreeMap;
-use svc::aload::{spawn_sync, Env, Fed, Machine, Sink, SpawnError, Step, Want};
+use svc::aload::{
+    spawn_sync, Env, Fed, LoaderRole, Machine, Of, RoleFault, Sink, SpawnError, Step, Want,
+};
 
 // ---- the fake kernel ----
 
@@ -51,9 +54,46 @@ struct Fake {
     /// `process_start` answers BAD_STATE, and whether someone else may have ended the process (OD493).
     cannot_start: bool,
     ender: bool,
+    /// The interpreter's image (DL1), if the spawner holds one.
+    interp: Option<Vec<u8>>,
+    has_service: bool,
+    /// The program views made (handle, offset, len) and the loader-service channels given.
+    views: Vec<(u64, u64, u64)>,
+    services: Vec<u64>,
+}
+
+/// A program's image held by a handle.
+struct Program<'a> {
+    bytes: &'a [u8],
+    origin: Option<Origin>,
+}
+
+impl Source for Program<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        Source::read(self.bytes, offset, buf)
+    }
+    fn origin(&self) -> Option<Origin> {
+        self.origin
+    }
+}
+
+/// The interpreter as the fake spawner holds it.
+struct Interp(Vec<u8>);
+
+impl Source for Interp {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        Source::read(self.0.as_slice(), offset, buf)
+    }
 }
 
 const FAIL: i32 = -7;
+const PROGRAM_VMO: u64 = 5;
 
 impl Fake {
     fn new() -> Fake {
@@ -84,7 +124,58 @@ impl Fake {
     }
 }
 
+fn startup_role(role: LoaderRole) -> Role {
+    match role {
+        LoaderRole::ProgramImage => Role::ProgramImage,
+        LoaderRole::LoaderService => Role::LoaderService,
+    }
+}
+
 impl Env for Fake {
+    type Interpreter = Interp;
+    fn interpreter(&mut self) -> Option<Interp> {
+        self.interp.clone().map(Interp)
+    }
+    fn program_view(&mut self, program: Origin, _job: u64) -> Result<u64, i32> {
+        assert_eq!(program.vmo, PROGRAM_VMO);
+        if self.trip() {
+            return Err(FAIL);
+        }
+        let h = self.handle("view");
+        self.views.push((h, program.offset, program.len));
+        Ok(h)
+    }
+    fn loader_service(&mut self) -> Result<Option<u64>, i32> {
+        if !self.has_service {
+            return Ok(None);
+        }
+        if self.trip() {
+            return Err(FAIL);
+        }
+        let h = self.handle("ldsvc");
+        self.services.push(h);
+        Ok(Some(h))
+    }
+    fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool {
+        Startup::decode_head(startup, handles)
+            .is_ok_and(|h| h.handle_of(startup_role(role)).is_some())
+    }
+    fn with_role(
+        &mut self,
+        startup: &[u8],
+        handles: &[u64],
+        role: LoaderRole,
+        h: u64,
+    ) -> Result<(FVec<u8>, FVec<u64>), RoleFault> {
+        if self.trip() {
+            return Err(RoleFault::NoMemory);
+        }
+        match proto::startup::with_required_role(startup, handles, startup_role(role), || Some(h)) {
+            Ok((bytes, hs)) if hs.len() > handles.len() => Ok((bytes, hs)),
+            Ok(_) | Err(proto::startup::RoleRefused::NoRoom) => Err(RoleFault::NoRoom),
+            Err(_) => Err(RoleFault::NoMemory),
+        }
+    }
     fn running_abi(&mut self) -> Option<(u32, u32)> {
         self.abi
     }
@@ -372,7 +463,9 @@ fn drive(
         }
         steps += 1;
         match m.advance(&mut env, fed) {
-            Step::Read(Want { offset, len, sink }) => {
+            Step::Read(Want {
+                offset, len, sink, ..
+            }) => {
                 assert!(
                     len > 0 && offset + len <= image.len() as u64,
                     "a read inside the image"
@@ -1466,4 +1559,226 @@ fn backed_machine(
     env.fail_at = fail_at;
     let m = Machine::new(img.len() as u64, 7, fv(STARTUP), fv(&hs)).backed(Some(b));
     drive(env, m, img, None, None)
+}
+
+// ---- a program with an interpreter (DL1, slice 1B) ----
+
+/// A dynamic program: a static-PIE's shape with a `PT_INTERP` naming `interp` (with its NUL, in the text) and **no ABI note** (the ABI-note rule: the
+/// interpreter's is the one checked).
+fn dynamic_image(interp: &[u8]) -> Vec<u8> {
+    let mut text = interp.to_vec();
+    text.push(0);
+    text.resize(0x400, 0x13);
+    let n = interp.len() as u64 + 1;
+    let mut img = image(
+        true,
+        0x10,
+        &[Seg {
+            flags: PF_R | PF_X,
+            vaddr: 0,
+            memsz: text.len() as u64,
+            data: text,
+        }],
+        &[ph(3, PF_R, 0, 0, n, n)],
+        None,
+        0,
+    );
+    let off: [u8; 8] = img[64 + 8..64 + 16].try_into().unwrap();
+    img[64 + 56 + 8..64 + 56 + 16].copy_from_slice(&off);
+    img
+}
+
+/// The startup message of a program given one directory and nothing else, and its handle.
+fn real_startup(env: &mut Fake, roles: &[Role]) -> (Vec<u8>, Vec<u64>) {
+    let mut st = Startup::of(&[b"prog", b"arg"], &[]).unwrap();
+    let mut hs = Vec::new();
+    for (i, &r) in roles.iter().enumerate() {
+        st.push_role(r, i as u32).unwrap();
+        hs.push(env.handle("startup"));
+    }
+    (st.encode_inline().unwrap().to_vec(), hs)
+}
+
+struct Dyn {
+    env: Fake,
+    result: Result<u64, SpawnError>,
+    given: Vec<u64>,
+}
+
+/// Spawn the dynamic program `program` with both drivers' choice (`machine`), `set` preparing the fake.
+fn spawn_dynamic(program: &[u8], machine: bool, roles: &[Role], set: impl Fn(&mut Fake)) -> Dyn {
+    let mut env = Fake::new();
+    env.interp = Some(exec_or_pie_interpreter());
+    env.has_service = true;
+    set(&mut env);
+    let (startup, given) = real_startup(&mut env, roles);
+    let origin = Origin {
+        vmo: PROGRAM_VMO,
+        offset: 0x3000,
+        len: program.len() as u64,
+    };
+    let result = if machine {
+        let m =
+            Machine::new(program.len() as u64, 7, fv(&startup), fv(&given)).program(Some(origin));
+        drive_dynamic(&mut env, m, program)
+    } else {
+        spawn_sync(
+            &mut env,
+            &Program {
+                bytes: program,
+                origin: Some(origin),
+            },
+            &startup,
+            &given,
+            7,
+        )
+    };
+    Dyn { env, result, given }
+}
+
+fn exec_or_pie_interpreter() -> Vec<u8> {
+    pie_image(77, 3, 0x800)
+}
+
+fn drive_dynamic(env: &mut Fake, mut m: Machine, program: &[u8]) -> Result<u64, SpawnError> {
+    let interp = env.interp.clone().unwrap_or_default();
+    let mut fed = Fed::Start;
+    loop {
+        match m.advance(env, fed) {
+            Step::Read(w) => {
+                let from = match w.of {
+                    Of::Program => program,
+                    Of::Interpreter => &interp[..],
+                };
+                let bytes = &from[w.offset as usize..(w.offset + w.len) as usize];
+                fed = match w.sink {
+                    Sink::Vec => Fed::Vec(fv(bytes)),
+                    Sink::Vmo { vmo, at } => match env.vmo_write(vmo, at, bytes) {
+                        0 => Fed::Vmo,
+                        s => Fed::Sink(s),
+                    },
+                };
+            }
+            Step::Done(h) => return Ok(h),
+            Step::Failed(e) => return Err(e),
+        }
+    }
+}
+
+#[test]
+fn a_program_with_an_interpreter_starts_the_interpreter_with_two_more_roles() {
+    let program = dynamic_image(b"libos.so");
+    // (what starting the interpreter alone maps: the dynamic program's start maps exactly that)
+    let (alone, r) = one_shot(&exec_or_pie_interpreter(), None);
+    let alone = outcome(&alone, r);
+    for machine in [false, true] {
+        let d = spawn_dynamic(&program, machine, &[Role::ServiceFs], |_| {});
+        let o = outcome(&d.env, d.result);
+        assert_eq!(o.result, Ok(()), "machine {machine}");
+        assert_eq!(o.mappings, alone.mappings, "machine {machine}");
+        assert_eq!(o.started, alone.started, "machine {machine}");
+        let (bytes, moved) = o.sent.unwrap();
+        let st = Startup::decode(&bytes, moved.len()).unwrap();
+        assert_eq!(st.args.len(), 2, "the program's arguments are as they were");
+        let at = |r| moved[st.handle_of(r).unwrap() as usize];
+        assert_eq!(at(Role::ServiceFs), d.given[0]);
+        assert_eq!(
+            d.env.views,
+            vec![(at(Role::ProgramImage), 0x3000, program.len() as u64)]
+        );
+        assert_eq!(d.env.services, vec![at(Role::LoaderService)]);
+        assert_eq!(moved.len(), 3, "machine {machine}");
+        assert_eq!(
+            d.env.open.len(),
+            1,
+            "only the process is ours: {:?}",
+            d.env.open
+        );
+    }
+}
+
+#[test]
+fn a_loader_service_the_message_names_is_kept_and_none_is_none() {
+    let program = dynamic_image(b"libos.so");
+    for machine in [false, true] {
+        // the asker named one (a sandbox): it is the one the program is given
+        let d = spawn_dynamic(&program, machine, &[Role::LoaderService], |_| {});
+        let (bytes, moved) = d.env.sent.clone().unwrap();
+        let st = Startup::decode(&bytes, moved.len()).unwrap();
+        assert_eq!(
+            moved[st.handle_of(Role::LoaderService).unwrap() as usize],
+            d.given[0]
+        );
+        assert!(d.env.services.is_empty() && moved.len() == 2);
+        // a spawner with no service gives none
+        let d = spawn_dynamic(&program, machine, &[], |e| e.has_service = false);
+        let (bytes, moved) = d.env.sent.clone().unwrap();
+        let st = Startup::decode(&bytes, moved.len()).unwrap();
+        assert!(st.handle_of(Role::LoaderService).is_none());
+        assert!(st.handle_of(Role::ProgramImage).is_some() && moved.len() == 1);
+    }
+}
+
+#[test]
+fn an_unknown_interpreter_is_refused() {
+    for machine in [false, true] {
+        for other in [&b"ld.so"[..], b"/lib/libos.so", b"libos.s", b"libos.so.1"] {
+            let d = spawn_dynamic(&dynamic_image(other), machine, &[Role::ServiceFs], |_| {});
+            assert_eq!(d.result, Err(SpawnError::BadElf), "{other:?}");
+            assert!(
+                d.env.is_clean() && d.env.views.is_empty(),
+                "{other:?}: {:?}",
+                d.env.open
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_program_that_cannot_be_started_leaves_nothing() {
+    let program = dynamic_image(b"libos.so");
+    for machine in [false, true] {
+        // a spawner that holds no interpreter
+        let d = spawn_dynamic(&program, machine, &[Role::ServiceFs], |e| e.interp = None);
+        assert_eq!(d.result, Err(SpawnError::BadElf));
+        assert!(d.env.is_clean(), "{:?}", d.env.open);
+        // the program's handle is the spawner's to give, never the asker's
+        let d = spawn_dynamic(&program, machine, &[Role::ProgramImage], |_| {});
+        assert_eq!(d.result, Err(SpawnError::BadElf));
+        assert!(d.env.is_clean(), "{:?}", d.env.open);
+        // the ABI note is the interpreter's
+        let d = spawn_dynamic(&program, machine, &[], |e| e.abi = Some((MAJOR + 1, 0)));
+        assert_eq!(d.result, Err(SpawnError::AbiMismatch));
+        assert!(d.env.is_clean(), "{:?}", d.env.open);
+        // every call that can fail, failed
+        let calls = spawn_dynamic(&program, machine, &[Role::ServiceFs], |_| {})
+            .env
+            .calls;
+        for k in 0..calls {
+            let d = spawn_dynamic(&program, machine, &[Role::ServiceFs], |e| {
+                e.fail_at = Some(k)
+            });
+            let no_memory = abi::status::Status::NoMemory.code();
+            // (`TooBig`: a reservation that cannot be given back, as `place` says it)
+            assert!(
+                d.result == Err(SpawnError::Sys(FAIL))
+                    || d.result == Err(SpawnError::Sys(no_memory))
+                    || d.result == Err(SpawnError::TooBig),
+                "machine {machine}, call {k}: {:?}",
+                d.result
+            );
+            assert!(
+                d.env.is_clean(),
+                "machine {machine}, call {k}: {:?}",
+                d.env.open
+            );
+        }
+    }
+    // a program read from memory alone has no handle to give
+    let mut env = Fake::new();
+    env.interp = Some(exec_or_pie_interpreter());
+    let (startup, hs) = real_startup(&mut env, &[]);
+    let r = spawn_sync(&mut env, program.as_slice(), &startup, &hs, 7);
+    assert_eq!(r, Err(SpawnError::BadElf));
+    assert!(env.is_clean());
 }

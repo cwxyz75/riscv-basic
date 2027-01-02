@@ -7,13 +7,17 @@
 //! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
 //! `svc::aload`, tested on the host.
 //!
+//! **A dynamic program** (DL1: its `PT_INTERP` names `libos.so`) is started as this process's image of `libos.so` ([`set_interpreter`]), which is given the
+//! program and the loader service in the startup message.
+//!
 //! **What is shared** (DL4, `svc::aload::segment_plan`): text and plain read-only data of the boot image, and of a File of the file protocol's exec form given to [`Load`], are
 //! mapped from it into the new process; the rest is copied into ordinary memory of the process's job.
 
 use crate::sys;
 use abi::rights::{Rights, VmoRights};
-use kshared::elf::{self, Backing, Source};
-use svc::aload;
+use core::sync::atomic::{AtomicU64, Ordering};
+use kshared::elf::{self, Backing, Origin, Source};
+use svc::aload::{self, LoaderRole, RoleFault};
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
 /// what it can hold). The VMO handle is the caller's; it is only read.
@@ -58,6 +62,125 @@ impl Source for VmoSource {
     /// What [`image_backing`] says. (This source reads with `vmo_read`, which refuses a File: a File is [`Load`]'s.)
     fn backing(&self) -> Option<Backing> {
         image_backing(self.vmo, self.base)
+    }
+    fn origin(&self) -> Option<Origin> {
+        Some(Origin {
+            vmo: self.vmo,
+            offset: self.base,
+            len: self.len,
+        })
+    }
+}
+
+// ---- the interpreter of dynamic programs (DL1) ----
+
+/// The boot-image VMO `lib/libos.so` is an entry of (ours; 0: none), where in it and how long. Set once, at a program's start.
+static INTERPRETER_VMO: AtomicU64 = AtomicU64::new(0);
+static INTERPRETER_AT: AtomicU64 = AtomicU64::new(0);
+static INTERPRETER_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Give this process's spawns their interpreter: `lib/libos.so` of the boot image held in `image` (READ, MAP, EXECUTE, DUPLICATE, INSPECT: the
+/// handle is taken, and kept for as long as the process runs). Without it a dynamic program is refused (`BadElf`). `false`, with the handle closed: the
+/// image has no such entry, or an interpreter is held already.
+pub fn set_interpreter(image: u64) -> bool {
+    let found = boot_entry(image, INTERPRETER_ENTRY);
+    let set = found.is_some_and(|e| {
+        let first = INTERPRETER_VMO.load(Ordering::Acquire) == 0;
+        if first {
+            INTERPRETER_AT.store(e.offset, Ordering::Release);
+            INTERPRETER_LEN.store(e.len, Ordering::Release);
+            INTERPRETER_VMO.store(e.vmo, Ordering::Release);
+        }
+        first
+    });
+    if !set {
+        sys::handle_close(image);
+    }
+    set
+}
+
+/// The boot image's entry of [`svc::aload::INTERPRETER`].
+const INTERPRETER_ENTRY: &[u8] = b"lib/libos.so";
+
+fn interpreter() -> Option<ImageRef> {
+    let vmo = INTERPRETER_VMO.load(Ordering::Acquire);
+    (vmo != 0).then(|| ImageRef {
+        vmo,
+        offset: INTERPRETER_AT.load(Ordering::Acquire),
+        len: INTERPRETER_LEN.load(Ordering::Acquire),
+    })
+}
+
+/// The rights of `h`, or the kernel's status.
+fn rights_of(h: u64) -> Result<u32, i32> {
+    let b = sys::handle_basic(h).map_err(|r| r.status)?;
+    Ok(b.rights as u32)
+}
+
+/// A duplicate of the boot-image handle `image` with no more than a holder of the interpreter needs ([`set_interpreter`]), and TRANSFER to be sent on.
+pub fn interpreter_image(image: u64) -> Result<u64, i32> {
+    let keep = view_rights() & rights_of(image)?;
+    let d = sys::handle_duplicate(image, keep);
+    if d.status != 0 {
+        return Err(d.status);
+    }
+    Ok(d.a1 as u64)
+}
+
+/// What a loader does with an image's handle: read it, map it (to execute), duplicate it narrowed, ask what it is, and send it.
+fn view_rights() -> u32 {
+    Rights::READ.0
+        | VmoRights::MAP.bits()
+        | VmoRights::EXECUTE.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0
+}
+
+/// The program's handle for its interpreter (`Role::ProgramImage`): the handle itself narrowed, if the program is at its start; else a read-only child
+/// of the extent, charged to `job` (a VMO's only: nothing gives a part of a File but a private copy of it, and a File's program starts at its start).
+fn program_view(program: Origin, job: u64) -> Result<u64, i32> {
+    let keep = view_rights();
+    if program.offset == 0 {
+        let d = sys::handle_duplicate(program.vmo, keep & rights_of(program.vmo)?);
+        return if d.status != 0 {
+            Err(d.status)
+        } else {
+            Ok(d.a1 as u64)
+        };
+    }
+    let bytes = program
+        .len
+        .checked_next_multiple_of(4096)
+        .ok_or(abi::status::Status::InvalidArgs.code())?;
+    let c = sys::vmo_create_child(
+        program.vmo,
+        program.offset,
+        bytes,
+        job,
+        abi::child_flags::PRIVATE,
+    );
+    if c.status != 0 {
+        return Err(c.status);
+    }
+    let child = c.a1 as u64;
+    let narrowed = rights_of(child).and_then(|had| {
+        let r = sys::handle_replace(child, keep & had);
+        if r.status != 0 {
+            Err(r.status)
+        } else {
+            Ok(r.a1 as u64)
+        }
+    });
+    narrowed.inspect_err(|_| {
+        sys::handle_close(child);
+    })
+}
+
+fn startup_role(role: LoaderRole) -> proto::startup::Role {
+    match role {
+        LoaderRole::ProgramImage => proto::startup::Role::ProgramImage,
+        LoaderRole::LoaderService => proto::startup::Role::LoaderService,
     }
 }
 
@@ -362,6 +485,32 @@ pub struct SysEnv {
 }
 
 impl aload::Env for SysEnv {
+    type Interpreter = VmoSource;
+    fn interpreter(&mut self) -> Option<VmoSource> {
+        interpreter().and_then(|i| VmoSource::new(i.vmo, i.offset, i.len))
+    }
+    fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32> {
+        program_view(program, job)
+    }
+    fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool {
+        proto::startup::Startup::decode_head(startup, handles)
+            .is_ok_and(|h| h.handle_of(startup_role(role)).is_some())
+    }
+    fn with_role(
+        &mut self,
+        startup: &[u8],
+        handles: &[u64],
+        role: LoaderRole,
+        h: u64,
+    ) -> Result<(falloc::FVec<u8>, falloc::FVec<u64>), RoleFault> {
+        use proto::startup::{with_required_role, RoleRefused};
+        match with_required_role(startup, handles, startup_role(role), || Some(h)) {
+            Ok((bytes, hs)) if hs.len() > handles.len() => Ok((bytes, hs)),
+            // (a message that does not decode is given back as it was: there is nowhere in it to name the program)
+            Ok(_) | Err(RoleRefused::NoRoom) => Err(RoleFault::NoRoom),
+            Err(RoleRefused::NoMemory | RoleRefused::NoHandle) => Err(RoleFault::NoMemory),
+        }
+    }
     fn running_abi(&mut self) -> Option<(u32, u32)> {
         running_abi()
     }
@@ -577,7 +726,12 @@ impl Load {
         let mut load = Load {
             // (DL4: what can be shared is mapped from the image's File, in the new process, and never read)
             machine: aload::Machine::new(image.len, job, st, hs)
-                .backed(image_backing(image.vmo, image.offset)),
+                .backed(image_backing(image.vmo, image.offset))
+                .program(Some(Origin {
+                    vmo: image.vmo,
+                    offset: image.offset,
+                    len: image.len,
+                })),
             reader: None,
             image,
             job,
@@ -641,10 +795,16 @@ impl Load {
                     aload::Sink::Vec => crate::aread::Sink::to_vec(w.len),
                     aload::Sink::Vmo { vmo, at } => Ok(crate::aread::Sink::ToVmo { vmo, at }),
                 };
+                // (DL1: a dynamic program's segments are its interpreter's, which this process holds)
+                let from = match w.of {
+                    aload::Of::Program => Some(self.image),
+                    aload::Of::Interpreter => interpreter(),
+                };
                 let r = sink.and_then(|sink| {
+                    let from = from.ok_or(abi::status::Status::BadState.code())?;
                     crate::aread::Reader::start(
-                        self.image.vmo,
-                        self.image.offset + w.offset,
+                        from.vmo,
+                        from.offset + w.offset,
                         w.len,
                         self.job,
                         sink,
