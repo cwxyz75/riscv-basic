@@ -20,7 +20,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
 RNGD_SEEDED = "entropy: rngd seeded from the PCI device through the IOMMU"
-RAM = "272M"  # (the tree dumped and the boot must agree; the harness's `DEFAULT_RAM`)
+RAM = "256M"  # (the tree dumped and the boot must agree; the harness's `DEFAULT_RAM`)
 
 
 def boot(kernel, extra_env):
