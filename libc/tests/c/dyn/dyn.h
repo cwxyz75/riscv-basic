@@ -15,3 +15,5 @@ const char *a_order(void);        /* the marks, in the order the constructors ra
 extern size_t (*b_len)(const char *); /* in `libdynb.so`: `strlen`, a word relocated against `libos.so` */
 int b_sum(void);                  /* `a_data + a_bump()`: a call and two data references from one library into another */
 int *b_tls_address(void);         /* where `libdynb.so` finds `a_tls` for the calling thread */
+extern int *const a_ro[];         /* `&a_data` in `libdyna.so`'s RELRO */
+void a_call(void (*f)(void));     /* calls `f` from `libdyna.so` */

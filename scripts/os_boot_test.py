@@ -1023,14 +1023,14 @@ def demangle(name):
 
 def user_programs(path):
     """The programs of a `kernel.syms` file (`kernel/build.rs`): {(rt_start, app_main): sorted (address, size, name)}, a pair that two programs
-    have being no program's."""
+    have being no program's; and under its name each module of a dynamic program (DL1)."""
     found, twice, table = {}, set(), None
     try:
         with open(path, errors="replace") as f:
             for line in f:
-                words = line.rstrip("\n").split(" ", 2 if not line.startswith("=") else 3)
-                if words[0] == "=":
-                    key = (int(words[2], 16), int(words[3], 16))
+                words = line.rstrip("\n").split(" ", 2 if not line.startswith(("=", "@")) else 3)
+                if words[0] in ("=", "@"):
+                    key = (int(words[2], 16), int(words[3], 16)) if words[0] == "=" else words[1]
                     if key in found:
                         twice.add(key)
                     table = found[key] = []
@@ -1052,16 +1052,20 @@ def function_at(table, addr):
 def name_trace(raw, kernel):
     """A user program's `##TRACE` line (`rt`'s panic handler) with each return address followed by `<function>`. The program is the one of the
     booted kernel's `kernel.syms` that has `rt_start` and `app_main` where the line says."""
-    m = re.search(rb"##TRACE rt_start=(0x[0-9a-f]+) app_main=(0x[0-9a-f]+)((?: 0x[0-9a-f]+)*)", raw)
+    m = re.search(rb"##TRACE rt_start=(0x[0-9a-f]+) app_main=(0x[0-9a-f]+)((?: (?:[^ +]+\+)?0x[0-9a-f]+)*)", raw)
     if not m:
         return raw
-    table = user_programs(kernel + ".syms").get((int(m.group(1), 16), int(m.group(2), 16)))
+    tables = user_programs(kernel + ".syms")
+    table = tables.get((int(m.group(1), 16), int(m.group(2), 16)))
     if table is None:
         return raw
     words = []
     for word in m.group(3).split():
-        # (a return address is after its call: the byte before it is in the caller, though the call may end the function)
-        name = function_at(table, int(word, 16) - 1)
+        # (a return address is after its call: the byte before it is in the caller, though the call may end the function. `module+0x...`: a
+        # module of a dynamic program, DL1)
+        module, plus, at = word.rpartition(b"+")
+        of = tables.get(module.decode(errors="replace"), []) if plus else table
+        name = function_at(of, int(at, 16) - 1)
         words.append(word + (f" <{name}>".encode() if name else b""))
     return raw[:m.start(3)] + b" " + b" ".join(words) + raw[m.end(3):]
 
@@ -1071,11 +1075,27 @@ TRACE_TEST = "a_panic_prints_a_backtrace"
 TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_two>.*<hello::trace_one>.*<main>")
 
 
+# DL1: the dynamic program that panics on purpose, from a function a library of its calls: the walk names each module's function, and the loader's
+# own lines for the loads that fail on purpose.
+DYN_TRACE_TEST = "a_dynamic_programs_trace_names_its_modules"
+DYN_TRACE_CHAIN = re.compile(
+    r"^user: ##TRACE .*dyntest\+0x[0-9a-f]+ <trace_leaf> libdyna\.so\+0x[0-9a-f]+ <a_call> dyntest\+0x[0-9a-f]+ <trace_mid> dyntest\+0x[0-9a-f]+ <main>")
+LOAD_LINES = {
+    "a_missing_library_ends_the_load_with_its_name": "user: ##LOAD libgone.so: not found",
+    "a_load_refused_for_memory_ends_with_its_line": "user: ##LOAD ",
+}
+
+
 def trace_problems(lines, tests):
-    """The program that panics on purpose (`TRACE_TEST`): the walk in its `##TRACE` line names the three calls down to the panic."""
-    if not any(n == TRACE_TEST for n, _, _ in tests) or any(TRACE_CHAIN.match(l) for l in lines):
-        return []
-    return [f"{TRACE_TEST}: no ##TRACE line names trace_three, trace_two, trace_one and main: {[l for l in lines if '##TRACE ' in l]}"]
+    """The programs that panic on purpose (`TRACE_TEST`, `DYN_TRACE_TEST`): the walk in each `##TRACE` line names the calls down to the panic. And
+    the `##LOAD` line of each load that fails on purpose (DL1)."""
+    ran = {n for n, _, _ in tests}
+    bad = [f"{test}: no ##LOAD line {want!r}" for test, want in LOAD_LINES.items() if test in ran and not any(l.startswith(want) for l in lines)]
+    for test, chain, want in ((TRACE_TEST, TRACE_CHAIN, "trace_three, trace_two, trace_one and main"),
+                              (DYN_TRACE_TEST, DYN_TRACE_CHAIN, "trace_leaf, a_call, trace_mid and main, each in its module")):
+        if test in ran and not any(chain.match(l) for l in lines):
+            bad.append(f"{test}: no ##TRACE line names {want}: {[l for l in lines if '##TRACE ' in l]}")
+    return bad
 
 
 def symbolizer(kernel):
@@ -2290,7 +2310,7 @@ def run_with(kernel, extra, fixtures):
         GUEST_MONITOR[0] = None
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
-    return [l for l in text.split("\n") if l.startswith("##") or l.startswith(("user: ## devmgr: ", "user: ##TRACE ")) or l.startswith("latency: window:")], status, timed_out, text
+    return [l for l in text.split("\n") if l.startswith("##") or l.startswith(("user: ## devmgr: ", "user: ##TRACE ", "user: ##LOAD ")) or l.startswith("latency: window:")], status, timed_out, text
 
 
 def parse(lines):
@@ -2327,6 +2347,8 @@ def parse(lines):
             panics.append(line[8:])
         elif line.startswith(("##TRACE ", "user: ##TRACE ")):
             pass  # (checked by `trace_problems` for the program that panics on purpose)
+        elif line.startswith("user: ##LOAD "):
+            pass  # (DL1: the loader's line for a load that failed; `trace_problems` wants one of each test that fails a load on purpose)
         elif HOSTSTALL.match(line):
             LAST_HOSTSTALLS.append(float(HOSTSTALL.match(line)[2]))
         elif line.startswith("##LATEIRQ late-irq: "):

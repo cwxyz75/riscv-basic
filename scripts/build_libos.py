@@ -91,7 +91,7 @@ def build(argv):
         os.path.join(bin, "rust-lld"), "-flavor", "gnu", "-shared", "-soname=libos.so", "-e", "_start",
         "--whole-archive", archive, "--no-whole-archive", "--gc-sections", "--version-script=" + script, "--no-undefined-version", "-Bsymbolic",
         "-z", "relro", "-z", "now", "-z", "text", "-z", "pack-relative-relocs", "-z", "separate-code", "-z", "defs", "--hash-style=gnu",
-        "--no-relax", "--strip-all", "-o", linked,
+        "--no-relax", "--strip-all", "-Map=" + so + ".map", "-o", linked,
     ])
     run([sys.executable, os.path.join(ROOT, "scripts", "check_libos.py"), linked, os.path.join(ROOT, "libos", "symbols.txt"), os.path.join(ROOT, "libos", "budget.txt"), profile])
     # AB7, as for every program (`check_ecall.py`): the library makes no system call of its own, they all go through `libsys.so`

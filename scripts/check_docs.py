@@ -1780,6 +1780,7 @@ def old_file_paths_self_test():
 MAY_WAIT_USES = {
     "libc/src/compat.rs": (3, "`mmap` of a file maps a File (a copy of it for a private mapping) and `mprotect` to writable maps a private copy of one: the program asked for the file's memory, and a touch that waits for the file's server is its own wait; past the file's end a VMO of a pager already closed is mapped (SGN3), whose touch is a PAGER fault at once and waits for nothing"),
     "libc/src/sigthread.rs": (1, "`__os_silent_pager`, the test hook of the SGN3 acceptance: memory of a pager that never answers, so that a thread of the test waits in its own page fault for ever, which is what the test is about"),
+    "libos/src/loader.rs": (1, "the dynamic loader maps a program's and its libraries' text and read-only data from their Files into its own process (DL1): a touch that waits for the file's server is that program's own wait, in the process that asked to run them"),
     "rt/src/spawn.rs": (1, "the loader maps a program's text and read-only data from its File into the new process (DL4): that process's touches wait for the file's server; the spawner never touches the mapping"),
     "init/src/bin/crash.rs": (2, "the suite's test programs: `file_mapper` (a client mapping a File it was handed) and the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager): each is a client that means to wait"),
 }
@@ -1833,7 +1834,7 @@ def check_may_wait():
 
 def may_wait_self_test():
     """Planted uses: a daemon's, an unlisted library's, a new crate's, a wrong count and a stale entry are refused; the listed uses, the kernel's crates, a tests/ directory and the suite pass."""
-    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT", "libc/src/sigthread.rs": "MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT", "rt/src/spawn.rs": "MAY_WAIT"}
+    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT", "libc/src/sigthread.rs": "MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT", "rt/src/spawn.rs": "MAY_WAIT", "libos/src/loader.rs": "MAY_WAIT"}
     assert not may_wait_problems(one), "the listed uses pass"
     assert may_wait_problems({**one, "daemons/src/bin/fsd.rs": "map(abi::map_flags::MAY_WAIT)"}), "a daemon's use is refused"
     assert may_wait_problems({**one, "rt/src/new.rs": "x | MAY_WAIT"}), "an unlisted library use is refused"

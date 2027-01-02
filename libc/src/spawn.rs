@@ -1067,6 +1067,8 @@ fn wait_status(code: i32) -> c_int {
     match code {
         -130 => 2,
         -1 => 9,
+        // (DL1: a dynamic program whose load failed exits with 127, as a dynamic loader's does)
+        rt::EXIT_LOAD_FAILED => 127 << 8,
         c if c < crate::sig::SIGNALED_BASE && c > crate::sig::SIGNALED_BASE - 65 => {
             crate::sig::SIGNALED_BASE - c
         }

@@ -15203,6 +15203,330 @@ fn loader_service_of_the_boot_image_serves_by_offset() -> Outcome {
     Ok(())
 }
 
+// ---- the loader in `libos.so` (DL1, slice 1D) ----
+
+/// The boot image's dynamic programs.
+const DYNAMIC_BINS: &[&[u8]] = &[
+    b"bin/cdyn",
+    b"bin/dyntest",
+    b"bin/dynmissing",
+    b"bin/oshello-dyn",
+];
+
+/// What the dynamic programs of these tests are started by: the suite's `libos.so` (set once), and the boot image's loader service on a thread of
+/// ours: a channel of it and the thread.
+fn loader_for_children(bi: u64) -> Result<(u64, u64), Detail> {
+    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    // (a second time finds it held already, and closes the handle)
+    let _ = rt::spawn::set_interpreter(image);
+    let (ch, theirs) = channel()?;
+    let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
+    let thread = rt::tls::spawn(ld_boot_service, theirs as usize).map_err(|_| msg_at(line!()))?;
+    // (the thread has taken the image once it answers)
+    let (st, h, ..) = ld_load(ch, b"libos.so")?;
+    ensure_eq!(st, proto::ldsvc::status::OK, "the loader service answers");
+    sys::handle_close(h);
+    Ok((ch, thread))
+}
+
+fn loader_done((ch, thread): (u64, u64)) -> Outcome {
+    sys::handle_close(ch);
+    ok(
+        sys::object_wait(thread, sig::TERMINATED, sys::clock_get() + 5000),
+        "the loader service ended",
+    )?;
+    sys::handle_close(thread);
+    Ok(())
+}
+
+/// One of the dynamic programs, run with the harness's output captured, its spawns served, and held to `want` and exit status `code`.
+fn dynamic_case(bin: &[u8], args: &[&[u8]], code: i64, want: &str) -> Outcome {
+    let (got, out) = image_case(bin, args, u64::MAX, None, true, true, Given::Harness)?;
+    if got != code || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(got, code, "the exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// DL1: a program linked against `libos.so` runs: one in C (with a library) and one in Rust on the `os` crate, which starts a child of itself.
+fn a_dynamic_hello_runs() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"hello"],
+        0,
+        "liba init\nhello from a dynamic C program, data 7\nliba fini\n",
+    )?;
+    dynamic_case(
+        b"bin/oshello-dyn",
+        &[b"/bin/oshello", b"one", b"two"],
+        0,
+        OSHELLO_WANT,
+    )
+}
+
+/// DL1: the diamond (`cdyn` and its two libraries): relocations, data of another module, TLS, constructors and destructors in dependency order,
+/// `atexit`. The transcript is what a host's own loader makes the same sources print.
+fn a_dynamic_program_with_two_libraries_runs() -> Outcome {
+    dynamic_case(
+        b"bin/cdyn",
+        &[b"/bin/cdyn"],
+        0,
+        include_str!("../../../libc/tests/c/dyn/cdyn.expected"),
+    )
+}
+
+/// A dynamic program's start with `service` as its loader service and `pages` as its job's page limit; `None`: it was not started. Its exit status
+/// and what it printed.
+fn dynamic_start(
+    bin: &[u8],
+    mode: &[&[u8]],
+    service: u64,
+    pages: u64,
+) -> Result<Option<(i64, Vec<u8>)>, Detail> {
+    let bi = boot_image_vmo()?;
+    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(image);
+    let (off, len) = image_entry(bi, bin)?;
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let debug = ok(
+        sys::handle_duplicate(rt::debug::handle(), Rights::SAME.0),
+        "dup",
+    )?
+    .a1 as u64;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
+    sys::handle_close(root);
+    let name = bin.get(4..).ok_or_else(|| msg_at(line!()))?;
+    let mut args = vec![name];
+    args.extend_from_slice(mode);
+    let s = Startup::with(
+        &args,
+        &[],
+        &[],
+        &[
+            (Role::Descriptors, 0),
+            (Role::LoaderService, 1),
+            (Role::Debug, 2),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let ran = match image.spawn_in(&bytes, &[bundle, service, debug], j) {
+        Ok(p) => {
+            wait_ended(p, 30_000)?;
+            let code = sys::process_exit_code(p).a1 as i64;
+            sys::handle_close(p);
+            Some((code, read_to_end(out_mine)?))
+        }
+        Err(_) => None,
+    };
+    sys::handle_close(out_mine);
+    sys::handle_close(out_theirs);
+    sys::handle_close(j);
+    Ok(ran)
+}
+
+/// A dynamic program given a clone of the boot image's service, which is closed after it: as [`dynamic_start`].
+fn dynamic_start_served(
+    bin: &[u8],
+    mode: &[&[u8]],
+    pages: u64,
+) -> Result<Option<(i64, Vec<u8>)>, Detail> {
+    let loader = loader_for_children(boot_image_vmo()?)?;
+    let end = rt::ldsvc::clone_of(loader.0, 0).map_err(|_| msg_at(line!()))?;
+    let ran = dynamic_start(bin, mode, end, pages)?;
+    loader_done(loader)?;
+    Ok(ran)
+}
+
+/// What a dynamic program whose load fails exits with (`rt::EXIT_LOAD_FAILED`).
+const LOAD_FAILED: i64 = rt::EXIT_LOAD_FAILED as i64;
+
+fn ensure_load_failed(ran: Option<(i64, Vec<u8>)>, want: &str) -> Outcome {
+    let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+    if code != LOAD_FAILED || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, LOAD_FAILED, "the exit status");
+    ensure!(
+        out == want.as_bytes(),
+        "the error alone: no code of the program ran"
+    );
+    Ok(())
+}
+
+/// DL1: a library that no service has ends the load, by name, before any code of the program runs (its constructor would print).
+fn a_missing_library_ends_the_load_with_its_name() -> Outcome {
+    ensure_load_failed(
+        dynamic_start_served(b"bin/dynmissing", &[], u64::MAX)?,
+        "dynmissing: cannot load: libgone.so: not found\n",
+    )
+}
+
+/// The libraries a sandbox's loader service serves: `libos.so`'s boot image entries but for `libdynb.so`.
+struct Sandbox(u64);
+
+impl proto::ldsvc::Libraries for Sandbox {
+    fn load(&mut self, name: &[u8]) -> Result<proto::ldsvc::Image, i32> {
+        use proto::ldsvc::status;
+        if name != b"libdyna.so" {
+            return Err(status::NOT_FOUND);
+        }
+        let (offset, len) =
+            image_entry(self.0, b"lib/libdyna.so").map_err(|_| status::NOT_FOUND)?;
+        let c = sys::vmo_create_child(self.0, offset, len, 0, rt::abi::child_flags::PRIVATE);
+        if c.status != 0 {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(proto::ldsvc::Image {
+            handle: c.a1 as u64,
+            offset: 0,
+            len,
+        })
+    }
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        sys::handle_close(end);
+        Err(proto::ldsvc::status::BAD_REQUEST)
+    }
+    fn close(&mut self, handle: u64) {
+        sys::handle_close(handle);
+    }
+}
+
+extern "C" fn ld_sandbox(ch: usize) {
+    let ch = ch as u64;
+    let mut service = Sandbox(LD_BOOT_IMAGE.load(Ordering::SeqCst));
+    loop {
+        sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut msg = [0u8; proto::ldsvc::MAX_REQUEST];
+        let mut got = [0u64; 1];
+        let r = sys::channel_read(ch, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 1);
+        if r.status != 0 {
+            if r.status() == Some(S::ShouldWait) {
+                continue;
+            }
+            break;
+        }
+        let came = (r.a2 == 1).then_some(got[0]);
+        if let Some(a) = proto::ldsvc::answer(&mut service, &msg[..r.a1], came) {
+            let (hs, n) = ([a.handle.unwrap_or(0)], usize::from(a.handle.is_some()));
+            sys::channel_reply(
+                ch,
+                r.a3 as u64,
+                a.bytes.as_ptr(),
+                a.bytes.len(),
+                hs.as_ptr(),
+                n,
+            );
+        }
+    }
+    sys::handle_close(ch);
+}
+
+/// DL1: a program loads what its loader service serves and no more: a service without `libdynb.so` starts no `cdyn`, and does start a program that
+/// needs the one library it has.
+fn a_program_loads_only_what_its_loader_service_serves() -> Outcome {
+    for (bin, want) in [
+        (
+            &b"bin/cdyn"[..],
+            "cdyn: cannot load: libdynb.so: not found\n",
+        ),
+        (&b"bin/dyntest"[..], "liba init\nliba fini\n"),
+    ] {
+        let bi = boot_image_vmo()?;
+        let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+        LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
+        let (ch, theirs) = channel()?;
+        let thread = rt::tls::spawn(ld_sandbox, theirs as usize).map_err(|_| msg_at(line!()))?;
+        let ran = dynamic_start(bin, &[], ch, u64::MAX)?;
+        if bin == b"bin/cdyn" {
+            ensure_load_failed(ran, want)?;
+        } else {
+            // (with no mode it does nothing and answers 2)
+            let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+            ensure_eq!(code, 2, "dyntest with what it needs");
+            ensure!(out == want.as_bytes(), "dyntest's transcript");
+        }
+        ok(
+            sys::object_wait(thread, sig::TERMINATED, sys::clock_get() + 5000),
+            "the sandbox's service ended",
+        )?;
+        sys::handle_close(thread);
+        sys::handle_close(image);
+    }
+    Ok(())
+}
+
+/// DL1 (OD446): after the load no RELRO, the program's or a library's, can be written: its mapping's ceiling has no write, `mprotect` is EACCES, a
+/// store faults, and no handle in the process's table names its memory.
+fn relro_cannot_be_made_writable_after_load() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"relro"],
+        0,
+        "liba init\nprogram: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\n\
+         library: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\nliba fini\n",
+    )
+}
+
+/// DL1: a library's thread-local is each thread's own, from its initial value.
+fn a_librarys_thread_local_is_per_thread() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"tls"],
+        0,
+        "liba init\nmain: 41\nthread 0: 41 then 42\nthread 1: 41 then 43\nthread 2: 41 then 44\nmain: 42\nsame: 1\nliba fini\n",
+    )
+}
+
+/// DL1: a dynamic program forks (the child has its own data and TLS) and the child `exec`s a dynamic program, which is loaded anew.
+fn a_dynamic_program_forks_and_execs() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"fork"],
+        0,
+        "liba init\nparent: 41\nchild: data=9 tls=42\nliba init\nexeced: data=7 tls=41\nliba fini\nparent: data=8 tls=42 child exited 7\nliba fini\n",
+    )
+}
+
+/// DL1: at every page limit a dynamic program either is not started, or does not get as far as the loader, or ends its load with the status of a
+/// failed load, or runs whole. Some limit must be the loader's to refuse, and one must be enough.
+fn a_load_refused_for_memory_ends_with_its_line() -> Outcome {
+    let mut refused = 0u32;
+    for pages in (8..4000u64).step_by(4) {
+        match dynamic_start_served(b"bin/cdyn", &[], pages)? {
+            Some((0, _)) => {
+                ensure!(refused > 0, "no limit was the loader's to refuse");
+                println!("suite: {refused} limits refused the load, {pages} pages ran it");
+                return Ok(());
+            }
+            Some((LOAD_FAILED, out)) => {
+                ensure!(out.is_empty(), "no code of the program ran");
+                refused += 1;
+            }
+            _ => {}
+        }
+    }
+    Err(detail("no limit ran the program"))
+}
+
+/// DL1: `##TRACE` names the functions of each module of a dynamic program (`scripts/os_boot_test.py` reads the line).
+fn a_dynamic_programs_trace_names_its_modules() -> Outcome {
+    let ran = dynamic_start_served(b"bin/dyntest", &[b"trace"], u64::MAX)?;
+    let (code, _) = ran.ok_or_else(|| detail("not started"))?;
+    ensure_eq!(code, 101, "the panic's exit status");
+    Ok(())
+}
+
 /// The launcher, given a loader service (this test plays it) and the boot image, asks a new channel of it for each dynamic program it starts, and none for a
 /// static one; the end it makes goes with the program, and a service that refuses ends the start.
 fn loader_service_channel_is_cloned_by_the_launcher_for_each_child() -> Outcome {
@@ -15356,7 +15680,7 @@ fn dynamic_program() -> [u8; DYNAMIC_PROGRAM_LEN] {
 
 /// DL1 (slice 1B): a program whose `PT_INTERP` names `libos.so` is started as `libos.so`, given the program, by the spawner's two routes: the one-shot
 /// loader, for a program at its VMO's start (the handle is narrowed) and part way in (a read-only child of the extent), and the resumable one (`Load`, the
-/// launcher's). The library has no loader yet: it ends at once with the status of a start it cannot use, which only a process that reached its entry can.
+/// launcher's). The program is its headers only: the loader ends with the status of a failed load, which only a process that reached it can.
 fn a_dynamic_program_is_started_as_libos() -> Outcome {
     let bi = boot_image_vmo()?;
     let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
@@ -15376,7 +15700,7 @@ fn a_dynamic_program_is_started_as_libos() -> Outcome {
         .ok()
         .and_then(|s| s.encode_inline().ok())
         .ok_or_else(|| msg_at(line!()))?;
-    let unusable = i64::from(rt::startup::EXIT_BAD_STARTUP);
+    let unusable = LOAD_FAILED;
     for at in [0u64, 4096] {
         let p = rt::spawn::spawn_from_vmo_exact(v, at, elf.len() as u64, &startup, &[], 0)
             .map_err(|_| msg_at(line!()))?;
@@ -44013,6 +44337,8 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"devd".to_vec(),
             b"devmgr".to_vec(),
             b"dhcpc".to_vec(),
+            b"dynmissing".to_vec(),
+            b"dyntest".to_vec(),
             b"echo".to_vec(),
             b"fetch".to_vec(),
             b"forkbomb".to_vec(),
@@ -47883,6 +48209,9 @@ fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
     dead_end_case("none", false, Given::Nothing)
 }
 
+/// What `oshello` prints, linked either way.
+const OSHELLO_WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
+
 /// DL6: `oshello` (`apps/`) depends on the `os` crate alone: its entry, arguments and environment, a file written and read back in the working directory, a
 /// socket pair, and a child it starts with `posix_spawn` and waits for, all through the C ABI of the library.
 fn a_program_built_on_os_alone_runs() -> Outcome {
@@ -47895,12 +48224,11 @@ fn a_program_built_on_os_alone_runs() -> Outcome {
         true,
         Given::Harness,
     )?;
-    const WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
-    if code != 0 || out != WANT.as_bytes() {
+    if code != 0 || out != OSHELLO_WANT.as_bytes() {
         print_lines(&out);
     }
     ensure_eq!(code, 0, "oshello");
-    ensure!(out == WANT.as_bytes(), "the transcript");
+    ensure!(out == OSHELLO_WANT.as_bytes(), "the transcript");
     Ok(())
 }
 
@@ -72913,7 +73241,12 @@ fn serve_spawns(
         }
         for &(role, h, rights) in given {
             roles.push((role, give.len() as u32));
-            give.push(ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64);
+            // (a loader service is a channel of its own for each program, cloned as a launcher clones one)
+            give.push(if role == Role::LoaderService {
+                rt::ldsvc::clone_of(h, 0).map_err(|_| msg_at(line!()))?
+            } else {
+                ok(sys::handle_duplicate(h, rights), "a handle for the program")?.a1 as u64
+            });
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -75673,6 +76006,24 @@ fn image_case(
         roles.push((Role::ServiceSpawn, give.len() as u32));
         give.push(spawn_theirs);
     }
+    // (DL1: a dynamic program is started as `libos.so`, asks its libraries of a channel of its own, and says a failed load on the debug line)
+    let loader = match DYNAMIC_BINS.contains(&bin) {
+        true => {
+            let loader = loader_for_children(bi)?;
+            roles.push((Role::LoaderService, give.len() as u32));
+            give.push(rt::ldsvc::clone_of(loader.0, 0).map_err(|_| msg_at(line!()))?);
+            roles.push((Role::Debug, give.len() as u32));
+            give.push(
+                ok(
+                    sys::handle_duplicate(rt::debug::handle(), Rights::SAME.0),
+                    "dup",
+                )?
+                .a1 as u64,
+            );
+            Some(loader)
+        }
+        false => None,
+    };
     // (what it prints is captured by a bundle of the harness's own, so a test that brings a bundle captures nothing)
     ensure!(
         !capture || matches!(given, Given::Harness),
@@ -75703,6 +76054,7 @@ fn image_case(
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
         | (Some(&b"sigctx"), Some(&b"server"))
         | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
+        (Some(&b"fork"), _) if bin == b"bin/dyntest" => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -75731,7 +76083,16 @@ fn image_case(
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
-        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &[])?;
+        let given: Vec<(Role, u64, u32)> = loader
+            .iter()
+            .flat_map(|l| {
+                [
+                    (Role::LoaderService, l.0, Rights::SAME.0),
+                    (Role::Debug, rt::debug::handle(), Rights::SAME.0),
+                ]
+            })
+            .collect();
+        serve_spawns(spawn_mine, image, j, pids.as_ref().map(|r| r.conn), &given)?;
     }
     sys::handle_close(spawn_mine);
     if let Err(e) = wait_ended(p, 60_000) {
@@ -75749,6 +76110,9 @@ fn image_case(
     }
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
+    if let Some(loader) = loader {
+        loader_done(loader)?;
+    }
     let printed = if capture {
         read_to_end(out_mine)?
     } else {
@@ -86275,6 +86639,42 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_is_started_as_libos",
             a_dynamic_program_is_started_as_libos,
+        ),
+        (
+            "a_dynamic_hello_runs",
+            a_dynamic_hello_runs,
+        ),
+        (
+            "a_dynamic_program_with_two_libraries_runs",
+            a_dynamic_program_with_two_libraries_runs,
+        ),
+        (
+            "a_missing_library_ends_the_load_with_its_name",
+            a_missing_library_ends_the_load_with_its_name,
+        ),
+        (
+            "a_program_loads_only_what_its_loader_service_serves",
+            a_program_loads_only_what_its_loader_service_serves,
+        ),
+        (
+            "relro_cannot_be_made_writable_after_load",
+            relro_cannot_be_made_writable_after_load,
+        ),
+        (
+            "a_librarys_thread_local_is_per_thread",
+            a_librarys_thread_local_is_per_thread,
+        ),
+        (
+            "a_dynamic_program_forks_and_execs",
+            a_dynamic_program_forks_and_execs,
+        ),
+        (
+            "a_load_refused_for_memory_ends_with_its_line",
+            a_load_refused_for_memory_ends_with_its_line,
+        ),
+        (
+            "a_dynamic_programs_trace_names_its_modules",
+            a_dynamic_programs_trace_names_its_modules,
         ),
         (
             "loader_service_of_memfsd_serves_its_lib",

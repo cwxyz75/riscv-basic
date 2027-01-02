@@ -1,6 +1,7 @@
 //! `dynload`: the pure half of the dynamic loader (DL1). The loader in `libos.so` maps the modules and does every system call; this crate reads what it
 //! mapped and says what to write.
 //!
+//! * [`ehdr`] and [`layout()`]: the checked header and the pieces a loader maps, RELRO a piece of its own;
 //! * [`headers`]: the program headers a loader needs of a module (`PT_DYNAMIC`, `PT_TLS`);
 //! * [`Object`]: a module's dynamic section, its symbols (`DT_GNU_HASH`, or `DT_HASH` for `libsys.so`) and their versions;
 //! * [`resolve`] and [`relocate`]: binding over the modules in search order, and the relocations of one module;
@@ -32,12 +33,14 @@
 )]
 
 mod image;
+mod layout;
 mod object;
 mod order;
 mod reloc;
 mod tls;
 
 pub use image::{headers, Headers, Segment};
+pub use layout::{ehdr, layout, loads, Ehdr, Layout, Load, Piece, Source, EHDR, MAX_PHDRS};
 pub use object::{Array, Object, Place, Symbol};
 pub use order::{LoadOrder, Loaded};
 pub use reloc::{relocate, resolve, Module, Relative, Words};

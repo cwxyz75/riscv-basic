@@ -7,6 +7,8 @@ int a_data = 7;
 int *a_self = &a_data;
 _Thread_local int a_tls = 40;
 static _Thread_local char a_zeros[128]; /* .tbss */
+/* (a relocated word of this library's RELRO: `dyntest relro`) */
+int *const a_ro[] = {&a_data};
 static char order[8];
 static int marks;
 
@@ -15,6 +17,12 @@ void a_note(char c) {
 }
 
 const char *a_order(void) { return order; }
+
+static volatile int a_calls;
+void a_call(void (*f)(void)) {
+    f();
+    a_calls++; /* (so that the call above is not the last thing done: its frame is in a backtrace) */
+}
 
 int a_bump(void) {
     a_zeros[a_tls % (int)sizeof a_zeros] += 1;
