@@ -369,6 +369,9 @@ pub fn flush_gone_space(
     asids: &kcore::asid::AsidSnapshot,
     batch: &kcore::unmapbatch::UnmapBatch,
 ) -> usize {
+    if crate::vmofam::frozen_family_open() {
+        FROZEN_FLUSHES.fetch_add(1, Ordering::Relaxed);
+    }
     flush_steps(targets, asids, batch, true, None)
 }
 
@@ -430,6 +433,14 @@ fn flush_steps(
 
 /// Remote TLB fences asked of the firmware for a user space that changed (`debug_stat` 481).
 static REMOTE_FENCES: AtomicU64 = AtomicU64::new(0);
+
+/// The flushes of a dying space made while the hart held the lock of a family with a frozen image, on this hart alone or others too (`debug_stat`
+/// 482).
+static FROZEN_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+pub fn frozen_flushes() -> u64 {
+    FROZEN_FLUSHES.load(Ordering::Relaxed)
+}
 
 pub fn remote_fences() -> u64 {
     REMOTE_FENCES.load(Ordering::Relaxed)

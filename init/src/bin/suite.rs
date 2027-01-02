@@ -74673,6 +74673,7 @@ fn boot_family_takes_per_spawn() -> Outcome {
             sys::debug_stat(481),
             instret(),
         );
+        let frozen_flushes = sys::debug_stat(482);
         for _ in 0..SPAWNS {
             boot_program_ran(*image, words)?;
         }
@@ -74718,6 +74719,12 @@ fn boot_family_takes_per_spawn() -> Outcome {
             }
         }
         ensure!(sum > 0, "no take of the boot image's family was counted");
+        // (a process's end lets the boot image's family go before it flushes, and so before it asks any other hart to fence)
+        ensure_eq!(
+            sys::debug_stat(482).wrapping_sub(frozen_flushes),
+            0,
+            "teardown flushes made with the boot image's family locked"
+        );
         // (a program's text and read-only data are the boot image's frozen frames: a fault on them takes no lock of its family)
         let limit = rt::abi::syscall::LIMIT as u64;
         ensure_eq!(
