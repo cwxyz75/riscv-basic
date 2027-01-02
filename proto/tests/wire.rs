@@ -2320,7 +2320,14 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::ProcessExec.to_u32(), 69);
     assert_eq!(Role::from_u32(70), Some(Role::Terminal));
     assert_eq!(Role::Terminal.to_u32(), 70);
-    for retired in [61, 62, 63, 71] {
+    // DL1: the program given to its interpreter, and the loader service
+    assert_eq!(Role::from_u32(71), Some(Role::ProgramImage));
+    assert_eq!(Role::from_u32(72), Some(Role::LoaderService));
+    assert_eq!(
+        (Role::ProgramImage.to_u32(), Role::LoaderService.to_u32()),
+        (71, 72)
+    );
+    for retired in [61, 62, 63, 73] {
         assert_eq!(Role::from_u32(retired), None);
     }
     assert_eq!(

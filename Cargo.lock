@@ -1155,6 +1155,7 @@ dependencies = [
  "falloc",
  "kshared",
  "names",
+ "proto",
 ]
 
 [[package]]

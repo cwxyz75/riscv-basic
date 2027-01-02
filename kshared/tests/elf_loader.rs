@@ -1294,3 +1294,66 @@ fn a_refused_allocation_is_no_memory_in_a_static_pie_with_relocations() {
         6,
     );
 }
+
+/// DL1 1B: what the spawner asks of a program's `PT_INTERP`, and nothing else of the image.
+#[test]
+fn the_interpreter_a_program_names_is_told() {
+    let with = |name: &[u8], pie: bool, filesz: u64| {
+        let phs = [
+            load(PF_R | PF_X, 0x1000, 0, 0x800, 0x800),
+            Ph {
+                kind: 3,
+                flags: PF_R,
+                offset: 0x1000,
+                vaddr: 0,
+                filesz,
+                memsz: filesz,
+            },
+        ];
+        let mut b = build(0x10, &phs, 0x2000);
+        if pie {
+            b[16] = 3;
+        }
+        b[0x1000..0x1000 + name.len()].copy_from_slice(name);
+        b
+    };
+    let ask = |b: &[u8]| interpreter_source(b, b"libos.so");
+    assert_eq!(ask(&with(b"libos.so\0", true, 9)), Ok(Interpreter::Named));
+    for (b, n) in [
+        (&b"ld-musl\0\0"[..], 9),
+        (b"libos.so!", 9),
+        (b"libos.so\0", 8),
+        (b"libos.so\0\0", 10),
+    ] {
+        assert_eq!(ask(&with(b, true, n)), Ok(Interpreter::Other), "{b:?} {n}");
+    }
+    // only a position-independent program has one
+    assert_eq!(ask(&with(b"libos.so\0", false, 9)), Ok(Interpreter::Other));
+    assert_eq!(ask(&good()), Ok(Interpreter::Static));
+    // a name outside the file, and two of them
+    let mut b = with(b"libos.so\0", true, 9);
+    b[64 + 56 + 8..64 + 56 + 16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    assert_eq!(ask(&b), Err(ElfError::Dynamic));
+    let two = [
+        Ph {
+            kind: 3,
+            flags: PF_R,
+            offset: 0,
+            vaddr: 0,
+            filesz: 9,
+            memsz: 9,
+        },
+        Ph {
+            kind: 3,
+            flags: PF_R,
+            offset: 0,
+            vaddr: 0,
+            filesz: 9,
+            memsz: 9,
+        },
+    ];
+    let mut b = build(0x10, &two, 16);
+    b[16] = 3;
+    assert_eq!(ask(&b), Err(ElfError::Dynamic));
+    assert_eq!(ask(b"\x7fEL"), Err(ElfError::TooShort));
+}
