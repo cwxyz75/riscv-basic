@@ -16,6 +16,8 @@ struct Mapping {
     len: u64,
     flags: u64,
     bytes: Vec<u8>,
+    /// The handle it was mapped from could write (so the mapping's ceiling has write).
+    can_write: bool,
 }
 
 #[derive(Default)]
@@ -24,6 +26,8 @@ struct Fake {
     /// open handles: kind
     open: BTreeMap<u64, &'static str>,
     vmos: BTreeMap<u64, (u64, bool, Vec<u8>)>, // pages, reserve, bytes
+    /// VMO handles narrowed to READ and MAP.
+    read_only: std::collections::BTreeSet<u64>,
     procs: BTreeMap<u64, Vec<Mapping>>,
     /// address -> (process, bytes): a reservation goes with its process
     reservations: BTreeMap<u64, (u64, u64)>,
@@ -181,6 +185,7 @@ impl Env for Fake {
                 len,
                 flags,
                 bytes: snapshot,
+                can_write: !self.read_only.contains(&v),
             });
         0
     }
@@ -206,8 +211,9 @@ impl Env for Fake {
             .push(Mapping {
                 addr,
                 len,
-                flags: if exec { 5 } else { 4 },
+                flags: if exec { 5 } else { 1 },
                 bytes,
+                can_write: false,
             });
         0
     }
@@ -241,9 +247,21 @@ impl Env for Fake {
         self.started = Some((entry, stack_top));
         0
     }
-    fn handle_replace(&mut self, h: u64, _r: u32) -> Result<u64, i32> {
+    fn handle_replace(&mut self, h: u64, r: u32) -> Result<u64, i32> {
         if self.trip() {
             return Err(FAIL);
+        }
+        if let Some(v) = self.vmos.remove(&h) {
+            // (a VMO handle is narrowed to what cannot write and can be mapped)
+            assert_eq!(
+                r,
+                abi::rights::Rights::READ.0 | abi::rights::VmoRights::MAP.bits()
+            );
+            self.open.remove(&h);
+            let n = self.handle("vmo");
+            self.vmos.insert(n, v);
+            self.read_only.insert(n);
+            return Ok(n);
         }
         // (the narrowed handle is a new one: the old goes)
         let procs = self.procs.remove(&h).unwrap();
@@ -331,7 +349,18 @@ fn machine(
     let mut env = Fake::new();
     let hs = with_handles(&mut env);
     env.fail_at = fail_at;
-    let mut m = Machine::new(image.len() as u64, 7, fv(STARTUP), fv(&hs));
+    let m = Machine::new(image.len() as u64, 7, fv(STARTUP), fv(&hs));
+    drive(env, m, image, fail_read, abort_after)
+}
+
+/// [`machine`]'s reads, for a machine already made.
+fn drive(
+    mut env: Fake,
+    mut m: Machine,
+    image: &[u8],
+    fail_read: Option<usize>,
+    abort_after: Option<usize>,
+) -> (Fake, Result<u64, SpawnError>, Reads) {
     let mut reads = Reads::new();
     let mut fed = Fed::Start;
     let mut steps = 0usize;
@@ -660,6 +689,57 @@ fn pie_packed_image(seed: u64, n: usize, text: usize) -> Vec<u8> {
     img
 }
 
+/// DL2's layout: read-only data, text, a RELRO segment (the dynamic section, the relocations and four words they patch) and data with bss.
+fn dl2_image(seed: u64, text: usize) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let (table, n) = (0x100usize, 4usize);
+    let words = table + 24 * n;
+    let len = words + 8 * n;
+    let mut relro = r.bytes(len);
+    let dynamic: [(u64, u64); 4] = [
+        (7, 0x4000 + table as u64),
+        (8, 24 * n as u64),
+        (9, 24),
+        (0, 0),
+    ];
+    for (i, (t, v)) in dynamic.iter().enumerate() {
+        relro[i * 16..i * 16 + 8].copy_from_slice(&t.to_le_bytes());
+        relro[i * 16 + 8..i * 16 + 16].copy_from_slice(&v.to_le_bytes());
+    }
+    for i in 0..n {
+        let at = table + 24 * i;
+        relro[at..at + 8].copy_from_slice(&(0x4000 + (words + 8 * i) as u64).to_le_bytes());
+        relro[at + 8..at + 16].copy_from_slice(&3u64.to_le_bytes());
+        relro[at + 16..at + 24].copy_from_slice(&(0x2000 + 8 * i as u64).to_le_bytes());
+    }
+    let seg = |flags, vaddr, data: Vec<u8>, more| Seg {
+        flags,
+        vaddr,
+        memsz: data.len() as u64 + more,
+        data,
+    };
+    let mut img = image(
+        true,
+        0x2000,
+        &[
+            seg(PF_R, 0, r.bytes(0x300), 0),
+            seg(PF_R | PF_X, 0x2000, r.bytes(text), 0),
+            seg(PF_R | PF_W, 0x4000, relro, 0),
+            seg(PF_R | PF_W, 0x6000, r.bytes(0x80), 0x2000),
+        ],
+        &[
+            ph(2, PF_R | PF_W, 0, 0x4000, 64, 64),
+            ph(0x6474_e552, PF_R, 0, 0x4000, len as u64, len as u64),
+        ],
+        Some(&the_note()),
+        0,
+    );
+    // PT_DYNAMIC (the fifth header) is at the RELRO segment's file offset (the third header's)
+    let off = u64::from_le_bytes(img[64 + 56 * 2 + 8..64 + 56 * 2 + 16].try_into().unwrap());
+    img[64 + 56 * 4 + 8..64 + 56 * 4 + 16].copy_from_slice(&off.to_le_bytes());
+    img
+}
+
 fn corpus() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("exec, small", exec_image(1, 0x800, 0x300, 0)),
@@ -675,6 +755,7 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
             "exec, the note a megabyte away",
             exec_image(4, 0x1000, 0x400, 1_200_000),
         ),
+        ("pie, DL2's layout", dl2_image(11, 0x1800)),
         ("pie, two relocations", pie_image(5, 1, 0x800)),
         (
             "pie, a table of 3,000 relocations",
@@ -1110,6 +1191,7 @@ impl Source for Sealed<'_> {
             vmo: IMAGE_VMO,
             at: AT,
             exec: self.exec,
+            held: false,
         })
     }
 }
@@ -1188,6 +1270,7 @@ fn what_a_mapping_would_show_of_another_file_is_copied() {
         vmo: IMAGE_VMO,
         at: AT,
         exec: true,
+        held: false,
     };
     let end = (text.offset + text.filesz).next_multiple_of(4096);
     assert_eq!(
@@ -1221,6 +1304,124 @@ fn a_failure_of_any_call_leaves_nothing_when_text_is_mapped() {
             let (e, r) = from_memory(&img, true, Some(k));
             assert!(r.is_err(), "{name}: call {k}");
             assert!(e.is_clean(), "{name}: call {k}: {:?}", e.open);
+        }
+    }
+}
+
+/// DL4: which segments of a program share the image's memory, which are copied, and which end read-only.
+#[test]
+fn the_plan_of_dl2s_layout() {
+    let img = dl2_image(21, 0x1800);
+    let parsed = elf::parse_source(img.as_slice()).unwrap();
+    let plans = |backing: Option<Backing>, len: u64| -> Vec<(bool, bool, bool)> {
+        let backing = svc::aload::usable(&parsed, backing, len);
+        parsed
+            .segments
+            .iter()
+            .map(|s| {
+                let p = svc::aload::segment_plan(&parsed, s, backing, len);
+                (p.from.is_some(), p.write, p.exec)
+            })
+            .collect()
+    };
+    let whole = img.len().next_multiple_of(4096) as u64;
+    for held in [false, true] {
+        let b = Backing {
+            vmo: IMAGE_VMO,
+            at: AT,
+            exec: true,
+            held,
+        };
+        assert_eq!(
+            plans(Some(b), whole),
+            [
+                (true, false, false),
+                (true, false, true),
+                (false, false, false),
+                (false, true, false)
+            ],
+            "held {held}"
+        );
+    }
+    assert_eq!(
+        plans(None, whole),
+        [
+            (false, false, false),
+            (false, false, true),
+            (false, false, false),
+            (false, true, false)
+        ]
+    );
+    // a File keeps its bytes only while something maps them to execute: with no text mapped from it, nothing is
+    let text = parsed.segments[1];
+    let short = text.offset + text.filesz;
+    let held = Backing {
+        vmo: IMAGE_VMO,
+        at: AT,
+        exec: true,
+        held: true,
+    };
+    assert!(plans(Some(held), short).iter().all(|p| !p.0), "held");
+    let sealed = Backing {
+        held: false,
+        ..held
+    };
+    assert!(plans(Some(sealed), short)[0].0, "sealed memory");
+}
+
+/// DL4 item 3: a segment that is neither written nor run is mapped from a handle that cannot write (RELRO among them); what is written keeps its handle.
+#[test]
+fn what_ends_read_only_cannot_be_made_writable() {
+    for (name, img) in corpus() {
+        for (env, r) in [one_shot(&img, None), {
+            let (e, r, _) = machine(&img, None, None, None);
+            (e, r)
+        }] {
+            let o = outcome(&env, r);
+            assert!(o.result.is_ok(), "{name}");
+            for m in &o.mappings {
+                let read_only = m.flags & 7 == 1;
+                if read_only {
+                    assert!(!m.can_write, "{name}: {:#x} could be made writable", m.addr);
+                }
+            }
+        }
+    }
+}
+
+/// DL4: a load that waits for its image, given the memory it can be mapped from, maps what the one-shot loader maps and reads nothing of a shared
+/// segment into a VMO.
+#[test]
+fn the_machine_maps_what_can_be_shared_and_reads_none_of_it() {
+    for (name, img) in corpus() {
+        let parsed = elf::parse_source(img.as_slice()).unwrap();
+        let (e1, r1) = from_memory(&img, true, None);
+        let mut env = Fake::new();
+        env.memory = vec![0xa5; AT as usize];
+        env.memory.extend_from_slice(&img);
+        env.memory.resize(env.memory.len() + 8192, 0xa5);
+        let hs = with_handles(&mut env);
+        let b = Backing {
+            vmo: IMAGE_VMO,
+            at: AT,
+            exec: true,
+            held: false,
+        };
+        let m = Machine::new(img.len() as u64, 7, fv(STARTUP), fv(&hs)).backed(Some(b));
+        let (env, r2, reads) = drive(env, m, &img, None, None);
+        assert_eq!(env.shared, e1.shared, "{name}");
+        assert!(env.shared > 0, "{name}");
+        assert_eq!(outcome(&e1, r1), outcome(&env, r2), "{name}");
+        for s in &parsed.segments {
+            if svc::aload::segment_plan(&parsed, s, Some(b), img.len() as u64)
+                .from
+                .is_some()
+            {
+                assert!(
+                    !reads.iter().any(|x| x.2 && x.0 == s.offset),
+                    "{name}: a shared segment was read"
+                );
+            }
         }
     }
 }

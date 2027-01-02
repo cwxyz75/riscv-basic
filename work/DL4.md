@@ -143,3 +143,12 @@ An `OPEN_NODE` open (`chmod`) is given no data handle, so that it is no writer.
 - **For the owner, S4-SPEC is behind the code** (the spec is not touched): its sixth amendment of 2026-12-20, item 1, refuses an `Open` with WRITE of a running file. An `OPEN` with
   `OPEN_NODE` is not refused (without `TRUNCATE`), so that `chmod` of a running program works; such a connection is given no data handle. A dated amendment needs permission.
 - **The kernel counts a region mapped through a File by its ceiling**, so that `process_protect` cannot add a writer or an executor after the server has looked (Q-EXEC-PIN: who may pin).
+
+**Slice D is written.** `rt::spawn::Load` (the launcher's loader) maps text and plain rodata from a File of the exec form (`svc::aload::usable`,
+`segment_plan`); every loader maps a segment that ends neither writable nor executable from a handle without WRITE. The OD426 tests start real programs. An
+instance that ended no longer counts once its wait has answered: checked by them, no kernel change.
+- **A File is mapped from only if all its text can be** (`Backing::held`): a File's bytes are kept unchanged by its executable mappings alone, so an image
+  whose text had to be copied has its rodata copied too.
+- **Only `Load` takes a File.** The one-shot `spawn_*` calls read with `vmo_read`, which a File does not take. **For slice E:** a starter that has a File
+  uses `Load` or the launcher.
+
