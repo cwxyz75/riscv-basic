@@ -765,6 +765,11 @@ fn teardown_user_chunk(
 ) -> bool {
     let mut mem = crate::vmofam::Session::call();
     let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, gone);
+    // (DL10, CONCURRENCY rule 8: the lock of a family with a frozen image, which every program comes to, is not held across the flush. The space is
+    // dead, and this chunk has let the lock of every family it left go before this flush already)
+    if crate::vmofam::frozen_family_open() {
+        mem.end();
+    }
     // (by the ASIDs the space ran under, on the harts that ran it and on this one)
     crate::smp::flush_gone_space(ran, asids, &aspace.take_batch());
     done

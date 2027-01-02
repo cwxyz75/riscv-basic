@@ -567,3 +567,4 @@ kernel/src/vmofam.rs	abb55168f593	ok	DL10 takes_of: the cell is pinned by `looku
 kernel/src/vmofam.rs	3ce9c697ae68	ok	DL10 watch_family: the cell is pinned by `lookup` until the `unpin` after its tag is read
 kernel/src/vmofam.rs	5cdaf7dbb51e	ok	DL10 frozen_image: a region's key names its family's cell, and the caller holds the region's address space, whose reference on the VMO keeps the family alive
 kernel/src/vmofam.rs	ef6a1e4f7620	ok	DL10 frozen_image: null or the store's image, published Release under the family's lock; it goes only with its root, which the caller's region keeps
+kernel/src/vmofam.rs	75dcca942f5b	ok	DL10 frozen_family_open: `mem_open` names the cell of the section open on this hart, which keeps it alive (interrupts off while it is open)

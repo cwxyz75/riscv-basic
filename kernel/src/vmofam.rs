@@ -501,6 +501,17 @@ fn fill_store(cell: &mut FamCell, key: u64, zero: Option<Pfn>) {
     }
 }
 
+/// Is the family whose section this hart has open one with a frozen image (`debug_stat` 482's question, asked at a remote fence)?
+pub fn frozen_family_open() -> bool {
+    let cell = CellPtr(crate::percpu::this().mem_open.load(Ordering::Relaxed) as *const FamCell);
+    // SAFETY: `mem_open` names the cell of the section open on this hart, which keeps it alive (interrupts off while it is open).
+    cell != CellPtr::NONE
+        && !unsafe { cell.cell() }
+            .image
+            .load(Ordering::Relaxed)
+            .is_null()
+}
+
 /// The generation every family's VMO slots start at (0, except in a test build booted with `ff=vmogen:..`, set once by `init`).
 static FIRST_VMO_GEN: AtomicU32 = AtomicU32::new(0);
 
