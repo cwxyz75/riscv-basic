@@ -112,6 +112,8 @@ def compile_test_parts(makefile):
     for half, var in (("compile-tests-kcore", "COMPILE_PKGS_KCORE"), ("compile-tests-rest", "COMPILE_PKGS_REST")):
         if not re.search(rf"^{half}:\n\tcargo test --no-run \$\({var}\)$", makefile, re.M):
             bad.append(f"Makefile: `{half}` must be `cargo test --no-run $({var})`")
+    if not re.search(r"^compile-models:\n\tpython3 scripts/check_models\.py$", makefile, re.M):
+        bad.append("Makefile: `compile-models` must be `python3 scripts/check_models.py` (OD518)")
     return bad + compile_test_steps(open(os.path.join(ROOT, ".github/workflows/ci.yml")).read())
 
 
@@ -130,6 +132,11 @@ def compile_test_steps(ci):
                  ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", f"run: make {half}"]]
         if f"    {job_if}" not in head.split("\n") or "continue-on-error" in live or len(build) != 1 or not deny or deny[0] > build[0]:
             bad.append(f"ci.yml: job {job} must run `make {half}` in one feature-gate step, after ci_deny_warnings.sh, with no `continue-on-error`, under `{job_if}`")
+        if job == "host":
+            models = [i for i, s in enumerate(steps) if len(s) == 5 and s[0].startswith("name: ") and s[1:] ==
+                      ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", "run: make compile-models"]]
+            if len(models) != 1 or not deny or deny[0] > models[0]:
+                bad.append("ci.yml: job host must run `make compile-models` in one feature-gate step, after ci_deny_warnings.sh (OD518)")
     return bad
 
 
@@ -150,6 +157,7 @@ def compile_test_self_test():
         assert text != release and compile_test_steps(ci.replace(release, text)), f"not refused: {what}"
     moved = ci.replace(release, release.replace(step, "")).replace("\n  build:\n", "\n" + step + "\n  build:\n")
     assert compile_test_steps(moved), "not refused: the step in another job"
+    assert compile_test_steps(ci.replace("        run: make compile-models\n", "        run: true\n")), "not refused: the model tests not checked"
 
 
 def make_rules(makefile):
