@@ -430,8 +430,8 @@ struct Volume {
     /// What a forwarded open is connected to, and the most rights it may have (`ro` and `sub=` of the mount table).
     base: NodeId,
     allowed: u32,
-    /// A file's last holder has gone since the handler last asked ([`Backend::take_let_go`]).
-    gone: bool,
+    /// The files whose last holder has gone and the handler has not asked about ([`Backend::take_let_go`]).
+    let_go: FVec<NodeId>,
     /// The wall clock (`/svc/clock`), if the volume manager gave a view of it: file times are the service's time, kept as an
     /// offset to the monotonic clock and re-read every `WALL_RESYNC` ticks. Without it they are nanoseconds since boot.
     /// One request outstanding at most; its token is the tick it was sent at.
@@ -1153,7 +1153,8 @@ impl Volume {
             sys::handle_close(v);
         }
         self.let_go(node);
-        self.gone = true;
+        // (no room to note it: the charges of its exec Files are trimmed at the next refusal)
+        let _ = self.let_go.try_push(node);
         self.changed();
     }
 
@@ -1804,8 +1805,8 @@ impl FileBackend for Volume {
         u32::try_from(rt::abi::info::VmoInfo::from_bytes(&buf).exec_out).unwrap_or(u32::MAX)
     }
 
-    fn take_let_go(&mut self) -> bool {
-        core::mem::take(&mut self.gone)
+    fn take_let_go(&mut self) -> Option<NodeId> {
+        self.let_go.pop()
     }
 
     fn get_vmo(
@@ -2071,7 +2072,7 @@ pub fn app_main() -> i32 {
         next_wall_sync: 0,
         memd: None,
         base: ROOT,
-        gone: false,
+        let_go: FVec::new(),
         allowed: if readonly {
             pr::READ | pr::ENUMERATE | pr::EXECUTE
         } else {

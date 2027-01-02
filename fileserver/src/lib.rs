@@ -411,9 +411,10 @@ pub trait Backend {
     fn exec_files(&mut self, _node: Self::Node) -> u32 {
         0
     }
-    /// Has the backend let a file go since the last call? (The charges of its exec Files are then returned.)
-    fn take_let_go(&mut self) -> bool {
-        false
+    /// A node the backend has let go (its last holder went, so no exec File of it is left), one for each call until `None`: the charges of
+    /// its exec Files are returned. A backend that could not note one leaves it to [`Server::sweep_exec`].
+    fn take_let_go(&mut self) -> Option<Self::Node> {
+        None
     }
     /// What the reply of `OPEN` and `CLONE` carries for a regular file that was just opened or cloned (STR17): **the handle the client makes its stream from**, a duplicate
     /// of the file's lender (a File of its VMO) with READ if the connection has READ and WRITE if it has WRITE, and the lender the connection is counted at. `rights` are the
@@ -1197,7 +1198,13 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     self.close_ep(endpoint);
                     return self.fail(rq, txid, status::BAD_REQUEST);
                 };
-                let account = match self.link.open_account(parent, limits) {
+                let mut opened = self.link.open_account(parent, limits);
+                // (exec Files that have gone may still be charged: they do not refuse an account)
+                if matches!(opened, Err(Refuse::Quota)) && !self.exec_charges.is_empty() {
+                    self.sweep_exec();
+                    opened = self.link.open_account(parent, limits);
+                }
+                let account = match opened {
                     Ok(a) => a,
                     Err(Refuse::Quota) => {
                         self.close_ep(endpoint);
@@ -1600,8 +1607,13 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
-    /// One more exec File of `node` is charged to `account`. A refusal returns what has gone first and tries once more.
+    /// One more exec File of `node` is charged to `account`. The node's charges are first brought down to the Files that can be left, so
+    /// that what a file is charged, all accounts together, is never more than one over the Files of it that are held. A refusal sweeps
+    /// every node and tries once more.
     fn charge_exec(&mut self, node: B::Node, account: AccountId) -> Result<(), i32> {
+        self.sweep_let_go();
+        self.trim_exec(node);
+        self.exec_charges.retain(|c| c.files != 0);
         self.exec_charges.try_reserve(1).map_err(nm)?;
         let mut charge = self.link.charge_held(account, EXEC_FILE_COST);
         if matches!(charge, Err(Refuse::Quota)) {
@@ -1644,26 +1656,56 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         self.exec_charges.retain(|c| c.files != 0);
     }
 
-    /// Return the charges of exec Files that have gone: an account is charged for no more Files of a node than the kernel says can be held. (The kernel counts per
-    /// file, not per account, so an account may stay charged for a File that is another's until that one goes too; it is never let off one of its own.)
-    pub fn sweep_exec(&mut self) {
+    /// Bring the charges of `node`'s exec Files down to the kernel's count of those that can be left, the account that took one last first. The kernel counts
+    /// per file, not per account: while one account holds a File, the charge of it may stand at another that has let its own go (so an account may
+    /// pass its limit by what others are still charged for; all together are charged for every File held). The entries that reach 0 stay for the
+    /// caller to drop.
+    fn trim_exec(&mut self, node: B::Node) {
+        let total: u32 = self
+            .exec_charges
+            .iter()
+            .filter(|c| c.node == node)
+            .map(|c| c.files)
+            .sum();
+        if total == 0 {
+            return;
+        }
+        let mut gone = total.saturating_sub(self.backend.exec_files(node));
+        for i in (0..self.exec_charges.len()).rev() {
+            let c = &mut self.exec_charges[i];
+            if c.node == node && gone != 0 {
+                let n = c.files.min(gone);
+                c.files -= n;
+                gone -= n;
+                let account = c.account;
+                self.link.release_held(account, n * EXEC_FILE_COST);
+            }
+        }
+    }
+
+    /// [`Server::trim_exec`] for every node: before a refusal for `held_bytes`.
+    fn sweep_exec(&mut self) {
         for i in 0..self.exec_charges.len() {
-            let c = &self.exec_charges[i];
-            let (node, account, files) = (c.node, c.account, c.files);
-            let left = files.min(self.backend.exec_files(node));
-            if left != files {
-                self.exec_charges[i].files = left;
-                self.link
-                    .release_held(account, (files - left) * EXEC_FILE_COST);
+            let node = self.exec_charges[i].node;
+            if !self.exec_charges[..i].iter().any(|c| c.node == node) {
+                self.trim_exec(node);
             }
         }
         self.exec_charges.retain(|c| c.files != 0);
     }
 
-    /// [`Server::sweep_exec`] if the backend has let a file go: the server's loop calls this after what can end a file's last holder.
+    /// Return the charges of the exec Files of the nodes the backend has let go: the server's loop calls this after what can end a file's last holder.
     pub fn sweep_let_go(&mut self) {
-        if self.backend.take_let_go() && !self.exec_charges.is_empty() {
-            self.sweep_exec();
+        while let Some(node) = self.backend.take_let_go() {
+            for i in 0..self.exec_charges.len() {
+                let c = &mut self.exec_charges[i];
+                if c.node == node {
+                    let (account, n) = (c.account, c.files);
+                    c.files = 0;
+                    self.link.release_held(account, n * EXEC_FILE_COST);
+                }
+            }
+            self.exec_charges.retain(|c| c.files != 0);
         }
     }
 

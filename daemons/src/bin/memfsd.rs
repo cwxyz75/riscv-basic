@@ -222,8 +222,8 @@ struct Tree {
     /// no NO_HOLDERS to wait for, so one lender for good, and no more than the number of image files: the bound of what a client can make the server spend on them). It is that
     /// file's bytes only, so a client allowed to read one file learns nothing of another.
     image_lenders: FMap<NodeId, u64>,
-    /// A file's last holder has gone since the handler last asked ([`Backend::take_let_go`]).
-    let_go: bool,
+    /// The files whose last holder has gone and the handler has not asked about ([`Backend::take_let_go`]).
+    let_go: FVec<NodeId>,
     /// The pager of the /tmp files' growth and its request channel (the port's `PAGER_KEY`), and the port.
     pager: u64,
     requests: u64,
@@ -706,8 +706,8 @@ impl Backend for Tree {
         self.vmo_of(node).map_or(0, exec_out)
     }
 
-    fn take_let_go(&mut self) -> bool {
-        core::mem::take(&mut self.let_go)
+    fn take_let_go(&mut self) -> Option<NodeId> {
+        self.let_go.pop()
     }
 
     fn get_vmo(
@@ -1175,7 +1175,8 @@ impl Tree {
         self.held.remove(&node);
         self.closing.lower_for(self.held.len());
         self.fs.release(node);
-        self.let_go = true;
+        // (no room to note it: the charges of its exec Files are trimmed at the next refusal)
+        let _ = self.let_go.try_push(node);
     }
 
     /// A connection to `node` has ended: if the file is held, its last holder may be gone. Allocates nothing (`hold` made the room).
@@ -1402,7 +1403,7 @@ pub fn app_main() -> i32 {
                 fs,
                 image_vmo,
                 image_lenders: FMap::new(),
-                let_go: false,
+                let_go: FVec::new(),
                 pager,
                 requests,
                 port: p.a1 as u64,

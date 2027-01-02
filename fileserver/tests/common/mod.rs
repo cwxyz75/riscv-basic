@@ -261,8 +261,8 @@ pub struct MemBackend {
     pub dup_of: BTreeMap<u64, u64>,
     /// The exec Files the kernel would say are held (each exec `get_vmo` adds one; a test takes them away).
     pub exec_live: u32,
-    /// A file was let go since the handler last asked.
-    pub let_go: bool,
+    /// The files let go since the handler last asked.
+    pub let_go: Vec<u32>,
 }
 
 /// The first number `connsock` hands out for a duplicate (a made-up number: the model has no kernel).
@@ -297,7 +297,7 @@ impl MemBackend {
             dups: 0,
             dup_of: BTreeMap::new(),
             exec_live: 0,
-            let_go: false,
+            let_go: Vec::new(),
         }
     }
 
@@ -635,8 +635,8 @@ impl Backend for MemBackend {
         self.exec_live
     }
 
-    fn take_let_go(&mut self) -> bool {
-        std::mem::take(&mut self.let_go)
+    fn take_let_go(&mut self) -> Option<u32> {
+        self.let_go.pop()
     }
 
     fn get_vmo(

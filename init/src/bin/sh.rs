@@ -298,6 +298,16 @@ fn open_volume_name(reg: &mut Fs, name: &[u8], fl: u16, want: u32) -> Result<Fs,
     }
 }
 
+/// `open` asking for `want`, and without EXECUTE where the connection it is asked of has none: a shell serves what it is handed, and rights are never gained.
+fn with_execute<T>(want: u32, mut open: impl FnMut(u32) -> Result<T, i32>) -> Result<T, i32> {
+    match open(want) {
+        Err(e) if e == Status::AccessDenied.code() && want & rights::EXECUTE != 0 => {
+            open(want & !rights::EXECUTE)
+        }
+        other => other,
+    }
+}
+
 /// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
 /// then the account gets what the connection has). A refusal for want of room is the answer, at once (OD420, CONCURRENCY rule 4): no
 /// event says that the server has room again, so nothing here waits for one, and a program that ended a moment ago is no reason to nap.
@@ -359,16 +369,12 @@ impl Accts {
     /// Connections of its own in the accounts of `of` (`Clone`, which makes no account below them).
     fn share(&mut self, of: &mut Accts) -> Result<(), i32> {
         let same = |c: &mut Fs| {
-            let denied = |e: &rt::fs::FsError| e.status() == Status::AccessDenied.code();
-            match c.clone_conn_bare(PROGRAM_RIGHTS) {
-                // (a read-only mount; then `/proc`, which has nothing to run)
-                Err(e) if denied(&e) => match c.clone_conn_bare(PROGRAM_READ) {
-                    Err(e) if denied(&e) => c.clone_conn_bare(rights::READ | rights::ENUMERATE),
-                    other => other,
-                },
+            let mut clone = |w| c.clone_conn_bare(w).map_err(|e| e.status());
+            match with_execute(PROGRAM_RIGHTS, &mut clone) {
+                // (a read-only mount, `/proc` among them)
+                Err(e) if e == Status::AccessDenied.code() => with_execute(PROGRAM_READ, clone),
                 other => other,
             }
-            .map_err(|e| e.status())
         };
         self.mem = of.mem.as_mut().map(same).transpose()?;
         self.proc = of.proc.as_mut().map(same).transpose()?;
@@ -2430,12 +2436,15 @@ impl Os {
         let Some(root) = self.full_root.as_mut() else {
             return false;
         };
-        let opened = if rel.is_empty() {
-            root.clone_conn(CWD_WRITE)
-        } else {
-            root.open(rel, flags::DIRECTORY, CWD_WRITE)
-        };
-        opened.map(Fs::close).is_ok()
+        with_execute(CWD_WRITE, |w| {
+            if rel.is_empty() {
+                Ok(root.clone_conn(w)?)
+            } else {
+                Ok(root.open(rel, flags::DIRECTORY, w)?)
+            }
+        })
+        .map(Fs::close)
+        .is_ok()
     }
 
     /// What the `confine` blocks in force let the shell do by name at `path` (absolute): every one of them must reach it, and
@@ -2466,23 +2475,25 @@ impl Os {
             Some(a) => a,
             None => &mut self.root,
         };
-        if rel.is_empty() {
-            Ok(src.clone_conn(want)?)
-        } else {
-            Ok(src.open(rel, flags::DIRECTORY, want)?)
-        }
+        with_execute(want, |w| {
+            if rel.is_empty() {
+                Ok(src.clone_conn(w)?)
+            } else {
+                Ok(src.open(rel, flags::DIRECTORY, w)?)
+            }
+        })
     }
 
     /// The directory `name` of the shell's `/tmp` area, as a writable connection in the program's account.
     fn tmp_conn(&mut self, accts: &mut Accts, name: &[u8]) -> Result<Fs, i32> {
-        let want = CWD_WRITE;
-        match accts.mem.as_mut() {
-            Some(a) => Ok(a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want)?),
+        let (dir, path) = match accts.mem.as_mut() {
+            Some(a) => (a, [&b"tmp/"[..], name].concat()),
             None => match self.tmp.as_mut() {
-                Some(t) => Ok(t.open(name, flags::DIRECTORY, want)?),
-                None => Err(proto::file::status::NOT_FOUND),
+                Some(t) => (t, name.to_vec()),
+                None => return Err(proto::file::status::NOT_FOUND),
             },
-        }
+        };
+        with_execute(CWD_WRITE, |w| Ok(dir.open(&path, flags::DIRECTORY, w)?))
     }
 
     /// A connection to `sub` (empty: the root) of the volume `name` (`vol-<volume>`), in the program's account on that volume.
@@ -2530,31 +2541,32 @@ impl Os {
             }
         }
         if let Some((_, p)) = accts.vols.iter_mut().find(|(n, _)| n == name) {
-            let go = |p: &mut Fs, w: u32| {
+            let mut go = |w: u32| -> Result<Fs, i32> {
                 if sub.is_empty() {
-                    p.clone_conn(w)
+                    Ok(p.clone_conn(w)?)
                 } else {
-                    p.open(sub, flags::DIRECTORY, w)
+                    Ok(p.open(sub, flags::DIRECTORY, w)?)
                 }
             };
             // (the volume may allow less than the grant asks, and the open used to give what it allowed)
-            return match go(p, want) {
-                Err(e) if e == Status::AccessDenied.code() => go(p, want & PROGRAM_READ),
+            return match with_execute(want, &mut go) {
+                Err(e) if e == Status::AccessDenied.code() => with_execute(want & PROGRAM_READ, go),
                 other => other,
-            }
-            .map_err(i32::from);
+            };
         }
         let reg = self
             .registry
             .as_mut()
             .ok_or(proto::file::status::NOT_FOUND)?;
-        let mut v = open_volume_name(reg, name, flags::DIRECTORY, want)?;
+        let mut v = with_execute(want, |w| {
+            Ok(open_volume_name(reg, name, flags::DIRECTORY, w)?)
+        })?;
         if sub.is_empty() {
             return Ok(v);
         }
-        let r = v.open(sub, flags::DIRECTORY, want);
+        let r = with_execute(want, |w| Ok(v.open(sub, flags::DIRECTORY, w)?));
         v.close();
-        Ok(r?)
+        r
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4198,11 +4210,14 @@ impl Host for Os {
         }
         let rel: &[u8] = &abs[1..]; // without the leading slash
         let want = PROGRAM_READ;
-        let opened = if rel.is_empty() {
-            self.root.clone_conn(want)
-        } else {
-            self.root.open(rel, flags::DIRECTORY, want)
-        };
+        let root = &mut self.root;
+        let opened = with_execute(want, |w| {
+            if rel.is_empty() {
+                Ok(root.clone_conn(w)?)
+            } else {
+                Ok(root.open(rel, flags::DIRECTORY, w)?)
+            }
+        });
         match opened {
             Ok(d) => {
                 let old = core::mem::replace(&mut self.cwd, d);
@@ -4322,7 +4337,9 @@ pub fn app_main() -> i32 {
     }
     let port = port.a1 as u64;
     let mut root = Fs::new(root_ch);
-    let Ok(cwd) = root.open(b"home", flags::DIRECTORY, PROGRAM_READ) else {
+    let Ok(cwd) = with_execute(PROGRAM_READ, |w| {
+        Ok(root.open(b"home", flags::DIRECTORY, w)?)
+    }) else {
         return 4;
     };
     // the process server: the shell waits for its programs' ends by their handles; an interactive one is

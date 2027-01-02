@@ -78,7 +78,8 @@ fn an_exec_file_is_charged_until_it_has_gone() {
     assert_eq!(getvmo(&mut f, file, EXEC).status, st::QUOTA);
     // the file is let go: all of it comes back
     f.srv.backend.exec_live = 0;
-    f.srv.backend.let_go = true;
+    let node = f.srv.link.conns[&file].1.node;
+    f.srv.backend.let_go.push(node);
     f.srv.sweep_let_go();
     let account = f.srv.link.account_of(file).unwrap();
     assert_eq!(
@@ -145,4 +146,44 @@ fn an_account_with_the_same_rights_has_exactly_the_connections() {
         .call(f.file_none, op::ACCOUNT, same, 0, 2, 0, b"", Some(ch))
         .unwrap();
     assert_eq!(r.status, DENIED);
+}
+
+#[test]
+fn a_new_exec_file_returns_what_the_gone_ones_of_the_file_were_charged() {
+    let mut f = Fixture::new();
+    let rights = pr::READ | pr::EXECUTE;
+    let (_, holder) = account(&mut f, rights, 1);
+    let (_, gone) = account(&mut f, rights, 1);
+    let (_, next) = account(&mut f, rights, 1);
+    assert_eq!(getvmo(&mut f, holder, EXEC).status, 0);
+    assert_eq!(getvmo(&mut f, gone, EXEC).status, 0);
+    // the second's File has gone; the first's is still held
+    f.srv.backend.exec_live = 1;
+    assert_eq!(getvmo(&mut f, next, EXEC).status, 0);
+    let account = f.srv.link.account_of(gone).unwrap();
+    assert_eq!(
+        f.srv.link.accounts.charge_held(account, EXEC_FILE_COST),
+        Ok(())
+    );
+}
+
+#[test]
+fn stale_charges_do_not_refuse_an_account() {
+    let mut f = Fixture::new();
+    let rights = pr::READ | pr::ENUMERATE | pr::EXECUTE;
+    let (root, file) = account(&mut f, rights, 4);
+    let mut made = 0;
+    while getvmo(&mut f, file, EXEC).status == 0 {
+        made += 1;
+    }
+    assert!(made > 0);
+    let open = |f: &mut Fixture| {
+        let ch = f.channel();
+        f.call(root, op::ACCOUNT, 0, pr::READ, 1, 0, b"", Some(ch))
+            .unwrap()
+            .status
+    };
+    assert_eq!(open(&mut f), st::QUOTA, "the account is full of Files");
+    f.srv.backend.exec_live = 0;
+    assert_eq!(open(&mut f), 0);
 }

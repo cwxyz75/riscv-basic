@@ -122,3 +122,11 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
   - stay without: `/proc`, `/dev`, `/run`, `list_dir`, `remove_tree`, the session's sync, volmgr, the opens of clockd, rng and net, libc `fd.rs` about 2972.
 - "Read but not run" in a grant waits for the namespace work.
 - **Order of the epics (owner):** this one first, as `epic/shared-images`, then `one-table` (OT0); CLK1 beside either. DL6 to DL9 are placed after it.
+
+**Slice B is written** (PR #1727).
+- **For the owner, S4-SPEC is behind the wire** (the spec is not touched): section 7's `Account` has no flags, and now takes `SAME_RIGHTS`
+  (`proto::file::account`; any other flag is `BAD_REQUEST`, where flags were ignored), which the ticket foresaw; and the exec form of `GetVmo`
+  can answer `QUOTA`, since each File it makes is charged to the asking account. A dated amendment needs the owner's permission.
+- **For slice E:** only a directory opened with `O_DIRECTORY`, and the working directory, ask for EXECUTE in the C library, and a file opened for
+  reading does not: `fexecve` and `execveat` of a descriptor open the file again by its path with EXECUTE, or `open` asks for it.
+
