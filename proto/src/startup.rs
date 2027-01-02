@@ -329,11 +329,12 @@ impl Role {
     }
 }
 
-/// Is `prefix` a namespace prefix? `"."` (the working directory), `"/"` (the root), or an absolute path of
+/// Is `prefix` a namespace prefix? `"/"` (the root), or an absolute path of
 /// components of printable ASCII (no `/` inside, no `..` or `.`), such as `"/svc"` (slice SD: service
-/// connections are named entries, not roles). No trailing slash, no empty component. At most [`MAX_PREFIX`] bytes.
+/// connections are named entries, not roles). No trailing slash, no empty component. At most [`MAX_PREFIX`] bytes. **`"."` is no prefix** (OT7): the working
+/// directory is not a namespace entry but a record of the descriptor bundle (`fdbundle`), so the encoder and the decoder both refuse it.
 pub fn valid_prefix(prefix: &[u8]) -> bool {
-    if prefix == b"." || prefix == b"/" {
+    if prefix == b"/" {
         return true;
     }
     if prefix.len() > MAX_PREFIX || prefix.first() != Some(&b'/') {
@@ -350,7 +351,7 @@ pub fn valid_prefix(prefix: &[u8]) -> bool {
 pub struct Startup {
     pub args: FVec<FVec<u8>>,
     pub env: FVec<FVec<u8>>,
-    /// (prefix, handle index): `"."` the working directory, `"/"` the root.
+    /// (prefix, handle index): `"/"` the root, or an absolute prefix ([`valid_prefix`]).
     pub namespace: FVec<(FVec<u8>, u32)>,
     pub roles: FVec<(Role, u32)>,
 }
@@ -464,7 +465,7 @@ pub enum StartupError {
     Limit,
     /// A handle that arrived with the message but nothing refers to: unreferenced authority.
     UnreferencedHandle,
-    /// A namespace prefix other than `"."` or `"/"`, or one used twice.
+    /// A namespace prefix that is not one ([`valid_prefix`]), or one used twice.
     BadNamespace,
     /// A NUL byte in an argument, environment string or prefix.
     NulInString,

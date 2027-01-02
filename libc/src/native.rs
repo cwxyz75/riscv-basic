@@ -143,6 +143,12 @@ pub fn cwd() -> Option<u64> {
     fd::cwd_handle()
 }
 
+/// The working directory's path from the root, if the program has one: with [`cwd`], what a program that starts another by the spawn protocol itself puts in the bundle.
+pub fn cwd_path() -> Option<Vec<u8>> {
+    let _entry = crate::sig::enter();
+    fd::cwd_path()
+}
+
 /// The kernel socket behind descriptor `fd`, if it is a pipe's end or the terminal; it stays the library's (a program that waits on it itself, or hands on
 /// a duplicate).
 pub fn socket_handle(fd: c_int) -> Option<u64> {

@@ -55,14 +55,29 @@ fn startup_of_vecs(
 /// Descriptors 0, 1 and 2 of a program the harness starts (OT5), as a bundle of pipe records: the end of the bundle's channel, which the start carries as the role
 /// `Descriptors`. `None` leaves the number out, and the program has a dead end there; one handle at two numbers is one description. The handles are the bundle's, on an error closed.
 fn std_bundle(stdin: Option<u64>, stdout: Option<u64>, stderr: Option<u64>) -> Result<u64, Detail> {
+    std_bundle_in(stdin, stdout, stderr, None)
+}
+
+/// [`std_bundle`], with a working directory (OT7): its path from the root and its connection, the one way a program gets one.
+fn std_bundle_in(
+    stdin: Option<u64>,
+    stdout: Option<u64>,
+    stderr: Option<u64>,
+    cwd: Option<(&[u8], u64)>,
+) -> Result<u64, Detail> {
     let pipe = |h: Option<u64>| h.map(|handle| rt::bundle::Stream { handle, tty: false });
-    rt::bundle::standard([pipe(stdin), pipe(stdout), pipe(stderr)], None)
+    rt::bundle::standard([pipe(stdin), pipe(stdout), pipe(stderr)], cwd)
         .map_err(|_| detail("the bundle of the standard streams"))
 }
 
 /// [`std_bundle`] for a program that reads `stdin` (a dead end when there is none) and writes its output and its errors to `stdout`.
 fn stdio_bundle(stdin: Option<u64>, stdout: u64) -> Result<u64, Detail> {
     std_bundle(stdin, Some(stdout), Some(stdout))
+}
+
+/// [`stdio_bundle`] with the working directory `dir` (a connection, the bundle's from here) at `path`.
+fn stdio_bundle_in(stdin: Option<u64>, stdout: u64, path: &[u8], dir: u64) -> Result<u64, Detail> {
+    std_bundle_in(stdin, Some(stdout), Some(stdout), Some((path, dir)))
 }
 
 fn st(r: Ret) -> Option<S> {
@@ -23096,15 +23111,15 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
     let s = Startup::with(
         &[b"ctest", b"onecall", b"."],
         &[],
-        &[(b".", 0)],
-        &[(Role::Descriptors, 1)],
+        &[],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let c = image
         .spawn(
             &bytes,
-            &[dot.ch, stdio_bundle(Some(in_theirs), out_theirs)?],
+            &[stdio_bundle_in(Some(in_theirs), out_theirs, b"/", dot.ch)?],
         )
         .map_err(|e| {
             let mut d = Detail::new();
@@ -45022,7 +45037,7 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
     let s = Startup::with(
         &[b"probe", b"accounts"],
         &[],
-        &[(b".", 1)],
+        &[],
         &[(Role::Descriptors, 0)],
     )
     .unwrap();
@@ -45034,7 +45049,12 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
         off,
         len,
         &bytes,
-        &[stdio_bundle(Some(in_r_child), out_w_child)?, cwd.ch],
+        &[stdio_bundle_in(
+            Some(in_r_child),
+            out_w_child,
+            b"/",
+            cwd.ch,
+        )?],
     )?;
     ensure_eq!(status, 0, "the launcher started the program");
     Ok(AccountProbe {
@@ -47492,9 +47512,9 @@ fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
 }
 
 /// `ctest deadend <mode>` (`libc/tests/c/deadend.c`): the exit status says what was not a dead end (`10 * (descriptor + 1) + check`) or the step that failed (100 and up).
-fn dead_end_case(mode: &str, spawns: bool, bundle: Option<u64>) -> Outcome {
+fn dead_end_case(mode: &str, spawns: bool, given: Given) -> Outcome {
     let args: [&[u8]; 3] = [b"ctest", b"deadend", mode.as_bytes()];
-    let (code, _) = ctest_case_bundle(&args, u64::MAX, None, spawns, false, bundle)?;
+    let (code, _) = ctest_case_bundle(&args, u64::MAX, None, spawns, false, given)?;
     ensure_eq!(code, 0, "ctest deadend {mode} exits 0 (see deadend.c)");
     Ok(())
 }
@@ -47512,20 +47532,20 @@ fn a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2() -> Outcome {
         &[out_theirs],
     )
     .map_err(|_| msg_at(line!()))?;
-    let r = dead_end_case("given", false, Some(bundle_channel(w)?));
+    let r = dead_end_case("given", false, Given::Bundle(bundle_channel(w)?));
     sys::handle_close(out_mine);
     r
 }
 
 /// OT1: and one started with no bundle has them at 0, 1 and 2.
 fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
-    dead_end_case("none", false, None)
+    dead_end_case("none", false, Given::Nothing)
 }
 
 /// OT1: the fill happens once, at start: a running program that closes 0 or 1 gets that number from its next `open` or `dup`; what it starts (`posix_spawn`, with descriptors
 /// closed by a file action or with a dead end `dup`ed to 5, and `exec` with 1 closed) has dead ends of its own at 0 to 2 and nothing else.
 fn a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on() -> Outcome {
-    dead_end_case("run", true, None)
+    dead_end_case("run", true, Given::Harness)
 }
 
 /// OT5: a program the harness starts with a bundle prints to the pipe the bundle names.
@@ -47834,7 +47854,7 @@ fn start_opens_probe(
             mode.as_bytes(),
         ],
         &[],
-        &[(b".", 1)],
+        &[],
         &[(Role::Descriptors, 0)],
     )
     .unwrap();
@@ -47842,7 +47862,12 @@ fn start_opens_probe(
     let proc = image
         .spawn_in(
             &bytes,
-            &[stdio_bundle(Some(in_r_child), out_w_child)?, cwd.ch],
+            &[stdio_bundle_in(
+                Some(in_r_child),
+                out_w_child,
+                b"/",
+                cwd.ch,
+            )?],
             job,
         )
         .map(track)
@@ -50227,10 +50252,18 @@ fn a_program_loaded_from_the_disk_forks() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let names: &[(&[u8], u32)] = &[(b"/", 0), (b".", 1), (b"/tmp", 2)];
-    let s = Startup::with(&[b"ctest", b"fork", b"snapshot"], &[], names, &[]).unwrap();
+    let names: &[(&[u8], u32)] = &[(b"/", 0), (b"/tmp", 1)];
+    // (the working directory is the bundle's record; its descriptors 0 to 2 are dead ends)
+    let s = Startup::with(
+        &[b"ctest", b"fork", b"snapshot"],
+        &[],
+        names,
+        &[(Role::Descriptors, 2)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = load_file(x, len, &bytes, &[slash.ch, dot.ch, tmp.ch], j)?;
+    let bundle = std_bundle_in(None, None, None, Some((b"/tmp", dot.ch)))?;
+    let p = load_file(x, len, &bytes, &[slash.ch, tmp.ch, bundle], j)?;
     sys::handle_close(x);
     wait_ended(p, 60_000)?;
     ensure_eq!(
@@ -56105,23 +56138,23 @@ fn c_transcript_matches_the_host() -> Outcome {
         len,
     };
     let (out_mine, out_theirs) = socket()?;
-    // a memory filesystem for the program's files: `/` is its root (read-only) and `.` its /tmp (the only
+    // a memory filesystem for the program's files: `/` is its root (read-only) and its working directory its /tmp (the only
     // writable place), so the program's relative paths are scratch files
     let (_fsd, mut root, _bi) = start_memfsd()?;
     let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let dot = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup::with(
-        &[b"ctest"],
-        &[],
-        &[(b"/", 1), (b".", 2)],
-        &[(Role::Descriptors, 0)],
-    )
-    .unwrap();
+    let s = Startup::with(&[b"ctest"], &[], &[(b"/", 1)], &[(Role::Descriptors, 0)]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn(&bytes, &[stdio_bundle(None, out_theirs)?, slash.ch, dot.ch])
+        .spawn(
+            &bytes,
+            &[
+                stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?,
+                slash.ch,
+            ],
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -56159,7 +56192,7 @@ fn c_transcript_matches_the_host() -> Outcome {
 
 /// Run `lua /etc/lua/s7.lua` (the upstream interpreter, our C library) and hand its transcript to the
 /// harness, which compares it with a Lua built from the same sources and run on the host: every line
-/// goes out as `lua|<line>`. `/` is a read-only root, `.` the writable /tmp.
+/// goes out as `lua|<line>`. `/` is a read-only root, the working directory the writable /tmp.
 fn lua_script_matches_the_host_build() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/lua")?;
@@ -56178,7 +56211,7 @@ fn lua_script_matches_the_host_build() -> Outcome {
     let s = Startup::with(
         &[b"lua", b"/etc/lua/s7.lua"],
         &[],
-        &[(b"/", 1), (b".", 2)],
+        &[(b"/", 1)],
         &[(Role::Descriptors, 0)],
     )
     .unwrap();
@@ -56187,9 +56220,13 @@ fn lua_script_matches_the_host_build() -> Outcome {
         .spawn(
             &bytes,
             &[
-                std_bundle(None, Some(out_theirs), Some(err_theirs))?,
+                std_bundle_in(
+                    None,
+                    Some(out_theirs),
+                    Some(err_theirs),
+                    Some((b"/tmp", dot.ch)),
+                )?,
                 slash.ch,
-                dot.ch,
             ],
         )
         .map_err(|e| {
@@ -56249,7 +56286,7 @@ fn lua_script_matches_the_host_build() -> Outcome {
 }
 
 /// Run one file of the upstream Lua test suite (S7e) under `bin/lua`: `/` is the read-only boot
-/// filesystem (the files are in `/etc/lua-tests`), `.` the writable /tmp. The suite's own `assert`s are
+/// filesystem (the files are in `/etc/lua-tests`), the working directory the writable /tmp. The suite's own `assert`s are
 /// the judge: the test passes if `lua` exits 0, and a failure shows the end of its output.
 fn run_lua_upstream(file: &str) -> Outcome {
     let bi = boot_image_vmo()?;
@@ -56277,7 +56314,7 @@ fn run_lua_upstream(file: &str) -> Outcome {
         ],
         // (the upstream tests expect a PATH, though this OS has nothing to run through one)
         vec![b"PATH=/bin".to_vec()],
-        vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        vec![(b"/".to_vec(), 1)],
         vec![(Role::Descriptors, 0)],
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -56285,9 +56322,13 @@ fn run_lua_upstream(file: &str) -> Outcome {
         .spawn(
             &bytes,
             &[
-                std_bundle(None, Some(out_theirs), Some(err_theirs))?,
+                std_bundle_in(
+                    None,
+                    Some(out_theirs),
+                    Some(err_theirs),
+                    Some((b"/tmp", dot.ch)),
+                )?,
                 slash.ch,
-                dot.ch,
             ],
         )
         .map_err(|e| {
@@ -60389,8 +60430,8 @@ fn ctests_with_clocks(
             Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
             None => None,
         };
-        let std = stdio_bundle(None, out_theirs)?;
-        let mut give = vec![view.ch, std, page_view, step_view, slash.ch, dot.ch];
+        let std = stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?;
+        let mut give = vec![view.ch, std, page_view, step_view, slash.ch];
         let mut roles = vec![
             (Role::Descriptors, 1),
             (Role::Clock, 2),
@@ -60406,7 +60447,7 @@ fn ctests_with_clocks(
             roles.push((Role::Process, give.len() as u32));
             give.push(r.take_conn());
         }
-        let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
+        let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4)], &roles).unwrap();
         let p = image
             .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, pj)
             .map_err(|_| msg_at(line!()))?;
@@ -73723,13 +73764,17 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
     let s = Startup::with(
         &[b"ctest", b"pollmany"],
         &[],
-        &[(b".", 1)],
+        &[],
         &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[stdio_bundle(None, out_theirs)?, dot.ch], j)
+        .spawn_in(
+            &bytes,
+            &[stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?],
+            j,
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -74634,13 +74679,24 @@ fn ctest_on_root(
         };
     }
     let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
-    let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
+    let s = Startup::with(
+        &args,
+        &[],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &hs, j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    // (the working directory is the bundle's record, at `/<dir>`; descriptors 0 to 2 are dead ends)
+    let path = [&b"/"[..], dir].concat();
+    let bundle = std_bundle_in(None, None, None, Some((&path, hs[1])))?;
+    let p = image
+        .spawn_in(&bytes, &[hs[0], hs[2], bundle], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
@@ -74739,15 +74795,19 @@ fn a_handler_runs_while_its_write_waits_for_room() -> Outcome {
     let s = Startup::with(
         &args,
         &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[(Role::Descriptors, 3)],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(
             &bytes,
-            &[slash.ch, dot.ch, tmp.ch, stdio_bundle(None, out_theirs)?],
+            &[
+                slash.ch,
+                tmp.ch,
+                stdio_bundle_in(None, out_theirs, b"/t", dot.ch)?,
+            ],
             j,
         )
         .map_err(|_| msg_at(line!()))?;
@@ -75093,7 +75153,14 @@ fn ctest_case_out(
     spawns: bool,
     capture: bool,
 ) -> Result<(i64, Vec<u8>), Detail> {
-    ctest_case_bundle(args, extra_pages, ipc_bytes, spawns, capture, None)
+    ctest_case_bundle(
+        args,
+        extra_pages,
+        ipc_bytes,
+        spawns,
+        capture,
+        Given::Harness,
+    )
 }
 
 /// The record service of AF_UNIX descriptions (D31) behind a registry, for a C program that shares sockets across `fork` and `SCM_RIGHTS`: `(the view of /svc the program is given, the
@@ -75147,6 +75214,16 @@ fn unixd_counts(conn: u64) -> Result<(u32, u32, u32), Detail> {
     Ok((i.records, i.claims, i.waiting))
 }
 
+/// What a C case the harness starts is given as the role `Descriptors`.
+enum Given {
+    /// The harness's own bundle: the working directory (`/tmp`), and the captured output if it is captured.
+    Harness,
+    /// This bundle (and no working directory but what it names).
+    Bundle(u64),
+    /// No bundle at all.
+    Nothing,
+}
+
 /// [`ctest_case_out`], and a descriptor bundle (DSC2) for the program to start with: the end of a channel [`bundle_channel`] made, whose handles are the program's from then on (the
 /// role `Descriptors`, as a shell passes one on).
 fn ctest_case_bundle(
@@ -75155,7 +75232,7 @@ fn ctest_case_bundle(
     ipc_bytes: Option<u64>,
     spawns: bool,
     capture: bool,
-    bundle: Option<u64>,
+    given: Given,
 ) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -75189,9 +75266,9 @@ fn ctest_case_bundle(
     let (spawn_mine, spawn_theirs) = channel()?;
     ensure!(spawns || !capture, "capture needs the spawn service");
     let (out_mine, out_theirs) = socket()?;
-    let mut give = vec![slash.ch, dot.ch, tmp.ch];
+    let mut give = vec![slash.ch, tmp.ch];
     // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
-    let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
+    let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b"/tmp", 1)];
     if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
         let run = fsroot
             .open(b"run", pfl::DIRECTORY, RW_DIR)
@@ -75214,11 +75291,24 @@ fn ctest_case_bundle(
         give.push(spawn_theirs);
     }
     // (what it prints is captured by a bundle of the harness's own, so a test that brings a bundle captures nothing)
-    ensure!(!(capture && bundle.is_some()), "one bundle a start");
-    let bundle = if capture {
-        Some(stdio_bundle(None, out_theirs)?)
-    } else {
-        bundle
+    ensure!(
+        !capture || matches!(given, Given::Harness),
+        "one bundle a start"
+    );
+    // (the harness's own bundle: the working directory, `/tmp`, and with `capture` the output; without it descriptors 0 to 2 are dead ends)
+    let bundle = match given {
+        Given::Harness => {
+            let out = capture.then_some(out_theirs);
+            Some(std_bundle_in(None, out, out, Some((b"/tmp", dot.ch)))?)
+        }
+        Given::Bundle(b) => {
+            sys::handle_close(dot.ch);
+            Some(b)
+        }
+        Given::Nothing => {
+            sys::handle_close(dot.ch);
+            None
+        }
     };
     if let Some(b) = bundle {
         roles.push((Role::Descriptors, give.len() as u32));
@@ -76592,8 +76682,8 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
     let s = Startup::with(
         &[b"ctest", b"unix", b"mebibyte"],
         &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[(Role::Descriptors, 3)],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -76606,9 +76696,8 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
         &bytes,
         &[
             slash.ch,
-            dot.ch,
             tmp.ch,
-            stdio_bundle(Some(in_theirs), out_theirs)?,
+            stdio_bundle_in(Some(in_theirs), out_theirs, b"/tmp", dot.ch)?,
         ],
         j,
     )
@@ -76729,7 +76818,7 @@ fn a_memfd_mapped_by_another_job_is_not_shrunk() -> Outcome {
         None,
         false,
         false,
-        Some(b),
+        Given::Bundle(b),
     )?
     .0;
     ensure_eq!(
@@ -76748,6 +76837,79 @@ fn a_memfd_mapped_by_another_job_is_not_shrunk() -> Outcome {
         "the page that is left is the pattern"
     );
     sys::handle_close(vmo);
+    Ok(())
+}
+
+/// OT7 (OT0, USER-VIEW-SPEC amendment 2026-12-30 (fourth)): a program's working directory is the record of its bundle and nothing else. One started with `PWD` set and
+/// no such record has none (a relative `open` is `ENOENT`, an absolute one works); one given a read-only directory cannot write in it, nor can a program it starts
+/// (`ctest inherit nocwd|rocwd`, `libc/tests/c/inherit.c`).
+fn a_program_has_no_working_directory_but_its_bundles() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    for mode in ["nocwd", "rocwd"] {
+        let root = root_job()?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (fsd, mut fsroot, _bi) = start_memfsd()?;
+        let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let tmp = fsroot
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let cwd = if mode == "rocwd" {
+            let dir = fsroot
+                .open(b"tmp", pfl::DIRECTORY, RO_DIR)
+                .map_err(|e| msg_e(e, line!()))?;
+            Some((&b"/tmp"[..], dir.ch))
+        } else {
+            None
+        };
+        let (out_mine, out_theirs) = socket()?;
+        let (spawn_mine, spawn_theirs) = channel()?;
+        let bundle = rt::bundle::standard(
+            [
+                None,
+                Some(rt::bundle::Stream {
+                    handle: out_theirs,
+                    tty: false,
+                }),
+                None,
+            ],
+            cwd,
+        )
+        .map_err(|_| detail("the bundle"))?;
+        let s = Startup::with(
+            &[b"ctest", b"inherit", mode.as_bytes(), b"/tmp"],
+            &[b"PWD=/tmp"],
+            &[(b"/", 0), (b"/tmp", 1)],
+            &[(Role::Descriptors, 2), (Role::ServiceSpawn, 3)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = image
+            .spawn_in(&bytes, &[slash.ch, tmp.ch, bundle, spawn_theirs], j)
+            .map_err(|_| msg_at(line!()))?;
+        serve_spawns(spawn_mine, image, j, None, &[])?;
+        sys::handle_close(spawn_mine);
+        let said = read_to_end(out_mine)?;
+        wait_ended(p, 60_000)?;
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        sys::handle_close(out_mine);
+        job_settled(j, R::Processes, 0)?;
+        sys::handle_close(j);
+        sys::handle_close(root);
+        sys::process_kill(fsd, 0);
+        wait_ended(fsd, 20_000)?;
+        ensure!(
+            code == 0,
+            "ctest inherit {mode}: exit {code}, printed {:?}",
+            String::from_utf8_lossy(&said)
+        );
+    }
     Ok(())
 }
 
@@ -78115,8 +78277,8 @@ fn start_in_scratch_fs(
     let s = Startup::with(
         args,
         &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[(Role::Descriptors, 3)],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -78125,9 +78287,8 @@ fn start_in_scratch_fs(
             &bytes,
             &[
                 slash.ch,
-                dot.ch,
                 tmp.ch,
-                stdio_bundle(Some(in_theirs), out_theirs)?,
+                stdio_bundle_in(Some(in_theirs), out_theirs, b"/tmp", dot.ch)?,
             ],
             j,
         )
@@ -78278,7 +78439,8 @@ fn via_launcher(
         Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
     )?;
     sys::handle_close(out_theirs);
-    let mut forward = vec![stdio_bundle(None, out_child)?];
+    let mut forward = Vec::new();
+    let mut cwd = None;
     let mut namespace = Vec::new();
     // (the scratch filesystem's server and its root stay up for the program's run)
     let _fs_server;
@@ -78292,10 +78454,14 @@ fn via_launcher(
         let dot = fsroot
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
-        namespace = vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)];
+        namespace = vec![(b"/".to_vec(), 1)];
         forward.push(slash.ch);
-        forward.push(dot.ch);
+        cwd = Some((&b"/tmp"[..], dot.ch));
     }
+    forward.insert(
+        0,
+        std_bundle_in(None, Some(out_child), Some(out_child), cwd)?,
+    );
     let s = startup_of_vecs(args, vec![], namespace, vec![(Role::Descriptors, 0)]);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher_for(ch, bi, 1, off, len, &bytes, &forward, processes)?;
@@ -78712,7 +78878,7 @@ fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u
     let s = Startup::with(
         argv,
         &[],
-        &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
+        &[(b"/", 1), (b"/tmp", 2)],
         &[(Role::Descriptors, 0)],
     )
     .unwrap();
@@ -78725,16 +78891,16 @@ fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u
         Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
         None => None,
     };
-    let std = stdio_bundle(None, out_theirs)?;
-    let mut give = vec![std, slash.ch, dot.ch, tmp.ch];
+    let std = stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?;
+    let mut give = vec![std, slash.ch, tmp.ch];
     let s = match reservation.as_mut() {
         Some(r) => {
             give.push(r.take_conn());
             Startup::with(
                 argv,
                 &[],
-                &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
-                &[(Role::Descriptors, 0), (Role::Process, 4)],
+                &[(b"/", 1), (b"/tmp", 2)],
+                &[(Role::Descriptors, 0), (Role::Process, 3)],
             )
             .unwrap()
         }
@@ -87163,6 +87329,10 @@ pub fn app_main() -> i32 {
             a_started_program_uses_every_descriptor_it_inherits,
         ),
         (
+            "a_program_has_no_working_directory_but_its_bundles",
+            a_program_has_no_working_directory_but_its_bundles,
+        ),
+        (
             "a_c_program_shares_status_flags_between_processes",
             a_c_program_shares_status_flags_between_processes,
         ),
@@ -89682,13 +89852,14 @@ pub fn app_main() -> i32 {
     // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
     // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
     // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
-    const SHARD_G: [&str; 58] = [
+    const SHARD_G: [&str; 59] = [
         "scheduling_calls_obey_the_jobs_priority_limit",
         "open_posix_scheduling_cases_pass",
         "two_sqlite_writers_keep_the_database_whole",
         "open_posix_fork_cases_match_the_host",
         "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
         "a_started_program_uses_every_descriptor_it_inherits",
+        "a_program_has_no_working_directory_but_its_bundles",
         "a_c_program_shares_status_flags_between_processes",
         "unixd_keeps_handles_and_refuses_what_is_not_theirs",
         "a_start_refused_for_the_bundle_leaks_no_handle",

@@ -652,7 +652,7 @@ static TABLE: Mutex<pathres::Table> = Mutex::new(pathres::Table {
     cwd: None,
     cwd_handle: None,
 });
-/// A cwd handle `chdir` opened (closed when the next `chdir` replaces it); 0 if the cwd is still the startup message's.
+/// The working directory's handle, the bundle's or the one `chdir` opened (closed when the next one replaces it); 0 with no working directory.
 static OWN_CWD: AtomicU64 = AtomicU64::new(0);
 
 /// Install the namespace table (start-up).
@@ -1329,6 +1329,11 @@ pub(crate) fn cwd_handle() -> Option<u64> {
     TABLE.lock().cwd_handle
 }
 
+/// The working directory's path, if the program has one ([`crate::native::cwd_path`]).
+pub(crate) fn cwd_path() -> Option<Vec<u8>> {
+    TABLE.lock().cwd.as_ref().map(|c| pathres::join_abs(c))
+}
+
 /// The socket behind `fd`, if it is a stream ([`crate::native::socket_handle`]).
 pub(crate) fn stream_handle(fd: c_int) -> Option<u64> {
     match lookup(fd) {
@@ -1337,7 +1342,8 @@ pub(crate) fn stream_handle(fd: c_int) -> Option<u64> {
     }
 }
 
-/// A started program's working directory (DSC2): the connection `h` the bundle gave and its path from the root. `chdir` closes it when it replaces it.
+/// A started program's working directory (DSC2, OT7): the connection `h` the bundle gave and its path from the root, the one way a program gets one. `chdir` closes it
+/// when it replaces it.
 pub(crate) fn adopt_cwd(h: u64, path: &[u8]) {
     let old = OWN_CWD.swap(h, Ordering::Relaxed);
     let mut t = TABLE.lock();
@@ -1349,7 +1355,7 @@ pub(crate) fn adopt_cwd(h: u64, path: &[u8]) {
     }
 }
 
-/// `getcwd`: the cwd as an absolute path string; `ENOENT` if the program was not told its cwd.
+/// `getcwd`: the cwd as an absolute path string; `ENOENT` if the program has no working directory.
 #[no_mangle]
 pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
     let _entry = crate::sig::enter();

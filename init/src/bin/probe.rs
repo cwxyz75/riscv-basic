@@ -27,7 +27,7 @@ fn code<T, E: Into<i32>>(r: Result<T, E>) -> i32 {
 /// job allows (a program has no connection limit of its own now, QDEF2, so the count is what it asked for).
 const ASKED: usize = 50;
 
-/// The connection of a directory the program has: `.` is the library's working directory, any other name a namespace entry.
+/// The connection of a directory the program has: `.` means the library's working directory, any other name is a namespace entry.
 fn directory(entry: &[u8], p: &prog::Prog) -> Option<u64> {
     if entry == b"." {
         native::cwd()
@@ -135,7 +135,16 @@ fn spawn_child(p: &prog::Prog) -> i32 {
         handle: d.a1 as u64,
         tty: false,
     });
-    let Ok(bundle) = rt::bundle::standard([None, output, output], None) else {
+    // (and its working directory is this program's own: the directory's connection and its path, as a C program hands them on)
+    let (Some(dir), Some(path)) = (native::cwd(), native::cwd_path()) else {
+        return -6;
+    };
+    let d = sys::handle_duplicate(dir, Rights::SAME.0);
+    if d.status != 0 {
+        return d.status;
+    }
+    let cwd = Some((&path[..], d.a1 as u64));
+    let Ok(bundle) = rt::bundle::standard([None, output, output], cwd) else {
         return -5;
     };
     let mut hs = [bundle, 0, 0];
@@ -233,6 +242,21 @@ fn opens(p: &prog::Prog) -> i32 {
         sys::handle_close(s);
     }
     0
+}
+
+/// `probe pwd <name>` (OT7): the working directory's path, then what the relative path `name` holds.
+fn pwd(p: &prog::Prog) -> i32 {
+    let Some(name) = p.args().get(1) else {
+        return 2;
+    };
+    let (Some(mut path), Ok(data)) = (native::cwd_path(), p.read_file(name)) else {
+        return 1;
+    };
+    path.push(b'\n');
+    match p.out(&path).and_then(|()| p.out(&data)) {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
 }
 
 fn wait_for_end_of_input() {
@@ -383,6 +407,9 @@ fn run() -> i32 {
     }
     if p.args().first().map(|a| &a[..]) == Some(&b"opens"[..]) {
         return opens(&p);
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"pwd"[..]) {
+        return pwd(&p);
     }
     let Some(cwd) = native::cwd() else {
         return match p.out(b"probe: no working directory\n") {

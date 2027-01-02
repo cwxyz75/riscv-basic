@@ -1533,6 +1533,14 @@ def sec_streams(s):
     run("busybox sh -c '(cd sub/deep; /bin/probe > /dev/null; true); ls sub/deep; rm sub/deep/f'", "f", what="a fork child's program, after the child's cd")
     run("busybox sh -c 'cd sub/deep; exec /bin/probe > /dev/null'", what="a program exec'ed after cd")
     run("busybox ls -1 sub/deep", "f", what="... made its file there")
+    # OT7: the working directory by one route, the bundle's record: after a `cd` (the shell's or a C program's `chdir`) a native command and a C program each
+    # open a relative path there and say its path; `PWD` is a variable and carries nothing
+    run("cd sub; echo mark > mk; probe pwd mk; busybox pwd; busybox cat mk; cd ..", "/tmp/o2/sub", "mark", "/tmp/o2/sub", "mark",
+        what="the shell's starts: a native command and a C program are where the shell is")
+    run("busybox sh -c 'cd sub; /bin/probe pwd mk; /bin/busybox pwd; /bin/busybox cat mk'", "/tmp/o2/sub", "mark", "/tmp/o2/sub", "mark",
+        what="a C program's starts: a native command and a C program are where it is")
+    run("busybox env PWD=/nowhere /bin/probe pwd sub/mk", "/tmp/o2", "mark", what="PWD says nothing about where a program is")
+    run("busybox rm sub/mk", what="removed")
     # ... and no more than the starter's: read-only stays read-only, and the start directory (writable) is not what the program holds
     probe_confined('confine { "/home": "r" } do busybox sh -c "cd /home; /bin/probe" end', 1, "after cd to a read-only place it may not write")
     run('confine { "/home": "r" } do busybox sh -c "cd /home; /bin/ls" end', "hello.txt", "lines.txt", "sub/", what="... and what it holds is that place")

@@ -1512,7 +1512,7 @@ SHARD_F_TESTS = [
 SHARD_G_TESTS = [
     "scheduling_calls_obey_the_jobs_priority_limit", "open_posix_scheduling_cases_pass",
     "two_sqlite_writers_keep_the_database_whole", "open_posix_fork_cases_match_the_host", "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
-    "a_started_program_uses_every_descriptor_it_inherits", "a_c_program_shares_status_flags_between_processes", "unixd_keeps_handles_and_refuses_what_is_not_theirs",
+    "a_started_program_uses_every_descriptor_it_inherits", "a_program_has_no_working_directory_but_its_bundles", "a_c_program_shares_status_flags_between_processes", "unixd_keeps_handles_and_refuses_what_is_not_theirs",
     "a_start_refused_for_the_bundle_leaks_no_handle", "random_service_gives_seeded_distinct_bytes", "a_c_program_uses_unix_sockets_as_linux_does",
     "a_c_program_passes_descriptors_over_unix_sockets_as_linux_does", "a_memfd_mapped_by_another_job_is_not_shrunk", "a_socket_queued_in_itself_is_collected",
     "unixd_keeps_a_record_and_hands_its_claim_in_turn", "a_connect_to_a_full_listener_waits_for_an_accept", "a_shared_description_sent_into_its_own_queue_is_collected",
