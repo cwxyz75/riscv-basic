@@ -195,7 +195,9 @@ instance that ended no longer counts once its wait has answered: checked by them
   They are now started from the image's VMO (`ImageRef`, with `spawn_gated_exact` for the shell; `spawn_in_gated` of a slice is gone). Suite
   `a_sessions_services_share_their_text`: before, a session held 2,992 pages from the boot image and 3,129 from an unsealed copy of it (577 shareable in the
   shell, memfsd and launcher alone); after, the difference is at least those 577. One boot at four harts saw it fail, one saw it pass with
-  `a_login_refused_for_memory_leaves_sessiond_running`. **Left as it is:** `initdemo`'s own three starts of `launcher`, `memfsd` and `consoled` from
+  `a_login_refused_for_memory_leaves_sessiond_running` (the passing boot printed no figures). The test reads the sessions' job, so it does not see
+  `authd`, which is charged to `sessiond`'s own; and it would not notice one small service alone going back to a copy. The count is read at the first
+  prompt, while `volmgr`'s servers may still be starting: if it ever fails by a little, that is the first thing to look at. **Left as it is:** `initdemo`'s own three starts of `launcher`, `memfsd` and `consoled` from
   heap bytes (the `repl` build's test aid, not in the boot image).
 - **Item 1, one part replaced:** the x bit of a boot-image file is not a flag of `proto::bootimg`'s entries set by `kernel/build.rs`. memfsd derives the
   mode from the path (`/bin` is 0755, the rest 0644). The bit is information (OD517), and the image has no `lib/` file today; whoever adds one (DL7)
@@ -212,8 +214,8 @@ instance that ended no longer counts once its wait has answered: checked by them
   1. Item 2 says whoever loads a program for another reads it with read requests. The launcher does (`rt::spawn::Load`). The one-shot `spawn_*`
      calls (`init`, the supervisors, the session) also start programs for others and read with `vmo_read`, from the sealed boot image only, which no
      client can stall. No loader touches a mapping of the program's file (it does map the new RELRO and data VMOs to relocate them).
-  2. Item 1 matches for RELRO, data and plain read-only data: ordinary VMOs of the job, and what ends read-only is mapped from a handle narrowed to
-     READ and MAP. Text that had to be copied is mapped from the full handle, so its ceiling keeps write; the draft does not cover that case.
+  2. Item 1 matches for RELRO and data: ordinary VMOs of the job. RELRO, and plain read-only data that had to be copied, are mapped from a handle
+     narrowed to READ and MAP. Text that had to be copied is mapped from the full handle, so its ceiling keeps write; the draft does not cover that case.
   3. Neither the draft nor the text it leaves in place says when text is copied after all: an image in a VMO that is neither sealed (WRITE and
      SHRINK) nor a File with EXECUTE and no WRITE is copied whole, as is a File whose text cannot all be mapped. The 2026-12-17 (third) sentence
      "read-only segments are mapped from its file's VMO and charged once" reads as if that were always so. Also copied: a load from bytes in memory, a
