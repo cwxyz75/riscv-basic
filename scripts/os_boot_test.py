@@ -13,8 +13,8 @@ on the serial port (OS-ARCHITECTURE.md, "Structured test output"):
     ##DONE pass=<n> fail=<n>
 
 The machine type comes from $OS_MACHINE (default `virt,aia=aplic-imsic,iommu-sys=on`, the AIA and the platform IOMMU, which the kernel requires: plain
-`virt` has only a PLIC and the kernel refuses to boot on it, PL6); the CPU is always `-cpu rva23s64` (the kernel refuses to boot below the profile, OD47, OD127); only `make os-boot-test-cpu-neg` sets $OS_CPU, to boot a CPU without the profile and expect the refusal. The kernel must report every test in REQUIRED, and it is booted with `-m 256M` (the
-size the harness gives it: `OS_RAM`, default 256M, and `ram=` on the kernel line says which). The verdict comes from the kernel's exit status (QEMU's test finisher device:
+`virt` has only a PLIC and the kernel refuses to boot on it, PL6); the CPU is always `-cpu rva23s64` (the kernel refuses to boot below the profile, OD47, OD127); only `make os-boot-test-cpu-neg` sets $OS_CPU, to boot a CPU without the profile and expect the refusal. The kernel must report every test in REQUIRED, and it is booted with `-m 272M` (the
+size the harness gives it: `OS_RAM`, default 272M, and `ram=` on the kernel line says which). The verdict comes from the kernel's exit status (QEMU's test finisher device:
 0 for pass, nonzero for fail) AND the lines, which must agree with each other. If
 a second kernel is given (built with its `fail-demo` feature, which makes one test
 fail on purpose), this checks that failure is detected: nonzero exit status, a
@@ -45,6 +45,9 @@ import host_cores  # noqa: E402  (OD183: no more harts in flight than the host h
 import qemu_monitor  # noqa: E402  (QEMU's listeners on unix sockets, and host forwards slirp binds itself: no loopback-port race)
 from host_fixtures import file21, tcp_pattern  # noqa: E402
 
+# The suite boots' memory. 272M and not 256M while the user programs are statically linked beside the dynamic ones (OD538): the boot image is resident twice
+# (the kernel's own bytes and the suite's VMO of them), and at 256M the tests that take the whole machine had no room left. DL8 takes it back (work/DL8.md).
+DEFAULT_RAM = "272M"
 # The machine the OS track runs on (OD75): AIA (APLIC + IMSIC), required since PL6 (inter-hart interrupts are IMSIC messages).
 DEFAULT_MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
 # A boot is judged on progress, not on total time (T157, OD140): it fails when the guest prints nothing for STALL seconds (a hang),
@@ -2267,7 +2270,7 @@ def user_hart_diagnosis(registers, ask):
 def run_with(kernel, extra, fixtures):
     cmd = [
         "qemu-system-riscv64", "-machine", os.environ.get("OS_MACHINE", DEFAULT_MACHINE), "-bios", "default",
-        "-m", os.environ.get("OS_RAM", "256M"), "-display", "none", "-serial", "stdio", *guest_monitor_args(),
+        "-m", os.environ.get("OS_RAM", DEFAULT_RAM), "-display", "none", "-serial", "stdio", *guest_monitor_args(),
         # The clock (FS-SPEC section 7, step C1): the RTC starts from a known date and follows the virtual clock, so the test can
         # tell the time it is given from a made-up one.
         "-rtc", "base=2030-06-15T12:00:00,clock=vm",
@@ -2298,7 +2301,7 @@ def run_with(kernel, extra, fixtures):
                                            f"kpart={KPART}" if KPART else "",
                                            f"kslice={SLICE[0]}/{SLICE[1]}" if SLICE else "",
                                            "census=on" if census_on() else "",  # (LA1: every lock take counted by class and path, printed at the end; see `census_on`)
-                                           f"ram={os.environ.get('OS_RAM', '256M')}",
+                                           f"ram={os.environ.get('OS_RAM', DEFAULT_RAM)}",
                                            f"load={elf_load_address(kernel):#x}",
                                            os.environ.get("OS_BOOT_ARGS", ""),
                                            fixtures.boot_arg() if fixtures else "",

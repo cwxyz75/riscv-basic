@@ -102,7 +102,7 @@ does not export (`scripts/build_dynamic.py`).
 
 Panics inside the library have no file and line (`-Zlocation-detail=none` on the library's build): the `##TRACE` line says where.
 
-## The system set (DL8 8C, OD527)
+## The system set (DL8 8C, OD532)
 
 A dynamic program of the system set (every daemon of `daemons/`, and the tools of `systools/`) runs under `libos.so` and links `rt`, `svc` and `proto`
 statically (the `system` feature of `rt`). A daemon and `sh` enter at `rt`'s own `_start` (`rt/src/system.rs`), which calls `app_main`, never
@@ -142,7 +142,7 @@ What a program binds is the names and versions above; the protocols are the libr
 `ProgramImage` (the program, from its first byte) and `LoaderService` (`proto::ldsvc`). It runs on the process's one thread before any code of the
 program (`libos/src/loader.rs`; the pure half is the crate `dynload`).
 
-- **Which `libos.so` (DL8, OD526).** The one its starter holds (`rt::spawn::set_interpreter`: the launcher, for its clients' programs). A starter that
+- **Which `libos.so` (DL8, OD531).** The one its starter holds (`rt::spawn::set_interpreter`: the launcher, for its clients' programs). A starter that
   holds none and starts a program that is an entry of a boot image (`rt::spawn`'s one-shot calls: `init`, `sessiond`, `netsup`, `volmgr`, `devmgr`) takes
   that image's `lib/libos.so`; from an image with none, and for a client's File or VMO, the start is refused (`BadElf`).
 

@@ -4,7 +4,7 @@
 //! * `Load(name)`: the library `name`, a bare file name. An `OK` reply carries **one handle**, the library's image: a File with EXECUTE, or (early boot) the
 //!   boot-image VMO, and the image is `len` bytes of it from `offset`, a whole number of pages.
 //! * `Clone(end)`: the request carries **one handle**, one end of a channel the asker made, which the service serves from then on as it serves this one, so that
-//!   a program can give the other end to a program it starts. The asker makes the channel and so pays for it (OD523), as for the file protocol's `Clone`.
+//!   a program can give the other end to a program it starts. The asker makes the channel and so pays for it (OD528), as for the file protocol's `Clone`.
 //!
 //! A service answers every request at once: a name it does not serve is `NOT_FOUND`, never a wait (CONCURRENCY.md). [`answer`] is every service's dispatch.
 //!

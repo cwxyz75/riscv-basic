@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: dynamic
-blocked_by: [DL1]
+blocked_by: []
 refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
 ---
 
@@ -58,14 +58,27 @@ DL0 still needs both: the `dynlink` umbrella closes only with DL8 and DL9.
 | 8D | Ordinary programs and the ports go dynamic | 8A, 8B, DL7 |
 | 8E | The system set goes dynamic | 8B, 8C |
 
-**2027-01-02, 8C built (OD527).** `clockd` is dynamic under `LIBOS_SYSTEM` (six names, `rtcore`); the contract is LIBOS-ABI "The system set". Left for
+**2027-01-02, 8C built (OD532).** `clockd` is dynamic under `LIBOS_SYSTEM` (six names, `rtcore`); the contract is LIBOS-ABI "The system set". Left for
 8E: the other daemons, `sh`, `ping`, `netinfo` (`check_pie.SYSTEM_PROGRAMS` and each one's `required-features = ["system"]`), netd's heap fault hook
 (`rt::heap::fault_refuse`, a `LIBOS_PRIVATE` name), and `sh`'s C start beside its `rt` clients.
 
-**2027-01-02, 8D built (OD528).** Every program is dynamic but the ones `scripts/static_programs.txt` lists; `bin/lua-dyn`, `bin/sqlite3-dyn` and
+**2027-01-02, 8D built (OD533).** Every program is dynamic but the ones `scripts/static_programs.txt` lists; `bin/lua-dyn`, `bin/sqlite3-dyn` and
 `bin/oshello-dyn` are `bin/lua`, `bin/sqlite3` and `bin/oshello`. Figures are in 8D's pull request: RAM after boot and the image fell; the spawn time,
 what a live child costs and the boot image family's lock waits rose.
 
-**2027-01-02, 8E built (OD531).** The system set is dynamic: the 21 daemons (`init` is `sysinit/`, static), and `sh`, `ping`, `netinfo` (`systools/`).
+**2027-01-02, 8E built (OD536).** The system set is dynamic: the 21 daemons (`init` is `sysinit/`, static), and `sh`, `ping`, `netinfo` (`systools/`).
 Left static: `init` and the tests of `init/` (`scripts/static_programs.txt`). Figures are in 8E's pull request. `docs/specs/SHELL-SPEC.md` (line 9) and
 `docs/specs/USER-VIEW-SPEC.md` (line 16) still name the shell `init/src/bin/sh.rs`, which is `systools/src/bin/sh.rs`: spec files are the owner's.
+**2027-01-02 (left by DL1 and DL7, closed with the epic's smoke; their tickets are in git history).**
+- Only a launcher `sessiond` starts holds the interpreter: the suite's launchers, `init` and the supervisors call no `rt::spawn::set_interpreter`, and a
+  dynamic program is `BadElf` from them. A launcher from `sessiond` serves libraries from `memfsd`.
+- Nothing runs `rt::ldsvc::serve_boot_image` outside the suite: `init` starts it when a daemon is dynamic.
+- Not measured, and DL8 measures both: the shared lock of libos's VMO family, and the spawn time of a dynamic program (`spawn_bench.py` times static ones).
+- DL1's change step 5 ("`rt::library`'s hand table goes") is not done: the loader preloads libsys, but `rt` (static programs, and the code inside
+  `libos.so`) still reads it by that table.
+- When `lua` and `sqlite3` are dynamic, `bin/lua-dyn`, `bin/sqlite3-dyn` and their names go, and `init/build.rs`'s flags and
+  `scripts/build_dynamic.py`'s become one list.
+
+**2027-01-02 (left by the dynlink epic's smoke fix, OD538).** The suite boots run with 272M (`DEFAULT_RAM`, `scripts/os_boot_test.py`) because the boot image,
+resident twice (kernel bytes and the suite's VMO), holds both the static programs and `libos.so` with the dynamic ones. Part of DL8's work: when the programs
+are dynamic, set it back to 256M and see the 200 children test, the two fence tests and `memd_connection_classes_are_enforced` pass.
