@@ -19,6 +19,11 @@ core::arch::global_asm!(
     .globl _setjmp
     .globl __os_setjmp_keep
     .globl siglongjmp
+    .type setjmp,@function
+    .type _setjmp,@function
+    .type __os_setjmp_keep,@function
+    .hidden __os_setjmp_mark
+    .hidden __os_longjmp_mark
 setjmp:
 _setjmp:
     sd zero, {mask_saved}(a0)
@@ -50,9 +55,15 @@ __os_setjmp_keep:
     fsd fs10, 192(a0)
     fsd fs11, 200(a0)
     tail __os_setjmp_mark
+    .size setjmp, .-setjmp
+    .size _setjmp, .-_setjmp
+    .size __os_setjmp_keep, .-__os_setjmp_keep
 
     .globl longjmp
     .globl _longjmp
+    .type siglongjmp,@function
+    .type longjmp,@function
+    .type _longjmp,@function
 siglongjmp:
 longjmp:
 _longjmp:
@@ -92,6 +103,9 @@ _longjmp:
     li a0, 1
 1:
     ret
+    .size siglongjmp, .-siglongjmp
+    .size longjmp, .-longjmp
+    .size _longjmp, .-_longjmp
 "#,
     mask_saved = const MASK_SAVED_WORD * 8,
 );

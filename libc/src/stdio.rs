@@ -24,6 +24,9 @@ macro_rules! variadic {
             "\n",
             $name,
             ":\n",
+            ".type ",
+            $name,
+            ",@function\n",
             "    addi sp, sp, -80\n",
             "    sd ra, 0(sp)\n",
             "    sd a0, 16(sp)\n",
@@ -45,6 +48,11 @@ macro_rules! variadic {
             "    ld ra, 0(sp)\n",
             "    addi sp, sp, 80\n",
             "    ret\n",
+            ".size ",
+            $name,
+            ", .-",
+            $name,
+            "\n",
         ));
     };
 }

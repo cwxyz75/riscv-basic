@@ -3,6 +3,7 @@
 .macro variadic name, target, nfixed, offset
 .section .text.\name,"ax",@progbits
 .globl \name
+.type \name,@function
 \name:
     addi sp, sp, -80
     sd ra, 0(sp)
@@ -19,6 +20,7 @@
     ld ra, 0(sp)
     addi sp, sp, 80
     ret
+.size \name, .-\name
 .endm
 # (the targets that no header declares are the stubs' own: hidden, so a shared library does not export them)
 .hidden verror

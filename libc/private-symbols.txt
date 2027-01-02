@@ -10,10 +10,8 @@ __os_handler_path_reset
 __os_heap_central_takes
 __os_leave_gap
 __os_linger_in_next_look
-__os_longjmp_mark
 __os_pend_quietly
 __os_post_thread
-__os_setjmp_mark
 __os_sig_areas
 __os_sig_thread_crash
 __os_sig_thread_running
