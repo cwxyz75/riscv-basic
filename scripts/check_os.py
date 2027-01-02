@@ -5,7 +5,7 @@
   every pointer is a pointer, every integer has its width);
 * `libc/include/os.h` is as `--write` writes it from the library's `os_*` definitions (and the start);
 * the programs under `apps/` depend on `os` and on pure crates whose own dependencies reach none of `rt`, `proto`, `svc`, `oslibc` or `libsys`, and
-  name none of them; `os` takes `rt` and `oslibc` only for a static link (DL8);
+  name none of them; `os` itself depends on `falloc` alone (a dynamic program's closure, DL8);
 * the programs that stay in `init/` are the ones `docs/reference/LIBOS-ABI.md` lists, each with its reason (DL8), and no other.
 
 `check_os.py`, `--write` after a change of an `os_*` definition, `--self-test` (planted faults must be reported)."""
@@ -272,11 +272,7 @@ def closure_problems(manifests, sources):
             bad += [f"apps/Cargo.toml: {name} depends on {d}" for d in sorted(through)]
         else:
             bad.append(f"apps/Cargo.toml: {name} is not a crate of this repository")
-    bad += [
-        f"os/Cargo.toml: {d} is not optional (a dynamic program's closure is `os` and `falloc`)"
-        for d, (line, _) in dependencies(manifests["os"]).items()
-        if d != "falloc" and "optional = true" not in line
-    ]
+    bad += [f"os/Cargo.toml: depends on {d} (a dynamic program's closure is `os` and `falloc`)" for d in dependencies(manifests["os"]) if d != "falloc"]
     for path, text in sources.items():
         code = re.sub(r"//[^\n]*", "", text)
         names = "|".join(FORBIDDEN)
@@ -336,7 +332,7 @@ def self_test():
     assert "_Noreturn void os_panic(const char *t, size_t len);" in header(lib), header(lib)
     ok = {
         "apps": '[dependencies]\nos = { path = "../os" }\npure = { path = "../pure" }\n',
-        "os": '[dependencies]\nfalloc = {}\nrt = { optional = true }\n',
+        "os": '[dependencies]\nfalloc = {}\n',
         "pure": '[dependencies]\nfalloc = { path = "../falloc" }\n[dev-dependencies]\nrt = { path = "../rt" }\n',
         "falloc": "[dependencies]\n",
     }
@@ -350,7 +346,7 @@ def self_test():
         ({**ok, "pure": '[dependencies]\nx = { path = "../x", package = "rt" }\n', "x": ""}, src, "depends on rt"),
         ({**ok, "pure": '[dependencies.wire]\npackage = "odd"\npath = "../odd"\n', "odd": '[package]\nname = "svc"\n'}, src, "depends on svc"),
         ({**ok, "pure": "[dependencies]\nhelper.workspace = true\n"}, src, "workspace = true"),
-        ({**ok, "os": "[dependencies]\nrt = {}\n"}, src, "not optional"),
+        ({**ok, "os": "[dependencies]\nrt = {}\n"}, src, "depends on rt"),
         (ok, {"apps/src/a.rs": "fn f() { rt::sys::exit(0) }"}, "names rt"),
         (ok, {"apps/src/a.rs": "use proto::file::rights;"}, "names proto"),
         (ok, {}, "nothing was read"),

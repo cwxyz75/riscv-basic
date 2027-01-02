@@ -20,13 +20,7 @@ pub use net::*;
 #[cfg(target_os = "riscv-os")]
 pub use sys::*;
 
-// (the library itself, whose exports `ffi` declares; `rt` for the entry, the heap and the panic handler)
-#[cfg(all(target_os = "riscv-os", feature = "static"))]
-extern crate oslibc;
-#[cfg(all(target_os = "riscv-os", feature = "static"))]
-extern crate rt;
-
-#[cfg(all(target_os = "riscv-os", not(feature = "static")))]
+#[cfg(target_os = "riscv-os")]
 mod dynamic;
 
 /// The program's body: `os::entry!(run)`, where `fn run(args: os::Args) -> i32` answers the exit status. The library's start
@@ -48,22 +42,8 @@ macro_rules! entry {
     };
 }
 
-/// (static: `rt`'s `_start` runs first and calls `app_main`)
-#[cfg(all(target_os = "riscv-os", feature = "static"))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __start {
-    ($main:ident) => {
-        #[no_mangle]
-        extern "Rust" fn app_main() -> i32 {
-            // SAFETY: the program's one start, with its `main`.
-            unsafe { $crate::ffi::__libos_start_main($main) }
-        }
-    };
-}
-
-/// (dynamic: the loader jumps to `_start`, which is the program's whole start-up code)
-#[cfg(all(target_os = "riscv-os", not(feature = "static")))]
+/// (the loader jumps to `_start`, which is the program's whole start-up code)
+#[cfg(target_os = "riscv-os")]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __start {

@@ -8,7 +8,10 @@
 **A dynamic program** (DL1: it has a `PT_INTERP`) names `libos.so`, needs it, needs a `LIBOS_*` version of it and no other, and is held to the rules above. No
 file anywhere has a copy relocation.
 
-Usage: check_pie.py DIR [--stats | --fixtures] | --self-test. `--fixtures` reports each dynamic fixture's interpreter, needed list and version needs, and
+**Which programs are dynamic** (DL8): with `--linkage`, every program of the directory is, but for the ones `scripts/static_programs.txt` lists with a
+reason, and those are static; a listed program that is not there is a problem too.
+
+Usage: check_pie.py DIR [--stats | --fixtures | --linkage] | --self-test. `--fixtures` reports each dynamic fixture's interpreter, needed list and version needs, and
 fails unless all are there as `FIXTURES` says. `--stats` prints, for each program, the size of the packed table and what the same relocations take as RELA."""
 import os
 import struct
@@ -223,6 +226,58 @@ def problems(d, stats=False):
     return n, bad
 
 
+STATIC_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static_programs.txt")
+
+
+def static_list(text):
+    """{name: reason} of `static_programs.txt`, and its problems."""
+    out, bad = {}, []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, why = line.partition(":")
+        if not why.strip():
+            bad.append(f"static_programs.txt gives no reason for {name}")
+        if name in out:
+            bad.append(f"static_programs.txt lists {name} twice")
+        out[name] = why.strip()
+    return out, bad
+
+
+def linkage_problems(programs, listed):
+    """`programs`: {name: its bytes} (no shared objects), `listed`: the names that are static."""
+    bad = []
+    for name, data in sorted(programs.items()):
+        dynamic = any(p[0] == PT_INTERP for p in parse(data)[1])
+        if dynamic and name in listed:
+            bad.append(f"{name}: dynamic, and static_programs.txt lists it")
+        if not dynamic and name not in listed:
+            bad.append(f"{name}: static, and static_programs.txt does not list it (a program links libos.so dynamically)")
+    bad += [f"static_programs.txt lists {name}, which the build does not have" for name in sorted(set(listed) - set(programs))]
+    return bad
+
+
+def programs_of(d):
+    """{name: bytes} of the ELF programs in `d` (shared objects are none)."""
+    out = {}
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if name in PROGRAMS_SKIP or name.endswith((".d", ".so")) or not os.path.isfile(p):
+            continue
+        with open(p, "rb") as f:
+            data = f.read()
+        if parse(data) is not None:
+            out[name] = data
+    return out
+
+
+def linkage_of(d):
+    with open(STATIC_LIST) as f:
+        listed, bad = static_list(f.read())
+    return bad + linkage_problems(programs_of(d), listed)
+
+
 class Fixture:
     def __init__(self, needed, program=False, init=True, fini=True, tls=False, relocs=(), imports=(), versions=(b"LIBOS_1",)):
         self.needed, self.program, self.init, self.fini, self.tls, self.relocs, self.imports = needed, program, init, fini, tls, relocs, imports
@@ -251,13 +306,30 @@ FIXTURES = {
     "libglob.so": Fixture([b"libos.so"], fini=False),
     "libmiss.so": Fixture([b"libgone.so", b"libos.so"], init=False, fini=False, versions=[]),
     "libbigtls.so": Fixture([b"libos.so"], tls=True, fini=False),
-    "lua-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
     "lua-hello.so": Fixture([b"libos.so"], init=False, fini=False, versions=[]),
-    "sqlite3-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
     "sqlite-double.so": Fixture([b"libos.so"], init=False, fini=False, versions=[]),
-    # `apps/oshello` built without the `static` feature: Rust, on `os` alone
-    "oshello-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
+    # Rust, on `os` alone
+    "oshello": Fixture([b"libos.so"], program=True, init=False, fini=False),
 }
+
+
+def program_problems(path, name):
+    """What a built dynamic program that is no fixture is held to: the rules of every program, `libos.so` for its one library, and no test hook of it
+    unless it tests the library."""
+    if not os.path.isfile(path):
+        return ["not built"]
+    with open(path, "rb") as f:
+        data = f.read()
+    if parse(data) is None:
+        return ["not an ELF file"]
+    phs = parse(data)[1]
+    bad = problems_of(data)[0] + private_problems(name, data)
+    if not any(p[0] == PT_INTERP for p in phs):
+        bad.append("no PT_INTERP")
+    tags, needed = dynamic_tags(data, phs)
+    if [string_at(data, phs, tags, n) for n in needed] != [b"libos.so"]:
+        bad.append("DT_NEEDED is not libos.so alone")
+    return bad
 
 
 def fixture_problems_of(name, data, want):
@@ -412,6 +484,14 @@ def self_test():
         assert any(what in m for m in module), (what, module)
     assert any("not built" in m for m in fixture_problems(os.path.dirname(os.path.abspath(__file__)))), "no fixture is a script"
 
+    listed, said = static_list("# c\ninit: why\n\nsh: why\n")
+    assert listed == {"init": "why", "sh": "why"} and said == []
+    assert static_list("init:\n")[1] and static_list("a: x\na: y\n")[1]
+    assert linkage_problems({"init": image(), "ls": dynamic()}, {"init": "why"}) == []
+    assert any("does not list" in m for m in linkage_problems({"ls": image()}, {}))
+    assert any("lists it" in m for m in linkage_problems({"sh": dynamic()}, {"sh": "why"}))
+    assert any("does not have" in m for m in linkage_problems({}, {"gone": "why"}))
+
     ok = lambda **kw: problems_of(image(**kw))[0]
     assert ok() == [], ok()
     assert any("not a static-PIE" in m for m in ok(etype=2))
@@ -426,6 +506,12 @@ def self_test():
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
+        sys.exit(0)
+    if "--linkage" in sys.argv:
+        bad = linkage_of(sys.argv[1])
+        if bad:
+            sys.exit("check_pie:\n" + "\n".join(bad))
+        print("check_pie: every program is dynamic but the ones static_programs.txt lists")
         sys.exit(0)
     if "--fixtures" in sys.argv:
         bad = fixture_problems(sys.argv[1], report=True)

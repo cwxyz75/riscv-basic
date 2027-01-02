@@ -1,10 +1,10 @@
 // The linker script is found by absolute path (cargo runs rustc from the workspace
 // root), like the kernels' build scripts.
 //
-// This script also compiles the C test program (S7c) with a RISC-V-capable clang and links it into the
-// `ctest` binary through the same cargo/rust-lld link as every other program (OD69). The compiler
-// is found from `CC_RISCV` or the usual places; without one the `ctest` program is a stub that
-// exits 99, so the suite reports the missing toolchain instead of the build failing.
+// This script also compiles the C programs, `ctest` (S7c), `forkbomb` and the ports, with a RISC-V-capable clang (OD69) into one static archive
+// each, which it leaves in `<target>/<triple>/<profile>/cports/`. It does not link them: they are dynamic programs (DL8), linked with `crt1` and
+// `libos.so` by `scripts/build_dynamic.py` once the library is built. The compiler is found from `CC_RISCV` or the usual places; without one there
+// are no C programs. A port whose sources were not fetched is a stub that exits 99, so that the suite says what is missing.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -452,26 +452,27 @@ fn build_lua(dir: &str) -> Option<PathBuf> {
         &files,
         &[
             "-w".to_string(),
+            // (`require` of a C module and `package.loadlib`, by the loader's `dlopen`: DL7)
+            "-DOS_LUA_DYNAMIC".to_string(),
             "-O3".to_string(),
             format!("-include{}", conf.display()),
         ],
     )
 }
 
-/// SQLite 3.45.1: the amalgamation and the shell, one thread, no loadable extensions. The write-ahead log is built in since T317: its index (the
+/// SQLite 3.45.1: the amalgamation and the shell, one thread, with loadable extensions (`.load`, DL7). The write-ahead log is built in since T317: its index (the
 /// `-shm` file) is a writable shared mapping of a file, which the kernel and fsd now serve.
 /// Memory mapping of the database (`PRAGMA mmap_size`, off unless asked) is built in since S11-MMAP: a shared mapping of the file's VMO.
 fn build_sqlite(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/sqlite/src/sqlite-amalgamation-3450100");
     watch(&src.join("sqlite3.c"));
     if !src.join("sqlite3.c").exists() {
-        return None;
+        return build_stub("sqlite3");
     }
     let mut flags: Vec<String> = [
         "-w",
         "-O2",
         "-DSQLITE_THREADSAFE=0",
-        "-DSQLITE_OMIT_LOAD_EXTENSION",
         "-DSQLITE_OMIT_SHARED_CACHE",
         "-DSQLITE_DEFAULT_MEMSTATUS=0",
         // (its own default is 0 on a system it does not know; this one maps files: S11-MMAP)
@@ -499,7 +500,7 @@ fn build_gzip(dir: &str) -> Option<PathBuf> {
     watch(&src.join("gzip.c"));
     watch(&root.join("compat"));
     if !src.join("gzip.c").exists() {
-        return None;
+        return build_stub("gzip");
     }
     let mut files: Vec<PathBuf> = [
         "gzip", "util", "bits", "deflate", "inflate", "trees", "unlzh", "unlzw", "unpack", "unzip",
@@ -527,6 +528,14 @@ fn build_gzip(dir: &str) -> Option<PathBuf> {
     build_c_archive("gzip", &files, &flags)
 }
 
+/// What stands for a port whose sources were not fetched: a program that exits 99.
+fn build_stub(name: &str) -> Option<PathBuf> {
+    let out = PathBuf::from(std::env::var("OUT_DIR").ok()?);
+    let src = out.join(format!("stub_{name}.c"));
+    std::fs::write(&src, "int main(void) { return 99; }\n").ok()?;
+    build_c_archive(&format!("stub_{name}"), &[src], &["-w".to_string()])
+}
+
 /// `forkbomb`: one small C file of ours (`libc/tests/c/forkbomb.c`).
 fn build_forkbomb(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../libc/tests/c/forkbomb.c");
@@ -539,7 +548,7 @@ fn build_kilo(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/kilo/src/kilo.c");
     watch(&src);
     if !src.exists() {
-        return None;
+        return build_stub("kilo");
     }
     build_c_archive("kilo", &[src], &["-w".to_string(), "-O2".to_string()])
 }
@@ -553,7 +562,7 @@ fn build_busybox(dir: &str) -> Option<PathBuf> {
     // (so that fetching the sources later turns the stub into the program)
     watch(&src.join("libbb/appletlib.c"));
     if !src.join("libbb/appletlib.c").exists() {
-        return None;
+        return build_stub("busybox");
     }
     let list = std::fs::read_to_string(root.join("busybox/files.txt")).ok()?;
     let files: Vec<PathBuf> = list
@@ -631,11 +640,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../libc/include");
     println!("cargo:rustc-check-cfg=cfg(have_c)");
     println!("cargo:rustc-check-cfg=cfg(have_pts)");
-    println!("cargo:rustc-check-cfg=cfg(have_lua)");
-    println!("cargo:rustc-check-cfg=cfg(have_busybox)");
-    println!("cargo:rustc-check-cfg=cfg(have_kilo)");
     println!("cargo:rustc-check-cfg=cfg(have_sqlite)");
-    println!("cargo:rustc-check-cfg=cfg(have_gzip)");
     // (the archives are built side by side, the compilers of all of them bounded by `compiling`; what cargo is told is told in this order)
     let (tests, pts, lua, sqlite, forkbomb, gzip, kilo, busybox) = std::thread::scope(|s| {
         let dir = dir.as_str();
@@ -661,59 +666,68 @@ fn main() {
             join(busybox),
         )
     });
-    if let Some(archive) = tests {
+    // (what `suite` is compiled for: which of the C programs are the real ones)
+    let have_c = tests.is_some();
+    if have_c {
         println!("cargo:rustc-cfg=have_c");
-        println!("cargo:rustc-link-arg-bin=ctest={}", archive.display());
-        if let Some(p) = pts {
+        if pts.is_some() {
             println!("cargo:rustc-cfg=have_pts");
-            // (`pts.c` names the table weakly, which pulls nothing out of an archive: take every member)
-            println!("cargo:rustc-link-arg-bin=ctest=--whole-archive");
-            println!("cargo:rustc-link-arg-bin=ctest={}", p.display());
-            println!("cargo:rustc-link-arg-bin=ctest=--no-whole-archive");
         }
-        if let Some(lua) = lua {
-            println!("cargo:rustc-cfg=have_lua");
-            println!("cargo:rustc-link-arg-bin=lua={}", lua.display());
-        }
-        if let Some(q) = sqlite {
+        let sqlite = Path::new(&dir)
+            .join("../third_party/fetched/sqlite/src/sqlite-amalgamation-3450100/sqlite3.c");
+        if sqlite.exists() {
             println!("cargo:rustc-cfg=have_sqlite");
-            println!("cargo:rustc-link-arg-bin=sqlite3={}", q.display());
-            println!("cargo:rustc-link-arg-bin=sqlite3=--error-limit=0");
-        }
-        if let Some(f) = forkbomb {
-            println!("cargo:rustc-link-arg-bin=forkbomb={}", f.display());
-        }
-        if let Some(g) = gzip {
-            println!("cargo:rustc-cfg=have_gzip");
-            println!("cargo:rustc-link-arg-bin=gzip={}", g.display());
-            println!("cargo:rustc-link-arg-bin=gzip=--error-limit=0");
-        }
-        if let Some(k) = kilo {
-            println!("cargo:rustc-cfg=have_kilo");
-            println!("cargo:rustc-link-arg-bin=kilo={}", k.display());
-        }
-        if let Some(bb) = busybox {
-            println!("cargo:rustc-cfg=have_busybox");
-            println!("cargo:rustc-link-arg-bin=busybox={}", bb.display());
-            println!("cargo:rustc-link-arg-bin=busybox=--error-limit=0");
         }
     } else {
-        println!(
-            "cargo:warning=no RISC-V C compiler found (set CC_RISCV): `ctest` and `lua` are stubs"
-        );
+        println!("cargo:warning=no RISC-V C compiler found (set CC_RISCV): there are no C programs");
+    }
+    let cports = profile_dir().join("cports");
+    std::fs::create_dir_all(&cports).expect("make cports/");
+    for (name, archive) in [
+        ("ctest", tests),
+        ("pts", pts),
+        ("lua", lua),
+        ("sqlite3", sqlite),
+        ("forkbomb", forkbomb),
+        ("gzip", gzip),
+        ("kilo", kilo),
+        ("busybox", busybox),
+    ] {
+        publish(&cports.join(format!("{name}.a")), archive);
     }
 }
 
-/// A linker map beside each program (`<profile>/<name>.map`): the programs have no symbol tables, and `kernel/build.rs` takes from the maps the
-/// names that a `##TRACE` line is resolved with.
-fn link_maps() {
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    // (`<target>/<triple>/<profile>/build/...`: how deep is cargo's to choose)
+/// Leave `archive` at `at`, where `scripts/build_dynamic.py` takes it, or nothing there. The copy is given an old time: a build script reruns when a
+/// path it watches is missing or newer than its last run, and this one is to rerun for the first alone.
+fn publish(at: &Path, archive: Option<PathBuf>) {
+    let Some(archive) = archive else {
+        let _ = std::fs::remove_file(at);
+        return;
+    };
+    std::fs::copy(&archive, at).expect("copy a C archive to cports/");
+    std::fs::File::options()
+        .write(true)
+        .open(at)
+        .and_then(|f| f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)))
+        .expect("date a C archive");
+    println!("cargo:rerun-if-changed={}", at.display());
+}
+
+/// `<target>/<triple>/<profile>/`: how deep `OUT_DIR` is under it is cargo's to choose.
+fn profile_dir() -> PathBuf {
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let profile = out
         .ancestors()
         .find(|p| p.file_name().is_some_and(|n| n == "build"))
         .and_then(|p| p.parent())
         .unwrap();
+    profile.to_path_buf()
+}
+
+/// A linker map beside each program (`<profile>/<name>.map`): the programs have no symbol tables, and `kernel/build.rs` takes from the maps the
+/// names that a `##TRACE` line is resolved with.
+fn link_maps() {
+    let profile = profile_dir();
     for entry in std::fs::read_dir("src/bin").unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_stem().unwrap().to_str().unwrap();

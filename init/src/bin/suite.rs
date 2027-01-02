@@ -15458,7 +15458,7 @@ fn dlopen_goes_on_under_signals() -> Outcome {
 /// DL7, the oracle: Lua's own loader (`LUA_USE_DLOPEN`) requires a C module, which calls the interpreter's API.
 fn lua_requires_a_c_module() -> Outcome {
     dlopen_in_a_namespace(
-        b"bin/lua-dyn",
+        b"bin/lua",
         &[
             b"lua",
             b"-e",
@@ -15473,7 +15473,7 @@ fn lua_requires_a_c_module() -> Outcome {
 /// DL7, the oracle: SQLite's own loader (`.load`) loads an extension and its SQL function runs.
 fn sqlite_loads_an_extension() -> Outcome {
     dlopen_in_a_namespace(
-        b"bin/sqlite3-dyn",
+        b"bin/sqlite3",
         &[
             b"sqlite3",
             b":memory:",
@@ -15492,10 +15492,10 @@ const DYNAMIC_BINS: &[&[u8]] = &[
     b"bin/dyntest",
     b"bin/dynmissing",
     b"bin/dynversion",
-    b"bin/oshello-dyn",
+    b"bin/oshello",
     b"bin/dltest",
-    b"bin/lua-dyn",
-    b"bin/sqlite3-dyn",
+    b"bin/lua",
+    b"bin/sqlite3",
 ];
 
 /// What the dynamic programs of these tests are started by: the suite's `libos.so` (set once), and the boot image's loader service on a thread of
@@ -15545,7 +15545,7 @@ fn a_dynamic_hello_runs() -> Outcome {
         "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
     )?;
     dynamic_case(
-        b"bin/oshello-dyn",
+        b"bin/oshello",
         &[b"/bin/oshello", b"one", b"two"],
         0,
         OSHELLO_WANT,
@@ -43681,12 +43681,19 @@ fn start_launcher_with_jobs_limited(
         &[b"launcher"],
         &[],
         &[],
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+        ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (DL8: the programs it starts are dynamic: their `libos.so`)
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
     let p = image
-        .spawn(&bytes, &[theirs, theirs_jobs])
+        .spawn(&bytes, &[theirs, theirs_jobs, interpreter])
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -43755,12 +43762,20 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
             (Role::ServicePid, 3),
+            (Role::BootImage, 4),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (DL8: the programs it starts are dynamic: their `libos.so`)
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
     let lp = image
-        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2, binder], own)
+        .spawn_in(
+            &bytes,
+            &[theirs, theirs_jobs, theirs2, binder, interpreter],
+            own,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -44815,7 +44830,6 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"netsup".to_vec(),
             b"nproc".to_vec(),
             b"oshello".to_vec(),
-            b"oshello-dyn".to_vec(),
             b"pidd".to_vec(),
             b"ping".to_vec(),
             b"probe".to_vec(),
@@ -92085,6 +92099,13 @@ pub fn app_main() -> i32 {
             || name.starts_with("fetch_")
             || (slice_hash(name) % (slice >> 8)) == (slice & 0xff)
     };
+    // DL8: the programs of the boot image are dynamic. A start from the image finds `libos.so` there; one from a File or from bytes, as the
+    // tests that stand for a shell or a launcher make, is given the one this process holds.
+    if let Ok(image) = boot_image_vmo().and_then(|bi| {
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))
+    }) {
+        rt::spawn::set_interpreter(image);
+    }
     // (the tests that need a fresh machine first, then the rest, each in the order of the list: `FRESH_MACHINE`)
     for (name, test) in tests
         .iter()

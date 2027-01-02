@@ -56,6 +56,15 @@ fn main() {
     ));
     let mut image_files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut symbols = String::new();
+    let list = PathBuf::from(&dir).join("../scripts/static_programs.txt");
+    println!("cargo:rerun-if-changed={}", list.display());
+    let list = std::fs::read_to_string(list).expect("read static_programs.txt");
+    let statics: Vec<&str> = list
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(':'))
+        .map(|(name, _)| name.trim())
+        .collect();
     for name in [
         "suite",
         "abi_conformance",
@@ -114,25 +123,22 @@ fn main() {
         "oshello",
         // (DL1: the shared library a dynamic program is started as; in the boot image as `lib/libos.so`)
         "libos.so",
-        // DL1: the dynamic programs (`scripts/build_dynamic.py`): the C one with its two libraries, and `oshello` linked against `libos.so`
+        // DL1: the C program with its two libraries (`scripts/build_dynamic.py`)
         "cdyn",
-        "oshello-dyn",
         // DL1: the dynamic loader's tests' two programs (`libc/tests/c/dyn/`)
         "dyntest",
         "dynmissing",
         "dynversion",
         "libdyna.so",
         "libdynb.so",
-        // DL7: `dlopen`'s test program and its modules, and Lua and SQLite linked dynamically, each with what it loads
+        // DL7: `dlopen`'s test program and its modules, a Lua C module and an SQLite extension
         "dltest",
         "libplugdep.so",
         "libplug.so",
         "libglob.so",
         "libmiss.so",
         "libbigtls.so",
-        "lua-dyn",
         "lua-hello.so",
-        "sqlite3-dyn",
         "sqlite-double.so",
     ] {
         let src = built.join(name);
@@ -156,25 +162,10 @@ fn main() {
                     src.display()
                 ),
             };
-        // (and only those are dynamic that are meant to be: `apps/`'s two builds share a binary name, and an interrupted `build_dynamic.py` must not put the
-        // dynamic one in the static one's place)
-        if !bytes.is_empty()
-            && !library
-            && dynamic
-                != matches!(
-                    name,
-                    "cdyn"
-                        | "oshello-dyn"
-                        | "dyntest"
-                        | "dynmissing"
-                        | "dynversion"
-                        | "dltest"
-                        | "lua-dyn"
-                        | "sqlite3-dyn"
-                )
-        {
+        // DL8: every program is dynamic but the ones `scripts/static_programs.txt` lists, so that a stale or a half-made one is not taken
+        if !bytes.is_empty() && !name.ends_with(".so") && dynamic == statics.contains(&name) {
             panic!(
-                "{}: dynamic is {dynamic}, which this program is not meant to be",
+                "{}: dynamic is {dynamic}, which scripts/static_programs.txt says it is not",
                 src.display()
             );
         }

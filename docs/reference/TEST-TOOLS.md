@@ -262,8 +262,9 @@ no `PT_TLS`, constructors or needed objects; the ABI note; no `ecall`; and the p
 build if the image is over the figure of `kernel/image-budget.txt` for the user programs' profile (not with a test overlay, `OS_BOOTFS_OVERLAY`). The
 check's own test is `kcore/tests/image_budget.rs`.
 
-**Dynamic programs (DL1).** Every `scripts/user_cargo.sh build` then runs `scripts/build_dynamic.py`, which links `cdyn` with its two libraries
-(`libc/tests/c/dyn/`, needs a RISC-V clang) and `oshello-dyn` against that `libos.so`, and holds them to `scripts/check_pie.py DIR --fixtures`: each one's
+**Dynamic programs (DL1, DL8).** Every `scripts/user_cargo.sh build` then runs `scripts/build_dynamic.py`, which links `apps/`, the C programs and
+the loader's fixtures (`libc/tests/c/dyn/`; the C ones need a RISC-V clang) against that `libos.so`, and, after `daemons/`, `scripts/check_pie.py DIR
+--linkage`: every program is dynamic but the ones `scripts/static_programs.txt` lists. The fixtures are held to `scripts/check_pie.py DIR --fixtures`: each one's
 interpreter, needed list and version needs (printed), nothing the loader refuses (`DT_INIT`, `DT_FINI`, `DT_REL`, copy relocations), a GNU hash table, and the
 arrays, thread-locals and relocation types each is there to exercise. The release gate runs the same check again, so that a missing C compiler is not silent.
 

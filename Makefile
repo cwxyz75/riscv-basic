@@ -77,10 +77,8 @@ lint-target:
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
 	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
-	# (DL6: `os` and the programs written on it, as they are built and as a dynamic program builds them)
+	# (DL6: `os` and the programs written on it)
 	scripts/user_cargo.sh -C apps clippy --no-deps -p apps -p os -- -D warnings
-	scripts/user_cargo.sh -C apps clippy --no-deps -p os -- -D warnings
-	scripts/user_cargo.sh -C apps clippy --no-deps -p apps --no-default-features -- -D warnings
 	# (DL6: `libos.so`'s package, the same)
 	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)

@@ -69,13 +69,15 @@ check fails unless they are exactly the programs of `init/src/bin/`:
 | `ipchog` | test: exhausts channel and port room |
 | `initdemo` | test: compiles the session manager's code and drives it |
 | `waitkid` | test: reads its startup message and streams as the kernel ABI gives them |
-| `forkbomb` | test: forks without end through the library (its Rust file only links the C library, as a C program's does) |
-| `ctest` | C program: its Rust file only links the C objects with the C library, as the ports' do |
-| `lua` | C program (port) |
-| `sqlite3` | C program (port) |
-| `busybox` | C program (port) |
-| `kilo` | C program (port) |
-| `gzip` | C program (port) |
+
+## Which programs are dynamic
+
+Every program is a dynamic program, `libos.so` its interpreter, but for the ones `scripts/static_programs.txt` lists with their reasons: `init` and the
+programs of `init/` above, which are written on `rt`, and the daemons (DL8 8E makes the system set dynamic). `scripts/check_pie.py --linkage`, which
+every user build runs, fails one that is on the wrong side or a line of the list that names no program.
+
+The C programs, `ctest`, `forkbomb` and the ports, are compiled by `init/build.rs` and linked by `scripts/build_dynamic.py`: `libc/crt/crt1.S`, the
+program's archive, `libos.so` and the compiler's builtins. A program of `apps/` is linked by cargo against `libos.so` (`apps/build.rs`).
 
 ## The start
 
