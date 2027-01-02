@@ -100,7 +100,28 @@ pub struct Mapped {
 /// A RELRO piece mapped writable so far: where, how long, and the handle of its memory.
 pub type Relro = (u64, u64, Owned);
 
-/// `len` bytes of the image in `vmo` from `at`, by read requests (a File has no `vmo_read`, STR20), into `sink`.
+/// `len` bytes of the image in the VMO `vmo` from `at`, by `vmo_read` straight to `to`, a call for each `MAX_MSG_BYTES`. `false`: the handle is a
+/// File, which has no `vmo_read` (STR20), and nothing was read.
+///
+/// # Safety
+/// The `len` bytes at `to` are mapped writable, and no reference is to them.
+unsafe fn vmo_read_to(vmo: u64, at: u64, len: u64, to: u64) -> Result<bool, Why> {
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(rt::abi::limits::MAX_MSG_BYTES as u64);
+        let r =
+            again(|| sys::vmo_read(vmo, at + done, (to + done) as usize as *mut u8, n as usize));
+        // (the first call says which: a File is refused before anything else is looked at)
+        if done == 0 && r.status == Status::WrongType.code() {
+            return Ok(false);
+        }
+        check(r, "reading an image")?;
+        done += n;
+    }
+    Ok(true)
+}
+
+/// `len` bytes of the image in the File `vmo` from `at`, by read requests (a File has no `vmo_read`, STR20), into `sink`.
 fn read_into(vmo: u64, at: u64, len: u64, sink: Sink) -> Result<Reader, Why> {
     let mut reader =
         Reader::start(vmo, at, len, 0, sink).map_err(|s| refused("reading an image", s))?;
@@ -119,13 +140,23 @@ fn read_into(vmo: u64, at: u64, len: u64, sink: Sink) -> Result<Reader, Why> {
     }
 }
 
-fn read(vmo: u64, at: u64, len: u64) -> Result<FVec<u8>, Why> {
+/// `len` bytes of the image from `at`, and whether it is a File ([`vmo_read_to`]): `file` says so when an earlier read has found it, and no
+/// `vmo_read` is tried. A VMO is read to the end of its last page, past which its content may end (zeros); a File ends at its content.
+fn read(vmo: u64, at: u64, len: u64, file: bool) -> Result<(FVec<u8>, bool), Why> {
+    if !file {
+        let mut bytes: FVec<u8> = FVec::new();
+        bytes.try_resize(len as usize, 0)?;
+        // SAFETY: the vector's own bytes, and nothing else refers to them.
+        if unsafe { vmo_read_to(vmo, at, len, bytes.as_mut_ptr() as usize as u64)? } {
+            return Ok((bytes, false));
+        }
+    }
     let sink = Sink::to_vec(len).map_err(|_| Why::NoMemory)?;
     let bytes = read_into(vmo, at, len, sink)?.take();
     if bytes.len() as u64 != len {
         return Err(Why::Bad(dynload::Error::Malformed("the image is short")));
     }
-    Ok(bytes)
+    Ok((bytes, true))
 }
 
 /// The `len` bytes at `addr` of this process.
@@ -154,7 +185,7 @@ pub fn map_module(
         .checked_add(len)
         .ok_or(dynload::Error::Malformed("the image's extent"))?;
     let head_len = len.min(PAGE);
-    let head = read(vmo, offset, head_len)?;
+    let (head, file) = read(vmo, offset, head_len, false)?;
     let header = ehdr(&head)?;
     let bytes = header.phdr_bytes() as u64;
     let end = header
@@ -167,12 +198,13 @@ pub fn map_module(
         head.get(header.phoff as usize..end as usize)
             .ok_or(NOT_MAPPED)?
     } else {
-        far = read(vmo, offset + header.phoff, bytes)?;
+        far = read(vmo, offset + header.phoff, bytes, file)?.0;
         &far[..]
     };
     let layout = layout(phdrs, len)?;
 
-    // The memory that is copied, made and filled before any address space is set aside: nothing may allocate between the reservation and the maps.
+    // The memory that is copied, made before any address space is set aside, and a File's filled, by read requests, which allocate: nothing may
+    // allocate between the reservation and the maps. A VMO's is read after, straight into the mapped piece (`vmo_read`).
     let mut fills: FVec<Option<Owned>> = FVec::try_with_capacity(layout.pieces.len())?;
     for piece in layout.pieces.iter() {
         let fill = match piece.source {
@@ -189,7 +221,7 @@ pub fn map_module(
             } => {
                 let v = check(sys::vmo_create(piece.pages), "a segment's memory")?;
                 let made = Owned(v.a1 as u64);
-                if n != 0 {
+                if n != 0 && file {
                     let sink = Sink::ToVmo {
                         vmo: made.0,
                         at: lead,
@@ -206,7 +238,8 @@ pub fn map_module(
     let at = rt::spawn::reserve(me, span, 0).map_err(|s| refused("address space", s))?;
     let base = at.wrapping_sub(layout.start);
     let kept = relro.len();
-    match fill_module(me, (vmo, offset, header.entry), base, layout, fills, relro) {
+    let image = (vmo, offset, file, header.entry);
+    match fill_module(me, image, base, layout, fills, relro) {
         Ok(m) => Ok(m),
         Err(e) => {
             relro.truncate(kept);
@@ -219,7 +252,7 @@ pub fn map_module(
 /// [`map_module`] once the address space is reserved at `base`.
 fn fill_module(
     me: u64,
-    (vmo, offset, entry): (u64, u64, u64),
+    (vmo, offset, file, entry): (u64, u64, bool, u64),
     base: u64,
     layout: Layout,
     mut fills: FVec<Option<Owned>>,
@@ -244,17 +277,37 @@ fn fill_module(
                     "mapping an image",
                 )?;
             }
-            (Source::Fill { .. }, Some(made)) => {
-                let flags = if piece.write {
-                    R | W | map_flags::REPLACE
-                } else {
+            (
+                Source::Fill {
+                    lead,
+                    offset: from,
+                    len,
+                },
+                Some(made),
+            ) => {
+                // (a VMO's bytes are still to be read, and are read through the mapping: writable for that, whatever the piece)
+                let unread = !file && len != 0;
+                if piece.write || unread {
+                    let flags = R | W | map_flags::REPLACE;
+                    check(
+                        again(|| sys::process_map(me, made.0, addr, 0, n, flags)),
+                        "mapping data",
+                    )?;
+                }
+                if unread {
+                    // SAFETY: inside the piece mapped writable just above (`layout` keeps `lead + len` within its pages), which nothing else knows of yet.
+                    if !unsafe { vmo_read_to(vmo, offset + from, len, addr + lead)? } {
+                        return Err(refused("reading an image", Status::WrongType.code()));
+                    }
+                }
+                if !piece.write {
                     narrow(made)?;
-                    R | map_flags::REPLACE
-                };
-                check(
-                    again(|| sys::process_map(me, made.0, addr, 0, n, flags)),
-                    "mapping data",
-                )?;
+                    let flags = R | map_flags::REPLACE;
+                    check(
+                        again(|| sys::process_map(me, made.0, addr, 0, n, flags)),
+                        "mapping data",
+                    )?;
+                }
             }
             (Source::Fill { .. }, None) => return Err(NOT_MAPPED),
         }

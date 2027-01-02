@@ -52,6 +52,8 @@ pub struct FamCell {
     store: Lock<Option<Vmos>>,
     /// Times a hart found this family's lock taken (T305 B's acceptance: unrelated families do not contend).
     spins: AtomicU64,
+    /// Times this family's lock was taken (`debug_stat` 480: the figure a fault or a spawn is judged by, as `spins` depends on the host's load).
+    takes: AtomicU64,
     // published by every section with interrupts off, under the family's lock (`Session::end`; a frame operation's own, `frames_moved`)
     frames: AtomicU64,
     charged: AtomicU64,
@@ -111,6 +113,7 @@ impl FamCell {
             hdr: Hdr::new(tag, 1),
             store: empty_store(tag),
             spins: AtomicU64::new(0),
+            takes: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             charged: AtomicU64::new(0),
             dma: AtomicU64::new(0),
@@ -127,13 +130,69 @@ impl FamCell {
 
     /// Take the family's lock, counting a wait.
     fn lock(&'static self) -> Guard<Option<Vmos>> {
-        if let Some(g) = self.store.try_lock() {
-            return g;
-        }
-        self.spins.fetch_add(1, Ordering::Relaxed);
-        FAMILY_SPINS.fetch_add(1, Ordering::Relaxed);
-        self.store.lock()
+        let g = match self.store.try_lock() {
+            Some(g) => g,
+            None => {
+                self.spins.fetch_add(1, Ordering::Relaxed);
+                FAMILY_SPINS.fetch_add(1, Ordering::Relaxed);
+                self.store.lock()
+            }
+        };
+        self.takes.fetch_add(1, Ordering::Relaxed);
+        // (the lock is held, so interrupts are off and the hart's path is this code's)
+        watch::took(self.tag());
+        g
     }
+}
+
+/// One chosen family's takes by census path (`debug_stat` 478 and 479): which code comes to a lock many programs share. Only the takes a
+/// session makes (`FamCell::lock`) are counted, not a walk over every family's (`each_family`, `swap_mark_all_due`). A release kernel counts
+/// nothing, and its 478 says so.
+mod watch {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    mod on {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        /// The watched family's tag (`u32::MAX`: none, which no family's tag is).
+        static TAG: AtomicU32 = AtomicU32::new(u32::MAX);
+        /// One count for each path id (`census::path`).
+        static BY_PATH: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
+
+        pub fn set(tag: u32) -> bool {
+            TAG.store(u32::MAX, Ordering::SeqCst);
+            for c in &BY_PATH {
+                c.store(0, Ordering::Relaxed);
+            }
+            TAG.store(tag, Ordering::SeqCst);
+            true
+        }
+
+        pub fn took(tag: u32) {
+            if TAG.load(Ordering::Relaxed) == tag {
+                if let Some(c) = BY_PATH.get(usize::from(crate::census::path_now())) {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        pub fn takes(path: u64) -> u64 {
+            usize::try_from(path)
+                .ok()
+                .and_then(|p| BY_PATH.get(p))
+                .map_or(u64::MAX, |c| c.load(Ordering::Relaxed))
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    mod on {
+        pub fn set(_tag: u32) -> bool {
+            false
+        }
+        pub fn took(_tag: u32) {}
+        pub fn takes(_path: u64) -> u64 {
+            u64::MAX
+        }
+    }
+    pub use on::{set, takes, took};
 }
 
 /// A cell's address, kept by the store (`Send`: the cell is reached only under its lock or through atomics).
@@ -1603,6 +1662,31 @@ pub fn spins_of(r: VmoRef) -> Option<u64> {
     let n = unsafe { c.cell() }.spins.load(Ordering::Relaxed);
     unpin(c);
     Some(n)
+}
+
+/// The takes of the lock of the family of VMO `r` since it was made (`debug_stat` 480; `None`: no family has its tag). A statistic: no uid check.
+pub fn takes_of(r: VmoRef) -> Option<u64> {
+    let c = lookup(r.id)?;
+    // SAFETY: pinned by `lookup`.
+    let n = unsafe { c.cell() }.takes.load(Ordering::Relaxed);
+    unpin(c);
+    Some(n)
+}
+
+/// Count, from now and by path, the takes of the lock of the family of VMO `r` (`debug_stat` 478; one family at a time). `false`: no family has its tag.
+pub fn watch_family(r: VmoRef) -> bool {
+    let Some(c) = lookup(r.id) else {
+        return false;
+    };
+    // SAFETY: pinned by `lookup`.
+    let on = watch::set(unsafe { c.cell() }.tag());
+    unpin(c);
+    on
+}
+
+/// The takes of the watched family on path `path` (`debug_stat` 479; all ones past the last path).
+pub fn watched_takes(path: u64) -> u64 {
+    watch::takes(path)
 }
 
 /// For each family in turn, under its lock alone (no entry of the ledger's gate, no `FRAME`): `f` of its store (a debug count; a family made or gone meanwhile may
