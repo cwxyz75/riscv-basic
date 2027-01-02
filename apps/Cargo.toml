@@ -12,8 +12,3 @@ http1 = { path = "../http1" }
 rngcore = { path = "../rngcore" }
 basic = { path = "../home/basic" }
 basic-script = { path = "../home/basic-script" }
-
-[features]
-# Every program is static until DL8; a build with `--no-default-features` is dynamic (`libos.so` its interpreter).
-default = ["static"]
-static = ["os/static"]

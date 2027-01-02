@@ -15458,7 +15458,7 @@ fn dlopen_goes_on_under_signals() -> Outcome {
 /// DL7, the oracle: Lua's own loader (`LUA_USE_DLOPEN`) requires a C module, which calls the interpreter's API.
 fn lua_requires_a_c_module() -> Outcome {
     dlopen_in_a_namespace(
-        b"bin/lua-dyn",
+        b"bin/lua",
         &[
             b"lua",
             b"-e",
@@ -15473,7 +15473,7 @@ fn lua_requires_a_c_module() -> Outcome {
 /// DL7, the oracle: SQLite's own loader (`.load`) loads an extension and its SQL function runs.
 fn sqlite_loads_an_extension() -> Outcome {
     dlopen_in_a_namespace(
-        b"bin/sqlite3-dyn",
+        b"bin/sqlite3",
         &[
             b"sqlite3",
             b":memory:",
@@ -15492,10 +15492,10 @@ const DYNAMIC_BINS: &[&[u8]] = &[
     b"bin/dyntest",
     b"bin/dynmissing",
     b"bin/dynversion",
-    b"bin/oshello-dyn",
+    b"bin/oshello",
     b"bin/dltest",
-    b"bin/lua-dyn",
-    b"bin/sqlite3-dyn",
+    b"bin/lua",
+    b"bin/sqlite3",
 ];
 
 /// What the dynamic programs of these tests are started by: the suite's `libos.so` (set once), and the boot image's loader service on a thread of
@@ -15545,7 +15545,7 @@ fn a_dynamic_hello_runs() -> Outcome {
         "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
     )?;
     dynamic_case(
-        b"bin/oshello-dyn",
+        b"bin/oshello",
         &[b"/bin/oshello", b"one", b"two"],
         0,
         OSHELLO_WANT,
@@ -43681,12 +43681,19 @@ fn start_launcher_with_jobs_limited(
         &[b"launcher"],
         &[],
         &[],
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+        ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (DL8: the programs it starts are dynamic: their `libos.so`)
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
     let p = image
-        .spawn(&bytes, &[theirs, theirs_jobs])
+        .spawn(&bytes, &[theirs, theirs_jobs, interpreter])
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -43755,12 +43762,20 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
             (Role::ServicePid, 3),
+            (Role::BootImage, 4),
         ],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (DL8: the programs it starts are dynamic: their `libos.so`)
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
     let lp = image
-        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2, binder], own)
+        .spawn_in(
+            &bytes,
+            &[theirs, theirs_jobs, theirs2, binder, interpreter],
+            own,
+        )
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -44789,6 +44804,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"devd".to_vec(),
             b"devmgr".to_vec(),
             b"dhcpc".to_vec(),
+            b"dltest".to_vec(),
             b"dynmissing".to_vec(),
             b"dyntest".to_vec(),
             b"dynversion".to_vec(),
@@ -44815,7 +44831,6 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"netsup".to_vec(),
             b"nproc".to_vec(),
             b"oshello".to_vec(),
-            b"oshello-dyn".to_vec(),
             b"pidd".to_vec(),
             b"ping".to_vec(),
             b"probe".to_vec(),
@@ -51557,9 +51572,8 @@ fn a_start_from_a_silent_pager_stops_nobody() -> Outcome {
     }
 
     // a pager that holds back one page in the middle of the text
-    let parsed = kshared::elf::parse(&image).map_err(|e| detail(&format!("parse ctest: {e:?}")))?;
-    let text = parsed
-        .segments
+    let segments = program_segments(&image[..])?;
+    let text = segments
         .iter()
         .find(|s| s.perms.exec)
         .ok_or_else(|| msg_at(line!()))?;
@@ -73573,16 +73587,71 @@ fn child_footprint() -> Result<u64, Detail> {
     })
 }
 
-/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows).
+/// The `PT_LOAD` segments of the program `src` holds. A dynamic program's too, which `kshared::elf` refuses (its loader is `libos.so`).
+fn program_segments<S: kshared::elf::Source + ?Sized>(
+    src: &S,
+) -> Result<Vec<kshared::elf::Segment>, Detail> {
+    let mut head = [0u8; 64];
+    ensure!(
+        src.read(0, &mut head) && head.starts_with(b"\x7fELF"),
+        "an ELF header"
+    );
+    let (phoff, count) = (le(&head, 32, 8), le(&head, 56, 2));
+    let mut out = Vec::new();
+    for i in 0..count {
+        let mut ph = [0u8; 56];
+        ensure!(src.read(phoff + i * 56, &mut ph), "a program header");
+        // (PT_LOAD)
+        if le(&ph, 0, 4) != 1 {
+            continue;
+        }
+        let flags = le(&ph, 4, 4);
+        out.push(kshared::elf::Segment {
+            offset: le(&ph, 8, 8),
+            vaddr: le(&ph, 16, 8),
+            filesz: le(&ph, 32, 8),
+            memsz: le(&ph, 40, 8),
+            perms: kshared::perms::Perms {
+                read: flags & 4 != 0,
+                write: flags & 2 != 0,
+                exec: flags & 1 != 0,
+                user: true,
+            },
+        });
+    }
+    ensure!(!out.is_empty(), "a segment to load");
+    Ok(out)
+}
+
+/// Whether the program `src` holds is dynamic.
+fn is_dynamic<S: kshared::elf::Source + ?Sized>(src: &S) -> Result<bool, Detail> {
+    kshared::elf::interpreter_source(src, b"libos.so")
+        .map(|i| i == kshared::elf::Interpreter::Named)
+        .map_err(|e| detail(&format!("the image's interpreter: {e:?}")))
+}
+
+/// The pages of `libos.so` that each process running it has of its own: its writable segments (`libos/budget.txt`).
+fn libos_private_pages() -> Result<u64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"lib/libos.so")?;
+    let src = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("read libos.so"))?;
+    let segments = program_segments(&src)?;
+    let own = segments.iter().filter(|s| s.perms.write);
+    Ok(own.map(|s| s.pages().1 - s.pages().0).sum())
+}
+
+/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows);
+/// of a dynamic program, `libos.so`'s private pages too.
 fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed =
-        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
-    for seg in &parsed.segments {
+    for seg in &program_segments(&src)? {
         let (first, end) = seg.pages();
         pages += end - first;
+    }
+    if is_dynamic(&src)? {
+        pages += libos_private_pages()?;
     }
     Ok(pages)
 }
@@ -73591,10 +73660,8 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
 fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed =
-        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut shared = 0;
-    for seg in &parsed.segments {
+    for seg in &program_segments(&src)? {
         if !seg.perms.write && seg.memsz == seg.filesz {
             let (first, end) = seg.pages();
             shared += end - first;
@@ -74181,7 +74248,8 @@ fn programs_of_one_file_share_their_text() -> Outcome {
 /// read-only data executable.
 fn two_instances_of_a_program_share_their_text() -> Outcome {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    // (a static program: this test maps it by hand, as the loader of a static program does)
+    let (off, len) = image_entry(bi, b"bin/probe")?;
     let boot = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
     // (the same bytes where this process could write them: an ordinary VMO)
     let writable = vmo(len.div_ceil(4096))?;
@@ -74199,7 +74267,7 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
         .filter(|s| !s.perms.write && s.memsz == s.filesz)
         .map(|s| s.pages().1 - s.pages().0)
         .sum();
-    ensure!(shared > 100, "ctest has text to share: {shared} pages");
+    ensure!(shared > 100, "probe has text to share: {shared} pages");
     // (what is shared, and what is a copy of the process's own that ends read-only, RELRO)
     let read_only: u64 = parsed
         .segments
@@ -92133,6 +92201,13 @@ pub fn app_main() -> i32 {
             || name.starts_with("fetch_")
             || (slice_hash(name) % (slice >> 8)) == (slice & 0xff)
     };
+    // DL8: the programs of the boot image are dynamic. A start from the image finds `libos.so` there; one from a File or from bytes, as the
+    // tests that stand for a shell or a launcher make, is given the one this process holds.
+    if let Ok(image) = boot_image_vmo().and_then(|bi| {
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))
+    }) {
+        rt::spawn::set_interpreter(image);
+    }
     // (the tests that need a fresh machine first, then the rest, each in the order of the list: `FRESH_MACHINE`)
     for (name, test) in tests
         .iter()

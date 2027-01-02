@@ -1,29 +1,15 @@
-// A program written on `os` is linked as `init/`'s are (`init/build.rs`): statically, a static-PIE with RELRO, `-z now` and no text relocation, with a linker
-// map beside it, which `kernel/build.rs` takes the names for `##TRACE` from. Built without the `static` feature (`scripts/build_dynamic.py`, DL1) it is a
-// dynamic program: `libos.so` is its interpreter and its one library (`LIBOS_SO` names the built one to link against), under the same rules and with no copy
-// relocation; the script takes the binary as `<name>-dyn`, and the map is written under that name.
+// A program written on `os` is a dynamic program (DL1, DL8): `libos.so` is its interpreter and its one library (`LIBOS_SO` names the built one to link
+// against, which `scripts/build_dynamic.py` gives), a static-PIE's rules with no copy relocation, and a linker map beside it, which `kernel/build.rs`
+// takes the names for `##TRACE` from.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LIBOS_SO");
-    let (kind, suffix) = if std::env::var_os("CARGO_FEATURE_STATIC").is_some() {
-        (vec!["--no-dynamic-linker".to_string()], "")
-    } else {
-        // (without the library to link against, as under clippy, there is nothing to say about the link)
-        let Ok(libos) = std::env::var("LIBOS_SO") else {
-            return;
-        };
-        println!("cargo:rerun-if-changed={libos}");
-        let args = [
-            "--dynamic-linker=libos.so",
-            "-znocopyreloc",
-            "--hash-style=gnu",
-        ];
-        (
-            args.iter().map(|a| a.to_string()).chain([libos]).collect(),
-            "-dyn",
-        )
+    // (without the library to link against, as under clippy, there is nothing to say about the link)
+    let Ok(libos) = std::env::var("LIBOS_SO") else {
+        return;
     };
-    let common = [
+    println!("cargo:rerun-if-changed={libos}");
+    for arg in [
         "-pie",
         "-zrelro",
         "-znow",
@@ -32,8 +18,11 @@ fn main() {
         "-zpack-relative-relocs",
         "--no-relax",
         "--strip-all",
-    ];
-    for arg in common.iter().map(|a| a.to_string()).chain(kind) {
+        "--dynamic-linker=libos.so",
+        "-znocopyreloc",
+        "--hash-style=gnu",
+        &libos,
+    ] {
         println!("cargo:rustc-link-arg={arg}");
     }
     // (`<target>/<triple>/<profile>/build/...`)
@@ -48,7 +37,7 @@ fn main() {
         let name = path.file_stem().unwrap().to_str().unwrap();
         println!(
             "cargo:rustc-link-arg-bin={name}=-Map={}",
-            profile.join(format!("{name}{suffix}.map")).display()
+            profile.join(format!("{name}.map")).display()
         );
     }
 }

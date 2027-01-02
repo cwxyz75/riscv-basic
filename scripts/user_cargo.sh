@@ -34,12 +34,14 @@ if [ "$cmd" = build ] && [ "$dir" = init ]; then
     # (DL6: `libos.so` first, with its own link step and check; `-C libos build` is only its archive)
     python3 "$root/scripts/build_libos.py" "$@"
     (cd "$root/init" && cargo build --locked "$@")
-    # (DL1: the dynamically linked programs, which are linked against the `libos.so` just built, and checked; before the static `apps/`, whose
-    # `oshello` then takes the name back from the dynamic one)
+    # (DL1, DL8: the dynamically linked programs, which are linked against the `libos.so` just built, and checked: `apps/`, the C programs from the
+    # archives `init/` just made, and the loader's fixtures)
     python3 "$root/scripts/build_dynamic.py" "$@"
-    # (DL6: the programs written on the `os` crate)
-    (cd "$root/apps" && cargo build --locked "$@")
-    dir=daemons
+    (cd "$root/daemons" && cargo build --locked "$@")
+    # (DL8: every program is dynamic but the ones `scripts/static_programs.txt` lists)
+    profile=debug
+    for a in "$@"; do [ "$a" = --release ] && profile=release; done
+    exec python3 "$root/scripts/check_pie.py" "$root/target/user/riscv64gc-unknown-riscv-os/$profile" --linkage
 fi
 cd "$root/$dir"
 exec cargo "$cmd" --locked "$@"

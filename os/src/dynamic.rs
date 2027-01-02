@@ -1,4 +1,4 @@
-//! What a dynamic program has of its own: its allocator (the library's heap) and its panic handler. (Statically, `rt` brings both.)
+//! What a program on `os` has of its own: its allocator (the library's heap) and its panic handler.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;

@@ -1,0 +1,41 @@
+# The user programs that are linked statically (DL8), each with its reason. Every other program of a user build is dynamic: its PT_INTERP names
+# `libos.so`. `scripts/check_pie.py` holds a build to this list in both directions and `kernel/build.rs` reads it too. A line is `name: reason`.
+
+# what the kernel starts, before there is any loader service
+init: started by the kernel; it cannot load libraries before it has a loader service
+suite: test: the kernel starts it first in a test boot
+# tests of the kernel's ABI and of the static start
+abi_conformance: test: the kernel's ABI, call by call
+kfuzz: test: random kernel calls
+crash: test: misbehaves towards the kernel and the servers on purpose
+# tests written on `rt` and `proto`, which a dynamic program cannot link until the core seam (DL8 8C) is there for it
+hello: test: drives the launcher's and the process service's protocols and takes resources for the suite
+probe: test: speaks the file and spawn protocols to check what a program's view lets it do
+bomb: test: exhausts kernel objects
+ipchog: test: exhausts channel and port room
+initdemo: test: compiles the session manager's code and drives it
+waitkid: test: reads its startup message and streams as the kernel ABI gives them
+# the system set, which links `rt` and `proto` (goes dynamic in DL8 8E)
+sh: system set: the shell speaks the launcher's and the session's protocols (DL8 8E)
+ping: system set: ICMP echo is the network service's protocol (DL8 8E)
+netinfo: system set: reads the network service's interface state (DL8 8E)
+authd: system set: a daemon (DL8 8E)
+blkd: system set: a daemon (DL8 8E)
+consoled: system set: a daemon (DL8 8E)
+devd: system set: a daemon (DL8 8E)
+devmgr: system set: a daemon (DL8 8E)
+dhcpc: system set: a daemon (DL8 8E)
+fsd: system set: a daemon (DL8 8E)
+launcher: system set: a daemon (DL8 8E)
+memd: system set: a daemon (DL8 8E)
+memfsd: system set: a daemon (DL8 8E)
+netd: system set: a daemon (DL8 8E)
+netdrv: system set: a daemon (DL8 8E)
+netsup: system set: a daemon (DL8 8E)
+pidd: system set: a daemon (DL8 8E)
+procd: system set: a daemon (DL8 8E)
+registryd: system set: a daemon (DL8 8E)
+rngd: system set: a daemon (DL8 8E)
+sessiond: system set: a daemon (DL8 8E)
+unixd: system set: a daemon (DL8 8E)
+volmgr: system set: a daemon (DL8 8E)
