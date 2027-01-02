@@ -700,15 +700,15 @@ pub(crate) fn release_for_exec() {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Timeval {
-    sec: i64,
-    usec: i64,
+    pub(crate) sec: i64,
+    pub(crate) usec: i64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Itimerval {
-    interval: Timeval,
-    value: Timeval,
+    pub(crate) interval: Timeval,
+    pub(crate) value: Timeval,
 }
 
 fn tv_ns(t: &Timeval) -> Option<u64> {
@@ -827,18 +827,18 @@ fn arm_cpu_limits() -> Result<(), c_int> {
 
 #[repr(C)]
 pub struct SigEvent {
-    value: usize,
-    signo: c_int,
-    notify: c_int,
+    pub(crate) value: usize,
+    pub(crate) signo: c_int,
+    pub(crate) notify: c_int,
     /// `sigev_notify_thread_id`, or the function (its first 4 bytes, read as the id only for `SIGEV_THREAD_ID`).
-    un: [usize; 6],
+    pub(crate) un: [usize; 6],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Itimerspec {
-    interval: [i64; 2],
-    value: [i64; 2],
+    pub(crate) interval: [i64; 2],
+    pub(crate) value: [i64; 2],
 }
 
 pub(crate) fn ns_of(t: [i64; 2]) -> Option<u64> {

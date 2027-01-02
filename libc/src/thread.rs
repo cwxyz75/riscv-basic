@@ -149,14 +149,14 @@ pub fn init_main_thread() {
 
 #[repr(C)]
 pub struct Attr {
-    stacksize: u64,
-    detached: c_int,
+    pub(crate) stacksize: u64,
+    pub(crate) detached: c_int,
     /// `PTHREAD_INHERIT_SCHED` (0: the creator's scheduling) or `PTHREAD_EXPLICIT_SCHED` (1: `policy` and `priority`).
-    inherit: c_int,
-    policy: c_int,
-    priority: c_int,
+    pub(crate) inherit: c_int,
+    pub(crate) policy: c_int,
+    pub(crate) priority: c_int,
     /// The lowest address of a stack the program gives (`pthread_attr_setstack`: `stacksize` bytes of it); null: the library's.
-    stackaddr: *mut c_void,
+    pub(crate) stackaddr: *mut c_void,
 }
 
 const EXPLICIT_SCHED: c_int = 1;
@@ -946,10 +946,10 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(a: *mut Attr, state: c_int)
 pub struct Mutex_ {
     /// A plain mutex's 0/1/2 word is the low 32 bits of this (a futex word is 32 bits; RISC-V is little-endian: `plain`); a priority-inheritance mutex's is the whole
     /// 64-bit PI lock word, 8-byte aligned as the kernel wants it (OD289): owner tid in bits 0-61, `OWNER_DIED` bit 62, `WAITERS` bit 63.
-    state: AtomicU64,
-    kind: AtomicU32,
-    count: u32,
-    owner: AtomicUsize,
+    pub(crate) state: AtomicU64,
+    pub(crate) kind: AtomicU32,
+    pub(crate) count: u32,
+    pub(crate) owner: AtomicUsize,
 }
 
 /// The type: `PTHREAD_MUTEX_NORMAL` 0, `RECURSIVE` 1, `ERRORCHECK` 2.
@@ -1143,7 +1143,7 @@ fn owner_of_kind(kind: u32) -> usize {
 
 #[repr(C)]
 pub struct MutexAttr {
-    kind: u32,
+    pub(crate) kind: u32,
 }
 
 #[no_mangle]
@@ -1761,9 +1761,9 @@ pub unsafe extern "C" fn pthread_mutex_consistent(m: *mut Mutex_) -> c_int {
 /// (for a shared condition variable the distance from the condition variable, valid in any process that maps both in one region).
 #[repr(C)]
 pub struct Cond {
-    seq: AtomicU32,
-    state: AtomicU32,
-    mutex: AtomicUsize,
+    pub(crate) seq: AtomicU32,
+    pub(crate) state: AtomicU32,
+    pub(crate) mutex: AtomicUsize,
 }
 
 const C_SHARED: u32 = 1;

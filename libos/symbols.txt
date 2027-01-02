@@ -76,7 +76,6 @@ epoll_wait@LIBOS_1
 error@LIBOS_1
 error_at_line@LIBOS_1
 error_message_count@LIBOS_1
-error_print_progname@LIBOS_1
 eventfd@LIBOS_1
 eventfd_read@LIBOS_1
 eventfd_write@LIBOS_1

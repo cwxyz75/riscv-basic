@@ -17,10 +17,10 @@ const FNM_PERIOD: i32 = 4;
 
 #[repr(C)]
 pub struct Glob {
-    gl_pathc: usize,
-    gl_pathv: *mut *mut c_char,
-    gl_offs: usize,
-    gl_flags: c_int,
+    pub(crate) gl_pathc: usize,
+    pub(crate) gl_pathv: *mut *mut c_char,
+    pub(crate) gl_offs: usize,
+    pub(crate) gl_flags: c_int,
 }
 
 fn has_magic(comp: &[u8], noescape: bool) -> bool {

@@ -152,9 +152,9 @@ pub(crate) extern "C" fn __os_cancel_now() -> ! {
 /// What `pthread_cleanup_push` puts on the thread's stack (`pthread.h`'s `struct __os_cleanup`).
 #[repr(C)]
 pub struct Cleanup {
-    next: usize,
-    routine: extern "C" fn(*mut c_void),
-    arg: *mut c_void,
+    pub(crate) next: usize,
+    pub(crate) routine: extern "C" fn(*mut c_void),
+    pub(crate) arg: *mut c_void,
 }
 
 fn head() -> &'static AtomicUsize {

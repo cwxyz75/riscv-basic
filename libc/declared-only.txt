@@ -1,0 +1,39 @@
+# Declared in libc/include and not exported by oslibc. `scripts/check_libc_surface.py` fails on a name that is declared, not exported and not here,
+# and on a line that no longer belongs. A new line is a decision, not a way past the check.
+
+# `compiler_builtins`' own (oslibc is `no_builtins`): linked into every program, exported once by `libos.so`.
+memcmp
+memcpy
+memmove
+memset
+
+# Not provided: a program that calls one does not link. They are declared so that ported sources which mention them on paths they never take compile
+# (the linker drops those paths). Providing one adds it to the library's surface.
+basename
+cfgetispeed
+cfgetospeed
+cfsetispeed
+cfsetospeed
+chroot
+dirfd
+endgrent
+fchdir
+fdopendir
+gethostbyname
+gethostid
+getnameinfo
+getpriority
+getservbyname
+h_errno
+hstrerror
+inet_aton
+inet_ntoa
+initgroups
+setegid
+seteuid
+setgid
+setpriority
+setuid
+strtoimax
+strtoumax
+ttyname_r

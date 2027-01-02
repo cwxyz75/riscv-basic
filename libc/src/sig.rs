@@ -2178,9 +2178,9 @@ fn on_stack(top: usize, f: &mut dyn FnMut()) {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StackT {
-    sp: usize,
-    flags: c_int,
-    size: usize,
+    pub(crate) sp: usize,
+    pub(crate) flags: c_int,
+    pub(crate) size: usize,
 }
 
 #[no_mangle]
@@ -2948,14 +2948,14 @@ pub fn stream_writev_rights(
 /// number only, so the sender is not known: `si_pid` and `si_uid` are 0 and `si_code` is `SI_USER` (0).
 #[repr(C)]
 pub struct SigInfo {
-    si_signo: c_int,
-    si_errno: c_int,
-    si_code: c_int,
-    _pad: c_int,
-    si_pid: c_int,
-    si_uid: u32,
-    si_value: usize,
-    _rest: [u8; 96],
+    pub(crate) si_signo: c_int,
+    pub(crate) si_errno: c_int,
+    pub(crate) si_code: c_int,
+    pub(crate) _pad: c_int,
+    pub(crate) si_pid: c_int,
+    pub(crate) si_uid: u32,
+    pub(crate) si_value: usize,
+    pub(crate) _rest: [u8; 96],
 }
 
 impl SigInfo {
@@ -3006,9 +3006,9 @@ pub fn sigpipe() {
 
 #[repr(C)]
 pub struct SigAction {
-    handler: Handler,
-    mask: u64,
-    flags: c_int,
+    pub(crate) handler: Handler,
+    pub(crate) mask: u64,
+    pub(crate) flags: c_int,
 }
 
 fn valid(sig: c_int) -> bool {

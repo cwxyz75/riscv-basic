@@ -9,7 +9,6 @@ os_fork_child_entry
 os_fork_child_main
 os_fork_parent
 vfork_prepare
-VFORK_ACTIVE
 VFORK_BUF
 # the targets of the variadic assembly stubs that are no C interface of their own
 vexecl

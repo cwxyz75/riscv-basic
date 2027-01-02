@@ -54,6 +54,9 @@ __os_setjmp_keep:
     fsd fs10, 192(a0)
     fsd fs11, 200(a0)
     tail __os_setjmp_mark
+    .size setjmp, .-setjmp
+    .size _setjmp, .-_setjmp
+    .size __os_setjmp_keep, .-__os_setjmp_keep
 
     .globl longjmp
     .globl _longjmp
@@ -98,6 +101,9 @@ _longjmp:
     li a0, 1
 1:
     ret
+    .size siglongjmp, .-siglongjmp
+    .size longjmp, .-longjmp
+    .size _longjmp, .-_longjmp
 "#,
     mask_saved = const MASK_SAVED_WORD * 8,
 );
