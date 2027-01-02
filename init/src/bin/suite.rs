@@ -41904,8 +41904,8 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
 /// AC1b (P10): a program runs only on the ABI it was built for. Copies of the `hello` image with their note patched (the major one up and one down, the
 /// minor one above the kernel's, and the note's type changed so that it is no longer the ABI note) are each refused by `rt::spawn` with
 /// `AbiMismatch`, before anything is made: the job they were to run in has the counts it had. `map_image`, which a caller that builds the process itself
-/// uses, refuses them too. The unpatched image, spawned the same way into the same job, runs (it exits 3: no stdin or stdout in its startup message, which it
-/// says after the runtime started and the program's own code ran): the negative control.
+/// uses, refuses them too. The unpatched image, spawned the same way into the same job, runs (it exits 1, its count of arguments, with dead ends for its
+/// standard streams: the runtime started and the program's own code ran): the negative control.
 fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     let hello = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(hello != 0, "no hello image was fetched");
@@ -41978,7 +41978,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     wait_ended(p, 3000)?;
     ensure_eq!(
         sys::process_exit_code(p).a1 as i64,
-        3,
+        1,
         "the unpatched program ran to its own exit code"
     );
     sys::handle_close(p);
@@ -43664,6 +43664,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"udpecho".to_vec(),
             b"unixd".to_vec(),
             b"volmgr".to_vec(),
+            b"waitkid".to_vec(),
         ],
         "the programs"
     );
@@ -62164,6 +62165,14 @@ fn devd_serves_null_and_zero() -> Outcome {
         Some(DENIED),
         "nothing can be created in /dev"
     );
+    root.open(b"null", pfl::CREATE | pfl::TRUNCATE, prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?
+        .close();
+    ensure_eq!(
+        code(root.open(b"null", pfl::CREATE | pfl::EXCLUSIVE, prt::WRITE)),
+        Some(pst::EXISTS),
+        "an exclusive create finds the device there"
+    );
     ensure_eq!(
         code(root.open(b"nope", 0, prt::READ)),
         Some(pst::NOT_FOUND),
@@ -73608,9 +73617,9 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
-    // (`spin`, the smallest program there is: what `ctest children` starts two hundred of)
+    // (`waitkid`, which keeps `rt`'s start and so is small: what `ctest children` starts two hundred of)
     let kid: &[u8] = if args.get(1) == Some(&&b"children"[..]) {
-        b"bin/spin"
+        b"bin/waitkid"
     } else {
         b"bin/hello"
     };
@@ -76798,7 +76807,7 @@ fn sockets_bundle(count: u32) -> Result<(u64, Vec<u64>), Detail> {
 /// in it until the last handle of the end goes, when the other ends we kept hear the end.
 fn a_launcher_never_reads_a_bundle() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (off, len) = image_entry(bi, b"bin/crash")?;
     let (bundle, keep) = sockets_bundle(3)?;
     let watch = ok(
         sys::handle_duplicate(bundle, Rights::SAME.0),
@@ -76815,7 +76824,7 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
     let (in_w, in_r) = socket()?;
     let (out_r, out_w) = socket()?;
     let s = Startup::with(
-        &[b"hello"],
+        &[b"crash"],
         &[],
         &[],
         &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Descriptors, 2)],
@@ -76833,7 +76842,7 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
             .map_err(|r| detail_of("CHANNEL", r))?
             .queued_messages,
         1,
-        "the launcher and the program ran and ended, and the message is still there: nobody read it"
+        "the launcher and the program ran and ended (`crash`, which keeps `rt`'s start and never looks at a bundle), and the message is still there: nobody read it"
     );
     // the records' handles are the queue's: they are let go with the last handle of the end
     for &k in &keep {
@@ -76860,7 +76869,7 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
 /// the job holds no process, thread or page after), for a bundle of three records and for one of 600 (three messages).
 fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (off, len) = image_entry(bi, b"bin/crash")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -76873,7 +76882,7 @@ fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
         sys::handle_close(root);
         let (in_w, in_r) = socket()?;
         let s = Startup::with(
-            &[b"hello"],
+            &[b"crash"],
             &[],
             &[],
             &[(Role::Stdin, 0), (Role::Descriptors, 1)],
@@ -76884,7 +76893,7 @@ fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
             .spawn_in(&bytes, &[in_r, bundle], j)
             .map(track)
             .map_err(|_| msg_at(line!()))?;
-        // (the program ends at once, never having looked at the bundle: it has no standard output to say anything on)
+        // (the program ends at once, never having looked at the bundle: `crash` keeps `rt`'s start and, given no mode, only returns)
         sys::handle_close(in_w);
         wait_ended(child, 5000)?;
         sys::handle_close(child);

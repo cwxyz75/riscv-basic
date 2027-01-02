@@ -8,17 +8,12 @@ extern crate alloc;
 #[path = "../prog.rs"]
 mod prog;
 
-use proto::file::rights;
-use rt::fs::Fs;
-use rt::io;
+use oslibc::native::{self, File};
 
 fn copy_stdin(p: &prog::Prog) -> Result<(), i32> {
-    let Some(stdin) = p.stdin else {
-        return Err(1);
-    };
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 8192];
     loop {
-        match io::read(stdin, &mut buf) {
+        match native::read(prog::STDIN, &mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => p.out(&buf[..n])?,
             Err(_) => return Err(1),
@@ -28,42 +23,29 @@ fn copy_stdin(p: &prog::Prog) -> Result<(), i32> {
 
 /// Copy one file; `Ok(false)` means it could not be read (already reported).
 fn copy_file(p: &prog::Prog, path: &[u8]) -> Result<bool, i32> {
-    let Some((base, rel)) = p.base_for(path) else {
-        p.complain(path, "not found")?;
-        return Ok(false);
-    };
-    // (the connection belongs to the program: borrow it without closing it)
-    let mut dir = Fs::new(base);
-    let opened = dir.open(rel, 0, rights::READ);
-    let mut file = match opened {
+    let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
             p.complain(path, prog::why(e))?;
             return Ok(false);
         }
     };
-    let mut offset = 0u64;
-    let result = loop {
-        match file.read(offset, 8192) {
-            Ok(chunk) if chunk.is_empty() => break Ok(true),
-            Ok(chunk) => {
-                offset += chunk.len() as u64;
-                if let Err(c) = p.out(&chunk) {
-                    break Err(c);
-                }
-            }
+    let mut buf = [0u8; 8192];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => p.out(&buf[..n])?,
             Err(e) => {
-                let r = p.complain(path, prog::why(e));
-                break r.map(|()| false);
+                p.complain(path, prog::why(e))?;
+                return Ok(false);
             }
         }
-    };
-    file.close();
-    result
+    }
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
