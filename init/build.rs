@@ -683,6 +683,14 @@ fn main() {
             "cargo:warning=no RISC-V C compiler found (set CC_RISCV): there are no C programs"
         );
     }
+    // DL9: the one C program this script links, statically, into a Rust one: `probe dyncat` is the negative control of the stored `dyncat`, the same source
+    // with its `main` renamed (a program of its own would be 800 KB more of the boot image)
+    let dyncat = Path::new(&dir).join("../tests/dyncat/dyncat.c");
+    watch(&dyncat);
+    let flags = ["-O2".to_string(), "-Dmain=dyncat_main".to_string()];
+    if let Some(a) = build_c_archive("dyncat", &[dyncat], &flags) {
+        println!("cargo:rustc-link-arg-bin=probe={}", a.display());
+    }
     let cports = profile_dir().join("cports");
     std::fs::create_dir_all(&cports).expect("make cports/");
     for (name, archive) in [

@@ -1,0 +1,19 @@
+`dyncat` is a stored dynamic program (DL9 9A): built once, committed, and never rebuilt by a build or a test. It stands for a program somebody else built
+before a server's protocol changed, so rebuilding it takes away what the test shows. Replace it only if the ABI of `libos.so` it binds may change
+(before a release), and say so in the pull request.
+
+  built:      2027-01-02, from `tests/dyncat/dyncat.c` and `libc/crt/crt1.S` of commit ab7416c3c
+  against:    the debug `libos.so` of that commit (`scripts/user_cargo.sh build`); only its names and versions enter the binary
+  compiler:   Homebrew clang 23.1.5; linker: rust-lld (LLD 23.1.6) of nightly-2026-08-21
+  sha256:     af92af2baa1150281c105b12c21ba0b04a3479968a4ff57633913c8aa3d41e33
+  binds:      __libos_start_main, open, read, strlen, write, all at LIBOS_1 (in `libos/released.txt`)
+
+Commands, from the repository's root (`$OUT` = target/user/riscv64gc-unknown-riscv-os/debug, `$LLD` = the nightly's `rust-lld`):
+
+  clang $FL -c libc/crt/crt1.S -o crt1.o
+  clang $FL -c tests/dyncat/dyncat.c -o dyncat.o
+  $LLD -flavor gnu -pie --dynamic-linker=libos.so -e _start crt1.o dyncat.o $OUT/libos.so $OUT/dynamic/libbuiltins.a -z relro -z now -z text
+      -z nocopyreloc -z separate-code -z pack-relative-relocs -z defs --hash-style=gnu --no-relax --strip-all --gc-sections -o tests/dyncat/dyncat
+
+  FL = --target=riscv64-unknown-elf -march=rva23u64 -mabi=lp64d -ffreestanding -nostdlibinc -fPIC -fno-stack-protector -fno-omit-frame-pointer
+       -momit-leaf-frame-pointer -O2 -Wall -Werror -Ilibc/include

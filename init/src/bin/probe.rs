@@ -444,6 +444,90 @@ fn start_dynamic(p: &prog::Prog) -> i32 {
     0
 }
 
+/// `probe stored <path>` (DL9 9A): start the stored `dyncat` of the boot image in `Role::BootImage` on `path`, with this process's `/` and streams. As in
+/// `probe start`, no interpreter is held here, so the program runs under that image's `lib/libos.so`: the suite chooses the library by the image it
+/// gives. The answer is the program's exit status (100 and up: it was not run).
+fn stored(p: &prog::Prog) -> i32 {
+    use proto::startup::{Role, Startup};
+    use rt::abi::rights::Rights;
+    let (Some(bi), Some(root), Some(path)) = (
+        p.env.handle(Role::BootImage),
+        p.env.namespace(b"/"),
+        p.args().get(1),
+    ) else {
+        return 100;
+    };
+    let Some(image) = rt::spawn::boot_entry(bi, b"lib/variant/dyncat") else {
+        return 101;
+    };
+    let mut streams = [None, None, None];
+    let Some(h) = native::socket_handle(prog::STDOUT) else {
+        return 102;
+    };
+    for stream in streams.iter_mut().skip(1) {
+        let d = sys::handle_duplicate(h, Rights::SAME.0);
+        if d.status != 0 {
+            return 103;
+        }
+        *stream = Some(rt::bundle::Stream {
+            handle: d.a1 as u64,
+            tty: false,
+        });
+    }
+    let dir = sys::handle_duplicate(root, Rights::SAME.0);
+    if dir.status != 0 {
+        return 104;
+    }
+    let Ok(bundle) = rt::bundle::standard(streams, None) else {
+        return 105;
+    };
+    let Ok(s) = Startup::with(
+        &[b"dyncat", path],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
+    ) else {
+        return 106;
+    };
+    let Ok(bytes) = s.encode_inline() else {
+        return 107;
+    };
+    let Ok(h) = image.spawn(&bytes, &[bundle, dir.a1 as u64]) else {
+        return 108;
+    };
+    let w = sys::object_wait(h, rt::abi::signals::TERMINATED, sys::clock_get() + 30_000);
+    let code = sys::process_exit_code(h).a1 as i32;
+    sys::handle_close(h);
+    if w.status != 0 {
+        return 109;
+    }
+    code
+}
+
+/// `probe dyncat <path>` (DL9 9A): the static negative control. This is `tests/dyncat/dyncat.c` of this build, linked into `probe` with the C library, so
+/// it carries the file protocol itself. The answer is its exit status (99: built without a C compiler).
+fn dyncat(p: &prog::Prog) -> i32 {
+    #[cfg(have_c)]
+    {
+        extern "C" {
+            fn dyncat_main(argc: core::ffi::c_int, argv: *const *const u8) -> core::ffi::c_int;
+        }
+        let Some(path) = p.args().get(1) else {
+            return 100;
+        };
+        let mut path = path.to_vec();
+        path.push(0);
+        let argv = [c"dyncat".as_ptr().cast(), path.as_ptr(), core::ptr::null()];
+        // SAFETY: `argv` is two NUL-terminated strings, which live through the call, and a null.
+        unsafe { dyncat_main(2, argv.as_ptr()) }
+    }
+    #[cfg(not(have_c))]
+    {
+        let _ = p;
+        99
+    }
+}
+
 prog::entry!(run);
 
 fn run() -> i32 {
@@ -467,6 +551,12 @@ fn run() -> i32 {
     }
     if p.args().first().map(|a| &a[..]) == Some(&b"start"[..]) {
         return start_dynamic(&p);
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"stored"[..]) {
+        return stored(&p);
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"dyncat"[..]) {
+        return dyncat(&p);
     }
     if p.args().first().map(|a| &a[..]) == Some(&b"fd"[..]) {
         return descriptor(&p);

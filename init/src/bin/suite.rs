@@ -9741,6 +9741,8 @@ fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome
         );
     }
     // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    // (an earlier test's dead job may still wait for its burial, which the root's count follows with no event: let it be done before the two readings)
+    usage_quiet(job, R::Jobs, 20_000)?;
     let (jobs_before, _) = job_use(job, R::Jobs)?;
     let (procs, _) = job_use(job, R::Processes)?;
     ensure!(
@@ -15605,6 +15607,140 @@ fn a_dynamic_program_starts_from_every_starter() -> Outcome {
     loader_done(loader)
 }
 
+/// The file [`a_stored_program_survives_a_changed_file_protocol`] reads.
+const DYNCAT_FILE: &str = include_str!("../../../bootfs/home/hello.txt");
+
+/// A read-only connection to the root of the file server `fs`, as a program gets one for its `/`.
+fn dyncat_root(fs: &mut Fs) -> Result<u64, Detail> {
+    fs.clone_conn(prt::READ | prt::ENUMERATE)
+        .map(|c| c.ch)
+        .map_err(|e| msg_e(e, line!()))
+}
+
+/// The stored `dyncat` (`tests/dyncat/`), under the `libos.so` of the boot image `image`, reading from the server `fs`: its exit status and what it said.
+fn stored_dyncat(image: u64, fs: &mut Fs) -> Result<(i64, Vec<u8>), Detail> {
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let dup = ok(sys::handle_duplicate(image, Rights::SAME.0), "dup")?.a1 as u64;
+    let root = dyncat_root(fs)?;
+    let s = Startup::with(
+        &[b"probe", b"stored", b"/home/hello.txt"],
+        &[],
+        &[(b"/", 2)],
+        &[(Role::Descriptors, 0), (Role::BootImage, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, dup, root])
+        .map_err(|_| msg_at(line!()))?;
+    dyncat_ended(p, out_mine, out_theirs)
+}
+
+/// The static `dyncat` of this build (`probe dyncat`) reading from the server `fs`.
+fn static_dyncat(fs: &mut Fs) -> Result<(i64, Vec<u8>), Detail> {
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let root = dyncat_root(fs)?;
+    let s = Startup::with(
+        &[b"probe", b"dyncat", b"/home/hello.txt"],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, root])
+        .map_err(|_| msg_at(line!()))?;
+    dyncat_ended(p, out_mine, out_theirs)
+}
+
+/// The end of a `dyncat`: its status and its output. A refusal is an answer, so one that waits instead fails here.
+fn dyncat_ended(p: u64, out_mine: u64, out_theirs: u64) -> Result<(i64, Vec<u8>), Detail> {
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_theirs);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    Ok((code, out))
+}
+
+/// `got`, held to have printed the file, or to have been refused at its open.
+fn dyncat_held(what: &str, got: (i64, Vec<u8>), reads: bool) -> Outcome {
+    let (code, want): (i64, &[u8]) = if reads {
+        (0, DYNCAT_FILE.as_bytes())
+    } else {
+        (1, b"dyncat: cannot open\n")
+    };
+    if got.0 != code || got.1 != want {
+        println!("  {what}: status {}, want {code}", got.0);
+        print_lines(&got.1);
+        return Err(detail("a dyncat did not end as it should"));
+    }
+    Ok(())
+}
+
+/// DL9 9A, the epic's acceptance: **a dynamic program built before a change to a server protocol it never sees keeps running after it.** The second
+/// `memfsd` and `libos.so` (`proto/variant`) speak a file protocol in which `OPEN` and `READ` are renumbered and a field moved. The stored `dyncat`,
+/// not rebuilt, prints the file under that pair. The negative control, the same source linked statically (into `probe`), carries the protocol itself and is refused.
+/// (A regular file of `memfsd` is read through the File its `OPEN` gives, so of the two changes `OPEN`'s is what a read of it meets.)
+fn a_stored_program_survives_a_changed_file_protocol() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (at, len) = image_entry(bi, b"lib/variant/image")?;
+    let image = rt::spawn::read_bytes(bi, at, len).ok_or_else(|| msg_at(line!()))?;
+    let changed = ok(sys::vmo_create(len.div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write_all(changed, 0, &image),
+        0,
+        "the variant's image"
+    );
+    drop(image);
+    let (old_server, mut old, _) = start_memfsd()?;
+    let (new_server, mut new, _) = start_memfsd_of(b"lib/variant/memfsd", None, &[], None)?;
+    // (the programs as built, before the change: both read)
+    dyncat_held("static, before", static_dyncat(&mut old)?, true)?;
+    dyncat_held("stored, before", stored_dyncat(bi, &mut old)?, true)?;
+    // (after it: the stored program runs on, and the static one does not)
+    dyncat_held("stored, after", stored_dyncat(changed, &mut new)?, true)?;
+    dyncat_held(
+        "static, after (the negative control)",
+        static_dyncat(&mut new)?,
+        false,
+    )?;
+    // (and it is the library that carries the change: with the other half of the pair the stored program is refused too)
+    dyncat_held(
+        "old library, new server",
+        stored_dyncat(bi, &mut new)?,
+        false,
+    )?;
+    dyncat_held(
+        "new library, old server",
+        stored_dyncat(changed, &mut old)?,
+        false,
+    )?;
+    sys::handle_close(changed);
+    old.close();
+    new.close();
+    for p in [old_server, new_server] {
+        wait_ended(p, 30_000)?;
+    }
+    Ok(())
+}
+
 /// `probe start` with `image` as its boot image and a channel of the loader service on `ld`, held to print `want`.
 fn starter_case(ld: u64, image: u64, want: &str) -> Outcome {
     let (out_mine, out_theirs) = socket()?;
@@ -20891,18 +21027,23 @@ fn swap_rig_once<F: FnOnce(&SwapRig) -> Outcome>(small: bool, body: &mut Option<
     let mut held = CloseOnDrop(Vec::new());
     let mut procs = KillProcsOnDrop(Vec::new());
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
-    // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
-    // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
-    let _ = boot_image_vmo()?;
     // (the deferred work of the tests before, by its events, as `av_rig_once`: a level that has not changed for a few naps may be a destruction waiting for its next slice)
     av_quiet();
     reclaim_settle();
     // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
     // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
-    let until = sys::clock_get() + 20_000;
-    while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
-        rt::io::nap(2);
-    }
+    let wait_for_room = || {
+        let until = sys::clock_get() + 20_000;
+        while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+    };
+    wait_for_room();
+    // (the boot image's copy, about 8,400 frames (33 MiB), is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room,
+    // which the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room
+    // is measured, and after the wait above, since while the last test's pad is still being given back the machine has no room for the copy)
+    let _ = boot_image_vmo()?;
+    wait_for_room();
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
@@ -43531,8 +43672,8 @@ use proto::bootimg;
 use proto::launch;
 
 /// A read-only VMO of the boot image, from the kernel-side helper.
-/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about a
-/// thousand pages) for every request, so asking in every test left a dozen copies behind and
+/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about
+/// 8,400 pages, 33 MiB) for every request, so asking in every test left a dozen copies behind and
 /// the suite ran the machine out of memory on a runner whose image was a little larger.
 /// 32-bit FNV-1a of a test's name: which slice of a run it belongs to (`scripts/os_boot_test.py` has the same function).
 fn slice_hash(name: &str) -> u64 {
@@ -44260,8 +44401,18 @@ fn start_memfsd_with(
     env: &[&str],
     loader: Option<u64>,
 ) -> Result<(u64, Fs, u64), Detail> {
+    start_memfsd_of(b"bin/memfsd", job, env, loader)
+}
+
+/// [`start_memfsd_with`] of the server that is the boot image's entry `server`.
+fn start_memfsd_of(
+    server: &[u8],
+    job: Option<u64>,
+    env: &[&str],
+    loader: Option<u64>,
+) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/memfsd")?;
+    let (off, len) = image_entry(bi, server)?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -51416,17 +51567,19 @@ fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
     })
 }
 
-/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a thousand times over, and never
-/// TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What is written is
-/// four bytes after the program's last.)
-fn a_program_written_closed_and_run_a_thousand_times_is_never_busy() -> Outcome {
+/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a hundred times over on each file
+/// server, and never TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What
+/// is written is four bytes after the program's last. No round's result hangs on timing: the server takes its ended writers before it reads the count
+/// (`fileserver`'s `reap_writers`), and an instance's count drops before TERMINATED is raised. A round is a program start, tens of milliseconds under QEMU: a
+/// thousand were over a third of a kernel-only boot's 300 s.)
+fn a_program_written_closed_and_run_over_and_over_is_never_busy() -> Outcome {
     on_both_file_servers("fsdbusyk", |dir, run| {
         write_file(dir, b"p", &run.hello)?;
         let end = run.hello.len() as u64;
         let mut x = dir
             .open(b"p", 0, prt::READ | prt::EXECUTE)
             .map_err(|e| msg_e(e, line!()))?;
-        for i in 0..1000u32 {
+        for i in 0..100u32 {
             let mut w = dir
                 .open(b"p", 0, prt::READ | prt::WRITE)
                 .map_err(|e| msg_e(e, line!()))?;
@@ -74918,13 +75071,18 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
     // (a start of the same size first, on the other connection, so that the launcher's heap has grown to what a start needs: what the heap's pages cost is the
     // launcher's own, once, and is not what is measured)
-    {
+    // (its job's handle is **kept** to the end: a job is counted until its record's last use goes, which its processes' teardown may drop after NO_PROCESSES,
+    // with no event, so a job let go here may or may not be counted below. Held, it is counted, whenever that is)
+    let warm_job = {
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
-        let (status, proc) = ask_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs)?;
+        send_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs, 0)?;
+        let (status, got) = launcher_reply_job(rig.ch2, 9, 10_000)?;
         ensure_eq!(status, 0, "the warm-up start");
-        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+        let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
+        hello_took_every_argument(in_w, out_r, proc)?;
         job_settled(rig.programs, R::Processes, 0)?;
-    }
+        pjob
+    };
     let own_before = ledger_of(rig.own)?;
     let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
@@ -74951,8 +75109,8 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     );
     ensure_eq!(
         job_use(rig.programs, R::Jobs)?.0,
-        1,
-        "the program's job is made"
+        2,
+        "the program's job is made, beside the warm-up's"
     );
     let below = ledger_of(rig.programs)?;
     ensure!(
@@ -74980,11 +75138,11 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 2)?;
     job_settled(rig.programs, R::Processes, 0)?;
     job_settled(rig.programs, R::Pages, 0)?;
-    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    usage_settles(rig.programs, R::Jobs, 1, 20_000)?;
     ensure_eq!(
         ledger_of(rig.programs)?,
         below_before,
-        "the program's job is gone and nothing is left below `programs`"
+        "the program's job is gone and nothing is left below `programs` but the warm-up's"
     );
     // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
     let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
@@ -75009,6 +75167,9 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         0,
         "the launcher ended with its clients"
     );
+    // (and the warm-up's job goes when its handle does: its burial is the collector's, with no event)
+    sys::handle_close(warm_job);
+    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
     for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
         sys::handle_close(h);
     }
@@ -75461,6 +75622,8 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
 /// pad held by the suite for the rest of the boot: every swap test after it found 6,300 pages of room, waited its three times 20 s and failed, and the job was cut at its 10
 /// minutes). Both rigs are made to fail their check of the room the pad left (`RIG_FORCE_PRECOND`), each ends in an error, and the room the machine has is what it was.
 fn a_rig_that_ends_before_its_body_gives_back_what_it_made() -> Outcome {
+    // (the swap rig keeps the boot image's copy, 33 MiB: fetched before `before` is measured, or it counts as not given back)
+    let _ = boot_image_vmo()?;
     let room = || {
         av_quiet();
         reclaim_settle();
@@ -81909,7 +82072,8 @@ fn jobs_do_not_leak() -> Outcome {
     }
     job_settled(top, R::Processes, 0)?;
     job_is(top, R::Pages, 0)?;
-    job_is(top, R::Jobs, 0)?;
+    // (a job is counted until its burial, which on another hart may still be under way: no event)
+    usage_settles(top, R::Jobs, 0, 5000)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -84268,11 +84432,12 @@ extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
 }
 
 /// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
-/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 2,000 threads asleep on an
-/// event make such a section about 26 KiB; 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
-/// each.
+/// hart's section back before the sleep (`CallCx::park`). A held section is about 12.5 KiB (`THREAD_SECTION_BYTES`), 3 frames, whatever the thread count
+/// (HR1), 1.5 times the two-frame allowance; the sleepers are there so that a section that grows with the threads again would show too (at 8 bytes a
+/// thread, over 3 frames). 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames each.
+/// 1,500 sleepers, not 2,000: with 2,000 the threads took all but 2.5 MiB of the 256 MiB machine's free memory, and a slower runner's spawns ran out.
 fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
-    const SLEEPERS: u64 = 2000;
+    const SLEEPERS: u64 = 1500;
     const BLOCKED: u64 = 128;
     const STACK: u64 = 4 * 4096;
     const ALL: u64 = SLEEPERS + 2 * BLOCKED;
@@ -87767,6 +87932,10 @@ pub fn app_main() -> i32 {
             a_dynamic_program_starts_from_every_starter,
         ),
         (
+            "a_stored_program_survives_a_changed_file_protocol",
+            a_stored_program_survives_a_changed_file_protocol,
+        ),
+        (
             "a_daemon_linked_dynamically_serves_and_refuses_for_memory",
             a_daemon_linked_dynamically_serves_and_refuses_for_memory,
         ),
@@ -88833,7 +89002,7 @@ pub fn app_main() -> i32 {
         ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
         ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
         ("the_file_can_be_written_when_the_last_instance_ends", the_file_can_be_written_when_the_last_instance_ends),
-        ("a_program_written_closed_and_run_a_thousand_times_is_never_busy", a_program_written_closed_and_run_a_thousand_times_is_never_busy),
+        ("a_program_written_closed_and_run_over_and_over_is_never_busy", a_program_written_closed_and_run_over_and_over_is_never_busy),
         (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
@@ -92048,7 +92217,7 @@ pub fn app_main() -> i32 {
         "a_file_open_for_writing_refuses_to_run",
         "a_running_program_can_be_replaced_by_rename",
         "the_file_can_be_written_when_the_last_instance_ends",
-        "a_program_written_closed_and_run_a_thousand_times_is_never_busy",
+        "a_program_written_closed_and_run_over_and_over_is_never_busy",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",

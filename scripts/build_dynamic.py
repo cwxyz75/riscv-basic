@@ -4,6 +4,7 @@ cargo's (`--release`). The outputs go beside the other programs (`target/user/<t
 
   * the programs written on the `os` crate (`apps/`), which cargo links against the built `libos.so` (`apps/build.rs`, `LIBOS_SO`);
   * the C programs, `ctest`, `forkbomb` and the ports, from the archives `init/build.rs` compiled (`cports/`), each linked with `libc/crt/crt1.S`;
+  * DL9's changed-protocol pair, `variant/libos.so` and `variant/memfsd`;
   * the loader's tests' fixtures (`libc/tests/c/dyn/`): `cdyn` with two libraries of its own, `dyntest`, `dynmissing`, `dynversion`, and `dlopen`'s
     (DL7): `dltest` with the modules it loads, a Lua C module and an SQLite extension.
 
@@ -23,6 +24,8 @@ ROOT = build_libos.ROOT
 C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn", "dyntest", "dynmissing", "dynversion",
              # DL7: `dlopen`'s tests, and what Lua loads
              "libplugdep.so", "libplug.so", "libglob.so", "libmiss.so", "libbigtls.so", "dltest", "lua-hello.so")
+# DL9: what `build_variant` leaves
+VARIANT = ("variant/libos.so", "variant/memfsd")
 # the C programs `init/build.rs` compiles, one archive each in `cports/` (`ctest`'s has `pts` beside it where the suite's sources were fetched)
 PORTS = ("ctest", "forkbomb", "lua", "sqlite3", "busybox", "kilo", "gzip")
 # made where SQLite's sources have been fetched (`make suite-sources`)
@@ -94,6 +97,22 @@ def build_system(out, argv):
         bad += [f"{name}: {m}" for m in check_pie.problems_of(data)[0] + check_pie.system_problems(name, data)]
     if bad:
         sys.exit("build_dynamic:\n" + "\n".join(bad))
+
+
+def build_variant(out, argv):
+    """DL9 9A: `libos.so` and `memfsd` with the file protocol changed (`proto/variant`), for the protocol-change test alone: `<out>/variant/`. Each is built
+    in a target directory of its own, so that the feature unifies into nothing else, and always release builds optimised for size: the boot image holds them."""
+    target_dir = os.path.join(os.path.dirname(os.path.dirname(out)), "variant")
+    env = {**os.environ, "CARGO_TARGET_DIR": target_dir, "CARGO_PROFILE_RELEASE_OPT_LEVEL": "s"}
+    args = ["--release", "--features", "proto/variant"]
+    build_libos.run([sys.executable, os.path.join(ROOT, "scripts", "build_libos.py"), *args], env=env)
+    build_libos.run([os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "daemons", "build", "--bin", "memfsd", *args], env=env)
+    at = os.path.join(out, "variant")
+    os.makedirs(at, exist_ok=True)
+    for name in ("libos.so", "memfsd"):
+        new, old = os.path.join(target_dir, build_libos.TARGET, "release", name), os.path.join(at, name)
+        if not (os.path.exists(old) and filecmp.cmp(new, old, shallow=False)):
+            shutil.copy(new, old)
 
 
 def build_builtins(out, work):
@@ -218,6 +237,7 @@ def main(argv):
     try:
         build_rust(out, argv)
         build_system(out, argv)
+        build_variant(out, argv)
         c = build_c(out, work)
         names = C_OUTPUTS + PORTS + (SQLITE_OUTPUTS if has_sqlite() else ()) if c else ()
         fixtures = {n: check_pie.FIXTURES[n] for n in names if n in check_pie.FIXTURES}
@@ -234,10 +254,10 @@ def main(argv):
             new, old = os.path.join(work, name), os.path.join(out, name)
             if not (os.path.exists(old) and filecmp.cmp(new, old, shallow=False)):
                 shutil.copy(new, old)
-        made = names + apps() + check_pie.SYSTEM_PROGRAMS
+        made = names + apps() + check_pie.SYSTEM_PROGRAMS + VARIANT
     finally:
         # (a build or check that fails, or that could not be made, leaves nothing behind for a later step to take)
-        for name in C_OUTPUTS + PORTS + SQLITE_OUTPUTS + apps() + check_pie.SYSTEM_PROGRAMS:
+        for name in C_OUTPUTS + PORTS + SQLITE_OUTPUTS + apps() + check_pie.SYSTEM_PROGRAMS + VARIANT:
             if name not in made and os.path.exists(os.path.join(out, name)):
                 os.remove(os.path.join(out, name))
 

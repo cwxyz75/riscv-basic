@@ -1897,7 +1897,7 @@ pub fn uncharged_peak() -> u64 {
     0
 }
 
-/// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section has room for a wake of every thread there is, and a program decides
+/// **No call sleeps holding a section of its hart's** (`CallCx::park`): such a section holds a call's full rooms, and a program decides
 /// how long the sleep is and how many threads are in it. Asked at every point a thread blocks.
 #[track_caller]
 fn assert_no_hart_section() {
