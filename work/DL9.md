@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: L
 epic: dynamic
-blocked_by: [DL7, DL8]
+blocked_by: [DL8]
 refs: [DL0, DL1, DL8, OD423, OD128, D21, FZ1, OD454]
 ---
 

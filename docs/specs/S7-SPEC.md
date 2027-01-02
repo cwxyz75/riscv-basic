@@ -487,3 +487,12 @@ It changes sections 1 and 5.
 3. The environment strings `STDIN=tty`, `STDOUT=tty` and `STDERR=tty` are withdrawn. No program sets them and none reads them; a
    program that finds one in its environment gives it no meaning. The role `Stderr` is withdrawn with `STDIN` and `STDOUT` (S4-SPEC,
    amendment of 2026-12-30 (sixth)).
+
+## Amendment 2027-01-02: C programs are dynamic programs, `dlopen`, and the withdrawn stderr role (DL7, DL8, OT6) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the sentences proposed in the plan of the `dynamic` work and those found out of date by the one-table and `dlopen` work to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+1. **Section 3, "S7a adds: a `Role::Stderr` ... and the environment entry `STDIO=tty` set by the shell"**, no longer holds: neither exists. A program's descriptors, and which of them is the terminal, come from its bundle (the amendments of 2026-12-20 and 2026-12-30).
+2. **Section 5, "Link model (H1)".** The C programs, the ports among them, are dynamic programs: each is linked with `libc/crt/crt1.S`, `libos.so` and the compiler's builtins, not through `init/link.ld` with its own copy of the C library. In section 6, "the Rust link makes `bin/lua`" is the same link.
+3. **Constructors.** In section 1, "no `.init_array` constructors" no longer holds: a dynamic program's init arrays run before `main`, and its fini arrays at `exit`.
+4. **`dlopen`.** The amendment of 2026-12-17 names sections 1 and 7. "No `dlopen`" is also in section 6, twice, and is replaced there too: `lua` loads C modules and `sqlite3` loads extensions with `dlopen`. `popen` is still absent. In a static program every `dlopen` fails.

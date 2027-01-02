@@ -864,3 +864,14 @@ It changes sections 9 and 14.
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("Please update all those 'stale-specs' problems"). It makes the text say what the code does after the `ipc-kernel` and `sockets` epics; it changes no behaviour. The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 It makes the section on the network (the bullet "**Shape:**") agree with the amendment of USER-VIEW-SPEC of 2026-12-20 (second), item 3, which the owner approved with the drafts of that day. "A process without [the handle to the stack's socket service] cannot name the network at all" stays true of *making* a socket. A program that **receives** a network socket, by inheritance across `fork` or `exec` or passed with `SCM_RIGHTS`, can use that socket; it cannot make a new one, and `socket()` fails with `EACCES`.
+
+## Amendment 2027-01-02: who links `libos.so`, and what the system set uses of it (OD423, OD527, OD528) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the replacement proposed for the second bullet of the amendment of 2026-12-17 (second) and the plan of the `dynamic` work to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+In the amendment of 2026-12-17 (second), "The two runtime layers of section 14 become one shared object for programs (`libos.so`) and the static server runtime for the system set (`rt::service`, `svc`, `proto`)." is replaced by this.
+
+1. **Every program links `libos.so` dynamically,** but for those the kernel starts (`init`; in a test boot, the test suite) and the test programs that are written on `rt` and `proto` directly or exercise the kernel's ABI itself.
+2. **The system set** links `rt`, `svc` and `proto` statically and uses the library's system surface (`LIBOS_SYSTEM`), which is version-locked to the boot image and is no interface.
+3. **A daemon uses nothing else of the library** but the compiler's `mem*` names, and never enters its C layer.
+4. **Where this lives (sections 14 and 16).** `libos` builds `libos.so`; `os` is what Rust programs are written on; `dynload` is the loader's pure half; `rtcore` defines the system surface; `apps/` holds the ordinary programs.

@@ -1802,3 +1802,11 @@ It adds to sections 8.1 to 8.4 what SC3 built, so that `shutdown(SHUT_RD)` of a 
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-29** ("Yes, append it", answering the text below). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 In the memory table, the row "TIME-WAIT records, the loopback queue, challenge-ACK and RST limiters" reads "TIME-WAIT records, the loopback queue and the RST limiter"; a connection's own reply limiter is part of its record.
+
+## Amendment 2027-01-02: `httpd` and `fetch` are programs of the C library (DL8) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the note that sections 10.1 and 10.2 no longer matched once the ordinary tools moved to `apps/` to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+1. **Section 10.1, "A native program (`init/src/bin/httpd.rs`) on `rt::net` and `rt::fs`"**, becomes: a program of `apps/`, written on the `os` crate, which uses the C library's sockets and files. Its parser is `http1` as before. It waits for its listener and connections on one `epoll` set, not on a port as item 17 of the amendment of 2026-12-15 has it.
+2. **What confines it.** It serves the path `/www` of its namespace, with whatever is mounted below it, and no longer through the `/www` directory handle alone: it refuses a `..` segment and opens a file refusing a symbolic link anywhere in the path, so that nothing outside `/www` is served. Its authority is that of its whole view.
+3. **Section 10.2, "a native program"**, is the same: `fetch` is written on `os` and resolves a name with the C library's resolver, which `--dns` points at another server.
