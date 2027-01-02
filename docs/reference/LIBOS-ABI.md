@@ -64,6 +64,10 @@ Panics inside the library have no file and line (`-Zlocation-detail=none` on the
 `ProgramImage` (the program, from its first byte) and `LoaderService` (`proto::ldsvc`). It runs on the process's one thread before any code of the
 program (`libos/src/loader.rs`; the pure half is the crate `dynload`).
 
+- **Which `libos.so` (DL8, OD525).** The one its starter holds (`rt::spawn::set_interpreter`: the launcher, for its clients' programs). A starter that
+  holds none and starts a program that is an entry of a boot image (`rt::spawn`'s one-shot calls: `init`, `sessiond`, `netsup`, `volmgr`, `devmgr`) takes
+  that image's `lib/libos.so`; from an image with none, and for a client's File or VMO, the start is refused (`BadElf`).
+
 - **What it maps.** The program, then the `DT_NEEDED` closure, breadth-first, each library asked of the service by its bare name. `libos.so` and
   `libsys.so` are there already and never asked for. A program with no `LoaderService` loads nothing else. Code and read-only data are mapped from
   the image itself (so they are shared); data and RELRO are new memory, read from it. Every image is mapped with `MAY_WAIT`.
