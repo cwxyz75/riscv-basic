@@ -16,6 +16,7 @@ fails unless all are there as `FIXTURES` says. `--stats` prints, for each progra
 import os
 import struct
 import sys
+import tempfile
 
 PROGRAMS_SKIP = {"build", "deps", "examples", "incremental"}
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_GNU_RELRO = 1, 2, 3, 0x6474E552
@@ -392,12 +393,21 @@ def program_problems(path, name):
     if parse(data) is None:
         return ["not an ELF file"]
     phs = parse(data)[1]
-    bad = problems_of(data)[0] + private_problems(name, data)
+    bad = problems_of(data)[0] + private_problems(name, data) + system_problems(name, data)
+    bad += loader_problems(dynamic_tags(data, phs)[0])
     if not any(p[0] == PT_INTERP for p in phs):
         bad.append("no PT_INTERP")
     tags, needed = dynamic_tags(data, phs)
     if [string_at(data, phs, tags, n) for n in needed] != [b"libos.so"]:
         bad.append("DT_NEEDED is not libos.so alone")
+    return bad
+
+
+def loader_problems(tags):
+    """What `dynload` refuses of a module: DT_INIT, DT_FINI, DT_REL, and no GNU hash table."""
+    bad = [f"{what}, which the loader refuses" for tag, what in ((DT_INIT, "DT_INIT"), (DT_FINI, "DT_FINI"), (DT_REL, "DT_REL")) if tag in tags]
+    if DT_GNU_HASH not in tags:
+        bad.append("no DT_GNU_HASH (link with --hash-style=gnu)")
     return bad
 
 
@@ -422,11 +432,7 @@ def fixture_problems_of(name, data, want):
     soname = string(tags[DT_SONAME]) if DT_SONAME in tags else None
     if not want.program and soname != name.encode():
         bad.append(f"DT_SONAME is {soname}")
-    for tag, what in ((DT_INIT, "DT_INIT"), (DT_FINI, "DT_FINI"), (DT_REL, "DT_REL")):
-        if tag in tags:
-            bad.append(f"{what}, which the loader refuses")
-    if DT_GNU_HASH not in tags:
-        bad.append("no DT_GNU_HASH (link with --hash-style=gnu)")
+    bad += loader_problems(tags)
     for has, tag, what in ((want.init, DT_INIT_ARRAY, "DT_INIT_ARRAY"), (want.fini, DT_FINI_ARRAY, "DT_FINI_ARRAY")):
         if has and tag not in tags:
             bad.append(f"no {what}")
@@ -577,6 +583,14 @@ def self_test():
     for what in ("DT_NEEDED", "DT_GNU_HASH", "DT_INIT_ARRAY", "DT_FINI_ARRAY", "PT_TLS", "relocation of type"):
         assert any(what in m for m in module), (what, module)
     assert any("not built" in m for m in fixture_problems(os.path.dirname(os.path.abspath(__file__)))), "no fixture is a script"
+
+    # an ordinary program is held to the loader's tables and binds no system surface
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(dynamic(version=b"LIBOS_SYSTEM"))
+        f.flush()
+        said = program_problems(f.name, "lua")
+    assert any("needs LIBOS_SYSTEM" in m for m in said) and any("DT_GNU_HASH" in m for m in said), said
+    assert any("DT_FINI" in m for m in loader_problems({DT_FINI: 0, DT_GNU_HASH: 0}))
 
     listed, said = static_list("# c\ninit: why\n\nsh: why\n")
     assert listed == {"init": "why", "sh": "why"} and said == []

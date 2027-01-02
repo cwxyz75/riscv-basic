@@ -124,13 +124,22 @@ pub fn app_main() -> i32 {
         &[b"launcher"],
         &[],
         &[],
-        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+        // (the boot image: where the launcher takes `libos.so` from for the dynamic programs its clients ask it to start, DL8)
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+        ],
     )
     .or_abort("startup message");
     let Ok(lbytes) = launcher_startup.encode_inline() else {
         return 11;
     };
-    let Ok(_launcher_proc) = launcher_img.spawn(&lbytes, &[launcher_end, programs]) else {
+    let Ok(launcher_image) = rt::spawn::interpreter_image(image_vmo) else {
+        return 11;
+    };
+    let Ok(_launcher_proc) = launcher_img.spawn(&lbytes, &[launcher_end, programs, launcher_image])
+    else {
         return 12;
     };
     // Start the filesystem server the same way: it gets its root channel and the boot image.
