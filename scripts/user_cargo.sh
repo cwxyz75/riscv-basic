@@ -4,6 +4,8 @@
 #
 # `libos/` (DL6) is the third package: `build` runs `scripts/build_libos.py`, which links `libos.so` from its static archive and checks it.
 #
+# `apps/` (DL6) holds the programs written on the `os` crate.
+#
 # User space is two packages (FA2): `init/` (the tools, the tests and the ports) and `daemons/` (the 20 daemons, whose dependency closure
 # `scripts/alloc_check.py` keeps free of `alloc`). Both build into `target/user/`, so the boot image's programs keep their names and place.
 # `build` builds both; any other command runs in `init/`, or in the directory `-C` names. User space is built from inside the package, on the pinned nightly of `init/rust-toolchain.toml`, for our own target (`targets/`) with `-Z build-std`
@@ -30,6 +32,8 @@ if [ "$cmd" = build ] && [ "$dir" = init ]; then
     # (DL6: `libos.so` first, with its own link step and check; `-C libos build` is only its archive)
     python3 "$root/scripts/build_libos.py" "$@"
     (cd "$root/init" && cargo build --locked "$@")
+    # (DL6: the programs written on the `os` crate)
+    (cd "$root/apps" && cargo build --locked "$@")
     dir=daemons
 fi
 cd "$root/$dir"

@@ -39,6 +39,7 @@ mod misc;
 mod msg;
 pub mod native;
 mod netdb;
+mod osabi;
 mod peercred;
 mod pids;
 mod poll;
@@ -72,4 +73,4 @@ mod wallclock;
 mod wchar;
 mod words;
 
-pub use start::run_main;
+pub use start::{__libos_start_main, run_main, Main};

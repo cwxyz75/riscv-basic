@@ -83,6 +83,9 @@ jobs:
       - run: python3 scripts/check_libc_surface.py --self-test
       - run: python3 scripts/ci_changes.py --self-test
       - run: python3 scripts/check_libos.py --self-test
+      # DL6: the `os` crate's declarations are the library's exports and signatures, and the programs on it depend on it alone
+      - run: python3 -I scripts/check_os.py --self-test
+      - run: python3 -I scripts/check_os.py
 
   # CI's QEMU (TEST-TOOLS.md, "CI's QEMU"): the release pinned in .github/actions/install-qemu/build-qemu.sh, built from its tarball
   # and kept in the Actions cache. Every job that boots needs this one and restores the entry (failing if it is not there, never

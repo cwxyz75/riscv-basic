@@ -38,7 +38,7 @@ help:
 # CI's two halves stay inside a job's budget (TESTING.md, "Budgets"): `kcore` and the crates whose tests build it (`host`), and every other crate
 # (`build (release)`). A crate of `test` goes in exactly one of the two lists (`scripts/check_job_coverage.py`).
 COMPILE_PKGS_KCORE := -p kcore -p ksys -p klock -p unixshim
-COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p os -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 compile-tests: compile-tests-kcore compile-tests-rest
 
@@ -54,7 +54,7 @@ compile-models:
 	python3 scripts/check_models.py
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p os -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
 	cargo test -p falloc --release --test insert_reserved
 	python3 home/scripts/verify_demo_images.py
@@ -70,13 +70,16 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p dynload -p os -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
 	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
+	# (DL6: `os` and the programs written on it, as they are built and as a dynamic program builds them)
+	scripts/user_cargo.sh -C apps clippy --no-deps -p apps -p os -- -D warnings
+	scripts/user_cargo.sh -C apps clippy --no-deps -p os -- -D warnings
 	# (DL6: `libos.so`'s package, the same)
 	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
@@ -1614,6 +1617,9 @@ docs-check:
 	python3 -I scripts/alloc_check.py --self-test
 	# DL6: the C library surface check reports planted faults (the check itself is part of `build`: it needs the built library and clang)
 	python3 scripts/check_libc_surface.py --self-test
+	# DL6: the `os` crate's declarations are the library's exports and signatures, `os.h` is generated, and `apps/` depends on `os` alone
+	python3 -I scripts/check_os.py --self-test
+	python3 -I scripts/check_os.py
 	# LA2 (OD326 (3)): the take sites of the covered lock classes may not grow (docs/reference/LOCK-ALLOW.md), and the checker's own tests
 	python3 -I scripts/lock_census.py sites
 	python3 -I scripts/lock_census.py --self-test

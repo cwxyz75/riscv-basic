@@ -2863,7 +2863,13 @@ fn print_trace() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("##PANIC user program: {}", info);
+    die(format_args!("{info}"))
+}
+
+/// A program's end on a panic: the `##PANIC` line, the `##TRACE` line and exit status 101. The panic handler, and the library's `os_panic` (DL6) for a
+/// program with a handler of its own.
+pub fn die(why: fmt::Arguments<'_>) -> ! {
+    println!("##PANIC user program: {}", why);
     print_trace();
     sys::exit(101)
 }

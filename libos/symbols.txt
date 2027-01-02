@@ -7,6 +7,7 @@ __assert_fail@LIBOS_1
 __cpu_count@LIBOS_1
 __errno_location@LIBOS_1
 __fpurge@LIBOS_1
+__libos_start_main@LIBOS_1
 __os_cleanup_pop@LIBOS_1
 __os_cleanup_push@LIBOS_1
 __os_setjmp_keep@LIBOS_1
@@ -281,6 +282,8 @@ optarg@LIBOS_1
 opterr@LIBOS_1
 optind@LIBOS_1
 optopt@LIBOS_1
+os_debug_print@LIBOS_1
+os_panic@LIBOS_1
 pathconf@LIBOS_1
 pause@LIBOS_1
 pclose@LIBOS_1

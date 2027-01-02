@@ -5,9 +5,8 @@ use core::ffi::{c_char, c_int};
 use core::sync::atomic::Ordering;
 use proto::startup::Role;
 
-extern "C" {
-    fn main(argc: c_int, argv: *mut *mut c_char) -> c_int;
-}
+/// A program's `main`, as the exported start takes it.
+pub type Main = unsafe extern "C" fn(argc: c_int, argv: *mut *mut c_char) -> c_int;
 
 static PROG_NAME: core::sync::atomic::AtomicPtr<c_char> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -36,16 +35,29 @@ fn leak_array(items: &[falloc::FVec<u8>]) -> *mut *mut c_char {
     v.leak().as_mut_ptr()
 }
 
-extern "C" fn call_main(arg: usize) -> c_int {
-    // SAFETY: `arg` points to the `(argc, argv)` pair `run_main` keeps alive for the call.
-    let (argc, argv) = unsafe { *(arg as *const (c_int, *mut *mut c_char)) };
-    // SAFETY: `main` is the C program's entry point.
-    unsafe { main(argc, argv) }
+/// The one start of a program on the library (DL6): set the process up from its startup message and descriptor bundle, run `main`, run the `atexit`
+/// handlers, flush the streams, and exit with what `main` answered. A dynamic program's `_start` (C's `crt1`, the `os` crate's) jumps here.
+///
+/// # Safety
+/// Called once, by the program's entry, with its `main`; nothing of the library may have run before.
+#[no_mangle]
+pub unsafe extern "C" fn __libos_start_main(main: Main) -> ! {
+    // SAFETY: as this function's contract says.
+    rt::sys::exit(unsafe { start(main) })
 }
 
-/// Start the C program: the exit status of `main`, after the `atexit` handlers have run (the
-/// runtime's entry then exits with it).
+/// [`__libos_start_main`] for a program whose `main` is linked beside the library: answers the exit status, which the runtime's entry exits with.
 pub fn run_main() -> i32 {
+    extern "C" {
+        fn main(argc: c_int, argv: *mut *mut c_char) -> c_int;
+    }
+    // SAFETY: `main` is the C program's entry point, and this is the program's start.
+    unsafe { start(main) }
+}
+
+/// # Safety
+/// As [`__libos_start_main`].
+unsafe fn start(main: Main) -> i32 {
     // (first: the depth is in the thread's block, which this makes if the starter gave none)
     crate::thread::init_main_thread();
     // (the library's own start is an entry: it takes its locks)
@@ -141,7 +153,8 @@ pub fn run_main() -> i32 {
     };
     drop(entry);
     // main runs on the main stack the spawner made (8 MiB, grow-down: KLIM4)
-    let code = call_main(&(env.startup.args.len() as c_int, argv) as *const _ as usize);
+    // SAFETY: `argv` is the array above, and `main` the program's.
+    let code = unsafe { main(env.startup.args.len() as c_int, argv) };
     crate::stdlib::run_atexit();
     let _entry = crate::sig::enter();
     crate::file::flush_all();
