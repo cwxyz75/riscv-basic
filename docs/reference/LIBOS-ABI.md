@@ -98,7 +98,7 @@ Panics inside the library have no file and line (`-Zlocation-detail=none` on the
 `ProgramImage` (the program, from its first byte) and `LoaderService` (`proto::ldsvc`). It runs on the process's one thread before any code of the
 program (`libos/src/loader.rs`; the pure half is the crate `dynload`).
 
-- **Which `libos.so` (DL8, OD525).** The one its starter holds (`rt::spawn::set_interpreter`: the launcher, for its clients' programs). A starter that
+- **Which `libos.so` (DL8, OD526).** The one its starter holds (`rt::spawn::set_interpreter`: the launcher, for its clients' programs). A starter that
   holds none and starts a program that is an entry of a boot image (`rt::spawn`'s one-shot calls: `init`, `sessiond`, `netsup`, `volmgr`, `devmgr`) takes
   that image's `lib/libos.so`; from an image with none, and for a client's File or VMO, the start is refused (`BadElf`).
 
@@ -117,8 +117,33 @@ program (`libos/src/loader.rs`; the pure half is the crate `dynload`).
   status -3004 (`rt::EXIT_LOAD_FAILED`; the C library's `wait` shows 127), and `##LOAD <module>: <reason>` on the debug output. For any reason but
   memory the program's standard error also gets `<program>: cannot load: <module>: <reason>`. No code of the program or its libraries has run. The standard
   error line needs the library's own start; if that cannot be had (a job with no room left), the status is the start's and only `##LOAD` is said.
-- **`##TRACE`** writes a return address in the program or a library of it as `<module>+<link address>`; the program's name there is the base name of `argv[0]`, so a
+- **`##TRACE`** (also of a module `dlopen` loaded) writes a return address in the program or a library of it as `<module>+<link address>`; the program's name there is the base name of `argv[0]`, so a
   program started under another name than its file's has its addresses unnamed.
+
+## Loading while the program runs (`<dlfcn.h>`, DL7)
+
+The contract is `dlfcn.h`'s; the code is `libos/src/dl.rs` (what loads) and `libc/src/dlfcn.rs` (the calls). In a static program every `dlopen` fails.
+
+- **Where a module comes from.** A name with a `/` is a file of the process's own namespace, opened for execution (a connection without the
+  EXECUTE right gives a File that cannot be mapped as code, and the load fails); two paths of one file are one module (a library of the program's start, or
+  the program, opened by a path is not known to be that file and is mapped a second time, with data of its own: ask for it by its bare name). A bare name is asked of the
+  loader service, as a `DT_NEEDED` is; a module already loaded under it, or saying it in its `DT_SONAME`, is not asked for again. A library's
+  `DT_NEEDED` names are bare, and asked of the service whatever named the library.
+- **Binding** is the start's: the global scope first, then the load's own (the module and what it needs, breadth-first), every relocation at the
+  load, RELRO sealed before any of its code runs. `RTLD_GLOBAL` adds the load's scope to the global one; `RTLD_LOCAL` (the default) does not.
+- **Lookup.** `dlsym` of a handle searches its scope; of `RTLD_DEFAULT`, or of the program's handle, the global scope; `RTLD_NEXT` what follows the
+  caller's module in the global scope, or, for a module that is not in it, in the scope of the load that brought it. A failure is `dlerror`'s, once,
+  per thread (cut at 255 bytes).
+- **TLS.** A loaded module's thread-local storage is dynamic: every thread there is, and every later one, has its block, from the one allocation that
+  the load makes before the module can be referred to. A module built with initial-exec TLS of its own (or of another loaded module) is refused.
+- **Constructors** run in `dlopen` before it returns, each after those of what it needs, with no lock of the loader's held. One that loads a module
+  itself runs it there; while one thread runs constructors, a `dlopen` on another that has any still to run or to wait for waits for all of them (so a
+  constructor that joins a thread doing that never ends). The libraries of the program's start count as initialised throughout: a `dlopen` from one of
+  their constructors does not run another's early. A cancellation waits until `dlopen` has returned.
+- **A load is all or nothing**: refused (not found, a missing symbol or version, no memory), it leaves nothing loaded and no thread changed.
+- **`dlclose` never unloads.** It counts the `dlopen`s of a handle; one more than there were fails. The destructors run at `exit`, before the
+  start's, the latest loaded module's first.
+- **`DT_PREINIT_ARRAY`** is the program's alone: a loaded library that has one is refused.
 
 ## What every process pays
 

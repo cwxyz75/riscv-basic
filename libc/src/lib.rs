@@ -24,6 +24,7 @@ mod cancel;
 mod compat;
 mod ctype;
 mod descflags;
+mod dlfcn;
 mod errno;
 mod fd;
 mod fdkinds;
@@ -58,7 +59,16 @@ mod sigthread;
 mod socket;
 mod spawn;
 mod start;
+pub use dlfcn::{set_loader, Found, Loader, Opened, Unit};
 pub use start::set_module_arrays;
+// (the loader's locks are the library's: no handler runs on a thread that holds one)
+pub use fd::{open_image, Image};
+pub use sync::{Mutex as LibraryMutex, MutexGuard as LibraryMutexGuard};
+
+/// An entry into the library (what its locks are taken inside), for the loader, which is not a C call.
+pub fn library_entry() -> impl Drop {
+    sig::enter()
+}
 mod stdio;
 mod stdlib;
 mod string;

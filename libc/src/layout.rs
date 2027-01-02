@@ -9,6 +9,16 @@ const fn field_size<T, F>(_: fn(&T) -> &F) -> usize {
 // (a number the code writes by is asserted against itself until the header says otherwise)
 #[allow(clippy::assertions_on_constants, clippy::eq_op)]
 const _: () = {
+    assert!(core::mem::size_of::<crate::dlfcn::DlInfo>() == 32);
+    assert!(core::mem::align_of::<crate::dlfcn::DlInfo>() == 8);
+    assert!(core::mem::offset_of!(crate::dlfcn::DlInfo, fname) == 0);
+    assert!(field_size(|x: &crate::dlfcn::DlInfo| &x.fname) == 8);
+    assert!(core::mem::offset_of!(crate::dlfcn::DlInfo, fbase) == 8);
+    assert!(field_size(|x: &crate::dlfcn::DlInfo| &x.fbase) == 8);
+    assert!(core::mem::offset_of!(crate::dlfcn::DlInfo, sname) == 16);
+    assert!(field_size(|x: &crate::dlfcn::DlInfo| &x.sname) == 8);
+    assert!(core::mem::offset_of!(crate::dlfcn::DlInfo, saddr) == 24);
+    assert!(field_size(|x: &crate::dlfcn::DlInfo| &x.saddr) == 8);
     assert!(core::mem::size_of::<crate::sig::SigAction>() == 24);
     assert!(core::mem::align_of::<crate::sig::SigAction>() == 8);
     assert!(core::mem::offset_of!(crate::sig::SigAction, handler) == 0);

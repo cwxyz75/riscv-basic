@@ -79,7 +79,7 @@ fn static_tls_is_placed_as_the_oracle_places_it() {
     let got: Vec<Option<(u64, u64)>> = got
         .slots
         .iter()
-        .map(|s| s.map(|s| (s.id, s.offset)))
+        .map(|s| s.map(|s| (s.id, s.offset.expect("static"))))
         .collect();
     assert_eq!(got, model);
     assert_eq!(

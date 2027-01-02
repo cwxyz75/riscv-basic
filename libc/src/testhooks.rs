@@ -560,3 +560,10 @@ pub(crate) fn at_hand_over() -> bool {
     }
     hit
 }
+
+/// How many modules the dynamic loader has (DL7): what a `dlopen` that failed must not have changed.
+#[no_mangle]
+pub extern "C" fn __os_test_dl_modules() -> c_int {
+    let _entry = crate::sig::enter();
+    crate::dlfcn::modules() as c_int
+}

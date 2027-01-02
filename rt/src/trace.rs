@@ -99,22 +99,50 @@ pub struct Module {
     pub name: &'static [u8],
 }
 
-static MODULES: AtomicPtr<Module> = AtomicPtr::new(core::ptr::null_mut());
-static MODULE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// A [`Module`] on the list: the loader allocates it before it can no longer fail, and [`add_module`] then links it.
+pub struct Traced {
+    pub module: Module,
+    next: AtomicPtr<Traced>,
+}
 
-/// Name the modules a dynamic loader mapped, once: a return address in one is written as `name+0x<link address>`.
-pub fn set_modules(modules: &'static [Module]) {
-    MODULES.store(modules.as_ptr().cast_mut(), Ordering::Release);
-    MODULE_COUNT.store(modules.len(), Ordering::Release);
+impl Traced {
+    pub const fn new(module: Module) -> Traced {
+        Traced {
+            module,
+            next: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+}
+
+/// The modules named so far, newest first. Only ever grows: a walk (also one from a panic) takes no lock.
+static MODULES: AtomicPtr<Traced> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Name a module a dynamic loader mapped: a return address in it is written as `name+0x<link address>`. Each `Traced` is added once.
+pub fn add_module(traced: &'static Traced) {
+    let mut head = MODULES.load(Ordering::Acquire);
+    loop {
+        traced.next.store(head, Ordering::Relaxed);
+        match MODULES.compare_exchange(
+            head,
+            core::ptr::from_ref(traced).cast_mut(),
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(now) => head = now,
+        }
+    }
 }
 
 /// The module that `at` is in.
 pub fn module_of(at: usize) -> Option<&'static Module> {
-    let n = MODULE_COUNT.load(Ordering::Acquire);
-    if n == 0 {
-        return None;
+    let mut p = MODULES.load(Ordering::Acquire);
+    // SAFETY: every pointer on the list was made from a `&'static Traced`.
+    while let Some(t) = unsafe { p.as_ref() } {
+        if t.module.base <= at && at < t.module.end {
+            return Some(&t.module);
+        }
+        p = t.next.load(Ordering::Relaxed);
     }
-    // SAFETY: `set_modules` was given this many, which live as long as the process.
-    let all = unsafe { core::slice::from_raw_parts(MODULES.load(Ordering::Acquire), n) };
-    all.iter().find(|m| m.base <= at && at < m.end)
+    None
 }

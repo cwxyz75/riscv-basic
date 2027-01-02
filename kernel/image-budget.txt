@@ -2,5 +2,7 @@
 # is resident memory. A rise needs the line changed in the same pull request, with the reason; a fall should be taken. An image with a test overlay
 # (`OS_BOOTFS_OVERLAY`) is not held to it.
 # 2027-01-02 (DL8 8B, before any program is dynamic): debug 40476672, release 27631616, measured, plus 512 KiB.
-debug 41000960
-release 28155904
+# 2027-01-02 (epic dynlink's DL7 merged into epic dynamic): debug 42344448, release 29315072, measured, plus 512 KiB. DL7 adds `lua-dyn`, `sqlite3-dyn`
+# and the loader's test modules beside the static `lua` and `sqlite3`; DL8 8D (ordinary programs dynamic) lowers the figures.
+debug 42868736
+release 29839360
