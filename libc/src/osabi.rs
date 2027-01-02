@@ -32,13 +32,16 @@ pub unsafe extern "C" fn os_panic(text: *const u8, len: usize) -> ! {
     rt::die(format_args!("{text}"))
 }
 
-/// Write `len` bytes (at most [`MESSAGE_MAX`]) to the kernel's debug output. 0, or the kernel's status (negative): a program that was given no debug
-/// resource is refused.
+/// Write `len` bytes to the kernel's debug output. 0, or a status (negative): more than [`MESSAGE_MAX`] bytes are refused (`InvalidArgs`), as is a program
+/// that was given no debug resource.
 ///
 /// # Safety
 /// `text` is null, or readable for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn os_debug_print(text: *const u8, len: usize) -> c_int {
+    if len > MESSAGE_MAX {
+        return rt::abi::status::Status::InvalidArgs as c_int;
+    }
     // SAFETY: as this function's contract says.
     rt::sys::debug_write(unsafe { message(text, len) }).status as c_int
 }

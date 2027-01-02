@@ -29,7 +29,7 @@ MARCH = (
 # `stdout` in a program would split the variable in two)
 LINK = [
     "-z", "relro", "-z", "now", "-z", "text", "-z", "nocopyreloc", "-z", "separate-code", "-z", "pack-relative-relocs", "-z", "defs",
-    "--hash-style=gnu", "--no-relax", "--strip-all",
+    "--hash-style=gnu", "--no-relax", "--strip-all", "--gc-sections",
 ]
 
 
@@ -67,6 +67,32 @@ def build_rust(out, work, argv):
     os.remove(os.path.join(out, "oshello"))
 
 
+def build_builtins(out, work):
+    """The compiler's builtins (`__multi3`, quad-precision arithmetic) as a static archive: `compiler_builtins`' members of the library's own build, with
+    every name `libos.so` exports made local in them. Its members define weak hidden `mem*` and the like beside what they are linked for, and one hidden
+    definition would take the name from the library."""
+    tools = build_libos.llvm_tools()
+    ar = os.path.join(tools, "llvm-ar")
+    at = os.path.join(work, "builtins")
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(at)
+    whole = os.path.join(out, "liblibos.a")
+    names = [n for n in quiet([ar, "t", whole]).stdout.split() if n.startswith("compiler_builtins-")]
+    if not names:
+        sys.exit(f"build_dynamic: no compiler_builtins member in {whole}")
+    build_libos.run([ar, "x", "--output=" + at, whole, *names])
+    exports = os.path.join(work, "exports.txt")
+    with open(os.path.join(ROOT, "libos", "symbols.txt")) as f, open(exports, "w") as g:
+        g.write("".join(l.split("@")[0].strip() + "\n" for l in f if l.strip() and not l.startswith("#")))
+    for n in names:
+        build_libos.run([os.path.join(tools, "llvm-objcopy"), "--localize-symbols=" + exports, os.path.join(at, n)])
+    archive = os.path.join(work, "libbuiltins.a")
+    if os.path.exists(archive):
+        os.remove(archive)
+    build_libos.run([ar, "rcs", archive, *[os.path.join(at, n) for n in names]])
+    return archive
+
+
 def build_c(out, work):
     """The C modules; False without a compiler."""
     clang = find_clang()
@@ -76,6 +102,7 @@ def build_c(out, work):
     march = find_march(clang)
     lld = os.path.join(build_libos.llvm_tools(), "rust-lld")
     libos = os.path.join(out, "libos.so")
+    builtins = build_builtins(out, work)
     src = os.path.join(ROOT, "libc", "tests", "c", "dyn")
 
     def compile(path):
@@ -90,7 +117,8 @@ def build_c(out, work):
 
     def link(name, args):
         made = os.path.join(work, name)
-        build_libos.run([lld, "-flavor", "gnu", *args, *LINK, "-Map=" + os.path.join(out, name + ".map"), "-o", made])
+        # (the builtins after `libos.so`, so that what the library has, `memcpy` among it, is taken from the library)
+        build_libos.run([lld, "-flavor", "gnu", *args, builtins, *LINK, "-Map=" + os.path.join(out, name + ".map"), "-o", made])
         return made
 
     # (the diamond: both libraries need `libos.so`, `libdynb.so` needs `libdyna.so`, and the program needs all three, `libdynb.so` first, so that the order of

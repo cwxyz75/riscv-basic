@@ -3,7 +3,13 @@
 # the standard library, so that the crates both link are compiled once.
 [build]
 target = "../targets/riscv64gc-unknown-riscv-os.json"
-target-dir = "../target/user"
+# (a directory of its own under user space's: its flags, below, are not `init/`'s)
+target-dir = "../target/user/libos-build"
+
+# The library keeps no source file and line with its panic sites (DL6): each was a relocated pointer in its writable RELRO, which every process pays, 12 of a
+# C program's 28 private pages. A `##PANIC` from it says `<redacted>:0:0`; the `##TRACE` line under it still says where (OD510).
+[target.riscv64gc-unknown-riscv-os]
+rustflags = ["-Zlocation-detail=none"]
 
 [unstable]
 build-std = ["core", "alloc", "compiler_builtins"]

@@ -34,6 +34,7 @@ macro_rules! entry {
         unsafe extern "C" fn __os_main(
             argc: core::ffi::c_int,
             argv: *mut *mut core::ffi::c_char,
+            _envp: *mut *mut core::ffi::c_char,
         ) -> core::ffi::c_int {
             let run: fn($crate::Args) -> i32 = $run;
             // SAFETY: the start's own `argc` and `argv`.

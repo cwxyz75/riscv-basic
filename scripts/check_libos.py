@@ -12,6 +12,8 @@
   * inside its budget of private pages: the pages of its writable segments (RELRO, data, bss), which every process that runs it pays (`libos/budget.txt`, a figure for each build profile; a rise needs its line
     changed in the same pull request, with the reason).
 
+  * keeping every released export: each line of `released.txt` beside the symbol list is still in it (the list only grows).
+
 Usage: check_libos.py LIBOS_SO SYMBOLS BUDGET PROFILE | --surface SYMTABS SYMBOLS LOCAL | --self-test. SYMTABS is `llvm-readobj --elf-output-style=GNU
 --symbols` of the archive. Prints the file size, the text pages and the private pages."""
 import os
@@ -98,6 +100,11 @@ def dynamic_symbols(data):
 def listed(text):
     """The `name@NODE` lines of the symbol list."""
     return [l for l in (x.strip() for x in text.splitlines()) if l and not l.startswith("#")]
+
+
+def released_problems(released, symbols):
+    """The released exports the list no longer has at their node."""
+    return [f"released and no longer listed (LIBOS_N only grows): {s}" for s in sorted(set(released) - set(symbols))]
 
 
 def budget_of(text, profile):
@@ -323,6 +330,9 @@ def self_test():
                                   (["open@LIBOS_1"], ["strlen", "gone"], "not defined")):
         assert any(word in m for m in surface_problems(tables, symbols_, local)), (symbols_, local, word)
     assert surface_problems("", [], []), "nothing read is a failure"
+    assert released_problems(["open@LIBOS_1"], symbols) == []
+    for gone in ("gone@LIBOS_1", "__os_hook@LIBOS_1"):
+        assert released_problems([gone], symbols), gone
     assert listed("  # indented\n") == []
     assert listed("# c\n\n a@LIBOS_1 \n") == ["a@LIBOS_1"]
     assert budget_of("# pages\ndebug 12\nrelease 7\n", "release") == 7
@@ -353,6 +363,8 @@ def main(argv):
     with open(budget_file) as f:
         budget = budget_of(f.read(), profile)
     bad, private, text = problems_of(data, names, budget)
+    with open(os.path.join(os.path.dirname(symbols), "released.txt")) as f:
+        bad += released_problems(listed(f.read()), names)
     if bad:
         shown = "\n  ".join(bad[:40])
         sys.exit(f"check_libos: {so}: {len(bad)} problems\n  {shown}")

@@ -38,6 +38,10 @@ static void *run(void *arg) {
     return NULL;
 }
 
+/* (arithmetic the compiler calls its builtins for on RISC-V: `long double` is quad precision in software, and a 128-bit division is a call) */
+static volatile long double quarter = 0.25L;
+static volatile __int128 wide = 1000000, by = 7;
+
 int main(void) {
     printf("init order: %s\n", a_order());
     printf("data: %d self=%d word=%d\n", a_data, a_self == &a_data, words[0] == &a_data);
@@ -49,6 +53,10 @@ int main(void) {
         if (strcmp(*e, "DYN_MARK=here") == 0) seen = 1;
     printf("environ: put=%d seen=%d\n", added, seen);
     fprintf(stdout, "stdout: one stream\n");
+    char copy[16] = {0};
+    volatile size_t len = 6;
+    memcpy(copy, "copied", len);
+    printf("builtins: %d %d %s\n", (int)(quarter * 28), (int)(wide / by), copy);
     pthread_t t;
     if (pthread_create(&t, NULL, run, NULL) != 0 || pthread_join(t, NULL) != 0) {
         printf("no thread\n");

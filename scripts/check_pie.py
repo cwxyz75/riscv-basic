@@ -17,6 +17,7 @@ import sys
 PROGRAMS_SKIP = {"build", "deps", "examples", "incremental"}
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_GNU_RELRO = 1, 2, 3, 0x6474E552
 PF_W = 2
+DT_SYMTAB = 6
 DT_NULL, DT_RELA, DT_RELASZ, DT_TEXTREL, DT_FLAGS = 0, 7, 8, 22, 30
 DT_RELRSZ, DT_RELR = 35, 36
 DT_NEEDED, DT_PLTRELSZ, DT_STRTAB, DT_STRSZ, DT_JMPREL = 1, 2, 5, 10, 23
@@ -178,6 +179,33 @@ def dynamic_problems(data, phs, tags, needed):
     return []
 
 
+# the programs that test the library, which alone may bind its test hooks (`LIBOS_PRIVATE` is no interface: docs/reference/LIBOS-ABI.md)
+TEST_PROGRAMS = ("ctest", "suite")
+
+
+def private_problems(name, data):
+    """A module that is no test of the library and needs `LIBOS_PRIVATE` of it."""
+    parsed = parse(data)
+    tags = dynamic_tags(data, parsed[1])[0] if parsed else {}
+    if name in TEST_PROGRAMS or b"LIBOS_PRIVATE" not in (version_needs(data, parsed[1], tags) or []):
+        return []
+    return ["it needs LIBOS_PRIVATE of libos.so, the library's test hooks"]
+
+
+def dynamic_tags(data, phs):
+    """(the dynamic section's tags, the DT_NEEDED string offsets in order)."""
+    tags, needed = {}, []
+    for p in phs:
+        if p[0] == PT_DYNAMIC:
+            for tag, val in struct.iter_unpack("<QQ", data[p[2] : p[2] + p[4]]):
+                if tag == DT_NULL:
+                    break
+                if tag == DT_NEEDED:
+                    needed.append(val)
+                tags[tag] = val
+    return tags, needed
+
+
 def problems(d, stats=False):
     bad, n = [], 0
     for name in sorted(os.listdir(d)):
@@ -189,15 +217,15 @@ def problems(d, stats=False):
             continue
         n += 1
         b, (relr, rela, count) = problems_of(data)
-        bad += [f"{name}: {m}" for m in b]
+        bad += [f"{name}: {m}" for m in b + private_problems(name, data)]
         if stats:
             print(f"{name}: {count} relocations, packed table {relr} bytes, RELA table {rela} bytes (as RELA they would take {24 * count})")
     return n, bad
 
 
 class Fixture:
-    def __init__(self, needed, program=False, init=True, fini=True, tls=False, relocs=()):
-        self.needed, self.program, self.init, self.fini, self.tls, self.relocs = needed, program, init, fini, tls, relocs
+    def __init__(self, needed, program=False, init=True, fini=True, tls=False, relocs=(), imports=()):
+        self.needed, self.program, self.init, self.fini, self.tls, self.relocs, self.imports = needed, program, init, fini, tls, relocs, imports
 
 
 R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64, R_RISCV_TLS_TPREL64 = 2, 5, 7, 9, 11
@@ -208,7 +236,9 @@ R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64, R_RIS
 FIXTURES = {
     "libdyna.so": Fixture([b"libos.so"], tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
     "libdynb.so": Fixture([b"libdyna.so", b"libos.so"], relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
-    "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_TPREL64)),
+    "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_TPREL64),
+                    # (the compiler's builtins are linked in statically, and must not take `mem*` from the library)
+                    imports=(b"memcpy",)),
     # `apps/oshello` built without the `static` feature: Rust, on `os` alone
     "oshello-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
 }
@@ -221,15 +251,7 @@ def fixture_problems_of(name, data, want):
         return ["not an ELF file"], ""
     _etype, phs = parse(data)
     bad = problems_of(data)[0]
-    tags, needed = {}, []
-    for p in phs:
-        if p[0] == PT_DYNAMIC:
-            for tag, val in struct.iter_unpack("<QQ", data[p[2] : p[2] + p[4]]):
-                if tag == DT_NULL:
-                    break
-                if tag == DT_NEEDED:
-                    needed.append(val)
-                tags[tag] = val
+    tags, needed = dynamic_tags(data, phs)
     string = lambda off: string_at(data, phs, tags, off)
     interp = [data[p[2] : p[2] + p[4]] for p in phs if p[0] == PT_INTERP]
     needed = [string(n) for n in needed]
@@ -253,14 +275,23 @@ def fixture_problems_of(name, data, want):
             bad.append(f"no {what}")
     if want.tls and not any(p[0] == PT_TLS for p in phs):
         bad.append("no PT_TLS")
-    kinds = set()
+    kinds, imported = set(), set()
+    symtab = tags.get(DT_SYMTAB, 0)
     for table, size in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
         where = file_offset(phs, tags.get(table, 0), tags.get(size, 0)) if tags.get(size, 0) else None
         if where is not None:
-            kinds |= {info & 0xFFFFFFFF for _, info, _ in struct.iter_unpack("<QQQ", data[where[0] : where[0] + tags[size]])}
+            for _, info, _ in struct.iter_unpack("<QQQ", data[where[0] : where[0] + tags[size]]):
+                kinds.add(info & 0xFFFFFFFF)
+                sym = file_offset(phs, symtab + (info >> 32) * 24, 24)
+                if sym is not None:
+                    off, _, _, shndx = struct.unpack_from("<IBBH", data, sym[0])
+                    if shndx == 0:
+                        imported.add(string(off))
     missing = [k for k in want.relocs if k not in kinds]
     if missing:
         bad.append(f"no relocation of type {missing}")
+    if [n for n in want.imports if n not in imported]:
+        bad.append(f"it does not import {[n for n in want.imports if n not in imported]}")
     text = lambda names: ", ".join(n.rstrip(b"\0").decode(errors="replace") for n in names) or "none"
     return bad, f"{name}: interpreter {text(interp)}; needs {text(needed)}; libos.so versions {text(versions or [])}"
 
@@ -350,6 +381,8 @@ def self_test():
     assert any("interpreter" in m for m in dyn(interp=b"/lib/ld.so\0"))
     assert any("interpreter" in m for m in dyn(interp=b"libos.so"))
     assert any("needs libos.so" in m for m in dyn(needed=(b"liba.so",)))
+    assert private_problems("cdyn", dynamic(version=b"LIBOS_PRIVATE")) and private_problems("cdyn", dynamic()) == []
+    assert private_problems("ctest", dynamic(version=b"LIBOS_PRIVATE")) == []
     assert any("version" in m for m in dyn(version=b"GLIBC_2.27"))
     assert any("version" in m for m in dyn(version_of=b"liba.so", needed=(b"liba.so", b"libos.so")))
     assert any("copy relocation" in m for m in dyn(copy=True))

@@ -80,6 +80,7 @@ lint-target:
 	# (DL6: `os` and the programs written on it, as they are built and as a dynamic program builds them)
 	scripts/user_cargo.sh -C apps clippy --no-deps -p apps -p os -- -D warnings
 	scripts/user_cargo.sh -C apps clippy --no-deps -p os -- -D warnings
+	scripts/user_cargo.sh -C apps clippy --no-deps -p apps --no-default-features -- -D warnings
 	# (DL6: `libos.so`'s package, the same)
 	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)

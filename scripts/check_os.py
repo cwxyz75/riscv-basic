@@ -114,8 +114,48 @@ def declaration_problems(ffi, sources, symbols):
     return bad
 
 
+# the numbers `os` copies from the headers
+CONSTANT = re.compile(r"^const ((?:O|SEEK|AF|SOCK|EAI|F|E)_?\w*):\s*\w+\s*=\s*(-?\w+);", re.M)
+DEFINE = re.compile(r"^#define\s+(\w+)\s+\(?(-?(?:0x[0-9A-Fa-f]+|\d+))\)?\s*$", re.M)
+
+
+def number(text):
+    text = text.replace("_", "")
+    sign, text = (-1, text[1:]) if text.startswith("-") else (1, text)
+    if text.startswith("0o"):
+        return sign * int(text[2:], 8)
+    if len(text) > 1 and text[0] == "0" and text[1].isdigit():
+        return sign * int(text, 8)
+    return sign * int(text, 0)
+
+
+def constant_problems(sources, headers):
+    have = {name: number(v) for text in headers for name, v in DEFINE.findall(text)}
+    bad, seen = [], 0
+    for text in sources:
+        for name, value in CONSTANT.findall(text):
+            seen += 1
+            if have.get(name) != number(value):
+                bad.append(f"os has {name} = {value}, the headers {have.get(name)}")
+    return bad if seen else ["no constant of os was read"]
+
+
+def fields(text, name):
+    """The field shapes of `struct name`."""
+    body = re.search(r"struct\s+" + name + r"\s*\{(.*?)\n\}", text, re.S)
+    if not body:
+        return None
+    return [shape(t.strip().rstrip(",")) for t in re.findall(r"^\s*(?:pub(?:\(crate\))?\s+)?\w+\s*:\s*([^\n]+?),?$", body.group(1), re.M)]
+
+
+def struct_problems(ffi, sources):
+    theirs = next((f for f in (fields(t, "AddrInfo") for t in sources) if f), None)
+    mine = fields(ffi, "AddrInfo")
+    return [] if mine and mine == theirs else [f"os's AddrInfo is {mine}, the library's {theirs}"]
+
+
 def c_type(t):
-    known = {"c_int": "int", "usize": "size_t", "*const u8": "const char *", "!": "void", "Main": "int (*)(int, char **)", "": "void"}
+    known = {"c_int": "int", "usize": "size_t", "*const u8": "const char *", "!": "void", "Main": "int (*)(int, char **, char **)", "": "void"}
     if t not in known:
         raise ValueError(f"os.h: no C type for {t!r}: add it to c_type")
     return known[t]
@@ -197,6 +237,14 @@ def self_test():
         (ok, {}),
     ):
         assert closure_problems(manifests, sources), (manifests, sources)
+    headers = ["#define O_CREAT 0x40\n#define EAI_AGAIN (-3)\n#define O_CLOEXEC 02000000\n"]
+    good = "const O_CREAT: c_int = 0x40;\nconst EAI_AGAIN: c_int = -3;\nconst O_CLOEXEC: c_int = 0o2000000;\n"
+    assert constant_problems([good], headers) == [], constant_problems([good], headers)
+    for bad in (good.replace("0x40", "0x41"), good.replace("O_CREAT", "O_MADE_UP"), ""):
+        assert constant_problems([bad], headers), bad
+    info = "pub struct AddrInfo {\n    pub ai_flags: c_int,\n    pub ai_addr: *mut c_void,\n}\n"
+    assert struct_problems(info, [info]) == []
+    assert struct_problems(info, [info.replace("c_int", "usize")])
     print("check_os self-test passed")
 
 
@@ -215,6 +263,10 @@ def main(argv):
     if not os.path.isfile(HEADER) or open(HEADER).read() != header(sources):
         bad.append("libc/include/os.h is not what the library's definitions give: scripts/check_os.py --write")
     bad += closure_problems(*tree())
+    os_sources = [open(p).read() for p in sorted(glob.glob(os.path.join(ROOT, "os", "src", "*.rs")))]
+    headers = [open(p).read() for p in glob.glob(os.path.join(ROOT, "libc", "include", "**", "*.h"), recursive=True)]
+    bad += constant_problems(os_sources, headers)
+    bad += struct_problems(open(FFI).read(), sources)
     if bad:
         sys.exit("check_os: " + "\n  ".join([f"{len(bad)} problems"] + bad))
     print(f"check_os: {len(declared(open(FFI).read()))} declarations match the library; apps/ depends on os alone")

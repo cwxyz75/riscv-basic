@@ -7,6 +7,7 @@ sum: 48
 strlen: 3 same=1
 environ: put=1 seen=1
 stdout: one stream
+builtins: 7 142857 copied
 thread: own=6 lib=41 same=1
 main: own=5 lib=42 same=1
 atexit
