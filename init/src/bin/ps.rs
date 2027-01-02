@@ -10,8 +10,9 @@ mod prog;
 
 use alloc::vec::Vec;
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
@@ -24,8 +25,8 @@ pub fn app_main() -> i32 {
     };
     let mut pids: Vec<u32> = entries
         .iter()
-        .filter(|e| e.is_dir)
-        .filter_map(|e| core::str::from_utf8(&e.name).ok()?.parse().ok())
+        .filter(|(_, is_dir, ..)| *is_dir)
+        .filter_map(|(name, ..)| core::str::from_utf8(name).ok()?.parse().ok())
         .collect();
     pids.sort_unstable();
     let mut out: Vec<u8> = b"PID STATE COMMAND\n".to_vec();

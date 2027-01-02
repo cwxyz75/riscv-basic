@@ -1,5 +1,5 @@
-//! The descriptor bundle (DSC2, OD428; S4-SPEC, the amendment of 2026-12-20 (second)): how a C program passes its open descriptions to a
-//! program it starts. A bundle is **a channel's worth of messages**, each message a header and records, each record one open description
+//! The descriptor bundle (DSC2, OD428; S4-SPEC, the amendments of 2026-12-20 (second) and 2026-12-30 (sixth)): how a program passes its open
+//! descriptions to a program it starts. A bundle is **a channel's worth of messages**, each message a header and records, each record one open description
 //! (not one descriptor): its kind, its flags, the descriptor numbers that share it, a body the kind needs and the handles it holds.
 //! The shell and the launcher pass the channel on unread; only the program that writes it and the program that reads it look inside.
 //!
@@ -403,6 +403,45 @@ pub fn without_skipped(bytes: &[u8], handles: &[u64]) -> Option<Stripped> {
     Some(out)
 }
 
+/// One standard stream for [`Writer::standard`]: a pipe's or the terminal's end, which way it goes (the rights its handle has) and whether it is the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct End {
+    pub handle: u64,
+    pub way: Way,
+    pub tty: bool,
+}
+
+/// An open file for [`Writer::given`]: its connection, its stream (0: a file with no stored data, read and written by message) and what it was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileEnd<'a> {
+    pub conn: u64,
+    pub stream: u64,
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    /// The offset of a file with no stream (a file with one has the stream's).
+    pub off: u64,
+    /// The absolute path it was opened by.
+    pub path: &'a [u8],
+}
+
+/// What [`Writer::given`] is given at one of descriptors 0, 1 and 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Given<'a> {
+    End(End),
+    File(FileEnd<'a>),
+}
+
+impl Given<'_> {
+    /// The handle that says which description it is.
+    fn handle(&self) -> u64 {
+        match self {
+            Given::End(e) => e.handle,
+            Given::File(f) => f.conn,
+        }
+    }
+}
+
 /// Makes the messages of a bundle.
 #[derive(Default)]
 pub struct Writer {
@@ -619,6 +658,74 @@ impl Writer {
                 put(&mut b, &r.data.to_le_bytes())?;
             }
             self.record(K_EPOLL_REGS, 0, &[], &b, &[])?;
+        }
+        Ok(())
+    }
+
+    /// The common case of a starter without the C library's table: descriptors 0, 1 and 2 (`None`: nothing is given there) and the working directory. Ends that name the
+    /// same handle are one description at each of their numbers (`2>&1`), which the first of them says the way and the terminal of.
+    pub fn standard(
+        &mut self,
+        std: &[Option<End>; 3],
+        cwd: Option<(&[u8], u64)>,
+    ) -> Result<(), Error> {
+        self.given(&std.map(|e| e.map(Given::End)), cwd)
+    }
+
+    /// [`Writer::standard`], where a descriptor may also be an open file (a redirection). Entries with the same handle (a file's is its connection) are one description.
+    pub fn given(
+        &mut self,
+        std: &[Option<Given<'_>>; 3],
+        cwd: Option<(&[u8], u64)>,
+    ) -> Result<(), Error> {
+        for (i, entry) in std.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            let same = |e: &Option<Given<'_>>| e.is_some_and(|e| e.handle() == entry.handle());
+            if std[..i].iter().any(same) {
+                continue;
+            }
+            let mut numbers = [0u32; 3];
+            let mut n = 0;
+            for (j, _) in std.iter().enumerate().skip(i).filter(|(_, e)| same(e)) {
+                numbers[n] = j as u32;
+                n += 1;
+            }
+            match *entry {
+                Given::End(end) => {
+                    let flags = if end.tty { flags::PIPE_TTY } else { 0 };
+                    self.description(
+                        flags,
+                        &numbers[..n],
+                        &Body::Pipe { way: end.way },
+                        &[end.handle],
+                    )?;
+                }
+                Given::File(f) => {
+                    let mut flags = 0;
+                    for (on, bit) in [
+                        (f.read, flags::FILE_READ),
+                        (f.write, flags::FILE_WRITE),
+                        (f.append, flags::FILE_APPEND),
+                    ] {
+                        if on {
+                            flags |= bit;
+                        }
+                    }
+                    let handles = [f.conn, f.stream];
+                    self.description(
+                        flags,
+                        &numbers[..n],
+                        &Body::File {
+                            off: f.off,
+                            path: Some(f.path),
+                        },
+                        &handles[..if f.stream == 0 { 1 } else { 2 }],
+                    )?;
+                }
+            }
+        }
+        if let Some((path, handle)) = cwd {
+            self.cwd(path, handle)?;
         }
         Ok(())
     }

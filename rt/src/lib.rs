@@ -16,6 +16,8 @@ pub use abi;
 pub mod aread;
 #[cfg(feature = "heap")]
 pub mod blk;
+#[cfg(feature = "bundle")]
+pub mod bundle;
 #[cfg(feature = "heap")]
 pub mod clock;
 #[cfg(feature = "heap")]

@@ -162,7 +162,7 @@ static int spawnoffset(const char *self) {
     int fd = open("spawn-offset.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return 1;
     if (write(fd, "abc", 3) != 3) return 2;
-    int was_in = dup(0), was_out = dup(1); /* (the suite gives no standard streams at all) */
+    int was_in = dup(0), was_out = dup(1); /* (the suite gives no standard streams: these are the library's dead ends) */
     if (dup2(fd, 0) != 0 || dup2(fd, 1) != 1) return 3;
     char *av[] = {(char *)self, "fork", "spawnchild", NULL};
     pid_t p = -1;

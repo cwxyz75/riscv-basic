@@ -48,12 +48,11 @@ pub fn arg_size<'a>(prog: usize, strings: impl IntoIterator<Item = &'a [u8]>) ->
     })
 }
 
-/// What a handle is for.
+/// What a handle is for. No role names a standard stream: a program's descriptors 0, 1 and 2 are records of the bundle ([`Role::Descriptors`]; S4-SPEC,
+/// amendment 2026-12-30 (sixth)). The numbers 1, 2 and 17, which did, are not used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Role {
-    Stdin = 1,
-    Stdout = 2,
     ServiceFs = 3,
     ServiceLaunch = 4,
     ServiceConsole = 5,
@@ -79,9 +78,6 @@ pub enum Role {
     Resource = 15,
     /// The channel the device manager serves (`proto::devmgr`).
     ServiceDevmgr = 16,
-    /// Standard error (S7a): a duplicate of the same stream as `Stdout` when nothing separate was
-    /// asked for. A program with no `Stderr` writes errors to `Stdout`.
-    Stderr = 17,
     /// The channel the service registry serves (`proto::file` as a directory, slice SD).
     ServiceRegistry = 18,
     /// The network driver's device memory (IOMMU11): a VMO over the PCI BAR that holds the `virtio-net-pci` function's virtio
@@ -214,8 +210,6 @@ impl Role {
     /// The role's number on the wire.
     pub fn to_u32(self) -> u32 {
         match self {
-            Role::Stdin => 1,
-            Role::Stdout => 2,
             Role::ServiceFs => 3,
             Role::ServiceLaunch => 4,
             Role::ServiceConsole => 5,
@@ -229,7 +223,6 @@ impl Role {
             Role::ServiceBlk => 14,
             Role::Resource => 15,
             Role::ServiceDevmgr => 16,
-            Role::Stderr => 17,
             Role::ServiceRegistry => 18,
             Role::NetMmio => 19,
             Role::NetRxDma => 20,
@@ -281,8 +274,6 @@ impl Role {
             {
                 Role::DeviceIrqQueue((v - DEVICE_IRQ_QUEUE_BASE) as u16)
             }
-            1 => Role::Stdin,
-            2 => Role::Stdout,
             3 => Role::ServiceFs,
             4 => Role::ServiceLaunch,
             5 => Role::ServiceConsole,
@@ -296,7 +287,6 @@ impl Role {
             14 => Role::ServiceBlk,
             15 => Role::Resource,
             16 => Role::ServiceDevmgr,
-            17 => Role::Stderr,
             18 => Role::ServiceRegistry,
             19 => Role::NetMmio,
             20 => Role::NetRxDma,
@@ -339,11 +329,12 @@ impl Role {
     }
 }
 
-/// Is `prefix` a namespace prefix? `"."` (the working directory), `"/"` (the root), or an absolute path of
+/// Is `prefix` a namespace prefix? `"/"` (the root), or an absolute path of
 /// components of printable ASCII (no `/` inside, no `..` or `.`), such as `"/svc"` (slice SD: service
-/// connections are named entries, not roles). No trailing slash, no empty component. At most [`MAX_PREFIX`] bytes.
+/// connections are named entries, not roles). No trailing slash, no empty component. At most [`MAX_PREFIX`] bytes. **`"."` is no prefix** (OT7): the working
+/// directory is not a namespace entry but a record of the descriptor bundle (`fdbundle`), so the encoder and the decoder both refuse it.
 pub fn valid_prefix(prefix: &[u8]) -> bool {
-    if prefix == b"." || prefix == b"/" {
+    if prefix == b"/" {
         return true;
     }
     if prefix.len() > MAX_PREFIX || prefix.first() != Some(&b'/') {
@@ -360,7 +351,7 @@ pub fn valid_prefix(prefix: &[u8]) -> bool {
 pub struct Startup {
     pub args: FVec<FVec<u8>>,
     pub env: FVec<FVec<u8>>,
-    /// (prefix, handle index): `"."` the working directory, `"/"` the root.
+    /// (prefix, handle index): `"/"` the root, or an absolute prefix ([`valid_prefix`]).
     pub namespace: FVec<(FVec<u8>, u32)>,
     pub roles: FVec<(Role, u32)>,
 }
@@ -474,7 +465,7 @@ pub enum StartupError {
     Limit,
     /// A handle that arrived with the message but nothing refers to: unreferenced authority.
     UnreferencedHandle,
-    /// A namespace prefix other than `"."` or `"/"`, or one used twice.
+    /// A namespace prefix that is not one ([`valid_prefix`]), or one used twice.
     BadNamespace,
     /// A NUL byte in an argument, environment string or prefix.
     NulInString,

@@ -24,7 +24,7 @@ impl Rng {
 #[test]
 fn startup_refuses_ambiguous_namespaces_and_nul() {
     let enc = |s: &Startup| s.encode().map(|e| e.inline().unwrap());
-    let dup = Startup::with(&[], &[], &[(b".", 0), (b".", 1)], &[]).unwrap();
+    let dup = Startup::with(&[], &[], &[(b"/", 0), (b"/", 1)], &[]).unwrap();
     assert_eq!(enc(&dup), Err(StartupError::BadNamespace));
     let odd = Startup::with(&[], &[], &[(b"../x", 0)], &[]).unwrap();
     assert_eq!(enc(&odd), Err(StartupError::BadNamespace));
@@ -33,7 +33,7 @@ fn startup_refuses_ambiguous_namespaces_and_nul() {
     let nul = Startup::with(&[b"a\0b"], &[], &[], &[]).unwrap();
     assert_eq!(enc(&nul), Err(StartupError::NulInString));
     // the decoder refuses the same bytes even if a hostile encoder produced them
-    let good = Startup::with(&[], &[], &[(b".", 0), (b"/", 1)], &[(Role::Stdin, 2)]).unwrap();
+    let good = Startup::with(&[], &[], &[(b"/a", 0), (b"/", 1)], &[(Role::ServiceFs, 2)]).unwrap();
     let mut bytes = good.encode().unwrap().inline().unwrap();
     assert_eq!(Startup::decode(&bytes, 3).unwrap(), good);
     let at = bytes.iter().position(|&b| b == b'/').unwrap();
@@ -41,9 +41,30 @@ fn startup_refuses_ambiguous_namespaces_and_nul() {
     assert_eq!(Startup::decode(&bytes, 3), Err(StartupError::BadNamespace));
 }
 
+/// OT6 (S4-SPEC, amendment 2026-12-30 (sixth)): the numbers the stream roles `STDIN`, `STDOUT` and `Stderr` had (1, 2 and 17) are unknown: a message that names
+/// one is refused whole.
+#[test]
+fn startup_refuses_the_withdrawn_stream_roles() {
+    let s = Startup::with(&[], &[], &[], &[(Role::ServiceFs, 0)]).unwrap();
+    let good = s.encode().unwrap().inline().unwrap();
+    // (the message ends with its one role: the role's number, then the handle's index)
+    let at = good.len() - 8;
+    assert_eq!(good[at..at + 4], 3u32.to_le_bytes());
+    for n in [1u32, 2, 17] {
+        assert_eq!(Role::from_u32(n), None, "role number {n}");
+        let mut bytes = good.to_vec();
+        bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        assert_eq!(
+            Startup::decode(&bytes, 1),
+            Err(StartupError::UnknownRole),
+            "role number {n}"
+        );
+    }
+}
+
 #[test]
 fn startup_refuses_handles_nobody_refers_to() {
-    let s = Startup::with(&[], &[], &[], &[(Role::Stdin, 0)]).unwrap();
+    let s = Startup::with(&[], &[], &[], &[(Role::ServiceFs, 0)]).unwrap();
     let bytes = s.encode().unwrap().inline().unwrap();
     assert!(Startup::decode(&bytes, 1).is_ok());
     assert_eq!(
@@ -58,26 +79,33 @@ fn startup_refuses_handles_nobody_refers_to() {
 
 #[test]
 fn the_startup_encoder_is_the_decoders_dual() {
-    let dup_role = Startup::with(&[], &[], &[], &[(Role::Stdin, 0), (Role::Stdin, 1)]).unwrap();
+    let dup_role =
+        Startup::with(&[], &[], &[], &[(Role::ServiceFs, 0), (Role::ServiceFs, 1)]).unwrap();
     assert_eq!(dup_role.encode(), Err(StartupError::DuplicateRole));
-    let dup_idx = Startup::with(&[], &[], &[], &[(Role::Stdin, 0), (Role::Stdout, 0)]).unwrap();
+    let dup_idx = Startup::with(
+        &[],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::ServiceLaunch, 0)],
+    )
+    .unwrap();
     assert_eq!(dup_idx.encode(), Err(StartupError::DuplicateHandle));
-    let ns_vs_role = Startup::with(&[], &[], &[(b".", 0)], &[(Role::Stdin, 0)]).unwrap();
+    let ns_vs_role = Startup::with(&[], &[], &[(b"/", 0)], &[(Role::ServiceFs, 0)]).unwrap();
     assert_eq!(ns_vs_role.encode(), Err(StartupError::DuplicateHandle));
 }
 
 #[test]
 fn startup_golden_with_environment_pins_the_order() {
-    // args ["a"], env ["E=1"], no namespace, roles [(Stdout, 0)], one handle
+    // args ["a"], env ["E=1"], no namespace, roles [(ServiceLaunch, 0)], one handle
     let want: Vec<u8> = "52 41 54 53 02 00 00 00 01 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 \
          0c 00 00 00 ff ff ff ff \
-         02 00 00 00 00 00 00 00 \
+         04 00 00 00 00 00 00 00 \
          01 00 00 00 61 \
          03 00 00 00 45 3d 31"
         .split_whitespace()
         .map(|b| u8::from_str_radix(b, 16).unwrap())
         .collect();
-    let s = Startup::with(&[b"a"], &[b"E=1"], &[], &[(Role::Stdout, 0)]).unwrap();
+    let s = Startup::with(&[b"a"], &[b"E=1"], &[], &[(Role::ServiceLaunch, 0)]).unwrap();
     assert_eq!(s.encode().unwrap().inline().unwrap(), want);
     let d = Startup::decode(&want, 1).unwrap();
     assert_eq!((d.args.len(), d.env.len()), (1, 1));
@@ -220,7 +248,7 @@ fn boot_images_refuse_names_that_are_both_file_and_directory() {
 #[test]
 fn startup_namespace_prefixes_are_checked_paths() {
     use proto::startup::valid_prefix;
-    for ok in [&b"."[..], b"/", b"/svc", b"/dev/net", b"/a.b/c-d"] {
+    for ok in [&b"/"[..], b"/svc", b"/dev/net", b"/a.b/c-d"] {
         assert!(valid_prefix(ok), "{:?}", core::str::from_utf8(ok));
     }
     for bad in [
@@ -247,4 +275,20 @@ fn startup_namespace_prefixes_are_checked_paths() {
         many.push_namespace(format!("/n{i}").as_bytes(), i).unwrap();
     }
     assert_eq!(many.encode(), Err(StartupError::TooBig));
+}
+
+/// OT7: the startup message has no `.`: the working directory travels only as the descriptor bundle's record. The encoder refuses
+/// one, and so does the decoder given a message some other writer made (here a `/` entry with its byte changed).
+#[test]
+fn a_dot_namespace_entry_is_refused() {
+    assert!(!proto::startup::valid_prefix(b"."));
+    let dot = Startup::with(&[], &[], &[(b".", 0)], &[]).unwrap();
+    assert_eq!(dot.encode().map(|_| ()), Err(StartupError::BadNamespace));
+    let root = Startup::with(&[], &[], &[(b"/", 0)], &[]).unwrap();
+    let mut bytes = root.encode().unwrap().inline().unwrap();
+    let slash: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i] == b'/').collect();
+    assert_eq!(slash.len(), 1, "the entry's prefix is the one slash");
+    assert!(Startup::decode(&bytes, 1).is_ok());
+    bytes[slash[0]] = b'.';
+    assert_eq!(Startup::decode(&bytes, 1), Err(StartupError::BadNamespace));
 }

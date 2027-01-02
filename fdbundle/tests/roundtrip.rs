@@ -1058,3 +1058,148 @@ fn the_records_an_exec_keeps_go_round() {
         .collect();
     assert_eq!(got, want);
 }
+
+/// OT1: what the one writer for programs outside the C library makes (`Writer::standard`) beside a file with a stream, as the C library's reader (the decoder) sees it: a pipe, the
+/// terminal at two numbers (`2>&1`: one description), the file and the working directory. A record the reader refuses loses only its own handles.
+#[test]
+fn the_standard_streams_writer_and_the_reader_agree() {
+    let mut w = Writer::new();
+    let tty = End {
+        handle: 12,
+        way: Way::Duplex,
+        tty: true,
+    };
+    let pipe = End {
+        handle: 11,
+        way: Way::Read,
+        tty: false,
+    };
+    w.standard(&[Some(pipe), Some(tty), Some(tty)], Some((b"/tmp", 13)))
+        .unwrap();
+    w.description(
+        flags::FILE_WRITE,
+        &[3],
+        &Body::File { off: 0, path: None },
+        &[14, 15],
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    assert_eq!(all(&msgs), [11, 12, 13, 14, 15].into_iter().collect());
+    for refuse in [None, Some("pipe"), Some("file"), Some("cwd")] {
+        let mut s = Sink {
+            refuse_kind: refuse,
+            ..Sink::default()
+        };
+        let mut d = Decoder::new();
+        for m in &msgs {
+            s.read(&mut d, m);
+        }
+        let got: Vec<_> = s
+            .accepted
+            .iter()
+            .map(|(f, n, k, h)| (*f, n.clone(), k.as_str(), h.clone()))
+            .collect();
+        let mut want = vec![
+            (0, vec![0], "pipe Read", vec![11]),
+            (flags::PIPE_TTY, vec![1, 2], "pipe Duplex", vec![12]),
+            (0, vec![], "cwd /tmp", vec![13]),
+            (flags::FILE_WRITE, vec![3], "file 0 -", vec![14, 15]),
+        ];
+        let mut closed = Vec::new();
+        want.retain(|(_, _, k, h)| {
+            let refused = refuse.is_some_and(|r| k.starts_with(r));
+            if refused {
+                closed.extend_from_slice(h);
+            }
+            !refused
+        });
+        assert_eq!(got, want, "refusing {refuse:?}");
+        assert_eq!(s.closed, closed, "refusing {refuse:?}");
+    }
+}
+
+/// OT1: no stream and no directory is a bundle of no messages; one stream alone is a record at its own number.
+#[test]
+fn the_standard_streams_writer_writes_only_what_it_is_given() {
+    let mut w = Writer::new();
+    w.standard(&[None, None, None], None).unwrap();
+    assert!(w.finish().unwrap().is_empty());
+    let mut w = Writer::new();
+    let out = End {
+        handle: 5,
+        way: Way::Write,
+        tty: false,
+    };
+    w.standard(&[None, Some(out), None], None).unwrap();
+    let msgs = w.finish().unwrap();
+    let mut s = Sink::default();
+    s.read(&mut Decoder::new(), &msgs[0]);
+    assert_eq!(s.accepted, [(0, vec![1], "pipe Write".into(), vec![5])]);
+}
+
+#[test]
+fn a_starter_gives_open_files_as_file_records() {
+    let file = FileEnd {
+        conn: 10,
+        stream: 11,
+        read: false,
+        write: true,
+        append: true,
+        off: 0,
+        path: b"/tmp/a",
+    };
+    // `>> a >[2=1]`, and `< /dev/null`: a file with no stream has its connection alone
+    let device = FileEnd {
+        conn: 12,
+        stream: 0,
+        read: true,
+        write: false,
+        append: false,
+        off: 5,
+        path: b"/dev/null",
+    };
+    let mut w = Writer::new();
+    w.given(
+        &[
+            Some(Given::File(device)),
+            Some(Given::File(file)),
+            Some(Given::File(file)),
+        ],
+        Some((b"/tmp", 13)),
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut s = Sink::default();
+    let mut d = Decoder::new();
+    for m in &msgs {
+        s.read(&mut d, m);
+    }
+    let got = |n: usize| {
+        (
+            s.accepted[n].0,
+            s.accepted[n].1.clone(),
+            &s.accepted[n].2,
+            s.accepted[n].3.clone(),
+        )
+    };
+    assert_eq!(
+        got(0),
+        (
+            flags::FILE_READ,
+            vec![0],
+            &"file 5 /dev/null".to_string(),
+            vec![12]
+        )
+    );
+    assert_eq!(
+        got(1),
+        (
+            flags::FILE_WRITE | flags::FILE_APPEND,
+            vec![1, 2],
+            &"file 0 /tmp/a".to_string(),
+            vec![10, 11]
+        )
+    );
+    assert_eq!(got(2).2, "cwd /tmp");
+    assert!(s.closed.is_empty());
+}

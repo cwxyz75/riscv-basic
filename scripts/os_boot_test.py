@@ -1068,14 +1068,14 @@ def name_trace(raw, kernel):
 
 # The suite test whose program panics on purpose, and what its `##TRACE` line must name, in order.
 TRACE_TEST = "a_panic_prints_a_backtrace"
-TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_two>.*<hello::trace_one>.*<app_main>")
+TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_two>.*<hello::trace_one>.*<main>")
 
 
 def trace_problems(lines, tests):
     """The program that panics on purpose (`TRACE_TEST`): the walk in its `##TRACE` line names the three calls down to the panic."""
     if not any(n == TRACE_TEST for n, _, _ in tests) or any(TRACE_CHAIN.match(l) for l in lines):
         return []
-    return [f"{TRACE_TEST}: no ##TRACE line names trace_three, trace_two, trace_one and app_main: {[l for l in lines if '##TRACE ' in l]}"]
+    return [f"{TRACE_TEST}: no ##TRACE line names trace_three, trace_two, trace_one and main: {[l for l in lines if '##TRACE ' in l]}"]
 
 
 def symbolizer(kernel):
@@ -1523,7 +1523,7 @@ SHARD_F_TESTS = [
 SHARD_G_TESTS = [
     "scheduling_calls_obey_the_jobs_priority_limit", "open_posix_scheduling_cases_pass",
     "two_sqlite_writers_keep_the_database_whole", "open_posix_fork_cases_match_the_host", "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
-    "a_started_program_uses_every_descriptor_it_inherits", "a_c_program_shares_status_flags_between_processes", "unixd_keeps_handles_and_refuses_what_is_not_theirs",
+    "a_started_program_uses_every_descriptor_it_inherits", "a_program_has_no_working_directory_but_its_bundles", "a_c_program_shares_status_flags_between_processes", "unixd_keeps_handles_and_refuses_what_is_not_theirs",
     "a_start_refused_for_the_bundle_leaks_no_handle", "random_service_gives_seeded_distinct_bytes", "a_c_program_uses_unix_sockets_as_linux_does",
     "a_c_program_passes_descriptors_over_unix_sockets_as_linux_does", "a_memfd_mapped_by_another_job_is_not_shrunk", "a_socket_queued_in_itself_is_collected",
     "unixd_keeps_a_record_and_hands_its_claim_in_turn", "a_connect_to_a_full_listener_waits_for_an_accept", "a_shared_description_sent_into_its_own_queue_is_collected",
@@ -1681,7 +1681,8 @@ SHARD_J_TESTS = [
     "a_c_program_uses_pidfd_and_waitid_as_linux_does", "an_epoll_set_hears_a_child_end_through_its_pidfd", "a_pidfd_passed_to_a_started_program_works_there", "a_pidfd_passed_to_a_registered_program_signals_through_the_process_server",
     "a_c_program_uses_memfd_and_its_seals_as_linux_does", "a_nonblocking_pipe_write_is_all_or_eagain",
     "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record", "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
-    "a_launcher_never_reads_a_bundle", "a_program_that_dies_before_reading_its_bundle_leaks_nothing", "a_spawned_childs_output_continues_the_parents_offset",
+    "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2", "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2", "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
+    "a_program_given_a_bundle_prints_to_its_pipe", "every_starter_gives_descriptor_1_the_same_way", "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe", "a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs", "a_launcher_never_reads_a_bundle", "a_program_that_dies_before_reading_its_bundle_leaks_nothing", "a_spawned_childs_output_continues_the_parents_offset",
     "a_process_killed_while_writing_leaks_no_shared_offset", "a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone",
     "a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection", "socket_set_watermark_gates_readable_and_checks_its_arguments",
     "object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count", "a_resume_raises_resumed_and_an_edge_binding_hears_it_once",

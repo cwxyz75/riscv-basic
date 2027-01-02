@@ -4,11 +4,11 @@
 //! **Sending** ([`send`]): the descriptors that cross (every one open with its close-on-exec bit clear: [`crate::fd::Passing`]) are grouped by description, so
 //! a description at several numbers is one record; each description gives the handles it holds as **duplicates with the rights it has**, a file a new
 //! connection of its own and a duplicate of its stream (the offset and the append mode are the stream's, shared); the records are written into a channel the
-//! sender made, with the capacity they need, which the sender then lets go of: the bundle is whole before the new program runs, nobody waits for it, and the
+//! sender made ([`rt::bundle::seal`], which a program without this table uses too), with the capacity they need, which the sender then lets go of: the bundle is whole before the new program runs, nobody waits for it, and the
 //! shell and the launcher, which pass the other end on as the role `Descriptors`, never read it. A network socket is a record of its own (SKT3): the handles of its endpoint, duplicated, and the description event of its flags; the program started holds the same objects at the stack.
 //!
 //! **Receiving** ([`receive`]): before `main` the new program reads the channel to its end (the last message and the closed peer) and installs what is in it
-//! at the numbers the records name, **over** the standard streams the startup message gave. A record that is refused (the decoder's rules, or a handle that
+//! at the numbers the records name, 0, 1 and 2 among them. A record that is refused (the decoder's rules, or a handle that
 //! cannot be used) loses its handles and nothing else. Epoll registrations are made last, when the descriptors they name are there; one whose descriptor did
 //! not come is dropped, as its close would have dropped it.
 
@@ -23,13 +23,6 @@ use rt::abi::rights::Rights;
 use rt::abi::signals;
 use rt::sys;
 use sockshim::Kind;
-
-/// What the cost of a message in the channel's queue is beyond its bytes: an upper bound of the kernel's per-message overhead, and of what each handle
-/// costs (`kcore::ipc::MSG_OVERHEAD` and `HANDLE_COST`; the capacity is a limit, and charges nothing, so a generous one costs nothing).
-const MSG_COST: usize = 1024;
-const HANDLE_COST: usize = 32;
-/// The least capacity worth setting (the kernel's floor is one maximum message with its handles, about 72 KiB).
-const CAPACITY_FLOOR: usize = 256 * 1024;
 
 fn error(e: fdbundle::Error) -> c_int {
     match e {
@@ -83,6 +76,8 @@ fn identity(e: &Entry) -> Option<usize> {
         Entry::Special(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::Socket(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::Unix(a) => Arc::as_ptr(a) as *const () as usize,
+        // (a dead end is never written into a bundle: the program started gets its own)
+        Entry::Dead(_) => return None,
     })
 }
 
@@ -109,6 +104,8 @@ fn describe(
     appends: &mut Vec<Arc<fd::File>>,
 ) -> Result<(), c_int> {
     match &g.entry {
+        // (no identity, so no group)
+        Entry::Dead(_) => Ok(()),
         Entry::Stream(s) => {
             let h = made.dup(s.h, fd::rights_for_child(s.h, s.kind))?;
             // (the flags the other process will share with this one: the description's event goes with it)
@@ -313,7 +310,7 @@ fn describe(
 }
 
 /// Make the bundle for `p`: the end of a channel that holds it, for the request that starts the program to carry (the caller closes it if the request
-/// does not leave), (empty when nothing crosses: the program then has no descriptor at all, not even the standard streams the startup message names). Every handle this made is closed again on an error, and `p`'s own connection of the working directory is
+/// does not leave), (empty when nothing crosses: the program then has no descriptor at all but the dead ends its start puts at 0 to 2). Every handle this made is closed again on an error, and `p`'s own connection of the working directory is
 /// taken into the bundle or closed with `p`.
 pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
     let mut groups: Vec<Group> = Vec::new();
@@ -418,95 +415,18 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
             return Err(error(e));
         }
     };
-    let cost: usize = msgs
-        .iter()
-        .map(|m| m.bytes.len() + MSG_COST + HANDLE_COST * m.handles.len())
-        .sum();
-    let c = sys::channel_create();
-    if c.status != 0 {
-        made.close();
-        return Err(24);
-    }
-    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
-    // (the queue is the end we pass on: it is that program's, and what it holds is charged there; it needs room for all of the bundle at once)
-    if sys::channel_set_capacity(theirs, cost.max(CAPACITY_FLOOR) as u64).status != 0 {
-        sys::handle_close(ours);
-        sys::handle_close(theirs);
-        made.close();
-        return Err(12);
-    }
-    for (i, m) in msgs.iter().enumerate() {
-        let r = sys::channel_write(
-            ours,
-            m.bytes.as_ptr(),
-            m.bytes.len(),
-            m.handles.as_ptr(),
-            m.handles.len(),
-        );
-        if r.status != 0 {
-            // (what was written is in the queue, and goes when both ends do; what was not is still ours)
-            sys::handle_close(ours);
-            sys::handle_close(theirs);
-            for m in &msgs[i..] {
-                for &h in &m.handles {
-                    sys::handle_close(h);
-                }
-            }
-            return Err(12);
-        }
-    }
-    sys::handle_close(ours);
+    let theirs = seal(&msgs)?;
     p.appends = appends;
     Ok(theirs)
 }
 
-/// A bundle of the messages `msgs`, in order: the end of a new channel that holds them, for a receiver (the copy a `MSG_PEEK` of rights makes of a bundle, whose queue is its own,
-/// OD466 (2)). The handles of `msgs` are the channel's once this returns `Ok`; on an error they are closed here.
+/// A bundle of the messages `msgs`, in order: the end of a new channel that holds them, for the start's request, or for a receiver (the copy a `MSG_PEEK` of rights makes of a
+/// bundle, whose queue is its own, OD466 (2)). The handles of `msgs` are the channel's once this returns `Ok`; on an error they are closed here.
 pub(crate) fn seal(msgs: &[fdbundle::Message]) -> Result<u64, c_int> {
-    let fail = |e: c_int| {
-        for m in msgs {
-            for &h in &m.handles {
-                sys::handle_close(h);
-            }
-        }
-        Err(e)
-    };
-    let c = sys::channel_create();
-    if c.status != 0 {
-        return fail(24);
-    }
-    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
-    let cost: usize = msgs
-        .iter()
-        .map(|m| m.bytes.len() + MSG_COST + HANDLE_COST * m.handles.len())
-        .sum();
-    if sys::channel_set_capacity(theirs, cost.max(CAPACITY_FLOOR) as u64).status != 0 {
-        sys::handle_close(ours);
-        sys::handle_close(theirs);
-        return fail(12);
-    }
-    for (i, m) in msgs.iter().enumerate() {
-        let r = sys::channel_write(
-            ours,
-            m.bytes.as_ptr(),
-            m.bytes.len(),
-            m.handles.as_ptr(),
-            m.handles.len(),
-        );
-        if r.status != 0 {
-            // (the messages before this one were written: their handles are the channel's, and close with it)
-            sys::handle_close(ours);
-            sys::handle_close(theirs);
-            for later in &msgs[i..] {
-                for &h in &later.handles {
-                    sys::handle_close(h);
-                }
-            }
-            return Err(12);
-        }
-    }
-    sys::handle_close(ours);
-    Ok(theirs)
+    rt::bundle::seal(msgs).map_err(|e| match e {
+        rt::bundle::Error::NoChannel => 24, // EMFILE
+        rt::bundle::Error::NoRoom | rt::bundle::Error::Records => 12,
+    })
 }
 
 /// What the start has to do last.
@@ -637,13 +557,11 @@ impl Timers {
     }
 }
 
-/// Read the bundle `h` to its end and make what it holds the program's descriptors. Closes `h`. Returns whether the bundle gave the working directory (which
-/// the startup message's own, if any, is then not), and the timers it gave.
-pub(crate) fn receive(h: u64) -> (bool, Timers) {
+/// Read the bundle `h` to its end and make what it holds the program's descriptors and its working directory. Closes `h`. Returns the timers it gave.
+pub(crate) fn receive(h: u64) -> Timers {
     let mut later: Vec<Later> = Vec::new();
     let mut have_cwd = false;
     drain(h, false, &mut Inherit, &mut later, &mut have_cwd);
-    let mut cwd = false;
     let mut timers = Timers::default();
     for l in later {
         match l {
@@ -659,10 +577,7 @@ pub(crate) fn receive(h: u64) -> (bool, Timers) {
                     let _ = crate::poll::restore(&s, r.fd as c_int, target, r.events, r.data);
                 }
             }
-            Later::Cwd(path, h) => {
-                fd::adopt_cwd(h, &path);
-                cwd = true;
-            }
+            Later::Cwd(path, h) => fd::adopt_cwd(h, &path),
             // (with no room to keep it, it is not armed: as when its arming is refused)
             t @ Later::Alarm(..) => {
                 if timers.0.try_reserve(1).is_ok() {
@@ -677,7 +592,7 @@ pub(crate) fn receive(h: u64) -> (bool, Timers) {
             },
         }
     }
-    (cwd, timers)
+    timers
 }
 
 /// The descriptors of a bundle that came over a socket (`SCM_RIGHTS`, SKT8), installed at the lowest free numbers in the order they were sent, close-on-exec if `cloexec`

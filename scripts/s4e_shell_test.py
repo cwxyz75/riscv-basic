@@ -97,7 +97,7 @@ class Session(base.Session):
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
 LINES_HEAD2 = [b"one", b"two"]
-BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"]
+BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr", b"waitkid"]
 
 
 UUID = "6673642d73756974652d766f6c756d65"  # the volume etc/mounts calls `store`
@@ -199,7 +199,7 @@ def sec_basics(s):
     # errors of programs, with their exit codes
     step(b"cat nope\n", [b"$ cat nope", b"cat: nope: not found", b"[exit 1]"], "cat: missing file")
     step(b"cat sub\n", [b"$ cat sub", b"cat: sub: not a file", b"[exit 1]"], "cat: a directory")
-    step(b"cat ../x\n", [b"$ cat ../x", b"cat: ../x: bad path", b"[exit 1]"], "cat: a path with ..")
+    step(b"cat ../x\n", [b"$ cat ../x", b"cat: ../x: not found", b"[exit 1]"], "cat: a path with .. is resolved as in a C program")
     step(b"ls nope\n", [b"$ ls nope", b"ls: nope: not found", b"[exit 1]"], "ls: missing directory")
     step(b"ls hello.txt\n", [b"$ ls hello.txt", b"ls: hello.txt: not a directory", b"[exit 1]"],
          "ls: a file")
@@ -919,7 +919,7 @@ def sec_busybox(s):
     step(b"busybox tr a-z A-Z < hello.txt > /tmp/up.txt\n", [b"$ busybox tr a-z A-Z < hello.txt > /tmp/up.txt"], "a program reading and writing files")
     step(b"print (to-json (read-file /tmp/up.txt))\n", [b"$ print (to-json (read-file /tmp/up.txt))", b'"HELLO, WORLD\\n"'], "its output")
     step(b"busybox seq 100000 >> /tmp/up.txt\n", [b"$ busybox seq 100000 >> /tmp/up.txt"], "a program appending a larger output")
-    step(b"print (len (read-file /tmp/up.txt))\n", [b"$ print (len (read-file /tmp/up.txt))", b"588908"], "the appended file is complete: far more than a socket buffer, so the shell drained it while the program ran")
+    step(b"print (len (read-file /tmp/up.txt))\n", [b"$ print (len (read-file /tmp/up.txt))", b"588908"], "the appended file is complete, written by the program itself")
     step(b"busybox seq 3 > /home/nope.txt\n", [b"$ busybox seq 3 > /home/nope.txt", b"sh: /home/nope.txt: permission denied"], "the image is not writable by redirection")
     step(b"busybox sort -r lines.txt\n", [b"$ busybox sort -r lines.txt", b"two", b"three", b"one"], "an applet: sort")
     step(b"busybox tail -n 1 lines.txt\n", [b"$ busybox tail -n 1 lines.txt", b"three"], "an applet: tail")
@@ -1471,6 +1471,128 @@ def sec_cwd(s):
     run("cd /home", what="back home")
 
 
+def sec_one_table(s):
+    """OT3 (OD498; S4-SPEC amendment 2026-12-30 (seventh)): the shell writes a bundle for what it starts, so that `isatty` is right for each of
+    0, 1 and 2, `>[2=1]` is one description, and the working directory travels with it. (Self-contained: it works in `/tmp/ot3`.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() for w in want], what)
+
+    run("busybox sh -c '[ -t 2 ] && echo tty >&2' | cat", "tty", what="output a pipe, error the terminal")
+    run("cd /tmp; busybox mkdir ot3; cd ot3", what="a directory to work in")
+    run("busybox sh -c '[ -t 2 ] || echo no' >[2] e", "no", what="error a file, output the terminal")
+    run("busybox sh -c '[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo all'", "all", what="all three are the terminal at the prompt")
+    run("echo x | busybox sh -c '[ -t 0 ] || a=in; [ -t 1 ] || b=out; [ -t 2 ] && c=err; echo $a $b $c' | cat", "in out err",
+        what="in the middle of a pipeline input and output are not the terminal, error is")
+    run("busybox sh -c 'echo a; echo b >&2' >[2=1] | cat", "a", "b", what=">[2=1] into a pipe keeps the order")
+    run("busybox sh -c 'echo a; echo b >&2; echo c' > o >[2=1]", what=">[2=1] into a file")
+    run("cat o", "a", "b", "c", what="is one description: nothing of one stream overwrites the other")
+    run("busybox pwd", "/tmp/ot3", what="a program started after cd is in that directory")
+    run("cd /tmp; busybox rm -r ot3; cd /home", what="removed, and back home")
+
+
+def sec_streams(s):
+    """OT2: native commands run on the C library's start. A native program a C program starts has its starter's descriptors (0 to 2 and higher) and its
+    starter's directory, after any `chdir` (T18, OD495). (Self-contained: it works in `/tmp/o2` and removes it.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() for w in want], what)
+
+    def probe(write):
+        return ["open /etc/trusted: -108", "open ../x: -108", f"write ./f: {write}", "clone: ok", "clone all: -3", "root: absent",
+                "dev null: 0", "dev zero: 0", "tmp: 0", "spawn: 0"]
+
+    def probe_confined(line, times, what):
+        """`probe` under a read-only grant: it may not write where it was started; what else it is given is the grant's business, not this test's."""
+        names = [b"open /etc/trusted", b"open ../x", b"write ./f", b"clone", b"clone all", b"root", b"dev null", b"dev zero", b"tmp", b"spawn"]
+        want = [b"$ " + line.encode()] + [b"write ./f: -3" if n == b"write ./f" else re.compile(re.escape(n) + rb": .*") for n in names] * times
+        expect_re(s, line.encode() + b"\n", want, what)
+
+    run("cd /tmp", what="cd to /tmp")
+    run("busybox mkdir o2 o2/sub o2/sub/deep", what="directories for the programs to work in")
+    run("cd o2", what="cd into it")
+    # a C program's redirections reach a native program
+    run("busybox sh -c '/bin/ls > out; echo $?; cat out'", "0", "out", "sub/", what="a native program's output goes to its starter's file")
+    run("busybox sh -c 'echo hello > h; /bin/cat < h'", "hello", what="a native program reads its starter's file")
+    run("busybox sh -c '/bin/echo x > /dev/null; echo $?; /bin/cat < /dev/null; echo $?'", "0", "0", what="and /dev/null")
+    run("busybox sh -c 'cd /tmp; echo z > zz; /bin/ls'", "zz", what="after cd a native program is where its starter is")
+    run("busybox sh -c '/bin/echo x | /bin/cat; /bin/ls >> app; /bin/ls >> app; cat app'", "x", *(["app", "h", "out", "sub/"] * 2),
+        what="a pipe, and appends: the file holds both listings")
+    run("busybox sh -c '/bin/probe fd 3 3> f3; cat f3'", "written to 3", what="a descriptor above 2")
+    run("ctest inherit nativefd /tmp", "ok: a native program writes to descriptor 3 (posix_spawn, adddup2)", what="and posix_spawn's adddup2")
+    run("busybox sh -c 'seq 100000 > big; (/bin/cat big; echo $? > st) | head -n 1; cat st; rm big st'", "1", "141",
+        what="a native program whose reader has gone ends as a C program does")
+    run("busybox sh -c 'seq 100000 > big'", what="a long file")
+    run("cat big | busybox head -n 1", "1", what="and in the shell's own pipeline it is no failure")
+    run("busybox rm big", what="removed")
+    # T18: the starter's directory as it is now, not the one the starter was started in
+    run("busybox sh -c 'cd sub; echo in > in; /bin/probe; /bin/cat in'", *probe(0), "in", what="after cd: a native program makes and reads files there")
+    run("busybox ls -1 sub", "deep", "f", "in", what="what it made is in the subdirectory")
+    run("busybox sh -c '(cd sub/deep; /bin/probe > /dev/null; true); ls sub/deep; rm sub/deep/f'", "f", what="a fork child's program, after the child's cd")
+    run("busybox sh -c 'cd sub/deep; exec /bin/probe > /dev/null'", what="a program exec'ed after cd")
+    run("busybox ls -1 sub/deep", "f", what="... made its file there")
+    # OT7: the working directory by one route, the bundle's record: after a `cd` (the shell's or a C program's `chdir`) a native command and a C program each
+    # open a relative path there and say its path; `PWD` is a variable and carries nothing
+    run("cd sub; echo mark > mk; probe pwd mk; busybox pwd; busybox cat mk; cd ..", "/tmp/o2/sub", "mark", "/tmp/o2/sub", "mark",
+        what="the shell's starts: a native command and a C program are where the shell is")
+    run("busybox sh -c 'cd sub; /bin/probe pwd mk; /bin/busybox pwd; /bin/busybox cat mk'", "/tmp/o2/sub", "mark", "/tmp/o2/sub", "mark",
+        what="a C program's starts: a native command and a C program are where it is")
+    run("busybox env PWD=/nowhere /bin/probe pwd sub/mk", "/tmp/o2", "mark", what="PWD says nothing about where a program is")
+    run("busybox rm sub/mk", what="removed")
+    # ... and no more than the starter's: read-only stays read-only, and the start directory (writable) is not what the program holds
+    probe_confined('confine { "/home": "r" } do busybox sh -c "cd /home; /bin/probe" end', 1, "after cd to a read-only place it may not write")
+    run('confine { "/home": "r" } do busybox sh -c "cd /home; /bin/ls" end', "hello.txt", "lines.txt", "sub/", what="... and what it holds is that place")
+    probe_confined('confine { ".": "r" } do busybox sh -c "/bin/probe; cd sub/deep; /bin/probe" end', 2, "under a read-only grant it may not write")
+    run("busybox ls -1", "app", "f3", "h", "out", "sub", what="nothing was made in the start directory")
+    run("cd /tmp", what="back")
+    run("busybox rm -r o2", what="removed")
+    run("cd /home", what="back home")
+
+
+def sec_redirections(s):
+    """OT4 (OD498; S4-SPEC amendment 2026-12-30 (seventh), SHELL-SPEC amendment 2026-12-30 (second)): a redirection gives a program the open
+    file itself, for a native command, a C program and a shell callee alike. (Self-contained: it works in `/tmp/ot4`.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() if isinstance(w, str) else w for w in want], what)
+
+    run("cd /tmp; busybox mkdir ot4; cd ot4", what="a directory to work in")
+    run("busybox sh -c 'echo a; cat f >&2' > f", "a", what="the file holds what a program has written while it still runs")
+    run("ctest redir 1 > f", "descriptor 1: regular 1, offset 0", what="a program under > has a file: fstat and lseek")
+    run("busybox printf 0123456789 > n", what="a file to read")
+    run("ctest redir 0 < n", "descriptor 0: regular 1, offset 0", "sought to 4, read 456789", what="and under < can seek")
+    # two appenders at once: each write lands at the end, so no line is lost
+    loop = "i=0; while [ $i -lt 200 ]; do echo {}$i; i=$((i+1)); done"
+    run(f"busybox sh -c '{loop.format('a')}' >> ap | busybox sh -c '{loop.format('b')}' >> ap", what="two programs append at once")
+    run("busybox wc -l < ap", "400", what=">> lost no line")
+    # what the server refuses is the program's own error: the programs' account (6 MiB) fills, and the shell keeps its room
+    expect_re(s, b"busybox yes > big\n", [b"$ busybox yes > big", re.compile(rb"yes: .*(No space left on device|Disk quota exceeded|Out of memory)"), b"[exit 1]"],
+              "a refused write is the program's error, and the shell says nothing of the file")
+    run("busybox rm big", what="the room back")
+    # a native command, a C program, a shell callee and a stream stage each write, and read
+    run("echo native > w1; busybox echo c > w2; print callee > w3", what="three kinds of writer")
+    run("busybox seq 2 | each @ l do print $l end > w4", what="and a stream stage")
+    run("cat w1 w2 w3 w4", "native", "c", "callee", "1", "2", what="each file has what was written")
+    run("cat < w1", "native", what="a native command reads <")
+    run("busybox cat < w2", "c", what="a C program reads <")
+    run("x = take 1 < w3; print $x", '["callee"]', what="a shell callee reads <")
+    run("echo a > /dev/null; busybox echo b > /dev/null; print c > /dev/null", what="> /dev/null for all three")
+    run("cat < /dev/null; busybox cat < /dev/null; y = take 1 < /dev/null; print (len $y)", "0", what="< /dev/null for all three")
+    run("busybox sh -c 'echo a; echo b >&2; echo c' > g >[2=1]; cat g", "a", "b", "c", what=">[2=1] into a file is one open file")
+    run("print more >> w3; busybox echo more >> w2; print x >> /dev/null; busybox echo x >> /dev/null; cat w3 w2", "callee", "more", "c", "more",
+        what=">> adds, for a shell callee and a program")
+    # one open file shared by shell code and a program: each write goes on where the last one ended
+    run("fn three do print one; busybox echo two; print three end; three > sh; cat sh", "one", "two", "three", what="a function's redirection is one open file")
+    # a file that cannot be opened: the command is not started, and the shell says why
+    run("busybox mkdir made < nofile", "sh: nofile: not found", what="a missing input")
+    run("busybox mkdir made > nodir/f", "sh: nodir/f: not found", what="a directory that is not there")
+    run("busybox test -e made || echo unstarted", "unstarted", what="neither command was started")
+    run("cd /tmp; busybox rm -r ot4; cd /home", what="removed, and back home")
+
+
 def sec_session(s):
     step = s.step
     step_re = lambda send, want, what: expect_re(s, send, want, what)
@@ -1627,7 +1749,7 @@ NEEDS.update({
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
-    [sec_files_paths, sec_pshared, sec_cwd],
+    [sec_files_paths, sec_pshared, sec_cwd, sec_one_table, sec_streams, sec_redirections],
     [sec_job_pipeline],
 ]
 

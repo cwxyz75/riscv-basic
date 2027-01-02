@@ -52,6 +52,34 @@ fn startup_of_vecs(
     s
 }
 
+/// Descriptors 0, 1 and 2 of a program the harness starts (OT5), as a bundle of pipe records: the end of the bundle's channel, which the start carries as the role
+/// `Descriptors`. `None` leaves the number out, and the program has a dead end there; one handle at two numbers is one description. The handles are the bundle's, on an error closed.
+fn std_bundle(stdin: Option<u64>, stdout: Option<u64>, stderr: Option<u64>) -> Result<u64, Detail> {
+    std_bundle_in(stdin, stdout, stderr, None)
+}
+
+/// [`std_bundle`], with a working directory (OT7): its path from the root and its connection, the one way a program gets one.
+fn std_bundle_in(
+    stdin: Option<u64>,
+    stdout: Option<u64>,
+    stderr: Option<u64>,
+    cwd: Option<(&[u8], u64)>,
+) -> Result<u64, Detail> {
+    let pipe = |h: Option<u64>| h.map(|handle| rt::bundle::Stream { handle, tty: false });
+    rt::bundle::standard([pipe(stdin), pipe(stdout), pipe(stderr)], cwd)
+        .map_err(|_| detail("the bundle of the standard streams"))
+}
+
+/// [`std_bundle`] for a program that reads `stdin` (a dead end when there is none) and writes its output and its errors to `stdout`.
+fn stdio_bundle(stdin: Option<u64>, stdout: u64) -> Result<u64, Detail> {
+    std_bundle(stdin, Some(stdout), Some(stdout))
+}
+
+/// [`stdio_bundle`] with the working directory `dir` (a connection, the bundle's from here) at `path`.
+fn stdio_bundle_in(stdin: Option<u64>, stdout: u64, path: &[u8], dir: u64) -> Result<u64, Detail> {
+    std_bundle_in(stdin, Some(stdout), Some(stdout), Some((path, dir)))
+}
+
 fn st(r: Ret) -> Option<S> {
     r.status()
 }
@@ -19471,12 +19499,12 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
         &[b"hello", b"commit", &format!("{pages}").into_bytes()],
         &[],
         &[],
-        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[in_r_child, out_w_child], job)
+        .spawn_in(&bytes, &[stdio_bundle(Some(in_r_child), out_w_child)?], job)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn hello: {e:?}"));
@@ -19762,18 +19790,23 @@ fn swap_rig_once<F: FnOnce(&SwapRig) -> Outcome>(small: bool, body: &mut Option<
     let mut held = CloseOnDrop(Vec::new());
     let mut procs = KillProcsOnDrop(Vec::new());
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
-    // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
-    // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
-    let _ = boot_image_vmo()?;
     // (the deferred work of the tests before, by its events, as `av_rig_once`: a level that has not changed for a few naps may be a destruction waiting for its next slice)
     av_quiet();
     reclaim_settle();
     // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
     // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
-    let until = sys::clock_get() + 20_000;
-    while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
-        rt::io::nap(2);
-    }
+    let wait_for_room = || {
+        let until = sys::clock_get() + 20_000;
+        while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+    };
+    wait_for_room();
+    // (the boot image's copy, about 8,400 frames (33 MiB), is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room,
+    // which the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room
+    // is measured, and after the wait above, since while the last test's pad is still being given back the machine has no room for the copy)
+    let _ = boot_image_vmo()?;
+    wait_for_room();
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
@@ -23085,13 +23118,16 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
     let s = Startup::with(
         &[b"ctest", b"onecall", b"."],
         &[],
-        &[(b".", 0)],
-        &[(Role::Stdout, 1), (Role::Stdin, 2)],
+        &[],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let c = image
-        .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
+        .spawn(
+            &bytes,
+            &[stdio_bundle_in(Some(in_theirs), out_theirs, b"/", dot.ch)?],
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -24634,12 +24670,16 @@ fn a_caller_killed_before_the_commit_leaves_no_process() -> Outcome {
         vec![b"hello".to_vec()],
         vec![],
         vec![],
-        vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::ProcessExec, 2)],
+        vec![(Role::Descriptors, 0), (Role::ProcessExec, 1)],
     );
     let bytes = startup.encode_inline().map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let p = image
-        .spawn_in(&bytes, &[in_theirs, out_theirs, fresh], root)
+        .spawn_in(
+            &bytes,
+            &[stdio_bundle(Some(in_theirs), out_theirs)?, fresh],
+            root,
+        )
         .map_err(|_| detail("spawn hello"))?;
     sys::handle_close(root);
     nap(20)?;
@@ -24958,7 +24998,7 @@ fn pids_program(case: &[u8]) -> Outcome {
         &args,
         &[],
         &[(b"/proc", 0)],
-        &[(Role::Process, 1), (Role::Stdout, 2)],
+        &[(Role::Process, 1), (Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -24966,7 +25006,11 @@ fn pids_program(case: &[u8]) -> Outcome {
     let p = image
         .spawn_gated(
             &bytes,
-            &[fsroot.ch, reserved.take_conn(), out_theirs],
+            &[
+                fsroot.ch,
+                reserved.take_conn(),
+                stdio_bundle(None, out_theirs)?,
+            ],
             j,
             gate,
         )
@@ -25986,21 +26030,24 @@ impl Terminal {
         args.extend_from_slice(mode);
         let s = Startup::with(
             &args,
-            &[b"STDIN=tty", b"STDOUT=tty"],
             &[],
-            &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Process, 2)],
+            &[],
+            &[(Role::Descriptors, 0), (Role::Process, 1)],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let mut hs = [0u64; 3];
-        for h in &mut hs[..2] {
+        let mut ttys = [0u64; 2];
+        for h in &mut ttys {
             *h = ok(
                 sys::handle_duplicate(self._tty, Rights::SAME.0),
                 "dup the tty",
             )?
             .a1 as u64;
         }
-        hs[2] = r.take_conn();
+        let tty = |handle| Some(rt::bundle::Stream { handle, tty: true });
+        let std = rt::bundle::standard([tty(ttys[0]), tty(ttys[1]), tty(ttys[1])], None)
+            .map_err(|_| detail("the bundle of the terminal"))?;
+        let hs = [std, r.take_conn()];
         let process = image.spawn(&bytes, &hs).map(track).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -41906,8 +41953,8 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
 /// AC1b (P10): a program runs only on the ABI it was built for. Copies of the `hello` image with their note patched (the major one up and one down, the
 /// minor one above the kernel's, and the note's type changed so that it is no longer the ABI note) are each refused by `rt::spawn` with
 /// `AbiMismatch`, before anything is made: the job they were to run in has the counts it had. `map_image`, which a caller that builds the process itself
-/// uses, refuses them too. The unpatched image, spawned the same way into the same job, runs (it exits 3: no stdin or stdout in its startup message, which it
-/// says after the runtime started and the program's own code ran): the negative control.
+/// uses, refuses them too. The unpatched image, spawned the same way into the same job, runs (it exits 1, its count of arguments, with dead ends for its
+/// standard streams: the runtime started and the program's own code ran): the negative control.
 fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     let hello = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(hello != 0, "no hello image was fetched");
@@ -41980,7 +42027,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     wait_ended(p, 3000)?;
     ensure_eq!(
         sys::process_exit_code(p).a1 as i64,
-        3,
+        1,
         "the unpatched program ran to its own exit code"
     );
     sys::handle_close(p);
@@ -42058,9 +42105,9 @@ fn start_hello(args: &[&[u8]]) -> Result<(u64, u64, u64), Detail> {
         args.iter().map(|a| a.to_vec()).collect(),
         vec![],
         vec![],
-        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        vec![(Role::Descriptors, 0)],
     );
-    send_startup(mine, &s, &[in_r_child, out_w_child])?;
+    send_startup(mine, &s, &[stdio_bundle(Some(in_r_child), out_w_child)?])?;
     Ok((p, in_w, out_r))
 }
 
@@ -42168,13 +42215,8 @@ fn hello_hogs_in_a_job(mode: &[u8], touch: bool, pages: u64) -> Result<(u64, u64
     if touch {
         args.push(b"touch".to_vec());
     }
-    let s = startup_of_vecs(
-        args,
-        vec![],
-        vec![],
-        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    );
-    send_startup(mine, &s, &[in_r, out_w])?;
+    let s = startup_of_vecs(args, vec![], vec![], vec![(Role::Descriptors, 0)]);
+    send_startup(mine, &s, &[stdio_bundle(Some(in_r), out_w)?])?;
     wait_ended(p, 120_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
     ensure!(
@@ -42259,10 +42301,10 @@ fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcom
         &[b"hello", b"hog", b"touch"],
         &[],
         &[],
-        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
-    send_startup(mine, &s, &[in_r, out_w])?;
+    send_startup(mine, &s, &[stdio_bundle(Some(in_r), out_w)?])?;
     wait_ended(p, 30_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
     ensure!(
@@ -42393,8 +42435,8 @@ use proto::bootimg;
 use proto::launch;
 
 /// A read-only VMO of the boot image, from the kernel-side helper.
-/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about a
-/// thousand pages) for every request, so asking in every test left a dozen copies behind and
+/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about
+/// 8,400 pages, 33 MiB) for every request, so asking in every test left a dozen copies behind and
 /// the suite ran the machine out of memory on a runner whose image was a little larger.
 /// 32-bit FNV-1a of a test's name: which slice of a run it belongs to (`scripts/os_boot_test.py` has the same function).
 fn slice_hash(name: &str) -> u64 {
@@ -42754,8 +42796,8 @@ fn launcher_reply_job(ch: u64, txid: u32, ticks: u64) -> Result<(i32, Option<(u6
     Ok((status, (r.a2 == 2).then_some((h[0], h[1]))))
 }
 
-fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail> {
-    // returns (startup bytes, in_w (ours), in_r_child, out_r (ours), out_w_child)
+fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64), Detail> {
+    // returns (startup bytes, in_w (ours), out_r (ours), the bundle of the program's ends, which is the start's one handle)
     let (in_w, in_r) = socket()?;
     let (out_r, out_w) = socket()?;
     let in_r_child = weaker(in_r, Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
@@ -42766,17 +42808,18 @@ fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail
         args.iter().map(|a| a.to_vec()).collect(),
         vec![],
         vec![],
-        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        vec![(Role::Descriptors, 0)],
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    Ok((bytes.to_vec(), in_w, in_r_child, out_r, out_w_child))
+    let std = stdio_bundle(Some(in_r_child), out_w_child)?;
+    Ok((bytes.to_vec(), in_w, out_r, std))
 }
 
 fn launcher_spawns_a_program_from_the_boot_image() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"x"])?;
-    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello", b"x"])?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[std])?;
     ensure_eq!(status, 0, "spawn status");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(
@@ -42794,8 +42837,8 @@ fn launcher_spawns_a_program_from_the_boot_image() -> Outcome {
         "exit code: the number of arguments"
     );
     // a second spawn through the same launcher
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
-    let (status, proc) = ask_launcher(ch, bi, 2, off, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 2, off, len, &bytes, &[std])?;
     ensure_eq!(status, 0, "second spawn");
     sys::handle_close(in_w);
     ensure_eq!(
@@ -42810,8 +42853,8 @@ fn launcher_spawns_a_program_from_the_boot_image() -> Outcome {
 fn the_process_handle_the_launcher_returns_cannot_manage() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
-    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[std])?;
     ensure_eq!(status, 0, "spawn");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     let v = vmo(1)?;
@@ -42839,8 +42882,8 @@ fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     let (_lp, ch, bi, programs) = start_launcher_with_jobs()?;
     ensure_eq!(job_use(programs, R::Jobs)?.0, 0, "no job below it yet");
     let (off, len) = image_entry(bi, b"bin/hello")?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"x"])?;
-    send_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w], 0)?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello", b"x"])?;
+    send_launcher(ch, bi, 1, off, len, &bytes, &[std], 0)?;
     let (status, got) = launcher_reply_job(ch, 1, 10_000)?;
     ensure_eq!(status, 0, "the launcher started it");
     let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
@@ -42891,8 +42934,8 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
     let (hoff, hlen) = image_entry(bi, b"bin/hello")?;
     // not an ELF: a fixture text file
     let (foff, flen) = image_entry(bi, b"home/hello.txt")?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
-    let (status, proc) = ask_launcher(ch, bi, 1, foff, flen, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"x"])?;
+    let (status, proc) = ask_launcher(ch, bi, 1, foff, flen, &bytes, &[std])?;
     ensure_eq!(
         (status, proc),
         (proto::file::status::BAD_ELF, None),
@@ -42905,20 +42948,20 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
     ensure_eq!(w.status, 0, "the stdout end was released");
     // extents outside the VMO, or empty
     let size = sys::vmo_size(bi).a1 as u64;
-    let (bytes, _a, in_r, _b, out_w) = hello_startup(&[b"x"])?;
-    let (status, _) = ask_launcher(ch, bi, 2, size - 4, 100, &bytes, &[in_r, out_w])?;
+    let (bytes, _a, _b, std) = hello_startup(&[b"x"])?;
+    let (status, _) = ask_launcher(ch, bi, 2, size - 4, 100, &bytes, &[std])?;
     ensure_eq!(
         status,
         proto::file::status::BAD_REQUEST,
         "an extent past the end of the VMO"
     );
-    let (bytes, _a, in_r, _b, out_w) = hello_startup(&[b"x"])?;
-    let (status, _) = ask_launcher(ch, bi, 3, hoff, 0, &bytes, &[in_r, out_w])?;
+    let (bytes, _a, _b, std) = hello_startup(&[b"x"])?;
+    let (status, _) = ask_launcher(ch, bi, 3, hoff, 0, &bytes, &[std])?;
     ensure_eq!(status, proto::file::status::BAD_REQUEST, "an empty image");
     // a startup message that does not name every handle that came with it
-    let (bytes, _a, in_r, _b, out_w) = hello_startup(&[b"x"])?;
+    let (bytes, _a, _b, std) = hello_startup(&[b"x"])?;
     let extra = event()?;
-    let (status, _) = ask_launcher(ch, bi, 4, hoff, hlen, &bytes, &[in_r, out_w, extra])?;
+    let (status, _) = ask_launcher(ch, bi, 4, hoff, hlen, &bytes, &[std, extra])?;
     ensure_eq!(
         status,
         proto::file::status::BAD_REQUEST,
@@ -43006,8 +43049,8 @@ fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
             "write the patched image"
         );
     }
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
-    let (status, proc) = ask_launcher(ch, v, 7, 0, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, v, 7, 0, len, &bytes, &[std])?;
     ensure_eq!(
         status,
         proto::file::status::ABI_MISMATCH,
@@ -43018,8 +43061,8 @@ fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
     sys::handle_close(out_r);
     sys::handle_close(v);
     // the negative control: the unpatched image, from the boot image, runs
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
-    let (status, proc) = ask_launcher(ch, bi, 8, off, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 8, off, len, &bytes, &[std])?;
     ensure_eq!(status, 0, "the unpatched program starts");
     sys::handle_close(in_w);
     ensure_eq!(&read_to_end(out_r)?[..], &b"args=hello\n"[..], "it ran");
@@ -43031,8 +43074,8 @@ fn many_launcher_spawns_do_not_leak() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
     for i in 0..12u32 {
-        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
-        let (status, proc) = ask_launcher(ch, bi, 10 + i, off, len, &bytes, &[in_r, out_w])?;
+        let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+        let (status, proc) = ask_launcher(ch, bi, 10 + i, off, len, &bytes, &[std])?;
         ensure_eq!(status, 0, "spawn {i}");
         sys::handle_close(in_w);
         ensure_eq!(&read_to_end(out_r)?[..], &b"args=hello\n"[..], "output {i}");
@@ -43040,8 +43083,8 @@ fn many_launcher_spawns_do_not_leak() -> Outcome {
     }
     // a failing spawn in the middle must not disturb later ones
     let (foff, flen) = image_entry(bi, b"home/lines.txt")?;
-    let (bytes, _a, in_r, _b, out_w) = hello_startup(&[b"x"])?;
-    let (status, _) = ask_launcher(ch, bi, 99, foff, flen, &bytes, &[in_r, out_w])?;
+    let (bytes, _a, _b, std) = hello_startup(&[b"x"])?;
+    let (status, _) = ask_launcher(ch, bi, 99, foff, flen, &bytes, &[std])?;
     ensure_eq!(status, proto::file::status::BAD_ELF, "bad image");
     Ok(())
 }
@@ -43357,6 +43400,14 @@ fn open_of_a_socket_node_is_enxio() -> Outcome {
 /// SKT6: run `script` in a shell on a fresh memfsd (the shell's `/run` is that server's), as the launcher rig starts programs; what the shell and its programs said, up to
 /// the line `DONE`, and the names `run` of the server holds when the script has ended.
 fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail> {
+    shell_script_output_dev(script, None)
+}
+
+/// [`shell_script_output`], the shell given the connection `dev` as its `/dev` (`Role::DevDir`), and then the programs' root too.
+fn shell_script_output_dev(
+    script: &[u8],
+    dev: Option<u64>,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail> {
     let rig = start_launcher_rig()?;
     let (_mp, mut root, bi) = start_memfsd()?;
     // (the shell's own `/tmp`, which a new scope's `/run` is made in, and the server's own connection that outlives the shell's)
@@ -43377,33 +43428,29 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
     let mut registered = rig.shell_pid()?;
-    let s = Startup::with(
-        &[b"sh"],
-        &[],
-        &[],
-        &[
-            (Role::Tty, 0),
-            (Role::ServiceFs, 1),
-            (Role::ServiceLaunch, 2),
-            (Role::TmpDir, 3),
-            (Role::Process, 4),
-        ],
-    )
-    .unwrap();
+    let mut roles = vec![
+        (Role::Tty, 0),
+        (Role::ServiceFs, 1),
+        (Role::ServiceLaunch, 2),
+        (Role::TmpDir, 3),
+        (Role::Process, 4),
+    ];
+    let mut give = vec![tty_theirs, root.ch, rig.ch, tmp.ch, registered.take_conn()];
+    if let Some(d) = dev {
+        roles.push((Role::DevDir, give.len() as u32));
+        give.push(d);
+        // (with it the programs' root, as a session's shell has: redirections are opened there)
+        let programs = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
+        roles.push((Role::FsRoot, give.len() as u32));
+        give.push(programs.ch);
+    }
+    let s = startup_of_vecs(vec![b"sh".to_vec()], vec![], vec![], roles);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let root_ch = root.ch;
-    let shell = image
-        .spawn_in(
-            &bytes,
-            &[tty_theirs, root_ch, rig.ch, tmp.ch, registered.take_conn()],
-            sj,
-        )
-        .map(track)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
-            d
-        })?;
+    let shell = image.spawn_in(&bytes, &give, sj).map(track).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+        d
+    })?;
     rig.bind(registered, shell)?;
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
@@ -43666,6 +43713,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"udpecho".to_vec(),
             b"unixd".to_vec(),
             b"volmgr".to_vec(),
+            b"waitkid".to_vec(),
         ],
         "the programs"
     );
@@ -44993,11 +45041,12 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
+    // (the directory is a namespace entry, `/`: the launcher makes an account of each of those, which is what these tests look at, and it opens no bundle)
     let s = Startup::with(
         &[b"probe", b"accounts"],
         &[],
-        &[(b".", 2)],
-        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -45008,7 +45057,7 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
         off,
         len,
         &bytes,
-        &[in_r_child, out_w_child, cwd.ch],
+        &[stdio_bundle(Some(in_r_child), out_w_child)?, cwd.ch],
     )?;
     ensure_eq!(status, 0, "the launcher started the program");
     Ok(AccountProbe {
@@ -46678,7 +46727,7 @@ fn a_tmp_file_stops_at_its_accounts_bytes() -> Outcome {
         &[b"ctest", b"edquot"],
         &[],
         &[(b"/", 1), (b"/tmp", 2)],
-        &[(Role::Stdout, 0)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -46689,7 +46738,7 @@ fn a_tmp_file_stops_at_its_accounts_bytes() -> Outcome {
         off,
         len,
         &bytes,
-        &[out_theirs, slash.ch, tmp.ch],
+        &[stdio_bundle(None, out_theirs)?, slash.ch, tmp.ch],
     )?;
     ensure_eq!(status, 0, "the launcher started ctest");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
@@ -46743,7 +46792,7 @@ fn a_write_larger_than_one_grant_is_written_whole() -> Outcome {
         &[b"ctest", b"bigwrite"],
         &[],
         &[(b"/", 1), (b"/tmp", 2)],
-        &[(Role::Stdout, 0)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -46754,7 +46803,7 @@ fn a_write_larger_than_one_grant_is_written_whole() -> Outcome {
         off,
         len,
         &bytes,
-        &[out_theirs, slash.ch, tmp.ch],
+        &[stdio_bundle(None, out_theirs)?, slash.ch, tmp.ch],
     )?;
     ensure_eq!(status, 0, "the launcher started ctest");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
@@ -47323,10 +47372,24 @@ fn cat_of_an_image_file_sends_no_read_message() -> Outcome {
     // and cat copies it all
     let (out_mine, out_theirs) = socket()?;
     let path = [b"/".as_slice(), &name].concat();
-    let s = Startup::with(&[b"cat", &path], &[], &[(b"/", 1)], &[(Role::Stdout, 0)]).unwrap();
+    let s = Startup::with(
+        &[b"cat", &path],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let cat_root = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let (status, proc) = ask_launcher(lch, bi, 1, off, len, &bytes, &[out_theirs, cat_root.ch])?;
+    let (status, proc) = ask_launcher(
+        lch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[stdio_bundle(None, out_theirs)?, cat_root.ch],
+    )?;
     ensure_eq!(status, 0, "the launcher started cat");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     let mut got = Vec::new();
@@ -47451,6 +47514,144 @@ fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
     Ok(())
 }
 
+/// `ctest deadend <mode>` (`libc/tests/c/deadend.c`): the exit status says what was not a dead end (`10 * (descriptor + 1) + check`) or the step that failed (100 and up).
+fn dead_end_case(mode: &str, spawns: bool, given: Given) -> Outcome {
+    let args: [&[u8]; 3] = [b"ctest", b"deadend", mode.as_bytes()];
+    let (code, _) = ctest_case_bundle(&args, u64::MAX, None, spawns, false, given)?;
+    ensure_eq!(code, 0, "ctest deadend {mode} exits 0 (see deadend.c)");
+    Ok(())
+}
+
+/// OT1: a program given descriptor 1 alone starts with dead ends at 0 and 2: open, reads the end, takes writes, a character device, no terminal, ready, and its first `open` is 3.
+fn a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2() -> Outcome {
+    let (out_mine, out_theirs) = socket()?;
+    let mut w = fdbundle::Writer::new();
+    w.description(
+        0,
+        &[1],
+        &fdbundle::Body::Pipe {
+            way: fdbundle::Way::Duplex,
+        },
+        &[out_theirs],
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let r = dead_end_case("given", false, Given::Bundle(bundle_channel(w)?));
+    sys::handle_close(out_mine);
+    r
+}
+
+/// OT1: and one started with no bundle has them at 0, 1 and 2.
+fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
+    dead_end_case("none", false, Given::Nothing)
+}
+
+/// OT1: the fill happens once, at start: a running program that closes 0 or 1 gets that number from its next `open` or `dup`; what it starts (`posix_spawn`, with descriptors
+/// closed by a file action or with a dead end `dup`ed to 5, and `exec` with 1 closed) has dead ends of its own at 0 to 2 and nothing else.
+fn a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on() -> Outcome {
+    dead_end_case("run", true, Given::Harness)
+}
+
+/// OT5: a program the harness starts with a bundle prints to the pipe the bundle names.
+fn a_program_given_a_bundle_prints_to_its_pipe() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/echo")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(&[b"echo", b"bundle"], &[], &[], &[(Role::Descriptors, 0)]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(&bytes, &[std_bundle(None, Some(out_theirs), None)?])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    let got = read_to_end(out_mine)?;
+    wait_ended(p, 10_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    ensure_eq!(&got[..], b"bundle\n", "what it printed into the pipe");
+    ensure_eq!(code, 0, "echo exits 0");
+    Ok(())
+}
+
+/// OT6 (S4-SPEC, the amendments of 2026-12-30 (sixth) and (seventh)): every starter gives descriptor 1 the same way. From a real shell and from a C program, to a Rust
+/// program and to a C one: the program says whether descriptor 1 is the terminal, its line arrives where descriptor 1 leads, it is the terminal only when it was
+/// given the terminal, and it exits 0. (A shell has no way to name a socket as a program's output and holds none: the socket rows are the C starter's. A program the shell runs that
+/// exits with anything but 0 is a line of the shell's, `sh: ...: exit status N`, so the shell rows' statuses are in what is compared.) The shell is given the
+/// programs' root (`Role::FsRoot`), as a session gives it: its redirections are opened there.
+fn every_starter_gives_descriptor_1_the_same_way() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/devd")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (dev, theirs) = channel()?;
+    let s = Startup::with(&[b"devd"], &[], &[], &[(Role::ServiceFs, 0)]).unwrap();
+    let devd = image
+        .spawn(&s.encode_inline().map_err(|_| msg_at(line!()))?, &[theirs])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    // (the shell's rows, by the program: to the terminal, a pipe, a file and /dev/null, which takes it all and shows nothing)
+    let mut script = Vec::new();
+    let mut want = Vec::new();
+    for (program, label) in [("ctest onetable child", "sc"), ("probe one", "sn")] {
+        let rows = format!(
+            "{program} {label}\n{program} {label} | cat\n{program} {label} > /tmp/f\ncat < /tmp/f\n{program} {label} > /dev/null\n"
+        );
+        script.extend_from_slice(rows.as_bytes());
+        let said = format!("{label} tty=1\n{label} tty=0\n{label} tty=0\n");
+        want.extend_from_slice(said.as_bytes());
+    }
+    // (the C program's rows: terminal, pipe, file, /dev/null, socket)
+    for (program, label) in [("probe", "cn"), ("ctest", "cc")] {
+        script.extend_from_slice(format!("ctest onetable start {program} {label}\n").as_bytes());
+        let said = format!(
+            "{label} tty=1\nterminal: status 0\npipe: status 0, {label} tty=0\nfile: status 0, {label} tty=0\ndevnull: status 0\nsocket: status 0, {label} tty=0\n"
+        );
+        want.extend_from_slice(said.as_bytes());
+    }
+    script.extend_from_slice(b"echo DONE\n");
+    want.extend_from_slice(b"DONE\n");
+    let (said, _) = shell_script_output_dev(&script, Some(dev))?;
+    ensure_eq!(
+        String::from_utf8_lossy(&said),
+        String::from_utf8_lossy(&want),
+        "what the programs said, row by row"
+    );
+    wait_ended(devd, 10_000)?;
+    sys::handle_close(devd);
+    Ok(())
+}
+
+/// OT6 (S7-SPEC, the amendment of 2026-12-30, item 3): a C program whose environment says `STDOUT` is `tty` and whose output is a pipe has `isatty(1)` false; the
+/// string is ordinary environment, which arrives as its starter set it.
+fn a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe() -> Outcome {
+    let (said, _) = shell_script_output(b"ctest onetable env\necho DONE\n")?;
+    ensure_eq!(
+        String::from_utf8_lossy(&said),
+        "env: status 0, marked tty=0\nDONE\n",
+        "what the program started with the strings said"
+    );
+    Ok(())
+}
+
+/// OT6: the shell's reading of a spawn request with no standard-stream handles. A request with no bundle starts a program, whose descriptors 0 to 2 are dead ends
+/// (it writes to one and exits 0); a request in the old shape, three handles for the streams, is refused `BAD_REQUEST`, and the handles it carried are closed.
+fn a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs() -> Outcome {
+    let (said, _) = shell_script_output(b"hello badspawn\necho DONE\n")?;
+    ensure_eq!(
+        String::from_utf8_lossy(&said),
+        "no bundle: status 0, exit 0\nstream handles: refused, closed\nDONE\n",
+        "what the requester saw"
+    );
+    Ok(())
+}
+
 /// A bundle of descriptors (DSC2) for a program a test starts itself: the records `w` holds written into a channel with room for them, whose other end is
 /// the result (the writer's end is closed: the bundle is whole, as a C starter leaves it). The handles `w` names are the bundle's now.
 fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
@@ -47459,26 +47660,7 @@ fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
 
 /// [`bundle_channel`] for messages already written (a test that damages them first).
 fn bundle_of(msgs: Vec<fdbundle::Message>) -> Result<u64, Detail> {
-    let c = sys::channel_create();
-    ensure_eq!(c.status, 0, "the bundle's channel");
-    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
-    ensure_eq!(
-        sys::channel_set_capacity(theirs, 1 << 20).status,
-        0,
-        "room for the bundle"
-    );
-    for m in &msgs {
-        let r = sys::channel_write(
-            ours,
-            m.bytes.as_ptr(),
-            m.bytes.len(),
-            m.handles.as_ptr(),
-            m.handles.len(),
-        );
-        ensure_eq!(r.status, 0, "a message of the bundle");
-    }
-    sys::handle_close(ours);
-    Ok(theirs)
+    rt::bundle::seal(&msgs).map_err(|_| msg_at(line!()))
 }
 
 /// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets its streams as records of the descriptor bundle: it
@@ -47600,14 +47782,20 @@ fn the_next_program_on_a_terminal_reads_what_follows_the_end_of_file_byte() -> O
         .a1 as u64;
         let s = Startup::with(
             &[b"ctest", b"ttyeof", which],
-            &[b"STDIN=tty"],
             &[],
-            &[(Role::Stdin, 0)],
+            &[],
+            &[(Role::Descriptors, 0)],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let stdin = Some(rt::bundle::Stream {
+            handle: dup,
+            tty: true,
+        });
+        let std = rt::bundle::standard([stdin, None, None], None)
+            .map_err(|_| detail("the bundle of the terminal"))?;
         let child = image
-            .spawn(&bytes, &[dup])
+            .spawn(&bytes, &[std])
             .map(track)
             .map_err(|_| msg_at(line!()))?;
         wait_ended(child, 30_000)?;
@@ -47669,13 +47857,22 @@ fn start_opens_probe(
             mode.as_bytes(),
         ],
         &[],
-        &[(b".", 2)],
-        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+        &[],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let proc = image
-        .spawn_in(&bytes, &[in_r_child, out_w_child, cwd.ch], job)
+        .spawn_in(
+            &bytes,
+            &[stdio_bundle_in(
+                Some(in_r_child),
+                out_w_child,
+                b"/",
+                cwd.ch,
+            )?],
+            job,
+        )
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     let p = OpensProbe { proc, in_w, out_r };
@@ -49156,8 +49353,8 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
         Some(S::WrongType),
         "the image handle is a File, not a VMO"
     );
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"from", b"memfsd"])?;
-    let (status, proc) = ask_launcher(lch, vmo, 1, off, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello", b"from", b"memfsd"])?;
+    let (status, proc) = ask_launcher(lch, vmo, 1, off, len, &bytes, &[std])?;
     ensure_eq!(status, 0, "the launcher accepts what memfsd handed out");
     sys::handle_close(in_w);
     ensure_eq!(
@@ -49707,16 +49904,8 @@ impl Runner {
     /// Start the program in the File `file` (`len` bytes, ours: closed here) through the launcher, with `args`.
     fn start_file(&mut self, file: u64, len: u64, args: &[&[u8]]) -> Result<Running, Detail> {
         self.txid += 1;
-        let (bytes, input, in_r, output, out_w) = hello_startup(args)?;
-        let (status, proc) = ask_launcher(
-            self.launcher,
-            file,
-            self.txid,
-            0,
-            len,
-            &bytes,
-            &[in_r, out_w],
-        )?;
+        let (bytes, input, output, std) = hello_startup(args)?;
+        let (status, proc) = ask_launcher(self.launcher, file, self.txid, 0, len, &bytes, &[std])?;
         sys::handle_close(file);
         ensure_eq!(status, 0, "the program was started from its file");
         let proc = proc.ok_or_else(|| msg_at(line!()))?;
@@ -49836,10 +50025,10 @@ fn a_connection_without_execute_cannot_run_what_it_reads() -> Outcome {
             let got = if exec { f.get_vmo_exec() } else { f.get_vmo() };
             f.close();
             let (file, _, len) = got.map_err(|e| msg_e(e, line!()))?;
-            let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
+            let (bytes, input, output, std) = hello_startup(&[b"hello"])?;
             run.txid += 1;
             let (status, proc) =
-                ask_launcher(run.launcher, file, run.txid, 0, len, &bytes, &[in_r, out_w])?;
+                ask_launcher(run.launcher, file, run.txid, 0, len, &bytes, &[std])?;
             sys::handle_close(file);
             sys::handle_close(input);
             sys::handle_close(output);
@@ -50068,10 +50257,18 @@ fn a_program_loaded_from_the_disk_forks() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let names: &[(&[u8], u32)] = &[(b"/", 0), (b".", 1), (b"/tmp", 2)];
-    let s = Startup::with(&[b"ctest", b"fork", b"snapshot"], &[], names, &[]).unwrap();
+    let names: &[(&[u8], u32)] = &[(b"/", 0), (b"/tmp", 1)];
+    // (the working directory is the bundle's record; its descriptors 0 to 2 are dead ends)
+    let s = Startup::with(
+        &[b"ctest", b"fork", b"snapshot"],
+        &[],
+        names,
+        &[(Role::Descriptors, 2)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = load_file(x, len, &bytes, &[slash.ch, dot.ch, tmp.ch], j)?;
+    let bundle = std_bundle_in(None, None, None, Some((b"/tmp", dot.ch)))?;
+    let p = load_file(x, len, &bytes, &[slash.ch, tmp.ch, bundle], j)?;
     sys::handle_close(x);
     wait_ended(p, 60_000)?;
     ensure_eq!(
@@ -50097,8 +50294,8 @@ fn text_of_a_disk_file_is_mapped(disk: &mut Fs) -> Outcome {
     let (x, len) = exec_file(disk, b"hello")?.map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
-    let proc = load_file(x, len, &bytes, &[in_r, out_w], j)?;
+    let (bytes, input, output, std) = hello_startup(&[b"hello"])?;
+    let proc = load_file(x, len, &bytes, &[std], j)?;
     sys::handle_close(x);
     let p = Running {
         proc,
@@ -50152,12 +50349,12 @@ fn a_start_from_a_silent_pager_stops_nobody() -> Outcome {
     // a pager that answers nothing
     let silent = pager_copy_of_bytes(&image, 378)?;
     let file = own_exec_file(silent.own)?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"ctest"])?;
-    send_launcher(rig.ch, file, 1, 0, len, &bytes, &[in_r, out_w], 0)?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"ctest"])?;
+    send_launcher(rig.ch, file, 1, 0, len, &bytes, &[std], 0)?;
     wait_pager(silent.requests)?;
     // (the other connection's start goes on)
-    let (bytes, in_w2, in_r2, out_r2, out_w2) = hello_startup(&[b"hello"])?;
-    let (status, other) = ask_launcher(rig.ch2, rig.bi, 2, off, hlen, &bytes, &[in_r2, out_w2])?;
+    let (bytes, in_w2, out_r2, std2) = hello_startup(&[b"hello"])?;
+    let (status, other) = ask_launcher(rig.ch2, rig.bi, 2, off, hlen, &bytes, &[std2])?;
     ensure_eq!(status, 0, "another client's start");
     sys::handle_close(in_w2);
     wait_ended(other.ok_or_else(|| msg_at(line!()))?, 20_000)?;
@@ -50195,8 +50392,8 @@ fn a_start_from_a_silent_pager_stops_nobody() -> Outcome {
         )?;
     }
     let file = own_exec_file(part.own)?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"ctest"])?;
-    send_launcher(rig.ch, file, 3, 0, len, &bytes, &[in_r, out_w], 0)?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"ctest"])?;
+    send_launcher(rig.ch, file, 3, 0, len, &bytes, &[std], 0)?;
     let (status, proc) = launcher_reply(rig.ch, 3, 20_000)?;
     ensure_eq!(status, 0, "started with a page of its text not there");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
@@ -55946,23 +56143,23 @@ fn c_transcript_matches_the_host() -> Outcome {
         len,
     };
     let (out_mine, out_theirs) = socket()?;
-    // a memory filesystem for the program's files: `/` is its root (read-only) and `.` its /tmp (the only
+    // a memory filesystem for the program's files: `/` is its root (read-only) and its working directory its /tmp (the only
     // writable place), so the program's relative paths are scratch files
     let (_fsd, mut root, _bi) = start_memfsd()?;
     let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let dot = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup::with(
-        &[b"ctest"],
-        &[],
-        &[(b"/", 1), (b".", 2)],
-        &[(Role::Stdout, 0)],
-    )
-    .unwrap();
+    let s = Startup::with(&[b"ctest"], &[], &[(b"/", 1)], &[(Role::Descriptors, 0)]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn(&bytes, &[out_theirs, slash.ch, dot.ch])
+        .spawn(
+            &bytes,
+            &[
+                stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?,
+                slash.ch,
+            ],
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -56000,7 +56197,7 @@ fn c_transcript_matches_the_host() -> Outcome {
 
 /// Run `lua /etc/lua/s7.lua` (the upstream interpreter, our C library) and hand its transcript to the
 /// harness, which compares it with a Lua built from the same sources and run on the host: every line
-/// goes out as `lua|<line>`. `/` is a read-only root, `.` the writable /tmp.
+/// goes out as `lua|<line>`. `/` is a read-only root, the working directory the writable /tmp.
 fn lua_script_matches_the_host_build() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/lua")?;
@@ -56019,13 +56216,24 @@ fn lua_script_matches_the_host_build() -> Outcome {
     let s = Startup::with(
         &[b"lua", b"/etc/lua/s7.lua"],
         &[],
-        &[(b"/", 2), (b".", 3)],
-        &[(Role::Stdout, 0), (Role::Stderr, 1)],
+        &[(b"/", 1)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
+        .spawn(
+            &bytes,
+            &[
+                std_bundle_in(
+                    None,
+                    Some(out_theirs),
+                    Some(err_theirs),
+                    Some((b"/tmp", dot.ch)),
+                )?,
+                slash.ch,
+            ],
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn lua: {e:?}"));
@@ -56083,7 +56291,7 @@ fn lua_script_matches_the_host_build() -> Outcome {
 }
 
 /// Run one file of the upstream Lua test suite (S7e) under `bin/lua`: `/` is the read-only boot
-/// filesystem (the files are in `/etc/lua-tests`), `.` the writable /tmp. The suite's own `assert`s are
+/// filesystem (the files are in `/etc/lua-tests`), the working directory the writable /tmp. The suite's own `assert`s are
 /// the judge: the test passes if `lua` exits 0, and a failure shows the end of its output.
 fn run_lua_upstream(file: &str) -> Outcome {
     let bi = boot_image_vmo()?;
@@ -56111,12 +56319,23 @@ fn run_lua_upstream(file: &str) -> Outcome {
         ],
         // (the upstream tests expect a PATH, though this OS has nothing to run through one)
         vec![b"PATH=/bin".to_vec()],
-        vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
-        vec![(Role::Stdout, 0), (Role::Stderr, 1)],
+        vec![(b"/".to_vec(), 1)],
+        vec![(Role::Descriptors, 0)],
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
+        .spawn(
+            &bytes,
+            &[
+                std_bundle_in(
+                    None,
+                    Some(out_theirs),
+                    Some(err_theirs),
+                    Some((b"/tmp", dot.ch)),
+                )?,
+                slash.ch,
+            ],
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn lua: {e:?}"));
@@ -56215,15 +56434,17 @@ fn run_basic_golden(
         &[b"basic", b"--golden", name],
         &[],
         &[(b"/", 1)],
-        &[(Role::Stdout, 0)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn(&bytes, &[out_theirs, ro.ch]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn basic: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn(&bytes, &[stdio_bundle(None, out_theirs)?, ro.ch])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn basic: {e:?}"));
+            d
+        })?;
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -60214,8 +60435,13 @@ fn ctests_with_clocks(
             Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
             None => None,
         };
-        let mut give = vec![view.ch, out_theirs, page_view, step_view, slash.ch, dot.ch];
-        let mut roles = vec![(Role::Stdout, 1), (Role::Clock, 2), (Role::ClockStep, 3)];
+        let std = stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?;
+        let mut give = vec![view.ch, std, page_view, step_view, slash.ch];
+        let mut roles = vec![
+            (Role::Descriptors, 1),
+            (Role::Clock, 2),
+            (Role::ClockStep, 3),
+        ];
         if execs {
             let (mine, theirs) = channel()?;
             roles.push((Role::ServiceSpawn, give.len() as u32));
@@ -60226,7 +60452,7 @@ fn ctests_with_clocks(
             roles.push((Role::Process, give.len() as u32));
             give.push(r.take_conn());
         }
-        let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4), (b".", 5)], &roles).unwrap();
+        let s = Startup::with(args, &[], &[(b"/svc", 0), (b"/", 4)], &roles).unwrap();
         let p = image
             .spawn_in(&s.encode_inline().map_err(|_| msg_at(line!()))?, &give, pj)
             .map_err(|_| msg_at(line!()))?;
@@ -60550,17 +60776,17 @@ fn start_volmgr_rig(res: u64, bi: u64) -> Result<(Fs, u64), Detail> {
 /// connection to the real device manager)
 type VolmgrRig = (Fs, u64, Option<(u64, u64)>);
 
-/// The same; with `stand_in`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
+/// The same; with `own_dm`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
 /// it, a connection to the real device manager): the test answers `OpenBlock` for the volume manager (`DevmgrStandIn`).
-fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig, Detail> {
-    start_volmgr_rig_opts(res, bi, stand_in, None)
+fn start_volmgr_rig_with(res: u64, bi: u64, own_dm: bool) -> Result<VolmgrRig, Detail> {
+    start_volmgr_rig_opts(res, bi, own_dm, None)
 }
 
 /// The same; `own` puts the volume manager in a job of its own (the first handle) and gives it a control channel (the second, its end).
 fn start_volmgr_rig_opts(
     res: u64,
     bi: u64,
-    stand_in: bool,
+    own_dm: bool,
     own: Option<(u64, u64)>,
 ) -> Result<VolmgrRig, Detail> {
     let root_j = root_job()?;
@@ -60632,7 +60858,7 @@ fn start_volmgr_rig_opts(
             mj,
         )
         .map_err(|_| msg_at(line!()))?;
-    let (vol_dm, kept) = if stand_in {
+    let (vol_dm, kept) = if own_dm {
         let (ours, theirs) = channel()?;
         (theirs, Some((ours, dm_mine)))
     } else {
@@ -62149,6 +62375,14 @@ fn devd_serves_null_and_zero() -> Outcome {
         code(root.open(b"new", pfl::CREATE, prt::READ | prt::WRITE)),
         Some(DENIED),
         "nothing can be created in /dev"
+    );
+    root.open(b"null", pfl::CREATE | pfl::TRUNCATE, prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?
+        .close();
+    ensure_eq!(
+        code(root.open(b"null", pfl::CREATE | pfl::EXCLUSIVE, prt::WRITE)),
+        Some(pst::EXISTS),
+        "an exclusive create finds the device there"
     );
     ensure_eq!(
         code(root.open(b"nope", 0, prt::READ)),
@@ -72187,8 +72421,8 @@ fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(image_footprint(image)? - shared)
 }
 
-/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
-/// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `waitkid`, standing for the
+/// program itself) with the arguments and the descriptor bundle it carries, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
     ch: u64,
     image: rt::spawn::ImageRef,
@@ -72226,7 +72460,7 @@ fn serve_spawns(
                 return Err(d);
             }
         }
-        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read it and close it, as the shell does)
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its last handle: read it and close it, as the shell does)
         let block: Vec<u8>;
         let mut split = false;
         let req = match proto::spawn::decode_message(&buf[..r.a1]) {
@@ -72235,7 +72469,7 @@ fn serve_spawns(
                 ensure_eq!(
                     r.a2,
                     head.handle_count(),
-                    "three streams, the bundle and the strings"
+                    "the bundle, the registration and the strings"
                 );
                 split = true;
                 let vmo = hs[head.handle_count() - 1];
@@ -72252,16 +72486,14 @@ fn serve_spawns(
         ensure_eq!(
             r.a2,
             nhs + usize::from(split),
-            "three streams and the bundle"
+            "the bundle and the registration"
         );
-        let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
-        let mut next = proto::spawn::HANDLES;
-        // (the bundle of descriptors follows the three, then the registration's two, then the strings: passed on unread, DSC2)
-        if req.bundle {
-            roles.push((Role::Descriptors, next as u32));
-            next += 1;
-        }
+        // (the bundle of descriptors, then the registration's two, then the strings: passed on unread, DSC2. It is the program's whole table, and a C starter
+        // always sends one)
+        ensure!(req.bundle, "the request carries a bundle");
         let mut give: Vec<u64> = hs[..nhs].to_vec();
+        let mut roles = vec![(Role::Descriptors, 0)];
+        let next = 1;
         // (SGN9: an `exec`: the program is started on the connection that came with the request, with a spawn channel of its own, and is not
         // bound: the caller commits it)
         if req.exec {
@@ -72470,8 +72702,8 @@ fn programs_of_one_file_share_their_text() -> Outcome {
             (copy, len)
         };
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-        let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
-        let proc = load_file(x, n, &bytes, &[in_r, out_w], j)?;
+        let (bytes, input, output, std) = hello_startup(&[b"hello"])?;
+        let proc = load_file(x, n, &bytes, &[std], j)?;
         sys::handle_close(x);
         let p = Running {
             proc,
@@ -72661,16 +72893,10 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
         b"t".to_vec(),
     ];
     args.extend((0..4000).map(|_| b"0123456789".to_vec()));
-    let st = startup_of_vecs(
-        args,
-        vec![],
-        vec![],
-        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    );
-    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
-    let (bytes, hs) =
-        rt::startup::pack(&st, fv64(&[in_r, out_w]), 0).map_err(|_| msg_at(line!()))?;
-    ensure_eq!(hs.len(), 3, "the strings are the third handle");
+    let st = startup_of_vecs(args, vec![], vec![], vec![(Role::Descriptors, 0)]);
+    let (_b, in_w, out_r, std) = hello_startup(&[b"x"])?;
+    let (bytes, hs) = rt::startup::pack(&st, fv64(&[std]), 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(hs.len(), 2, "the strings are the second handle");
     Ok((bytes.to_vec(), hs.to_vec(), in_w, out_r))
 }
 
@@ -72777,8 +73003,8 @@ fn end_program(proc: u64) -> Outcome {
 /// A start of `hello x` (it waits for its input, and is ended at once) on another connection of the launcher: the status it answers.
 fn a_start_on_the_other_connection(rig: &LauncherRig, txid: u32) -> Outcome {
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
-    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"x"])?;
-    let (status, proc) = ask_launcher(rig.ch2, rig.bi, txid, off, len, &bytes, &[in_r, out_w])?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello", b"x"])?;
+    let (status, proc) = ask_launcher(rig.ch2, rig.bi, txid, off, len, &bytes, &[std])?;
     ensure_eq!(
         status,
         0,
@@ -72815,9 +73041,9 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
         sent,
         own: pv,
         src,
-    } = pager_copy_of(hs[2])?;
-    sys::handle_close(hs[2]);
-    hs[2] = sent;
+    } = pager_copy_of(hs[1])?;
+    sys::handle_close(hs[1]);
+    hs[1] = sent;
     send_launcher(ch, bi, 2, off, len, &bytes, &hs, 0)?;
     // (the launcher is waiting for the pager: the pager is asked, and nothing is answered meanwhile)
     let (key, _at, _n, kind) = pager_request_within(pch, 30_000)?;
@@ -72964,9 +73190,9 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         sent,
         own: pv,
         src,
-    } = pager_copy_of(hs[2])?;
-    sys::handle_close(hs[2]);
-    hs[2] = sent;
+    } = pager_copy_of(hs[1])?;
+    sys::handle_close(hs[1]);
+    hs[1] = sent;
     send_launcher(rig.ch, rig.bi, 1, off, len, &bytes, &hs, 0)?;
     let (key, _at, n, _kind) = pager_request_within(pch, 30_000)?;
     ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
@@ -73363,9 +73589,9 @@ fn a_cancelled_read_request_returns_its_memory() -> Outcome {
     let root = root_job()?;
     for tell in [&b"c"[..], b"x"] {
         let lj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"aread"])?;
+        let (bytes, in_w, out_r, std) = hello_startup(&[b"hello", b"aread"])?;
         let p = image
-            .spawn_in(&bytes, &[in_r, out_w], lj)
+            .spawn_in(&bytes, &[std], lj)
             .map_err(|_| msg_at(line!()))?;
         let say = |want: &[u8]| -> Outcome {
             let w = sys::object_wait(out_r, sig::READABLE, sys::clock_get() + 30_000);
@@ -73441,10 +73667,10 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
         let (off, len) = image_entry(bi, b"bin/hello")?;
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
         // (the strings are copied to a VMO of the hog's job, and so is a twin made and written at the same time: the fill below pages out the oldest pages)
-        let n = ok(sys::vmo_size(hs[2]), "the strings' size")?.a1 as u64;
+        let n = ok(sys::vmo_size(hs[1]), "the strings' size")?.a1 as u64;
         let mut strings = vec![0u8; n as usize];
         ensure_eq!(
-            sys::vmo_read_all(hs[2], 0, &mut strings),
+            sys::vmo_read_all(hs[1], 0, &mut strings),
             0,
             "the strings read"
         );
@@ -73479,8 +73705,8 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
             "the dup a sender gives",
         )?
         .a1 as u64;
-        sys::handle_close(hs[2]);
-        let hs = [hs[0], hs[1], sent];
+        sys::handle_close(hs[1]);
+        let hs = [hs[0], sent];
         let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
         ensure_eq!(status, 0, "the launcher took the swapped-out strings");
         hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)
@@ -73492,6 +73718,8 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
 /// pad held by the suite for the rest of the boot: every swap test after it found 6,300 pages of room, waited its three times 20 s and failed, and the job was cut at its 10
 /// minutes). Both rigs are made to fail their check of the room the pad left (`RIG_FORCE_PRECOND`), each ends in an error, and the room the machine has is what it was.
 fn a_rig_that_ends_before_its_body_gives_back_what_it_made() -> Outcome {
+    // (the swap rig keeps the boot image's copy, 33 MiB: fetched before `before` is measured, or it counts as not given back)
+    let _ = boot_image_vmo()?;
     let room = || {
         av_quiet();
         reclaim_settle();
@@ -73551,13 +73779,17 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
     let s = Startup::with(
         &[b"ctest", b"pollmany"],
         &[],
-        &[(b".", 1)],
-        &[(Role::Stdout, 0)],
+        &[],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[out_theirs, dot.ch], j)
+        .spawn_in(
+            &bytes,
+            &[stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?],
+            j,
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -73602,9 +73834,9 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
 /// Run `ctest` with `args` in a job of its own that may hold `objects` kernel objects, serving its spawn requests in another: it
 /// must print `want`, exit 0 and have started `starts` programs.
 fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcome {
-    // (`spin`, the smallest program there is: what `ctest children` starts two hundred of)
+    // (`waitkid`, which keeps `rt`'s start and so is small: what `ctest children` starts two hundred of)
     let kid: &[u8] = if args.get(1) == Some(&&b"children"[..]) {
-        b"bin/spin"
+        b"bin/waitkid"
     } else {
         b"bin/hello"
     };
@@ -73651,8 +73883,8 @@ fn started_run_in(
     let kids = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    let mut roles = vec![(Role::Stdout, 0), (Role::ServiceSpawn, 1)];
-    let mut give = vec![out_theirs, spawn_theirs];
+    let mut roles = vec![(Role::Descriptors, 0), (Role::ServiceSpawn, 1)];
+    let mut give = vec![stdio_bundle(None, out_theirs)?, spawn_theirs];
     // (the tests whose programs signal what they did not start, or are waited for by events, are given a PID by a process server of the
     // test's own; the others run as a program no one registered)
     let registered = args.get(1) == Some(&&b"fdkinds"[..])
@@ -74462,13 +74694,24 @@ fn ctest_on_root(
         };
     }
     let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
-    let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
+    let s = Startup::with(
+        &args,
+        &[],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &hs, j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    // (the working directory is the bundle's record, at `/<dir>`; descriptors 0 to 2 are dead ends)
+    let path = [&b"/"[..], dir].concat();
+    let bundle = std_bundle_in(None, None, None, Some((&path, hs[1])))?;
+    let p = image
+        .spawn_in(&bytes, &[hs[0], hs[2], bundle], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
@@ -74567,13 +74810,21 @@ fn a_handler_runs_while_its_write_waits_for_room() -> Outcome {
     let s = Startup::with(
         &args,
         &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[(Role::Stdout, 3)],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch, out_theirs], j)
+        .spawn_in(
+            &bytes,
+            &[
+                slash.ch,
+                tmp.ch,
+                stdio_bundle_in(None, out_theirs, b"/t", dot.ch)?,
+            ],
+            j,
+        )
         .map_err(|_| msg_at(line!()))?;
     wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
@@ -74917,7 +75168,14 @@ fn ctest_case_out(
     spawns: bool,
     capture: bool,
 ) -> Result<(i64, Vec<u8>), Detail> {
-    ctest_case_bundle(args, extra_pages, ipc_bytes, spawns, capture, None)
+    ctest_case_bundle(
+        args,
+        extra_pages,
+        ipc_bytes,
+        spawns,
+        capture,
+        Given::Harness,
+    )
 }
 
 /// The record service of AF_UNIX descriptions (D31) behind a registry, for a C program that shares sockets across `fork` and `SCM_RIGHTS`: `(the view of /svc the program is given, the
@@ -74971,6 +75229,16 @@ fn unixd_counts(conn: u64) -> Result<(u32, u32, u32), Detail> {
     Ok((i.records, i.claims, i.waiting))
 }
 
+/// What a C case the harness starts is given as the role `Descriptors`.
+enum Given {
+    /// The harness's own bundle: the working directory (`/tmp`), and the captured output if it is captured.
+    Harness,
+    /// This bundle (and no working directory but what it names).
+    Bundle(u64),
+    /// No bundle at all.
+    Nothing,
+}
+
 /// [`ctest_case_out`], and a descriptor bundle (DSC2) for the program to start with: the end of a channel [`bundle_channel`] made, whose handles are the program's from then on (the
 /// role `Descriptors`, as a shell passes one on).
 fn ctest_case_bundle(
@@ -74979,7 +75247,7 @@ fn ctest_case_bundle(
     ipc_bytes: Option<u64>,
     spawns: bool,
     capture: bool,
-    bundle: Option<u64>,
+    given: Given,
 ) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -75013,9 +75281,9 @@ fn ctest_case_bundle(
     let (spawn_mine, spawn_theirs) = channel()?;
     ensure!(spawns || !capture, "capture needs the spawn service");
     let (out_mine, out_theirs) = socket()?;
-    let mut give = vec![slash.ch, dot.ch, tmp.ch];
+    let mut give = vec![slash.ch, tmp.ch];
     // (`/run`, where an abstract AF_UNIX name's node is made: the program that binds one, SKT7, has it)
-    let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b".", 1), (b"/tmp", 2)];
+    let mut names: Vec<(&[u8], u32)> = vec![(b"/", 0), (b"/tmp", 1)];
     if matches!(args.get(1), Some(&b"unix") | Some(&b"scm")) {
         let run = fsroot
             .open(b"run", pfl::DIRECTORY, RW_DIR)
@@ -75037,10 +75305,26 @@ fn ctest_case_bundle(
         roles.push((Role::ServiceSpawn, give.len() as u32));
         give.push(spawn_theirs);
     }
-    if capture {
-        roles.push((Role::Stdout, give.len() as u32));
-        give.push(out_theirs);
-    }
+    // (what it prints is captured by a bundle of the harness's own, so a test that brings a bundle captures nothing)
+    ensure!(
+        !capture || matches!(given, Given::Harness),
+        "one bundle a start"
+    );
+    // (the harness's own bundle: the working directory, `/tmp`, and with `capture` the output; without it descriptors 0 to 2 are dead ends)
+    let bundle = match given {
+        Given::Harness => {
+            let out = capture.then_some(out_theirs);
+            Some(std_bundle_in(None, out, out, Some((b"/tmp", dot.ch)))?)
+        }
+        Given::Bundle(b) => {
+            sys::handle_close(dot.ch);
+            Some(b)
+        }
+        Given::Nothing => {
+            sys::handle_close(dot.ch);
+            None
+        }
+    };
     if let Some(b) = bundle {
         roles.push((Role::Descriptors, give.len() as u32));
         give.push(b);
@@ -76413,8 +76697,8 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
     let s = Startup::with(
         &[b"ctest", b"unix", b"mebibyte"],
         &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[(Role::Stdout, 3), (Role::Stdin, 4)],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
@@ -76425,7 +76709,11 @@ fn a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server() -> Outcome {
         image.offset,
         image.len,
         &bytes,
-        &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs],
+        &[
+            slash.ch,
+            tmp.ch,
+            stdio_bundle_in(Some(in_theirs), out_theirs, b"/tmp", dot.ch)?,
+        ],
         j,
     )
     .map_err(|e| {
@@ -76545,7 +76833,7 @@ fn a_memfd_mapped_by_another_job_is_not_shrunk() -> Outcome {
         None,
         false,
         false,
-        Some(b),
+        Given::Bundle(b),
     )?
     .0;
     ensure_eq!(
@@ -76564,6 +76852,89 @@ fn a_memfd_mapped_by_another_job_is_not_shrunk() -> Outcome {
         "the page that is left is the pattern"
     );
     sys::handle_close(vmo);
+    Ok(())
+}
+
+/// OT7 (OT0, USER-VIEW-SPEC amendment 2026-12-30 (fourth)): a program's working directory is the record of its bundle and nothing else. One started with `PWD` set and
+/// no such record has none (a relative `open` is `ENOENT`, an absolute one works); one given a read-only directory cannot write in it, nor can a program it starts
+/// (`ctest inherit nocwd|rocwd`, `libc/tests/c/inherit.c`).
+fn a_program_has_no_working_directory_but_its_bundles() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    // (`nocwd` twice: with a bundle that names no working directory, and with no bundle at all, where its output goes to dead ends and the exit status says it)
+    for (mode, bundled) in [("nocwd", true), ("nocwd", false), ("rocwd", true)] {
+        let root = root_job()?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (fsd, mut fsroot, _bi) = start_memfsd()?;
+        let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let tmp = fsroot
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let cwd = if mode == "rocwd" {
+            let dir = fsroot
+                .open(b"tmp", pfl::DIRECTORY, RO_DIR)
+                .map_err(|e| msg_e(e, line!()))?;
+            Some((&b"/tmp"[..], dir.ch))
+        } else {
+            None
+        };
+        let (out_mine, out_theirs) = socket()?;
+        let (spawn_mine, spawn_theirs) = channel()?;
+        let bundle = rt::bundle::standard(
+            [
+                None,
+                Some(rt::bundle::Stream {
+                    handle: out_theirs,
+                    tty: false,
+                }),
+                None,
+            ],
+            cwd,
+        )
+        .map_err(|_| detail("the bundle"))?;
+        // (the bundle's role is the last, so that the start without one leaves the other indices as they are)
+        let mut give = vec![slash.ch, tmp.ch, spawn_theirs];
+        let mut roles = vec![(Role::ServiceSpawn, 2)];
+        if bundled {
+            roles.push((Role::Descriptors, 3));
+            give.push(bundle);
+        } else {
+            sys::handle_close(bundle);
+        }
+        let s = Startup::with(
+            &[b"ctest", b"inherit", mode.as_bytes(), b"/tmp"],
+            &[b"PWD=/tmp"],
+            &[(b"/", 0), (b"/tmp", 1)],
+            &roles,
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = image
+            .spawn_in(&bytes, &give, j)
+            .map_err(|_| msg_at(line!()))?;
+        serve_spawns(spawn_mine, image, j, None, &[])?;
+        sys::handle_close(spawn_mine);
+        let said = read_to_end(out_mine)?;
+        wait_ended(p, 60_000)?;
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        sys::handle_close(out_mine);
+        job_settled(j, R::Processes, 0)?;
+        sys::handle_close(j);
+        sys::handle_close(root);
+        sys::process_kill(fsd, 0);
+        wait_ended(fsd, 20_000)?;
+        ensure!(
+            code == 0,
+            "ctest inherit {mode}: exit {code}, printed {:?}",
+            String::from_utf8_lossy(&said)
+        );
+    }
     Ok(())
 }
 
@@ -76734,7 +77105,7 @@ fn a_hostile_bundle_costs_the_program_only_the_records_it_refuses() -> Outcome {
     ensure_eq!(r.status, 0, "read what it printed");
     ensure_eq!(
         core::str::from_utf8(&buf[..r.a1]).unwrap_or("?"),
-        "open: 1 41 60\n",
+        "open: 0 1 2 41 60\n",
         "the descriptors that came"
     );
     for (peer, what) in [
@@ -76792,7 +77163,7 @@ fn sockets_bundle(count: u32) -> Result<(u64, Vec<u64>), Detail> {
 /// in it until the last handle of the end goes, when the other ends we kept hear the end.
 fn a_launcher_never_reads_a_bundle() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (off, len) = image_entry(bi, b"bin/crash")?;
     let (bundle, keep) = sockets_bundle(3)?;
     let watch = ok(
         sys::handle_duplicate(bundle, Rights::SAME.0),
@@ -76806,28 +77177,18 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
         1,
         "the bundle waits in the queue"
     );
-    let (in_w, in_r) = socket()?;
-    let (out_r, out_w) = socket()?;
-    let s = Startup::with(
-        &[b"hello"],
-        &[],
-        &[],
-        &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Descriptors, 2)],
-    )
-    .unwrap();
+    let s = Startup::with(&[b"crash"], &[], &[], &[(Role::Descriptors, 0)]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w, bundle])?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[bundle])?;
     ensure_eq!(status, 0, "spawn status");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
-    sys::handle_close(in_w);
-    read_to_end(out_r)?;
-    wait_ended(proc, 2000)?;
+    wait_ended(proc, 5000)?;
     ensure_eq!(
         sys::channel_record(watch)
             .map_err(|r| detail_of("CHANNEL", r))?
             .queued_messages,
         1,
-        "the launcher and the program ran and ended, and the message is still there: nobody read it"
+        "the launcher and the program ran and ended (`crash`, which keeps `rt`'s start and never looks at a bundle), and the message is still there: nobody read it"
     );
     // the records' handles are the queue's: they are let go with the last handle of the end
     for &k in &keep {
@@ -76854,7 +77215,7 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
 /// the job holds no process, thread or page after), for a bundle of three records and for one of 600 (three messages).
 fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (off, len) = image_entry(bi, b"bin/crash")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -76865,21 +77226,13 @@ fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
         let root = root_job()?;
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         sys::handle_close(root);
-        let (in_w, in_r) = socket()?;
-        let s = Startup::with(
-            &[b"hello"],
-            &[],
-            &[],
-            &[(Role::Stdin, 0), (Role::Descriptors, 1)],
-        )
-        .unwrap();
+        let s = Startup::with(&[b"crash"], &[], &[], &[(Role::Descriptors, 0)]).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let child = image
-            .spawn_in(&bytes, &[in_r, bundle], j)
+            .spawn_in(&bytes, &[bundle], j)
             .map(track)
             .map_err(|_| msg_at(line!()))?;
-        // (the program ends at once, never having looked at the bundle: it has no standard output to say anything on)
-        sys::handle_close(in_w);
+        // (the program ends at once, never having looked at the bundle: `crash` keeps `rt`'s start and, given no mode, only returns)
         wait_ended(child, 5000)?;
         sys::handle_close(child);
         for k in keep {
@@ -77949,15 +78302,19 @@ fn start_in_scratch_fs(
     let s = Startup::with(
         args,
         &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[(Role::Stdout, 3), (Role::Stdin, 4)],
+        &[(b"/", 0), (b"/tmp", 1)],
+        &[(Role::Descriptors, 2)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(
             &bytes,
-            &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs],
+            &[
+                slash.ch,
+                tmp.ch,
+                stdio_bundle_in(Some(in_theirs), out_theirs, b"/tmp", dot.ch)?,
+            ],
             j,
         )
         .map_err(|e| {
@@ -78107,7 +78464,8 @@ fn via_launcher(
         Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
     )?;
     sys::handle_close(out_theirs);
-    let mut forward = vec![out_child];
+    let mut forward = Vec::new();
+    let mut cwd = None;
     let mut namespace = Vec::new();
     // (the scratch filesystem's server and its root stay up for the program's run)
     let _fs_server;
@@ -78121,11 +78479,15 @@ fn via_launcher(
         let dot = fsroot
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
-        namespace = vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)];
+        namespace = vec![(b"/".to_vec(), 1)];
         forward.push(slash.ch);
-        forward.push(dot.ch);
+        cwd = Some((&b"/tmp"[..], dot.ch));
     }
-    let s = startup_of_vecs(args, vec![], namespace, vec![(Role::Stdout, 0)]);
+    forward.insert(
+        0,
+        std_bundle_in(None, Some(out_child), Some(out_child), cwd)?,
+    );
+    let s = startup_of_vecs(args, vec![], namespace, vec![(Role::Descriptors, 0)]);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher_for(ch, bi, 1, off, len, &bytes, &forward, processes)?;
     ensure_eq!(status, 0, "the launcher started the program");
@@ -78355,24 +78717,23 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
-    // (a start passes the three standard streams)
+    // (the program's standard streams)
     let (mine, stream) = socket()?;
     let (errs_mine, errs) = socket()?;
     let s = Startup::with(
         &[b"ctest", b"fork", b"shellwait"],
         &[],
         &[],
-        &[
-            (Role::ServiceSpawn, 0),
-            (Role::Stdin, 1),
-            (Role::Stdout, 2),
-            (Role::Stderr, 3),
-        ],
+        &[(Role::ServiceSpawn, 0), (Role::Descriptors, 1)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[theirs, stream, mine, errs], j)
+        .spawn_in(
+            &bytes,
+            &[theirs, std_bundle(Some(stream), Some(mine), Some(errs))?],
+            j,
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -78542,8 +78903,8 @@ fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u
     let s = Startup::with(
         argv,
         &[],
-        &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
-        &[(Role::Stdout, 0)],
+        &[(b"/", 1), (b"/tmp", 2)],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
@@ -78555,15 +78916,16 @@ fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u
         Some(r) => Some(rt::pid::reserve(r.conn, 0).map_err(|e| pid_err(e, line!()))?),
         None => None,
     };
-    let mut give = vec![out_theirs, slash.ch, dot.ch, tmp.ch];
+    let std = stdio_bundle_in(None, out_theirs, b"/tmp", dot.ch)?;
+    let mut give = vec![std, slash.ch, tmp.ch];
     let s = match reservation.as_mut() {
         Some(r) => {
             give.push(r.take_conn());
             Startup::with(
                 argv,
                 &[],
-                &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
-                &[(Role::Stdout, 0), (Role::Process, 4)],
+                &[(b"/", 1), (b"/tmp", 2)],
+                &[(Role::Descriptors, 0), (Role::Process, 3)],
             )
             .unwrap()
         }
@@ -82114,11 +82476,12 @@ extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
 }
 
 /// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
-/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 2,000 threads asleep on an
-/// event make such a section about 26 KiB; 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
-/// each.
+/// hart's section back before the sleep (`CallCx::park`). A held section is about 12.5 KiB (`THREAD_SECTION_BYTES`), 3 frames, whatever the thread count
+/// (HR1), 1.5 times the two-frame allowance; the sleepers are there so that a section that grows with the threads again would show too (at 8 bytes a
+/// thread, over 3 frames). 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames each.
+/// 1,500 sleepers, not 2,000: with 2,000 the threads took all but 2.5 MiB of the 256 MiB machine's free memory, and a slower runner's spawns ran out.
 fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
-    const SLEEPERS: u64 = 2000;
+    const SLEEPERS: u64 = 1500;
     const BLOCKED: u64 = 128;
     const STACK: u64 = 4 * 4096;
     const ALL: u64 = SLEEPERS + 2 * BLOCKED;
@@ -86993,6 +87356,10 @@ pub fn app_main() -> i32 {
             a_started_program_uses_every_descriptor_it_inherits,
         ),
         (
+            "a_program_has_no_working_directory_but_its_bundles",
+            a_program_has_no_working_directory_but_its_bundles,
+        ),
+        (
             "a_c_program_shares_status_flags_between_processes",
             a_c_program_shares_status_flags_between_processes,
         ),
@@ -87083,6 +87450,34 @@ pub fn app_main() -> i32 {
         (
             "a_memfd_mapped_by_another_job_is_not_shrunk",
             a_memfd_mapped_by_another_job_is_not_shrunk,
+        ),
+        (
+            "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2",
+            a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2,
+        ),
+        (
+            "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2",
+            a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2,
+        ),
+        (
+            "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
+            a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on,
+        ),
+        (
+            "a_program_given_a_bundle_prints_to_its_pipe",
+            a_program_given_a_bundle_prints_to_its_pipe,
+        ),
+        (
+            "every_starter_gives_descriptor_1_the_same_way",
+            every_starter_gives_descriptor_1_the_same_way,
+        ),
+        (
+            "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe",
+            a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe,
+        ),
+        (
+            "a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs",
+            a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs,
         ),
         (
             "a_launcher_never_reads_a_bundle",
@@ -89484,13 +89879,14 @@ pub fn app_main() -> i32 {
     // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
     // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
     // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
-    const SHARD_G: [&str; 58] = [
+    const SHARD_G: [&str; 59] = [
         "scheduling_calls_obey_the_jobs_priority_limit",
         "open_posix_scheduling_cases_pass",
         "two_sqlite_writers_keep_the_database_whole",
         "open_posix_fork_cases_match_the_host",
         "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
         "a_started_program_uses_every_descriptor_it_inherits",
+        "a_program_has_no_working_directory_but_its_bundles",
         "a_c_program_shares_status_flags_between_processes",
         "unixd_keeps_handles_and_refuses_what_is_not_theirs",
         "a_start_refused_for_the_bundle_leaks_no_handle",
@@ -89587,7 +89983,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 367] = [
+    const SHARD_J: [&str; 374] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -89800,6 +90196,13 @@ pub fn app_main() -> i32 {
         "a_nonblocking_pipe_write_is_all_or_eagain",
         "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record",
         "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
+        "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2",
+        "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2",
+        "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
+        "a_program_given_a_bundle_prints_to_its_pipe",
+        "every_starter_gives_descriptor_1_the_same_way",
+        "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe",
+        "a_spawn_request_with_stream_handles_is_refused_and_one_with_no_bundle_runs",
         "a_launcher_never_reads_a_bundle",
         "a_program_that_dies_before_reading_its_bundle_leaks_nothing",
         "a_spawned_childs_output_continues_the_parents_offset",

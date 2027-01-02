@@ -19,7 +19,7 @@ basic-script = { path = "../home/basic-script" }
 fsfmt = { path = "../fsfmt" }
 mounts = { path = "../mounts" }
 pathres = { path = "../pathres" }
-rt = { path = "../rt", features = ["heap"] }
+rt = { path = "../rt", features = ["bundle"] }
 resolve = { path = "../resolve" }
 libsys = { path = "../libsys", default-features = false }
 abi = { path = "../abi" }

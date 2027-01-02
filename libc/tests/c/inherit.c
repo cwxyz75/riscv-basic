@@ -6,7 +6,10 @@
  *                          socketpair, an eventfd, a timerfd, a signalfd, an epoll set, the working directory) and 5,000 numbers in all, starts itself as `child`
  *   inherit actions <dir>  file actions: addopen, adddup2 from a close-on-exec descriptor, addclose, addchdir_np, order, and a failing one
  *   inherit nomem <dir>    (the OS's only: the job's IPC quota is too small for the bundle) a start refused after the handles were made leaves none of them behind
+ *   inherit nativefd <dir> (the OS's only: posix_spawn of the native `probe` with a file at 3)
  *   inherit report         (the OS's only: prints the descriptors it was given, then waits for a byte on 60: the suite's hostile bundles)
+ *   inherit nocwd <dir>    (the OS's only, OT7: `PWD` but no working directory in the bundle)
+ *   inherit rocwd <dir>    (the OS's only, OT7: a read-only working directory, and a program started from there)
  *   inherit child <dir>    (the program `run` starts: checks what it was given and says so)
  *   inherit achild <dir>   (the program `actions` starts) */
 #ifndef _GNU_SOURCE
@@ -346,6 +349,61 @@ static int nomem_test(const char *dir) {
     return failures != 0;
 }
 
+/* ---- OT2 (the OS's only): a native program, which links the C library, uses what it inherits ---- */
+
+static int nativefd_main(const char *dir) {
+    char path[256];
+    path_in(path, sizeof path, dir, "nativefd");
+    int f = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, f, 3);
+    char *av[] = {"probe", "fd", "3", NULL};
+    pid_t p;
+    int ok = f >= 0 && posix_spawn(&p, "/bin/probe", &fa, NULL, av, environ) == 0 && wait_ok(p);
+    char b[32] = {0};
+    ok = ok && pread(f, b, sizeof b - 1, 0) > 0 && strcmp(b, "written to 3\n") == 0;
+    CHECK(ok, "a native program writes to descriptor 3 (posix_spawn, adddup2)");
+    posix_spawn_file_actions_destroy(&fa);
+    close(f);
+    unlink(path);
+    return failures != 0;
+}
+
+/* ---- OT7 (the OS's only): the working directory is the bundle's record and nothing else ---- */
+
+/* `nocwd`: started with `PWD` set and `/` and `/tmp` in its namespace, but no working directory in its bundle. */
+static int nocwd_test(const char *dir) {
+    const char *pwd = getenv("PWD");
+    CHECK(pwd && strcmp(pwd, dir) == 0, "PWD is an ordinary variable");
+    char cwd[256];
+    errno = 0;
+    CHECK(getcwd(cwd, sizeof cwd) == NULL && errno == ENOENT, "no working directory: getcwd is ENOENT");
+    errno = 0;
+    CHECK(open("nocwd.rel", O_CREAT | O_WRONLY, 0600) < 0 && errno == ENOENT, "a relative open is ENOENT");
+    char path[256];
+    path_in(path, sizeof path, dir, "nocwd.abs");
+    int f = open(path, O_CREAT | O_WRONLY, 0600);
+    CHECK(f >= 0, "an absolute one works");
+    close(f);
+    unlink(path);
+    return failures != 0;
+}
+
+/* `rocwd`: a working directory the starter holds read-only; `rochild` is the program it starts itself, which holds no more. */
+static int rocwd_test(const char *mode, const char *dir) {
+    char cwd[256];
+    CHECK(getcwd(cwd, sizeof cwd) && strcmp(cwd, dir) == 0, "getcwd says the bundle's path");
+    struct stat st;
+    CHECK(stat(".", &st) == 0 && S_ISDIR(st.st_mode), "the working directory is there to read");
+    CHECK(open("rocwd.rel", O_CREAT | O_WRONLY, 0600) < 0, "and nothing can be made in it");
+    if (strcmp(mode, "rocwd") == 0) {
+        pid_t p = -1;
+        CHECK(spawn_self(&p, "rochild", dir, NULL) == 0 && wait_ok(p), "nor by a program it starts");
+    }
+    return failures != 0;
+}
+
 int inherit_test(int argc, char **argv) {
     self_path = argv[0];
     const char *mode = argc > 2 ? argv[2] : "run";
@@ -354,7 +412,10 @@ int inherit_test(int argc, char **argv) {
     if (strcmp(mode, "achild") == 0) return achild_main(dir);
     if (strcmp(mode, "report") == 0) return report_main();
     if (strcmp(mode, "nomem") == 0) return nomem_test(dir);
+    if (strcmp(mode, "nativefd") == 0) return nativefd_main(dir);
     if (strcmp(mode, "actions") == 0) return actions_test(dir);
+    if (strcmp(mode, "nocwd") == 0) return nocwd_test(dir);
+    if (strcmp(mode, "rocwd") == 0 || strcmp(mode, "rochild") == 0) return rocwd_test(mode, dir);
     return run_test(dir);
 }
 

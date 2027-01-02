@@ -1,7 +1,8 @@
 //! The shell (S4e, S4-SPEC section 8; step SH4): `ish`, the native shell (`SHELL-SPEC.md`), running on this machine. It reads
 //! lines from the console server's terminal socket and runs each with the `ish` evaluator over [`Os`], the host: starting a
-//! program means the launcher with only what it needs (STDIN/STDOUT/STDERR, its working directory, writable where that may be written (OD495), `/dev`, a private
-//! `/tmp`, and for the programs named in `/etc/trusted` a read-only root and their volumes). The stages of a pipeline are one
+//! program means the launcher with only what it needs (a descriptor bundle of its three standard
+//! streams and working directory, writable where that may be written (OD495), `/dev`, a private `/tmp`, and for the programs named in
+//! `/etc/trusted` a read-only root and their volumes). The stages of a pipeline are one
 //! process group, and the foreground one is given the terminal (`tcsetpgrp`), so that its keys signal the whole of it (SGN10).
 //!
 //! The S4e behaviour the suite checks is kept by the evaluator's compatibility profile (`legacy`: `sh:` messages, one
@@ -34,6 +35,9 @@ use rt::sys;
 use shell_core::keys::EarlyKeys;
 use shell_core::{may_pass_on, Held};
 
+/// The exit code of a process the C library ended by `SIGPIPE`: `-(2000 + 13)` (`libc/src/sig.rs`, `terminate`).
+const ENDED_BY_SIGPIPE: i32 = -2013;
+
 const BANNER: &[u8] = b"riscv-os S4 ready\n";
 const HELP: &str =
     "builtins: cd pwd exit help halt\nprograms: ls cat echo probe spin hog bomb ipchog\n";
@@ -42,49 +46,27 @@ const HELP: &str =
 enum Obj {
     PipeR(u64),
     PipeW(u64),
-    FileR {
-        data: Vec<u8>,
-        pos: usize,
-    },
-    FileW {
-        path: String,
-        /// The working directory `path` was given in, at the open: a `cd` afterwards does not move the file.
-        dir: Vec<u8>,
-        buf: Vec<u8>,
-        append: bool,
-        /// A program writes it through a socket the shell drains (`pumps_out`): the file is stored when that ends.
-        piped: bool,
-    },
+    File(OpenFile),
 }
 
-/// A program's standard output redirected to a file: the shell holds the read end of a socket the program writes to and stores
-/// what arrives when the program (every writer) is gone (UV8 follow-up, T126 item 2).
-struct PumpOut {
-    rd: u64,
-    path: String,
-    /// The working directory `path` was given in.
-    dir: Vec<u8>,
+/// A redirection's file, open (OT4, OD498; S4-SPEC, amendment 2026-12-30 (seventh), item 2). A program started with it gets a connection of its own and the same
+/// stream; the shell's own code reads and writes it here.
+struct OpenFile {
+    f: Fs,
+    /// The absolute path it was opened by.
+    path: Vec<u8>,
+    read: bool,
+    write: bool,
     append: bool,
-    /// Part of it is in the file: what follows is added to it.
-    stored: bool,
-    buf: Vec<u8>,
-}
-
-/// A program's standard input from a file: the shell feeds the write end of a socket and closes it at the end of the data.
-struct PumpIn {
-    wr: u64,
-    data: Vec<u8>,
-    pos: usize,
+    /// The offset of a file with no stream (a file with one has the stream's).
+    pos: u64,
 }
 
 /// The machine, as `ish` sees it.
 struct Os {
-    /// The one port the shell waits on for its whole life (QDEF1): every spawn channel, signal channel, descendant, started program and pump is bound to it
+    /// The one port the shell waits on for its whole life (QDEF1): every spawn channel, signal channel, descendant and started program is bound to it
     /// once, under its own key.
     port: u64,
-    pumps_out: BTreeMap<u32, PumpOut>,
-    pumps_in: BTreeMap<u32, PumpIn>,
-    next_pump: u32,
     /// The buffer a spawn request is read into (`proto::spawn::MAX_BYTES`, made once).
     broker_buf: Vec<u8>,
     tty: u64,
@@ -222,27 +204,25 @@ struct Trust {
     processes: Option<u16>,
 }
 
-/// How a program's standard streams are given: shell streams (a command line), or handles a program passed in a spawn request
-/// (which move to the new program).
+/// How a program's descriptors are given: shell streams (a command line), or the bundle a program passed in a spawn request
+/// (which moves to the new program).
 #[derive(Clone, Copy)]
 enum Stdio {
     Streams(ProcIo),
-    /// A spawn request's three handles, stdin, stdout, stderr, and the descriptor bundle (DSC2; 0: none), which the shell never opens: it is passed on as the
-    /// role `Descriptors`.
-    Handles([u64; 3], u64),
+    /// A spawn request's descriptor bundle (DSC2; 0: none), which the shell never opens: it is passed on as the role `Descriptors`.
+    Bundle(u64),
 }
 
-/// A spawn request's handles go away with a start that fails before it uses them.
+/// A spawn request's bundle goes away with a start that fails before it uses it.
 fn drop_stdio(stdio: Stdio) {
-    if let Stdio::Handles(h, bundle) = stdio {
-        close_all(&h);
+    if let Stdio::Bundle(bundle) = stdio {
         if bundle != 0 {
             sys::handle_close(bundle);
         }
     }
 }
 
-/// The keys of what the shell watches on its one port (QDEF1): the top four bits say what, the low 32 are the pid (or the pump's number). Each object is bound
+/// The keys of what the shell watches on its one port (QDEF1): the top four bits say what, the low 32 are the pid. Each object is bound
 /// once, when it is made, and unbound when it goes; `KEY_WAIT` is the one-shot binding of what a caller waits for.
 const KEY_SHIFT: u32 = 60;
 const KEY_WAIT: u64 = 1 << KEY_SHIFT;
@@ -256,9 +236,6 @@ const KEY_SIG: u64 = 3 << KEY_SHIFT;
 const KEY_DESC: u64 = 4 << KEY_SHIFT;
 /// A program the shell started (TERMINATED, once): what it leaves running is its chain's no more.
 const KEY_PROC: u64 = 5 << KEY_SHIFT;
-/// An output pump's socket (READABLE, PEER_CLOSED), and an input pump's (WRITABLE, PEER_CLOSED).
-const KEY_PUMP_OUT: u64 = 6 << KEY_SHIFT;
-const KEY_PUMP_IN: u64 = 7 << KEY_SHIFT;
 /// The read request that reads a pending spawn request's strings (READABLE, `ONESHOT`): `advance` the broker's `PendingSpawn` (AVR5).
 const KEY_TASK: u64 = 8 << KEY_SHIFT;
 /// The terminal's control channel, bound for the shell's life: its news (`ctl::owner`) and its events wake whatever the shell waits in.
@@ -409,7 +386,6 @@ struct Broker {
     /// How many processes the program's job may hold (OD247): the profile's count for it, no more than its asker's; none is no limit of its own. What it
     /// starts gets no more.
     processes: Option<u16>,
-    cwd_path: Vec<u8>,
     /// What the program holds in the file servers' accounts; its children's accounts are made under these.
     accts: Accts,
     /// Each mount in the program's namespace, whether it is writable and what it is made from.
@@ -444,14 +420,14 @@ impl Drop for Job {
 /// the launcher's answer gave, kept in its [`Broker`]) and bound on the shell's port under `KEY_TASK | pid`: the shell has no thread for it and goes on serving every other
 /// program, and the program's channel is not read until this is answered. What the stall holds (the request's record and buffer, the strings' room) is the program's: one
 /// request per program, which costs it one record and at most 64 KiB of buffer. The program closing its channel, or ending, drops this, which closes the request (the cancel);
-/// the streams the request carried are closed with it.
+/// the handles the request carried are closed with it.
 struct PendingSpawn {
     reader: Option<rt::aread::Reader>,
     /// The strings' VMO the program sent (ours, only read), closed after the reader.
     vmo: u64,
-    /// The request's message (the strings' length and the rest of the head are in it) and its three streams.
+    /// The request's message (the strings' length and the rest of the head are in it) and the request's handles (its bundle among them).
     msg: Vec<u8>,
-    streams: Vec<u64>,
+    handles: Vec<u64>,
     /// The reply id of the request's call (`channel_read`'s `a3`, CALL2): the answer goes to it. 0: the program wrote its request and reads the reply.
     rid: u64,
 }
@@ -461,7 +437,7 @@ impl Drop for PendingSpawn {
         // (the request first: the cancel; then the VMO it read)
         self.reader = None;
         sys::handle_close(self.vmo);
-        close_all(&self.streams);
+        close_all(&self.handles);
     }
 }
 
@@ -618,6 +594,15 @@ fn close_all(hs: &[u64]) {
 /// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
 const ABI_MISMATCH_MSG: &str =
     "program was built for another ABI than this system's, or has no ABI note";
+
+/// A read or a write of a redirection's file failed, for the shell's own code.
+fn file_failed(path: &[u8], e: rt::fs::FsError) -> HostError {
+    HostError::Other(format!(
+        "{}: error {}",
+        String::from_utf8_lossy(path),
+        e.status()
+    ))
+}
 
 fn host_err(e: impl Into<i32>) -> HostError {
     let e = e.into();
@@ -1220,6 +1205,8 @@ impl Os {
         } else {
             -1
         };
+        // (a program on the C library's start ends by `SIGPIPE` as the signal it is: to the shell that is status 141, S4-SPEC section 8)
+        let code = if code == ENDED_BY_SIGPIPE { 141 } else { code };
         let koid = sys::koids(h).a1 as u64;
         sys::handle_close(h);
         self.orphan_chain(pid);
@@ -1525,8 +1512,6 @@ impl Os {
                 }
             }
             KEY_CTL => self.collect_ctl(),
-            KEY_PUMP_OUT => self.service_pump_out(id),
-            KEY_PUMP_IN => self.service_pump_in(id),
             _ => {}
         }
     }
@@ -1618,13 +1603,13 @@ impl Os {
             Ok(b) => Strings::Read(b),
             Err(c) => Strings::Failed(c),
         };
-        let (msg, streams, rid) = (
+        let (msg, handles, rid) = (
             core::mem::take(&mut p.msg),
-            core::mem::take(&mut p.streams),
+            core::mem::take(&mut p.handles),
             p.rid,
         );
         drop(p);
-        let keep = self.serve_spawn(pid, &msg, &streams, strings, rid);
+        let keep = self.serve_spawn(pid, &msg, &handles, strings, rid);
         // (no room to watch the channel again: the program loses it, as for any resource the shell lacks)
         if !(keep && ch_watched) {
             self.drop_broker(pid);
@@ -1668,14 +1653,14 @@ impl Os {
                 end(h);
             }
         };
-        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read here, once, and the handle closed)
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its last handle: read here, once, and the handle closed)
         let block: Vec<u8>;
         let mut hs = hs;
         let req = match proto::spawn::decode_message(msg) {
             Ok(proto::spawn::Message::Spawn(r)) => r,
             Ok(proto::spawn::Message::SpawnSplit(head)) => {
                 match strings {
-                    // (the strings are read, in the thread of a pending request: `hs` are the three streams)
+                    // (the strings are read, in the thread of a pending request: `hs` are the request's handles)
                     Strings::Read(b) => block = b,
                     Strings::Failed(c) => {
                         close_all(hs);
@@ -1699,13 +1684,13 @@ impl Os {
                         // (T377, AVR5: the VMO is the program's, whatever backs it: read with read requests, charged to the asking program's job and bound on the shell's
                         // port, the request pending until the read has ended; the shell makes no thread and names no job of its own)
                         let vmo = hs[hs.len() - 1];
-                        let streams = hs[..hs.len() - 1].to_vec();
+                        let handles = hs[..hs.len() - 1].to_vec();
                         let len = head.strings_len;
                         let key = u64::from(asker);
                         let payer = self.chains.broker(asker).map_or(0, |b| b.job.0.get());
                         let refuse = |st: i32, keep: bool| {
                             sys::handle_close(vmo);
-                            close_all(&streams);
+                            close_all(&handles);
                             reply(st, 0, None);
                             keep
                         };
@@ -1736,7 +1721,7 @@ impl Os {
                             reader: Some(reader),
                             vmo,
                             msg: msg.to_vec(),
-                            streams,
+                            handles,
                             rid,
                         };
                         self.unwatch(KEY_BROKER | key);
@@ -1820,8 +1805,8 @@ impl Os {
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return false;
         }
-        let mut extra = hs[proto::spawn::HANDLES..].iter().copied();
-        // (DSC2: the bundle follows the three standard handles: one handle the shell never opens)
+        let mut extra = hs.iter().copied();
+        // (DSC2: the bundle is the first handle: one the shell never opens)
         let bundle = if req.bundle {
             extra.next().unwrap_or(0)
         } else {
@@ -1891,7 +1876,7 @@ impl Os {
             &prog,
             &argv,
             &env,
-            Stdio::Handles([hs[0], hs[1], hs[2]], bundle),
+            Stdio::Bundle(bundle),
             Some(&mut b),
             registration,
             exec_of,
@@ -1994,8 +1979,8 @@ impl Os {
         }
     }
 
-    /// Sleep until something the shell serves happens: one of `extra`, a program's end, stop or going on, a spawn request, a pump's
-    /// stream, the terminal's news, or `deadline`; what is ready is served.
+    /// Sleep until something the shell serves happens: one of `extra`, a program's end, stop or going on, a spawn request, the
+    /// terminal's news, or `deadline`; what is ready is served.
     fn idle(&mut self, extra: &[(u64, u32)], deadline: u64) {
         let mut bound = 0;
         for (i, &(h, mask)) in extra.iter().enumerate() {
@@ -2056,212 +2041,200 @@ impl Os {
                     *h,
                     Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
                 ),
-                Obj::FileW { .. } if !input => return self.pump_out(s.0),
-                Obj::FileR { .. } if input => return self.pump_in(s.0),
                 _ => return None,
             },
         };
         dup(h, want)
     }
 
-    /// A redirected output file for a program: a socket pair, the write end for the program, the read end drained by the shell.
-    fn pump_out(&mut self, id: u32) -> Option<u64> {
-        let s = sys::socket_create();
-        if s.status != 0 {
-            return None;
+    /// What a program the shell starts itself is given (OT3, OD498; S4-SPEC, amendment 2026-12-30 (seventh)): a descriptor bundle of its
+    /// standard streams, the terminal marked as the terminal, a redirection as the open file itself, and the working directory (its path from the root, and a duplicate of the
+    /// connection `cwd`). One stream at both 1 and 2 (`>[2=1]`) is one description. What is pushed to `forward` is the caller's to close; on an error the rest is closed here.
+    fn hand_over(
+        &mut self,
+        io: ProcIo,
+        (path, cwd): (&[u8], u64),
+        startup: &mut Startup,
+        forward: &mut Vec<u64>,
+    ) -> Result<(), HostError> {
+        let streams = [io.stdin, io.stdout, io.stderr];
+        // (the paths the file records name: the records borrow them)
+        let paths = streams.map(|s| match self.objs.get(&s.0) {
+            Some(Obj::File(o)) => o.path.clone(),
+            _ => Vec::new(),
+        });
+        let mut std: [Option<rt::bundle::Std<'_>>; 3] = [None; 3];
+        for i in 0..3 {
+            let s = streams[i];
+            let file = matches!(self.objs.get(&s.0), Some(Obj::File(_)));
+            // (one file at several places is one description; a pipe or the terminal only at 1 and 2)
+            let one = match (0..i).find(|&j| streams[j] == s && (file || (i == 2 && j == 1))) {
+                Some(j) => Ok(std[j]),
+                None if file => self.file_for_program(s.0, &paths[i]).map(Some),
+                // (0 to 2 are the shell's own streams, which are its terminal)
+                None => match self.forward_stream(s, i == 0) {
+                    Some(handle) => Ok(Some(rt::bundle::Std::Stream(rt::bundle::Stream {
+                        handle,
+                        tty: s.0 < 3,
+                    }))),
+                    None => {
+                        let which = if i == 0 { "input" } else { "output" };
+                        Err(HostError::Other(format!(
+                            "this {which} cannot be given to a program"
+                        )))
+                    }
+                },
+            };
+            match one {
+                Ok(one) => std[i] = one,
+                Err(e) => {
+                    rt::bundle::close_std(&std);
+                    return Err(e);
+                }
+            }
         }
-        let (rd, wr) = (s.a1 as u64, s.a2 as u64);
-        let fwd = dup(
-            wr,
-            Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
-        );
-        let mine = dup(rd, Rights::READ.0 | Rights::WAIT.0);
-        close_all(&[rd, wr]);
-        let (fwd, mine) = (fwd?, mine?);
-        let n = self.next_pump;
-        let Some(Obj::FileW {
+        let no_room = |what: &str| refused(what, Status::NoMemory.code());
+        let Some(cwd) = dup(cwd, Rights::SAME.0) else {
+            rt::bundle::close_std(&std);
+            return Err(no_room("the working directory for the program"));
+        };
+        // (the handles are the bundle's from here: closed there on an error)
+        let b = rt::bundle::given(std, Some((path, cwd)))
+            .map_err(|_| no_room("the program's descriptors"))?;
+        let at = forward.len() as u32;
+        forward.push(b);
+        if startup.push_role(Role::Descriptors, at).is_err() {
+            return Err(no_room("the program's roles"));
+        }
+        Ok(())
+    }
+
+    /// What a program is given of the open file `id`: a connection of its own (what it asks of the server is answered to it) and the stream, whose offset and
+    /// append mode the two share.
+    fn file_for_program<'a>(
+        &mut self,
+        id: u32,
+        path: &'a [u8],
+    ) -> Result<rt::bundle::Std<'a>, HostError> {
+        let what = "the redirected file for the program";
+        let Some(Obj::File(o)) = self.objs.get_mut(&id) else {
+            return Err(no_memory());
+        };
+        let want = if o.read { rights::READ } else { 0 } | if o.write { rights::WRITE } else { 0 };
+        let conn =
+            o.f.clone_conn_bare(want)
+                .map_err(|e| refused(what, e.status()))?;
+        let mut stream = 0;
+        if o.f.stream != 0 {
+            let Some(h) = dup(o.f.stream, Rights::SAME.0) else {
+                conn.close();
+                return Err(refused(what, Status::NoMemory.code()));
+            };
+            stream = h;
+        }
+        Ok(rt::bundle::Std::File(fdbundle::FileEnd {
+            conn: conn.ch,
+            stream,
+            read: o.read,
+            write: o.write,
+            append: o.append,
+            off: o.pos,
             path,
-            dir,
+        }))
+    }
+
+    /// Open `path` for a redirection: where the shell may open it by name, and in a file server's own answer. `/tmp` is the shell's own scratch directory (the parent
+    /// of the programs' private ones) and `/dev` the device server's, not parts of the image. **A file opened on the memory filesystem is in the programs' account**
+    /// (the connection the programs' are made from), `/tmp` included and for reading too: a program reads and writes through it, and nothing a program does may
+    /// take the shell's own room (OD191).
+    /// OD495: wherever the file system lets it be written, as for a program; the server refuses a read-only place.
+    fn open_file(&mut self, path: &str, mode: OpenMode) -> Result<OpenFile, HostError> {
+        let write = !matches!(mode, OpenMode::Read);
+        let append = matches!(mode, OpenMode::Append);
+        self.reached(path, write)?;
+        let rel = self.rel_path(path)?;
+        let device = rel.strip_prefix(b"dev/");
+        let fl = match mode {
+            OpenMode::Read => 0,
+            OpenMode::Write => flags::CREATE | flags::TRUNCATE,
+            // (`>>` is the stream's APPEND mode: each write lands at the end)
+            OpenMode::Append => flags::CREATE | flags::APPEND,
+        };
+        let scratch = rel.strip_prefix(b"tmp/");
+        let (dir, under) = match (device, scratch) {
+            (Some(under), _) => (self.dev.as_mut(), under),
+            (None, _) if self.full_root.is_some() => (self.full_root.as_mut(), &rel[..]),
+            (None, Some(under)) => (self.tmp.as_mut(), under),
+            (None, None) if write => (None, &rel[..]),
+            (None, None) => (Some(&mut self.root), &rel[..]),
+        };
+        let Some(dir) = dir else {
+            return Err(HostError::Denied);
+        };
+        let want = if write { rights::WRITE } else { rights::READ };
+        let mut f = dir.open(under, fl, want).map_err(|e| {
+            if e.status() == Status::AccessDenied.code() {
+                HostError::Denied
+            } else {
+                host_err(e)
+            }
+        })?;
+        // (a directory opens for reading and has no stream: it is no input)
+        if f.stream == 0 && !write && f.fstat().is_ok_and(|s| s.is_dir) {
+            f.close();
+            return Err(HostError::Other(String::from("is a directory")));
+        }
+        Ok(OpenFile {
+            f,
+            path: [&b"/"[..], &rel].concat(),
+            read: !write,
+            write,
             append,
-            piped,
-            ..
-        }) = self.objs.get_mut(&id)
-        else {
-            close_all(&[fwd, mine]);
-            return None;
-        };
-        let out = PumpOut {
-            rd: mine,
-            path: path.clone(),
-            dir: dir.clone(),
-            append: *append,
-            stored: false,
-            buf: Vec::new(),
-        };
-        // (no room to watch the pump: the file is not redirected)
-        if sys::port_bind(
-            self.port,
-            mine,
-            signals::READABLE | signals::PEER_CLOSED,
-            KEY_PUMP_OUT | u64::from(n),
-        )
-        .status
-            != 0
-        {
-            close_all(&[fwd, mine]);
-            return None;
-        }
-        *piped = true;
-        self.next_pump += 1;
-        self.pumps_out.insert(n, out);
-        Some(fwd)
+            pos: 0,
+        })
     }
 
-    /// A redirected input file for a program: a socket pair, the read end for the program, the write end fed by the shell.
-    fn pump_in(&mut self, id: u32) -> Option<u64> {
-        let s = sys::socket_create();
-        if s.status != 0 {
-            return None;
+    /// The shell's own code reads the open file `id` (a builtin, a shell function or a stream stage with `<`).
+    fn file_read(&mut self, id: u32, buf: &mut [u8]) -> Result<usize, HostError> {
+        // (a device may answer for ever: a Ctrl-C between two reads ends the input)
+        self.poll_ctl();
+        if self.interrupt {
+            return Ok(0);
         }
-        let (rd, wr) = (s.a1 as u64, s.a2 as u64);
-        let fwd = dup(
-            rd,
-            Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
-        );
-        let mine = dup(wr, Rights::WRITE.0 | Rights::WAIT.0);
-        close_all(&[rd, wr]);
-        let (fwd, mine) = (fwd?, mine?);
-        let Some(Obj::FileR { data, pos }) = self.objs.get_mut(&id) else {
-            close_all(&[fwd, mine]);
-            return None;
+        let Some(Obj::File(o)) = self.objs.get_mut(&id) else {
+            return Err(HostError::Other(String::from("not readable")));
         };
-        let n = self.next_pump;
-        if sys::port_bind(
-            self.port,
-            mine,
-            signals::WRITABLE | signals::PEER_CLOSED,
-            KEY_PUMP_IN | u64::from(n),
-        )
-        .status
-            != 0
-        {
-            close_all(&[fwd, mine]);
-            return None;
-        }
-        let rest = data[(*pos).min(data.len())..].to_vec();
-        *pos = data.len();
-        self.next_pump += 1;
-        self.pumps_in.insert(
-            n,
-            PumpIn {
-                wr: mine,
-                data: rest,
-                pos: 0,
-            },
-        );
-        Some(fwd)
-    }
-
-    /// Move what a program has written to its redirected file, and store the file when its writers are all gone. Never blocks.
-    fn service_pump_out(&mut self, n: u32) {
-        let Some(p) = self.pumps_out.get_mut(&n) else {
-            return;
-        };
-        let mut ended = false;
-        loop {
-            let mut buf = [0u8; 4096];
-            let r = sys::socket_read(p.rd, buf.as_mut_ptr(), buf.len());
-            match r.status() {
-                Some(Status::Ok) if r.a1 > 0 => p.buf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) => break,
-                _ => {
-                    ended = true;
-                    break;
-                }
-            }
-        }
-        if ended {
-            if let Some(mut p) = self.pumps_out.remove(&n) {
-                sys::handle_close(p.rd);
-                self.store_pump(&mut p);
-            }
-        }
-    }
-
-    /// A program has ended: what has arrived of the redirected output is stored now, and what a writer it left behind sends later
-    /// is added when that one closes (or the shell ends). Nothing is waited for.
-    fn settle_pumps(&mut self) {
-        self.service_pumps();
-        for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
-            if let Some(mut p) = self.pumps_out.remove(&n) {
-                if self.store_pump(&mut p) {
-                    self.pumps_out.insert(n, p);
-                } else {
-                    // (said once: what writes on finds nobody reading)
-                    sys::handle_close(p.rd);
-                }
-            }
-        }
-    }
-
-    /// Put what a pump holds into its file. `false`: it could not be, which has been said; nothing is tried again (part of it may
-    /// be in).
-    fn store_pump(&mut self, p: &mut PumpOut) -> bool {
-        // (nothing to add: a file removed since is not made again)
-        if p.stored && p.buf.is_empty() {
-            return true;
-        }
-        core::mem::swap(&mut self.cwd_path, &mut p.dir);
-        let done = self.store(&p.path, &p.buf, p.append);
-        core::mem::swap(&mut self.cwd_path, &mut p.dir);
-        if let Err(e) = &done {
-            self.say(format!("sh: {}: {}\r\n", p.path, e.message()).as_bytes());
+        let r = if o.f.stream != 0 {
+            o.f.read_next(buf)
         } else {
-            (p.stored, p.append) = (true, true);
-            p.buf.clear();
-        }
-        done.is_ok()
-    }
-
-    /// Feed the program that reads a file; the pump ends with the data (or the reader).
-    fn service_pump_in(&mut self, n: u32) {
-        let Some(p) = self.pumps_in.get_mut(&n) else {
-            return;
+            o.f.read(o.pos, buf.len()).map(|v| {
+                let n = v.len().min(buf.len());
+                buf[..n].copy_from_slice(&v[..n]);
+                o.pos += n as u64;
+                n
+            })
         };
-        let mut done = false;
-        while p.pos < p.data.len() {
-            let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
-            match r.status() {
-                Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
-                Some(Status::ShouldWait) => break,
-                _ => {
-                    done = true; // the program stopped reading
-                    break;
-                }
-            }
-        }
-        if done || p.pos >= p.data.len() {
-            if let Some(p) = self.pumps_in.remove(&n) {
-                sys::handle_close(p.wr);
-            }
-        }
+        r.map_err(|e| file_failed(&o.path, e))
     }
 
-    /// Every pump once (a program has ended and its output is wanted now, not when the pump's own packet comes round).
-    fn service_pumps(&mut self) {
-        for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
-            self.service_pump_out(n);
-        }
-        for n in self.pumps_in.keys().copied().collect::<Vec<_>>() {
-            self.service_pump_in(n);
-        }
-    }
-
-    /// Store a redirected file; a failure is said on the terminal (the command has already run).
-    fn store_reporting(&mut self, path: &str, bytes: &[u8], append: bool) {
-        if let Err(e) = self.store(path, bytes, append) {
-            self.say(format!("sh: {path}: {}\r\n", e.message()).as_bytes());
-        }
+    /// And writes it: what the server refuses is the command's error, here and now.
+    fn file_write(&mut self, id: u32, bytes: &[u8]) -> Result<(), HostError> {
+        let Some(Obj::File(o)) = self.objs.get_mut(&id) else {
+            return Err(HostError::Other(String::from("not writable")));
+        };
+        let r = if o.f.stream != 0 {
+            o.f.write_next(bytes)
+        } else {
+            // (no stream: the end is what the server says it is)
+            let at = if o.append {
+                o.f.size().unwrap_or(o.pos)
+            } else {
+                o.pos
+            };
+            o.f.write_all(at, bytes)
+                .map(|()| o.pos = at + bytes.len() as u64)
+        };
+        r.map_err(|e| file_failed(&o.path, e))
     }
 
     /// The path as a root-relative path (no leading slash), resolved lexically against the working directory.
@@ -2306,7 +2279,7 @@ impl Os {
     }
 
     /// Start a program. `parent` is the broker of the program that asked (a spawn request, OD118): the new program gets
-    /// only what that program also holds, at no wider rights, and its working directory.
+    /// only what that program also holds, at no wider rights. Its working directory is the one in the bundle the asker sent.
     #[allow(clippy::too_many_arguments)]
     fn start_with(
         &mut self,
@@ -2411,24 +2384,17 @@ impl Os {
         r
     }
 
-    /// The working directory `rel` for a program (OD495), and whether it may write there: writable where `ask_write` (its starter may write
-    /// there, and no `confine` grant names it read-only) unless the server says the place is read-only, which it says with `AccessDenied`.
-    /// Any other failure is the start's.
-    fn cwd_conn(
-        &mut self,
-        accts: &mut Accts,
-        rel: &[u8],
-        ask_write: bool,
-    ) -> Result<(Fs, bool), i32> {
+    /// The working directory `rel` for a program the shell starts (OD495): writable where `ask_write` (no `confine` grant names it read-only)
+    /// unless the server says the place is read-only, which it says with `AccessDenied`. Any other failure is the start's.
+    fn cwd_conn(&mut self, accts: &mut Accts, rel: &[u8], ask_write: bool) -> Result<Fs, i32> {
         if ask_write {
             match self.mem_conn(accts, rel, CWD_WRITE) {
-                Ok(c) => return Ok((c, true)),
+                Ok(c) => return Ok(c),
                 Err(e) if e == Status::AccessDenied.code() => {}
                 Err(e) => return Err(e),
             }
         }
-        let c = self.mem_conn(accts, rel, PROGRAM_READ)?;
-        Ok((c, false))
+        self.mem_conn(accts, rel, PROGRAM_READ)
     }
 
     /// Would a program of the shell's be given `rel` writable: the server's answer to the connection [`Os::cwd_conn`] asks for.
@@ -2625,43 +2591,19 @@ impl Os {
         let want = PROGRAM_READ;
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
-        let (stdin, stdout, stderr) = match stdio {
-            Stdio::Handles([a, b, c], _) => (a, b, c),
-            Stdio::Streams(io) => {
-                let Some(stdin) = self.forward_stream(io.stdin, true) else {
-                    sys::handle_close(vmo);
-                    return Err(HostError::Other(String::from(
-                        "this input cannot be given to a program",
-                    )));
-                };
-                let Some(stdout) = self.forward_stream(io.stdout, false) else {
-                    sys::handle_close(vmo);
-                    sys::handle_close(stdin);
-                    return Err(HostError::Other(String::from(
-                        "this output cannot be given to a program",
-                    )));
-                };
-                let Some(stderr) = self.forward_stream(io.stderr, false) else {
-                    sys::handle_close(vmo);
-                    close_all(&[stdin, stdout]);
-                    return Err(HostError::Other(String::from(
-                        "this output cannot be given to a program",
-                    )));
-                };
-                (stdin, stdout, stderr)
-            }
+        // (the working directory of a program the shell starts itself, a path from the memory filesystem's root: `chdir` opens it that way. A program started by a
+        // program brings its own, in its bundle, which the shell does not open: OT7)
+        let own_cwd = match stdio {
+            Stdio::Streams(_) => Some(self.cwd_path.clone()),
+            Stdio::Bundle(_) => None,
         };
-        // (the working directory is always a path from the memory filesystem's root: `chdir` opens it that way)
-        let cwd_path = match parent.as_deref() {
-            Some(p) => p.cwd_path.clone(),
-            None => self.cwd_path.clone(),
-        };
-        let mut forward: Vec<u64> = alloc::vec![stdin, stdout, stderr];
+        // (what a spawn request carries, unopened: the descriptor bundle (DSC2). The shell's own programs get theirs below, once the working directory's
+        // connection is open, which goes in their bundle)
         let bundle = match stdio {
-            Stdio::Handles(_, b) => b,
+            Stdio::Bundle(b) => b,
             Stdio::Streams(_) => 0,
         };
-        // (DSC2: the descriptor bundle goes on as the role `Descriptors`, unopened, after the three)
+        let mut forward = Vec::new();
         if bundle != 0 {
             forward.push(bundle);
         }
@@ -2671,17 +2613,17 @@ impl Os {
             ($what:expr, $e:expr) => {{
                 sys::handle_close(vmo);
                 close_all(&forward);
+                if let Some(b) = self.pending_broker.take() {
+                    b.close();
+                }
                 return Err(refused($what, $e));
             }};
         }
         let mut startup = Startup::default();
         {
-            let mut built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
-                .iter()
-                .all(|&(r, i)| startup.push_role(r, i).is_ok());
-            let next = 3;
+            let mut built = true;
             if bundle != 0 {
-                built = built && startup.push_role(Role::Descriptors, next).is_ok();
+                built = startup.push_role(Role::Descriptors, 0).is_ok();
             }
             if argv.is_empty() {
                 built = built && startup.push_arg(prog).is_ok();
@@ -2693,67 +2635,46 @@ impl Os {
                 refuse_room!("the program's startup message", Status::NoMemory.code());
             }
         }
-        // the environment the shell passes (its `$env` binding, A2), then the working directory as a path: the libc's
-        // `getcwd`, and `..` that climbs, start from it
+        // the environment the shell passes (its `$env` binding, A2); for a program of the shell's own, `PWD` then says where it was started (an ordinary variable:
+        // the working directory itself is the bundle's record)
         for (k, v) in env {
-            // (the working directory is added below: the startup message holds few strings, and one said twice costs one)
-            if k != b"PWD" && startup.push_var(k, v).is_err() {
+            // (the shell's own is added below: the startup message holds few strings, and one said twice costs one)
+            if !(own_cwd.is_some() && k == b"PWD") && startup.push_var(k, v).is_err() {
                 refuse_room!("the program's environment", Status::NoMemory.code());
             }
         }
-        if startup.push_var(b"PWD", &cwd_path).is_err() {
-            refuse_room!("the program's environment", Status::NoMemory.code());
-        }
-        // which of the standard streams are the terminal (a program tells a tty from a pipe by this)
-        if let Stdio::Streams(io) = stdio {
-            if io.stdin == Stream(0) && startup.push_env(b"STDIN=tty").is_err() {
-                refuse_room!("the program's environment", Status::NoMemory.code());
-            }
-            if io.stdout == Stream(1) && startup.push_env(b"STDOUT=tty").is_err() {
+        if let Some(path) = &own_cwd {
+            if startup.push_var(b"PWD", path).is_err() {
                 refuse_room!("the program's environment", Status::NoMemory.code());
             }
         }
-        // (OD495: a program's program may write where its starter may; one of the shell's, where no `confine` block says otherwise)
-        let ask_write = match allow.as_deref() {
-            Some(held) => held.iter().any(|m| m.name[..] == *b"." && m.writable),
-            None => self.reach(&cwd_path) == Some(true),
-        };
-        let cwd = self.cwd_conn(accts, &cwd_path[1..], ask_write);
         let root = if trusted {
             Some(self.mem_conn(accts, b"", want))
         } else {
             None
         };
-        match cwd {
-            Ok((c, writable)) => {
-                if ns_push(
-                    &mut startup,
-                    &mut forward,
-                    &mut mounts,
-                    None,
-                    (b".", b""),
-                    c.ch,
-                    writable,
-                )
-                .is_err()
-                {
-                    if let Some(Ok(r)) = root {
-                        r.close();
-                    }
-                    refuse_room!("a namespace entry", Status::NoMemory.code());
+        if let (Stdio::Streams(io), Some(path)) = (stdio, &own_cwd) {
+            // (OD495: one of the shell's may write where no `confine` block says otherwise)
+            let ask_write = self.reach(path) == Some(true);
+            let opened = match self.cwd_conn(accts, &path[1..], ask_write) {
+                Ok(c) => {
+                    let given = self.hand_over(io, (path, c.ch), &mut startup, &mut forward);
+                    c.close();
+                    given
                 }
-            }
-            Err(e) => {
+                Err(e) => Err(if shell_core::out_of_room(e) {
+                    refused("opening the working directory", e)
+                } else {
+                    HostError::Other(String::from("could not open the working directory"))
+                }),
+            };
+            if let Err(e) = opened {
                 sys::handle_close(vmo);
                 close_all(&forward);
                 if let Some(Ok(r)) = root {
                     r.close();
                 }
-                return Err(if shell_core::out_of_room(e) {
-                    refused("opening the working directory", e)
-                } else {
-                    HostError::Other(String::from("could not open the working directory"))
-                });
+                return Err(e);
             }
         }
         let confined = match parent.as_ref() {
@@ -3007,8 +2928,8 @@ impl Os {
             // `confine`: exactly the grants, opened now, each as narrow as asked
             for (path, rw) in grants {
                 let writable = rw.contains('w');
-                // (`.` is the working directory's mount, made above with the rights this grant leaves it. A grant that names the working
-                // directory as `/tmp`, `/dev` or `/proc` is that mount alone: the program's own is at the name already. A program's
+                // (`.` is the working directory, given above with the rights this grant leaves it. A grant that names the working
+                // directory as `/tmp`, `/dev` or `/proc` is that directory alone: the program's own is at the name already. A program's
                 // program has its chain's `/tmp`; an `rw` grant of `/tmp` was accepted as the working directory and may be met after a
                 // `cd`, when the program's own `/tmp` answers for it. `/run` is never a grant's: the scope's own is made above, and the session's
                 // is not the scope's to be granted)
@@ -3016,7 +2937,10 @@ impl Os {
                 if path == "."
                     || path == "/run"
                     || (path == "/tmp" && (parent.is_some() || writable))
-                    || (own && shell_core::names_cwd(path.as_bytes(), &cwd_path))
+                    || (own
+                        && own_cwd
+                            .as_deref()
+                            .is_some_and(|c| shell_core::names_cwd(path.as_bytes(), c)))
                 {
                     continue;
                 }
@@ -3109,6 +3033,17 @@ impl Os {
             let Some(held) = held_copy(&mounts) else {
                 refuse_room!("the program's spawn grant", Status::NoMemory.code());
             };
+            // (what the program's own programs are confined to. A grant that names its working directory as `/tmp`, `/dev` or `/proc` is left out, as it was for the
+            // program: the shell does not know where a program's program starts)
+            let passed_on = confined.clone().map(|mut g| {
+                g.retain(|(p, _)| {
+                    !(matches!(p.as_str(), "/tmp" | "/dev" | "/proc")
+                        && own_cwd
+                            .as_deref()
+                            .is_some_and(|c| shell_core::names_cwd(p.as_bytes(), c)))
+                });
+                g
+            });
             let c = sys::channel_create();
             if c.status != 0 {
                 // (a program that is owed a spawn channel is not started without one)
@@ -3129,9 +3064,8 @@ impl Os {
                 ch: mine,
                 processes,
                 accts: Accts::none(),
-                cwd_path: cwd_path.clone(),
                 mounts: held,
-                confined: confined.clone(),
+                confined: passed_on,
                 tmp: chain_tmp.clone(),
                 pending: None,
                 job: Rc::new(Job::default()),
@@ -3363,7 +3297,6 @@ impl Host for Os {
             };
             self.idle_on_job(now);
         };
-        self.settle_pumps();
         self.procs.remove(&pid.0);
         self.forget_stop(pid.0);
         self.reap(pid.0, h)
@@ -3373,7 +3306,6 @@ impl Host for Os {
         self.serve();
         self.poll_ctl();
         let h = self.ended(pid.0)?;
-        self.settle_pumps();
         self.procs.remove(&pid.0);
         self.forget_stop(pid.0);
         Some(self.reap(pid.0, h))
@@ -3423,7 +3355,6 @@ impl Host for Os {
                 return WaitOutcome::Done(-1);
             }
             if let Some(h) = self.ended(pid.0) {
-                self.settle_pumps();
                 self.procs.remove(&pid.0);
                 self.forget_stop(pid.0);
                 let code = self.reap(pid.0, h);
@@ -3500,12 +3431,7 @@ impl Host for Os {
             0 => self.tty,
             _ => match self.objs.get_mut(&s.0) {
                 Some(Obj::PipeR(h)) => *h,
-                Some(Obj::FileR { data, pos }) => {
-                    let n = buf.len().min(data.len() - *pos);
-                    buf[..n].copy_from_slice(&data[*pos..*pos + n]);
-                    *pos += n;
-                    return Ok(n);
-                }
+                Some(Obj::File(_)) => return self.file_read(s.0, buf),
                 _ => return Err(HostError::Other(String::from("not readable"))),
             },
         };
@@ -3611,10 +3537,7 @@ impl Host for Os {
             1 | 2 => self.tty,
             _ => match self.objs.get_mut(&s.0) {
                 Some(Obj::PipeW(h)) => *h,
-                Some(Obj::FileW { buf, .. }) => {
-                    buf.extend_from_slice(bytes);
-                    return Ok(());
-                }
+                Some(Obj::File(_)) => return self.file_write(s.0, bytes),
                 _ => return Err(HostError::Other(String::from("not writable"))),
             },
         };
@@ -3650,40 +3573,14 @@ impl Host for Os {
             Some(Obj::PipeR(h) | Obj::PipeW(h)) => {
                 sys::handle_close(h);
             }
-            // (a file a program writes is stored when its pump ends, not here)
-            Some(Obj::FileW {
-                path,
-                mut dir,
-                buf,
-                append,
-                piped: false,
-            }) => {
-                core::mem::swap(&mut self.cwd_path, &mut dir);
-                self.store_reporting(&path, &buf, append);
-                core::mem::swap(&mut self.cwd_path, &mut dir);
-            }
-            _ => {}
+            Some(Obj::File(o)) => o.f.close(),
+            None => {}
         }
     }
 
     fn open(&mut self, path: &str, mode: OpenMode) -> Result<Stream, HostError> {
-        match mode {
-            OpenMode::Read => {
-                let data = self.read_file(path)?;
-                Ok(self.add_obj(Obj::FileR { data, pos: 0 }))
-            }
-            // (checked at the open: the bytes are stored later, perhaps when the block has ended)
-            OpenMode::Write | OpenMode::Append => {
-                self.reached(path, true)?;
-                Ok(self.add_obj(Obj::FileW {
-                    path: String::from(path),
-                    dir: self.cwd_path.clone(),
-                    buf: Vec::new(),
-                    append: matches!(mode, OpenMode::Append),
-                    piped: false,
-                }))
-            }
-        }
+        let o = self.open_file(path, mode)?;
+        Ok(self.add_obj(Obj::File(o)))
     }
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
@@ -3703,8 +3600,15 @@ impl Host for Os {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), HostError> {
-        self.reached(path, true)?;
-        self.store(path, bytes, false)
+        let mut o = self.open_file(path, OpenMode::Write)?;
+        // (a file with no stream is written by message)
+        let r = if o.f.stream != 0 {
+            o.f.write_next(bytes)
+        } else {
+            o.f.write_all(0, bytes)
+        };
+        o.f.close();
+        r.map_err(host_err)
     }
 
     fn glob(&mut self, pattern: &str) -> Vec<String> {
@@ -4066,7 +3970,6 @@ impl Host for Os {
     }
 
     fn halt(&mut self) {
-        self.settle_pumps();
         // ask init to end the session, then wait to be stopped
         if sys::channel_write(self.init_ch, b"halt".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
             // (the session is stopped, this shell with it, or whoever was asked lets go of the channel)
@@ -4285,43 +4188,6 @@ impl Os {
         }
         self.mem_conn(accts, rel, want).map_err(map)
     }
-
-    /// Write a file (create or truncate; or append).
-    fn store(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), HostError> {
-        let rel = self.rel_path(path)?;
-        // (`>>`: the stream a server that stores by stream sends has APPEND from the open, so the end is found by the write that lands there, in one call; a server that
-        // sends none is asked for the length and written to)
-        let fl = if append {
-            flags::CREATE | flags::APPEND
-        } else {
-            flags::CREATE | flags::TRUNCATE
-        };
-        // (OD495: wherever the file system lets it be written, as for a program. `/tmp` is written through the shell's own connection, in
-        // its own account; the rest through the one the programs' connections are made from. The server refuses a read-only place)
-        let (dir, under) = match rel.strip_prefix(b"tmp/") {
-            Some(under) => (self.tmp.as_mut(), under),
-            None => (self.full_root.as_mut(), &rel[..]),
-        };
-        let Some(dir) = dir else {
-            return Err(HostError::Denied);
-        };
-        let mut f = dir.open(under, fl, rights::WRITE).map_err(|e| {
-            if e.status() == Status::AccessDenied.code() {
-                HostError::Denied
-            } else {
-                host_err(e)
-            }
-        })?;
-        // (a stream with APPEND ignores the offset)
-        let r = if append && f.stream == 0 {
-            // (no stream: the end is the server's size now)
-            f.size().and_then(|end| f.write_all(end, bytes))
-        } else {
-            f.write_all(0, bytes)
-        };
-        f.close();
-        r.map_err(host_err)
-    }
 }
 
 #[no_mangle]
@@ -4389,9 +4255,6 @@ pub fn app_main() -> i32 {
     }
     let os = Os {
         port,
-        pumps_out: BTreeMap::new(),
-        pumps_in: BTreeMap::new(),
-        next_pump: 0,
         broker_buf: Vec::new(),
         tty,
         root,
@@ -4469,9 +4332,7 @@ pub fn app_main() -> i32 {
     sh.name = String::from("sh");
     if !sh.host.interactive {
         // not on a terminal: the standard messages, no prompt, no echo
-        let code = ish::repl::run_batch(&mut sh);
-        sh.host.settle_pumps();
-        return code;
+        return ish::repl::run_batch(&mut sh);
     }
     sh.legacy = true;
     sh.help = String::from(HELP);
@@ -4479,7 +4340,5 @@ pub fn app_main() -> i32 {
     // it, and the switch to raw mode discards what that editor holds: the first characters of the first command were lost, `sh: o: not found` for `echo release`)
     sh.host.go_raw();
     sh.host.say(BANNER);
-    let code = ish::repl::run_interactive(&mut sh);
-    sh.host.settle_pumps();
-    code
+    ish::repl::run_interactive(&mut sh)
 }

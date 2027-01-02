@@ -905,6 +905,12 @@ int groups_test(int argc, char **argv);
 int exec_test(int argc, char **argv);
 #define RUN_EXEC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "exec") == 0)
 #define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
+int deadend_test(int argc, char **argv);
+#define RUN_DEADEND(argc, argv) ((argc) > 1 && strcmp((argv)[1], "deadend") == 0)
+int onetable_test(int argc, char **argv);
+#define RUN_ONETABLE(argc, argv) ((argc) > 1 && strcmp((argv)[1], "onetable") == 0)
+int redir_test(int argc, char **argv);
+#define RUN_REDIR(argc, argv) ((argc) > 1 && strcmp((argv)[1], "redir") == 0)
 int pids_test(int argc, char **argv);
 #define RUN_PIDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pids") == 0)
 int memfd_test(int argc, char **argv);
@@ -1049,6 +1055,12 @@ static int scm_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 static int iobench_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_IOBENCH(argc, argv) 0
 #define RUN_PATHS(argc, argv) 0
+static int deadend_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_DEADEND(argc, argv) 0
+static int redir_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_REDIR(argc, argv) 0
+static int onetable_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_ONETABLE(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -1118,6 +1130,9 @@ int main(int argc, char **argv) {
     if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
+    if (RUN_DEADEND(argc, argv)) return deadend_test(argc, argv);
+    if (RUN_REDIR(argc, argv)) return redir_test(argc, argv);
+    if (RUN_ONETABLE(argc, argv)) return onetable_test(argc, argv);
     if (RUN_FORK(argc, argv)) return fork_test(argv[2], argc > 3 ? argv[3] : ".");
     if (RUN_SPAWNMANY(argc, argv)) return spawnmany_test(argc, argv);
     if (RUN_CHAINTMP(argc, argv)) return chaintmp_test(argc, argv);

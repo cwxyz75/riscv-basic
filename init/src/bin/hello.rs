@@ -1,5 +1,5 @@
-//! A small program that uses the S4a runtime: it reads its startup message, grows the heap,
-//! prints its arguments to STDOUT and copies STDIN to STDOUT until end of stream. The exit
+//! A small program that uses the runtime: it starts as the other commands do, grows the heap,
+//! prints its arguments to standard output and copies standard input to it until the end. The exit
 //! code is the number of arguments (or a negative code for a bad or missing startup message).
 #![no_std]
 #![no_main]
@@ -9,23 +9,47 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use oslibc::native;
 use proto::startup::Role;
 use rt::io;
-use rt::startup::{self, EnvError, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
+
+#[path = "../prog.rs"]
+mod prog;
+
+prog::entry!(run);
+
+/// Write to standard output; false: it could not be written.
+fn say(bytes: &[u8]) -> bool {
+    native::write_all(prog::STDOUT, bytes).is_ok()
+}
+
+/// Read from standard input.
+fn hear(buf: &mut [u8]) -> Result<usize, i32> {
+    native::read(prog::STDIN, buf)
+}
 
 /// This program's connection to the process server (0: none), for [`send_spawn`].
 static PROCESS: AtomicU64 = AtomicU64::new(0);
 
-/// A spawn request (`proto::spawn`) on `ch`: the program `hello` with `args`, standard input, output and error as given (duplicated here; the shell is passed
-/// the duplicates), and, for strings over the inline limit, the VMO they are in (T377: the caller's own, whatever backs it). Sent, not waited for.
-fn send_spawn(ch: u64, txid: u32, args: &[&[u8]], streams: [u64; 3], strings: Option<u64>) -> bool {
+/// A spawn request (`proto::spawn`) on `ch`: the program `hello` with `args`, its standard input `stdin` and its output and errors `out` (duplicated here;
+/// the duplicates go in the request's descriptor bundle), and, for strings over the inline limit, the VMO they are in (T377: the caller's own, whatever backs
+/// it). Sent, not waited for.
+fn send_spawn(
+    ch: u64,
+    txid: u32,
+    args: &[&[u8]],
+    stdin: u64,
+    out: u64,
+    strings: Option<u64>,
+) -> bool {
+    use rt::abi::rights::Rights;
     // (SGN6) the child is registered before the shell is asked: the shell starts nothing that has no PID
     let process = PROCESS.load(Ordering::Relaxed);
     let Ok(mut registration) = rt::pid::register((process != 0).then_some(process)) else {
         return false;
     };
     let Ok(enc) =
-        proto::spawn::encode_registered(txid, b"hello", args, &[], false, registration.is_some())
+        proto::spawn::encode_registered(txid, b"hello", args, &[], true, registration.is_some())
     else {
         return false;
     };
@@ -33,22 +57,25 @@ fn send_spawn(ch: u64, txid: u32, args: &[&[u8]], streams: [u64; 3], strings: Op
         proto::spawn::Encoded::Inline(b) => (b, falloc::FVec::new()),
         proto::spawn::Encoded::Split { head, strings } => (head, strings),
     };
-    let mut hs = [0u64; 6];
-    let mut n = 0;
-    for (i, &h) in streams.iter().enumerate() {
-        let rights = if i == 0 {
-            rt::abi::rights::Rights::READ.0
-        } else {
-            rt::abi::rights::Rights::WRITE.0
-        } | rt::abi::rights::Rights::WAIT.0
-            | rt::abi::rights::Rights::TRANSFER.0;
-        let d = rt::sys::handle_duplicate(h, rights);
-        if d.status != 0 {
-            return false;
-        }
-        hs[n] = d.a1 as u64;
-        n += 1;
-    }
+    let end = |h: u64, way: u32| {
+        let rights = way | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0;
+        let d = rt::sys::handle_duplicate(h, rights | Rights::INSPECT.0);
+        (d.status == 0).then_some(rt::bundle::Stream {
+            handle: d.a1 as u64,
+            tty: false,
+        })
+    };
+    let (Some(input), Some(output)) = (end(stdin, Rights::READ.0), end(out, Rights::WRITE.0))
+    else {
+        return false;
+    };
+    // (one stream at 1 and 2: one description)
+    let Ok(bundle) = rt::bundle::standard([Some(input), Some(output), Some(output)], None) else {
+        return false;
+    };
+    let mut hs = [0u64; proto::spawn::MAX_HANDLES];
+    hs[0] = bundle;
+    let mut n = 1;
     if let Some(r) = registration.as_mut() {
         hs[n] = r.take_conn();
         hs[n + 1] = r.take_token();
@@ -93,13 +120,85 @@ fn read_to_end(h: u64) -> Vec<u8> {
     out
 }
 
+/// OT6 `hello badspawn`: two requests to the shell (`spawn`) that no library writes. One with no bundle: the program is started and writes to its dead ends. One
+/// in the old shape, three handles for the standard streams: refused, and the handles are closed (the other end of their socket says so). The shell ends the
+/// channel after the second.
+fn bad_spawn(spawn: u64) -> i32 {
+    let process = PROCESS.load(Ordering::Relaxed);
+    let request = |txid: u32, extra: &[u64]| -> bool {
+        let Ok(mut registration) = rt::pid::register((process != 0).then_some(process)) else {
+            return false;
+        };
+        let Ok(proto::spawn::Encoded::Inline(head)) = proto::spawn::encode_registered(
+            txid,
+            b"hello",
+            &[b"hello", b"args", b"child", b"bare"],
+            &[],
+            false,
+            registration.is_some(),
+        ) else {
+            return false;
+        };
+        let mut hs = [0u64; 5];
+        let mut n = extra.len();
+        hs[..n].copy_from_slice(extra);
+        if let Some(r) = registration.as_mut() {
+            hs[n] = r.take_conn();
+            hs[n + 1] = r.take_token();
+            n += 2;
+        }
+        rt::sys::channel_write(spawn, head.as_ptr(), head.len(), hs.as_ptr(), n).status == 0
+    };
+    if !request(1, &[]) {
+        return 81;
+    }
+    let Some((status, child)) = spawn_reply(spawn) else {
+        return 82;
+    };
+    let w = rt::sys::object_wait(
+        child,
+        rt::abi::signals::TERMINATED,
+        rt::sys::clock_get() + 60_000,
+    );
+    if w.status != 0 {
+        return 83;
+    }
+    let code = rt::sys::process_exit_code(child).a1 as i64;
+    say(alloc::format!("no bundle: status {status}, exit {code}\n").as_bytes());
+    let s = rt::sys::socket_create();
+    let (ours, theirs) = (s.a1 as u64, s.a2 as u64);
+    let mut streams = [theirs; 3];
+    for h in streams.iter_mut().skip(1) {
+        *h = rt::sys::handle_duplicate(theirs, rt::abi::rights::Rights::SAME.0).a1 as u64;
+    }
+    if !request(2, &streams) {
+        return 84;
+    }
+    let refused =
+        matches!(spawn_reply(spawn), Some((st, 0)) if st == proto::file::status::BAD_REQUEST);
+    let closed = rt::sys::object_wait(
+        ours,
+        rt::abi::signals::PEER_CLOSED,
+        rt::sys::clock_get() + 60_000,
+    )
+    .status
+        == 0;
+    say(alloc::format!(
+        "stream handles: {}, {}\n",
+        if refused { "refused" } else { "not refused" },
+        if closed { "closed" } else { "held" }
+    )
+    .as_bytes());
+    0
+}
+
 /// A relocated pointer to this: DL2 puts the pointer in RELRO (`.data.rel.ro`).
 static RELRO_TARGET: u8 = 7;
 static RELRO_WORD: &u8 = &RELRO_TARGET;
 
 /// DL4 `hello relro`: this program tries to make its own RELRO page writable and stores to it. It is meant to be refused the first and to fault at the
 /// second; a protection that is allowed and a store that returns are said.
-fn relro(stdout: u64) -> i32 {
+fn relro() -> i32 {
     // (the optimiser is not to know what is there)
     let at = core::hint::black_box(core::ptr::addr_of!(RELRO_WORD)) as u64;
     let me = rt::sys::process_self();
@@ -110,11 +209,11 @@ fn relro(stdout: u64) -> i32 {
     } else {
         b"relro: protect not refused\n"
     };
-    let _ = io::write_all(stdout, said);
+    say(said);
     // SAFETY: a store the program means to be a fault: the page is read-only, and if it were not, the word is this program's own static, which nothing
     // reads again.
     unsafe { core::ptr::write_volatile(at as *mut usize, 0) };
-    let _ = io::write_all(stdout, b"relro: stored\n");
+    say(b"relro: stored\n");
     0
 }
 
@@ -137,7 +236,8 @@ fn shell_pager(spawn: u64, stdout: u64) -> i32 {
         spawn,
         1,
         &[b"hello", b"shellpager", b"peer"],
-        [p_in_r, p_out_w, p_out_w],
+        p_in_r,
+        p_out_w,
         None,
     ) {
         return 81;
@@ -226,7 +326,8 @@ fn shell_pager_peer(spawn: u64, stdin: u64, stdout: u64) -> i32 {
         spawn,
         1,
         &[b"hello", b"args", b"child", b"peer"],
-        [r_in_r, c_out_w, c_out_w],
+        r_in_r,
+        c_out_w,
         None,
     ) {
         return 92;
@@ -290,7 +391,7 @@ fn ask_with_pager_strings(spawn: u64) -> Result<Held, i32> {
     .a1 as u64;
     let (a_in_w, a_in_r) = pair(());
     let (a_out_r, a_out_w) = pair(());
-    if !send_spawn(spawn, 2, &refs, [a_in_r, a_out_w, a_out_w], Some(sent)) {
+    if !send_spawn(spawn, 2, &refs, a_in_r, a_out_w, Some(sent)) {
         return Err(85);
     }
     rt::sys::handle_close(a_in_r);
@@ -389,7 +490,8 @@ fn shell_pager_many(spawn: u64, stdin: u64, stdout: u64) -> i32 {
             spawn,
             1 + i as u32,
             &[b"hello", b"shellpager", b"hold"],
-            [in_r, out_w, out_w],
+            in_r,
+            out_w,
             None,
         ) {
             return 81;
@@ -440,16 +542,16 @@ fn shell_pager_many(spawn: u64, stdin: u64, stdout: u64) -> i32 {
 /// AVR5 `hello aread`: a read request (`rt::aread::Reader`) on a VMO of this program's own pager that nobody supplies, charged to this program's own job. It says `start`
 /// (before the request, and waits for a byte: the parent has read the job's figures), `ready` (once the pager has been asked: the request is pending), and then does what its input says: `c` drops the reader (the cancel: the request is
 /// closed, and says `cancelled`), `x` ends the program with the request still pending (the kernel cancels it with the process). No thread is made.
-fn aread_request(stdin: u64, stdout: u64) -> i32 {
+fn aread_request() -> i32 {
     let pg = rt::sys::pager_create();
     let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
     let vmo = rt::sys::pager_create_vmo(pager, 7, 65536, 0).a1 as u64;
     // (the heap has grown to hold the reader's buffer before the figures are read)
     drop(alloc::vec![0u8; 65536]);
-    let _ = io::write_all(stdout, b"start\n");
+    say(b"start\n");
     // (the parent reads the job's figures now, and sends a byte when it has)
     let mut c = [0u8; 1];
-    if !matches!(io::read(stdin, &mut c), Ok(1)) {
+    if !matches!(hear(&mut c), Ok(1)) {
         return 74;
     }
     let Ok(sink) = rt::aread::Sink::to_vec(65536) else {
@@ -461,8 +563,8 @@ fn aread_request(stdin: u64, stdout: u64) -> i32 {
     if !wait_pager_asked(pch) {
         return 72;
     }
-    let _ = io::write_all(stdout, b"ready\n");
-    if !matches!(io::read(stdin, &mut c), Ok(1)) {
+    say(b"ready\n");
+    if !matches!(hear(&mut c), Ok(1)) {
         return 73;
     }
     if c[0] == b'x' {
@@ -470,9 +572,9 @@ fn aread_request(stdin: u64, stdout: u64) -> i32 {
         return 0;
     }
     drop(reader);
-    let _ = io::write_all(stdout, b"cancelled\n");
+    say(b"cancelled\n");
     // (the parent reads the job's figures now; the end of this input ends the program)
-    let _ = io::read(stdin, &mut c);
+    let _ = hear(&mut c);
     0
 }
 
@@ -504,13 +606,7 @@ fn shell_pager_gone(spawn: u64, stdout: u64) -> i32 {
     .a1 as u64;
     let s = rt::sys::socket_create();
     let o = rt::sys::socket_create();
-    if !send_spawn(
-        spawn,
-        2,
-        &refs,
-        [s.a1 as u64, o.a2 as u64, o.a2 as u64],
-        Some(sent),
-    ) {
+    if !send_spawn(spawn, 2, &refs, s.a1 as u64, o.a2 as u64, Some(sent)) {
         return 85;
     }
     let w = rt::sys::object_wait(
@@ -547,20 +643,15 @@ fn trace_three(n: usize) -> i32 {
     0
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
-    let env = match startup::read() {
-        Ok(e) => e,
-        Err(EnvError::NoMessage) => return EXIT_NO_STARTUP,
-        Err(_) => return EXIT_BAD_STARTUP,
+fn run() -> i32 {
+    let env = match prog::start() {
+        Ok(p) => p.env,
+        Err(c) => return c,
     };
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"trace") {
         return trace_one(env.startup.args.len());
     }
     PROCESS.store(env.handle(Role::Process).unwrap_or(0), Ordering::Relaxed);
-    let (Some(stdin), Some(stdout)) = (env.handle(Role::Stdin), env.handle(Role::Stdout)) else {
-        return 3;
-    };
     // (LLIM3) `hello args child <case> ...`: what `libc/tests/c/args.c`'s `child_main` does, for the suite, which starts this program for the C test's
     // children: it says what it was given (the count, the bytes and an FNV-1a of every string) in the same line
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"args")
@@ -575,11 +666,8 @@ pub fn app_main() -> i32 {
         }
         let ours = |e: &[u8]| {
             [
-                &b"STDIN="[..],
-                b"STDOUT=",
-                b"STDERR=",
-                b"__OS_RLIMIT_NOFILE=",
-                // (the shell says the working directory of every program it starts)
+                &b"__OS_RLIMIT_NOFILE="[..],
+                // (the shell says where each program it starts itself is; a program's own program has what its starter put there)
                 b"PWD=",
             ]
             .iter()
@@ -606,24 +694,34 @@ pub fn app_main() -> i32 {
             String::from_utf8_lossy(case),
             env.startup.args.len()
         );
-        return if io::write_all(stdout, line.as_bytes()).is_ok() {
-            0
-        } else {
-            91
+        return if say(line.as_bytes()) { 0 } else { 91 };
+    }
+    // (OT6) `hello badspawn`: see `bad_spawn`
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"badspawn") {
+        let Some(spawn) = env.handle(Role::ServiceSpawn) else {
+            return 80;
         };
+        return bad_spawn(spawn);
     }
     // (DL4) `hello relro`: see `relro`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"relro") {
-        return relro(stdout);
+        return relro();
     }
     // (AVR5) `hello aread`: see `aread_request`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"aread") {
-        return aread_request(stdin, stdout);
+        return aread_request();
     }
     // (T377, AVR5) `hello shellpager [peer|hold|many|gone]`: see `shell_pager`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"shellpager") {
         let Some(spawn) = env.handle(Role::ServiceSpawn) else {
             return 80;
+        };
+        // (these give and wait on the kernel objects themselves: the program's input and output are the sockets behind descriptors 0 and 1)
+        let (Some(stdin), Some(stdout)) = (
+            native::socket_handle(prog::STDIN),
+            native::socket_handle(prog::STDOUT),
+        ) else {
+            return 3;
         };
         let mode = env.startup.args.get(2).map(|a| a.as_slice());
         return if mode == Some(b"peer") {
@@ -671,7 +769,7 @@ pub fn app_main() -> i32 {
             }
         }
         let line = alloc::format!("committed {got}\n");
-        let _ = io::write_all(stdout, line.as_bytes());
+        say(line.as_bytes());
         loop {
             io::nap(50);
         }
@@ -716,15 +814,15 @@ pub fn app_main() -> i32 {
         line.push_str(&String::from_utf8_lossy(a));
     }
     line.push('\n');
-    if io::write_all(stdout, line.as_bytes()).is_err() {
+    if !say(line.as_bytes()) {
         return 91;
     }
     let mut buf = [0u8; 256];
     loop {
-        match io::read(stdin, &mut buf) {
+        match hear(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if io::write_all(stdout, &buf[..n]).is_err() {
+                if !say(&buf[..n]) {
                     return 92;
                 }
             }

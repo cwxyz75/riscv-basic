@@ -11,6 +11,7 @@ extern crate alloc;
 mod prog;
 
 use alloc::format;
+use oslibc::native;
 use proto::file::{flags, rights};
 use rt::fs::Fs;
 use rt::sys;
@@ -26,10 +27,19 @@ fn code<T, E: Into<i32>>(r: Result<T, E>) -> i32 {
 /// job allows (a program has no connection limit of its own now, QDEF2, so the count is what it asked for).
 const ASKED: usize = 50;
 
+/// The connection of a directory the program has: `.` means the library's working directory, any other name is a namespace entry.
+fn directory(entry: &[u8], p: &prog::Prog) -> Option<u64> {
+    if entry == b"." {
+        native::cwd()
+    } else {
+        p.env.namespace(entry)
+    }
+}
+
 /// Clone a namespace entry's connection until the server refuses or `ASKED` are made; how many were made (held in `held`); `usize::MAX` if the
 /// program has no such entry.
 fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<Fs>) -> usize {
-    let Some(h) = p.env.namespace(entry) else {
+    let Some(h) = directory(entry, p) else {
         return usize::MAX; // (an entry that is not there is not an entry that was refused)
     };
     let mut dir = Fs::new(h);
@@ -76,7 +86,7 @@ fn clone_until_refused_n(
     held: &mut alloc::vec::Vec<Fs>,
     n: usize,
 ) -> usize {
-    let Some(h) = p.env.namespace(entry) else {
+    let Some(h) = directory(entry, p) else {
         return 0;
     };
     let mut dir = Fs::new(h);
@@ -97,7 +107,7 @@ fn spawn_child(p: &prog::Prog) -> i32 {
     let Some(ch) = p.env.handle(proto::startup::Role::ServiceSpawn) else {
         return -1;
     };
-    let Some(out) = p.stdout else {
+    let Some(out) = native::socket_handle(prog::STDOUT) else {
         return -2;
     };
     // (SGN6) the child is registered before the shell is asked: the shell starts nothing that has no PID
@@ -110,25 +120,39 @@ fn spawn_child(p: &prog::Prog) -> i32 {
         b"probe",
         &[b"probe", b"accounts", b"once"],
         &[],
-        false,
+        true,
         registration.is_some(),
     ) {
         Ok(proto::spawn::Encoded::Inline(m)) => m,
         _ => return -3,
     };
-    let mut hs = [0u64; 5];
-    let mut n = 3;
-    for h in hs.iter_mut().take(3) {
-        let d = sys::handle_duplicate(out, Rights::SAME.0);
-        if d.status != 0 {
-            return d.status;
-        }
-        *h = d.a1 as u64;
+    // (the child's output and errors are this program's output, one description at 1 and 2; it is given no input)
+    let d = sys::handle_duplicate(out, Rights::SAME.0);
+    if d.status != 0 {
+        return d.status;
     }
+    let output = Some(rt::bundle::Stream {
+        handle: d.a1 as u64,
+        tty: false,
+    });
+    // (and its working directory is this program's own: the directory's connection and its path, as a C program hands them on)
+    let (Some(dir), Some(path)) = (native::cwd(), native::cwd_path()) else {
+        return -6;
+    };
+    let d = sys::handle_duplicate(dir, Rights::SAME.0);
+    if d.status != 0 {
+        return d.status;
+    }
+    let cwd = Some((&path[..], d.a1 as u64));
+    let Ok(bundle) = rt::bundle::standard([None, output, output], cwd) else {
+        return -5;
+    };
+    let mut hs = [bundle, 0, 0];
+    let mut n = 1;
     if let Some(r) = registration.as_mut() {
-        hs[3] = r.take_conn();
-        hs[4] = r.take_token();
-        n = 5;
+        hs[1] = r.take_conn();
+        hs[2] = r.take_token();
+        n = 3;
     }
     let w = sys::channel_write(ch, msg.as_ptr(), msg.len(), hs.as_ptr(), n);
     if w.status != 0 {
@@ -181,18 +205,21 @@ fn opens(p: &prog::Prog) -> i32 {
     } else {
         rights::READ
     };
-    let Some(cwd) = p.env.namespace(b".") else {
+    let Some(cwd) = native::cwd() else {
         return 1;
     };
     let mut dir = Fs::new(cwd);
+    // (one open before `ready`: the C library keeps an object it makes at a program's first, and the test counts its job's objects from then on)
+    if let Ok(f) = dir.open(name, 0, want) {
+        sys::handle_close(f.stream);
+        sys::handle_close(f.ch);
+    }
     if let Err(c) = p.out(b"ready\n") {
         return c;
     }
-    if let Some(stdin) = p.stdin {
-        let mut b = [0u8; 1];
-        if rt::io::read(stdin, &mut b) != Ok(1) {
-            return 3;
-        }
+    let mut go = [0u8; 1];
+    if native::read(prog::STDIN, &mut go) != Ok(1) {
+        return 3;
     }
     let mut streams = alloc::vec::Vec::new();
     let end = loop {
@@ -210,18 +237,51 @@ fn opens(p: &prog::Prog) -> i32 {
     if let Err(c) = p.out(format!("opened {} refused {}\n", streams.len(), end).as_bytes()) {
         return c;
     }
-    if let Some(stdin) = p.stdin {
-        let mut b = [0u8; 8];
-        while let Ok(n) = rt::io::read(stdin, &mut b) {
-            if n == 0 {
-                break;
-            }
-        }
-    }
+    wait_for_end_of_input();
     for s in streams {
         sys::handle_close(s);
     }
     0
+}
+
+/// `probe pwd <name>` (OT7): the working directory's path, then what the relative path `name` holds.
+fn pwd(p: &prog::Prog) -> i32 {
+    let Some(name) = p.args().get(1) else {
+        return 2;
+    };
+    let (Some(mut path), Ok(data)) = (native::cwd_path(), p.read_file(name)) else {
+        return 1;
+    };
+    path.push(b'\n');
+    match p.out(&path).and_then(|()| p.out(&data)) {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+fn wait_for_end_of_input() {
+    let mut b = [0u8; 8];
+    while let Ok(n) = native::read(prog::STDIN, &mut b) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// `probe fd <n>` (OT2): write a line to descriptor `n`, which the starter put there.
+fn descriptor(p: &prog::Prog) -> i32 {
+    let Some(n) = p
+        .args()
+        .get(1)
+        .and_then(|a| core::str::from_utf8(a).ok())
+        .and_then(|a| a.parse::<i32>().ok())
+    else {
+        return 2;
+    };
+    match native::write_all(n, format!("written to {n}\n").as_bytes()) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 fn accounts(p: &prog::Prog) -> i32 {
@@ -230,7 +290,8 @@ fn accounts(p: &prog::Prog) -> i32 {
         Some(b"child") => return accounts_once(p, true),
         _ => {}
     }
-    let Some(cwd) = p.env.namespace(b".") else {
+    // (a start by the launcher gives the directory as the entry `/`, which is in an account the launcher made; else the working directory)
+    let Some(cwd) = p.env.namespace(b"/").or_else(native::cwd) else {
         return 1;
     };
     let mut dir = Fs::new(cwd);
@@ -247,14 +308,7 @@ fn accounts(p: &prog::Prog) -> i32 {
     if let Err(c) = p.out(format!("clones {} refused {}\n", held.len(), end).as_bytes()) {
         return c;
     }
-    if let Some(stdin) = p.stdin {
-        let mut b = [0u8; 8];
-        while let Ok(n) = rt::io::read(stdin, &mut b) {
-            if n == 0 {
-                break;
-            }
-        }
-    }
+    wait_for_end_of_input();
     for c in held {
         c.close();
     }
@@ -319,12 +373,30 @@ fn sock(p: &prog::Prog) -> i32 {
     0
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
     };
+    // (OT6) `probe one <label>`: what `ctest onetable child <label>` does, for a Rust program (`libc/tests/c/onetable.c`)
+    if p.args().first().map(|a| &a[..]) == Some(&b"one"[..]) {
+        let label = p.args().get(1).map_or(&b"?"[..], |a| &a[..]);
+        let mut line = label.to_vec();
+        line.extend_from_slice(if native::isatty(prog::STDOUT) {
+            b" tty=1\n"
+        } else {
+            b" tty=0\n"
+        });
+        return match p.out(&line) {
+            Ok(()) => 0,
+            Err(_) => 3,
+        };
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"fd"[..]) {
+        return descriptor(&p);
+    }
     if p.args().first().map(|a| &a[..]) == Some(&b"sock"[..]) {
         return sock(&p);
     }
@@ -337,7 +409,10 @@ pub fn app_main() -> i32 {
     if p.args().first().map(|a| &a[..]) == Some(&b"opens"[..]) {
         return opens(&p);
     }
-    let Some(cwd) = p.env.namespace(b".") else {
+    if p.args().first().map(|a| &a[..]) == Some(&b"pwd"[..]) {
+        return pwd(&p);
+    }
+    let Some(cwd) = native::cwd() else {
         return match p.out(b"probe: no working directory\n") {
             Ok(()) => 1,
             Err(c) => c,

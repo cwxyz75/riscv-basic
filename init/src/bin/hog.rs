@@ -12,8 +12,9 @@ mod prog;
 
 use alloc::vec::Vec;
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
