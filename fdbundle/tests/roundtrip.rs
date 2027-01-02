@@ -1136,3 +1136,70 @@ fn the_standard_streams_writer_writes_only_what_it_is_given() {
     s.read(&mut Decoder::new(), &msgs[0]);
     assert_eq!(s.accepted, [(0, vec![1], "pipe Write".into(), vec![5])]);
 }
+
+#[test]
+fn a_starter_gives_open_files_as_file_records() {
+    let file = FileEnd {
+        conn: 10,
+        stream: 11,
+        read: false,
+        write: true,
+        append: true,
+        off: 0,
+        path: b"/tmp/a",
+    };
+    // `>> a >[2=1]`, and `< /dev/null`: a file with no stream has its connection alone
+    let device = FileEnd {
+        conn: 12,
+        stream: 0,
+        read: true,
+        write: false,
+        append: false,
+        off: 5,
+        path: b"/dev/null",
+    };
+    let mut w = Writer::new();
+    w.given(
+        &[
+            Some(Given::File(device)),
+            Some(Given::File(file)),
+            Some(Given::File(file)),
+        ],
+        Some((b"/tmp", 13)),
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut s = Sink::default();
+    let mut d = Decoder::new();
+    for m in &msgs {
+        s.read(&mut d, m);
+    }
+    let got = |n: usize| {
+        (
+            s.accepted[n].0,
+            s.accepted[n].1.clone(),
+            &s.accepted[n].2,
+            s.accepted[n].3.clone(),
+        )
+    };
+    assert_eq!(
+        got(0),
+        (
+            flags::FILE_READ,
+            vec![0],
+            &"file 5 /dev/null".to_string(),
+            vec![12]
+        )
+    );
+    assert_eq!(
+        got(1),
+        (
+            flags::FILE_WRITE | flags::FILE_APPEND,
+            vec![1, 2],
+            &"file 0 /tmp/a".to_string(),
+            vec![10, 11]
+        )
+    );
+    assert_eq!(got(2).2, "cwd /tmp");
+    assert!(s.closed.is_empty());
+}
