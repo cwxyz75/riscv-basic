@@ -86,6 +86,8 @@ lint-target:
 	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -p rtcore -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
 	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
+	# (FA13's fault build, which only the soak boots: `rt`'s system half refuses allocations in it)
+	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons --features fault-alloc-refuse-every -- -D warnings
 	scripts/user_cargo.sh -C sysinit clippy --no-deps -p sysinit -- -D warnings
 	# (DL8: the system set's tools, and `rt` as the system set builds it)
 	scripts/user_cargo.sh -C systools clippy --no-deps -p systools -p rt -- -D warnings
