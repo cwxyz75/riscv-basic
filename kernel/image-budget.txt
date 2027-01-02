@@ -1,0 +1,6 @@
+# The most bytes the boot image (`bootimg.bin`) may be, by the user programs' build profile (DL8): `kernel/build.rs` fails a build that goes over. The image
+# is resident memory. A rise needs the line changed in the same pull request, with the reason; a fall should be taken. An image with a test overlay
+# (`OS_BOOTFS_OVERLAY`) is not held to it.
+# 2027-01-02 (DL8 8B, before any program is dynamic): debug 40476672, release 27631616, measured, plus 512 KiB.
+debug 41000960
+release 28155904

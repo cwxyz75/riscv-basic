@@ -67,8 +67,14 @@ const PF_X: u64 = 4;
 pub trait Env {
     /// The spawner's image of the interpreter.
     type Interpreter: Source;
-    /// The image of [`INTERPRETER`] this spawner loads for a dynamic program; `None`: it holds none, and starts no dynamic program.
+    /// The image of [`INTERPRETER`] this spawner loads for a dynamic program; `None`: it holds none.
     fn interpreter(&mut self) -> Option<Self::Interpreter>;
+    /// [`INTERPRETER`] from the image `program` itself lies in, for a spawner that holds none (DL8: a boot image holds its own). Asked by
+    /// [`spawn_sync`] alone, whose images are trusted; [`Load`]'s, a client's, are never a source of an interpreter. `Ok(None)`: the image has none, and
+    /// the program is refused; `Err`: the kernel's status (there was no room to look).
+    fn interpreter_beside(&mut self, _program: Origin) -> Result<Option<Self::Interpreter>, i32> {
+        Ok(None)
+    }
     /// A new handle, for the interpreter, holding `program` from its first byte: the handle the program is read through, narrowed, or a read-only view of
     /// the extent. Charged to `job` if it makes an object.
     fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32>;
@@ -600,8 +606,17 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
     match elf::interpreter_source(image, INTERPRETER) {
         Ok(elf::Interpreter::Static) => spawn_static(env, image, startup, handles, job),
         Ok(elf::Interpreter::Named) => {
-            let (Some(interpreter), Some(program)) = (env.interpreter(), image.origin()) else {
+            let Some(program) = image.origin() else {
                 return early(env, SpawnError::BadElf);
+            };
+            let found = match env.interpreter() {
+                Some(held) => Ok(Some(held)),
+                None => env.interpreter_beside(program),
+            };
+            let interpreter = match found {
+                Ok(Some(i)) => i,
+                Ok(None) => return early(env, SpawnError::BadElf),
+                Err(st) => return early(env, SpawnError::Sys(st)),
             };
             match dynamic_startup(env, program, startup, handles, job) {
                 Ok((st, hs)) => spawn_static(env, &interpreter, &st, &hs, job),

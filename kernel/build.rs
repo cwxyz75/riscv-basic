@@ -6,6 +6,8 @@
 // empty file stands in, and the kernel reports that no user program is available.
 use std::path::PathBuf;
 
+mod image_budget;
+
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     // The linker script is a template: the physical address the image is loaded at is substituted here (the default QEMU's firmware jumps
@@ -258,6 +260,26 @@ fn main() {
         .map(|(n, d)| (n.as_slice(), d.as_slice()))
         .collect();
     let image = proto::bootimg::build(&refs).expect("build the boot image");
+    // DL8: what each file of the image takes, and the image's size, beside the kernel (`image-sizes.txt`), and held to `image-budget.txt`.
+    let mut sizes: Vec<_> = image_files
+        .iter()
+        .map(|(n, d)| (d.len(), String::from_utf8_lossy(n).into_owned()))
+        .collect();
+    sizes.sort_by(|a, b| b.cmp(a));
+    let mut report = format!("{:>10} the image ({profile})\n", image.len());
+    for (len, name) in sizes {
+        report.push_str(&format!("{len:>10} {name}\n"));
+    }
+    std::fs::write(beside.join("image-sizes.txt"), report).expect("write the image's sizes");
+    println!("cargo:rerun-if-changed=image-budget.txt");
+    println!("cargo:rerun-if-changed=image_budget.rs");
+    if std::env::var_os("OS_BOOTFS_OVERLAY").is_none() {
+        let budget = std::fs::read_to_string(format!("{dir}/image-budget.txt"))
+            .expect("read image-budget.txt");
+        if let Err(why) = image_budget::check(&budget, &profile, image.len() as u64) {
+            panic!("{why}");
+        }
+    }
     std::fs::write(out.join("bootimg.bin"), image).expect("write the boot image");
 }
 

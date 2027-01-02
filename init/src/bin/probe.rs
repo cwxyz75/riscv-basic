@@ -373,6 +373,77 @@ fn sock(p: &prog::Prog) -> i32 {
     0
 }
 
+/// `probe start` (DL8): start the boot image's dynamic `bin/dyntest` with each of `rt::spawn`'s one-shot calls, as the daemons that start programs from the
+/// boot image do. This process was given no interpreter of its own (`rt::spawn::set_interpreter` is never called here), only the image in `Role::BootImage`,
+/// a loader service to pass on and its own output. One line for each start, after the child's output: `exit <code>`, or `refused` (`BadElf`).
+fn start_dynamic(p: &prog::Prog) -> i32 {
+    use proto::startup::{Role, Startup};
+    use rt::abi::rights::Rights;
+    use rt::spawn::SpawnError;
+    let (Some(bi), Some(ld)) = (
+        p.env.handle(Role::BootImage),
+        p.env.handle(Role::LoaderService),
+    ) else {
+        return 2;
+    };
+    let Some(image) = rt::spawn::boot_entry(bi, b"bin/dyntest") else {
+        return 3;
+    };
+    for exact in [false, true] {
+        let Some(out) = native::socket_handle(prog::STDOUT) else {
+            return 4;
+        };
+        let d = sys::handle_duplicate(out, Rights::SAME.0);
+        if d.status != 0 {
+            return 5;
+        }
+        let out = Some(rt::bundle::Stream {
+            handle: d.a1 as u64,
+            tty: false,
+        });
+        let Ok(bundle) = rt::bundle::standard([None, out, out], None) else {
+            return 6;
+        };
+        let Ok(service) = rt::ldsvc::clone_of(ld, 0) else {
+            return 7;
+        };
+        let Ok(s) = Startup::with(
+            &[b"dyntest", b"hello"],
+            &[],
+            &[],
+            &[(Role::Descriptors, 0), (Role::LoaderService, 1)],
+        ) else {
+            return 8;
+        };
+        let Ok(bytes) = s.encode_inline() else {
+            return 9;
+        };
+        let started = if exact {
+            image.spawn_exact(&bytes, &[bundle, service], 0)
+        } else {
+            image.spawn(&bytes, &[bundle, service])
+        };
+        let line = match started {
+            Ok(h) => {
+                let w =
+                    sys::object_wait(h, rt::abi::signals::TERMINATED, sys::clock_get() + 30_000);
+                let code = sys::process_exit_code(h).a1 as i64;
+                sys::handle_close(h);
+                if w.status != 0 {
+                    return 10;
+                }
+                format!("exit {code}\n")
+            }
+            Err(SpawnError::BadElf) => alloc::string::String::from("refused\n"),
+            Err(_) => return 11,
+        };
+        if let Err(c) = p.out(line.as_bytes()) {
+            return c;
+        }
+    }
+    0
+}
+
 prog::entry!(run);
 
 fn run() -> i32 {
@@ -393,6 +464,9 @@ fn run() -> i32 {
             Ok(()) => 0,
             Err(_) => 3,
         };
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"start"[..]) {
+        return start_dynamic(&p);
     }
     if p.args().first().map(|a| &a[..]) == Some(&b"fd"[..]) {
         return descriptor(&p);
