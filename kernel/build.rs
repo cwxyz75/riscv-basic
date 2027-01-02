@@ -109,6 +109,7 @@ fn main() {
         "unixd",
         "forkbomb",
         "waitkid",
+        "oshello",
         // (DL1: the shared library a dynamic program is started as; in the boot image as `lib/libos.so`)
         "libos.so",
     ] {

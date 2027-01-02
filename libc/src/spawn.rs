@@ -1901,7 +1901,14 @@ pub struct FileActions {
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawn_file_actions_init(fa: *mut FileActions) -> c_int {
     let _entry = crate::sig::enter();
-    (*fa).list = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Vec::new()));
+    // (`Box::new` would end the process where there is no memory: this answers ENOMEM)
+    let layout = core::alloc::Layout::new::<Vec<Action>>();
+    let list = alloc::alloc::alloc(layout).cast::<Vec<Action>>();
+    (*fa).list = list;
+    if list.is_null() {
+        return 12;
+    }
+    list.write(Vec::new());
     0
 }
 

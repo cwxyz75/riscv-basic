@@ -60,8 +60,11 @@ def library(argv):
 def build(argv):
     profile = "release" if "--release" in argv or "-r" in argv else "debug"
     target_dir = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target", "user")
-    run([os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "libos", "build", *argv])
+    # (the archive is built in a directory of its own, as `libos/.cargo/config.toml` says: its compiler flags are not `init/`'s)
+    built = os.path.join(target_dir, "libos-build")
+    run([os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "libos", "build", *argv], env={**os.environ, "CARGO_TARGET_DIR": built})
     out = os.path.join(target_dir, TARGET, profile)
+    os.makedirs(out, exist_ok=True)
     work = os.path.join(target_dir, "libos", profile)
     os.makedirs(work, exist_ok=True)
     so = os.path.join(out, "libos.so")
@@ -70,7 +73,7 @@ def build(argv):
     # the surface, from the archive as compiled: the version script is made from the list, so only this sees a name the list does not have
     symtabs = os.path.join(work, "symtabs.txt")
     with open(symtabs, "w") as f:
-        subprocess.run([os.path.join(bin, "llvm-readobj"), "--elf-output-style=GNU", "--symbols", os.path.join(out, "liblibos.a")], check=True, stdout=f)
+        subprocess.run([os.path.join(bin, "llvm-readobj"), "--elf-output-style=GNU", "--symbols", os.path.join(built, TARGET, profile, "liblibos.a")], check=True, stdout=f)
     run([sys.executable, os.path.join(ROOT, "scripts", "check_libos.py"), "--surface", symtabs, os.path.join(ROOT, "libos", "symbols.txt"), os.path.join(ROOT, "libos", "local.txt")])
     script = os.path.join(work, "libos.map")
     with open(os.path.join(ROOT, "libos", "symbols.txt")) as f:
@@ -80,7 +83,7 @@ def build(argv):
     visible = os.path.join(work, "visible.txt")
     with open(visible, "w") as f:
         f.write("".join(l.split("@")[0].strip() + "\n" for l in symbols.splitlines() if l.strip() and not l.strip().startswith("#")))
-    run([os.path.join(bin, "llvm-objcopy"), f"--set-symbols-visibility={visible}=default", os.path.join(out, "liblibos.a"), archive])
+    run([os.path.join(bin, "llvm-objcopy"), f"--set-symbols-visibility={visible}=default", os.path.join(built, TARGET, profile, "liblibos.a"), archive])
     with open(script, "w") as f:
         f.write(version_script(symbols))
     linked = os.path.join(work, "libos.so")

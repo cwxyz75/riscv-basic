@@ -636,7 +636,7 @@ def check(root, report=False, registry=None, strict=False):
     errs += bad
     rel = lambda p: os.path.relpath(p, root)
 
-    for d in (PACKAGE, "libos"):  # (DL6: `libos/` is user space's third package)
+    for d in (PACKAGE, "libos", "apps"):  # (DL6: `libos/` is user space's third package)
         pins = [os.path.join(root, x, "rust-toolchain.toml") for x in ("init", d)]
         if all(os.path.exists(x) for x in pins) and read(pins[0]) != read(pins[1]):
             errs.append("%s/rust-toolchain.toml differs from init/rust-toolchain.toml: `scripts/user_cargo.sh` installs init's pin, so the two must be the same file" % d)
