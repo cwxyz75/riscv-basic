@@ -41,6 +41,8 @@ pub struct Model {
     /// The waiters a lock grant was written to, in order, and the ends that are gone (a write to one of these fails).
     pub notified: Vec<u64>,
     pub gone: BTreeSet<u64>,
+    /// The connections whose client has closed, the close not yet taken.
+    pub dead: BTreeSet<u64>,
     pub parked_keys: BTreeSet<u64>,
     pub last_key: u64,
     next_key: u64,
@@ -61,6 +63,7 @@ impl Model {
             same_koid: std::collections::BTreeMap::new(),
             notified: Vec::new(),
             gone: BTreeSet::new(),
+            dead: BTreeSet::new(),
             parked_keys: BTreeSet::new(),
             last_key: 0,
             next_key: 1,
@@ -98,6 +101,14 @@ impl Transport<Conn<u32, ()>> for Model {
         let _ = self.accounts.close(account);
     }
 
+    fn charge_held(&mut self, account: AccountId, bytes: u32) -> Result<(), Refuse> {
+        self.accounts.charge_held(account, bytes)
+    }
+
+    fn release_held(&mut self, account: AccountId, bytes: u32) {
+        self.accounts.release_held(account, bytes);
+    }
+
     fn try_add_conn(
         &mut self,
         ch: u64,
@@ -125,6 +136,10 @@ impl Transport<Conn<u32, ()>> for Model {
             exempt(|| self.closed.push(c));
         }
         self.parked_keys.remove(&key);
+    }
+
+    fn peer_closed(&mut self, key: u64) -> bool {
+        self.dead.contains(&key)
     }
 
     fn pop_closed(&mut self) -> Option<Conn<u32, ()>> {
@@ -212,6 +227,9 @@ fn kind_of(k: memfs::Kind) -> Kind {
 /// The handle `get_vmo` hands out (a made-up number: the model has no kernel).
 pub const VMO_HANDLE: u64 = 7777;
 
+/// The handle the exec form hands out.
+pub const EXEC_HANDLE: u64 = 7778;
+
 /// The tree under test, and the simulation of a storage that misses.
 pub struct MemBackend {
     pub fs: memfs::Fs,
@@ -248,6 +266,12 @@ pub struct MemBackend {
     /// The duplicates `connsock` made (`DUP_BASE` and up), each with the node's handle it is a duplicate of.
     pub dups: u64,
     pub dup_of: BTreeMap<u64, u64>,
+    /// The exec Files the kernel would say are held (each exec `get_vmo` adds one; a test takes them away).
+    pub exec_live: u32,
+    /// The holders that can write, beyond the connections counted at a write lender (a stream or a mapping that outlived its connection).
+    pub write_live: u32,
+    /// The files let go since the handler last asked.
+    pub let_go: Vec<u32>,
 }
 
 /// The first number `connsock` hands out for a duplicate (a made-up number: the model has no kernel).
@@ -281,6 +305,9 @@ impl MemBackend {
             no_sockets: false,
             dups: 0,
             dup_of: BTreeMap::new(),
+            exec_live: 0,
+            write_live: 0,
+            let_go: Vec::new(),
         }
     }
 
@@ -610,9 +637,35 @@ impl Backend for MemBackend {
             .map_err(|e| err_status(e, 0))
     }
 
-    fn get_vmo(&mut self, node: u32, _conn_rights: u32, _lent: Lent) -> Result<(u64, u64), i32> {
+    fn exec_makes_file(&mut self, _node: u32) -> bool {
+        true
+    }
+
+    fn exec_files(&mut self, _node: u32) -> u32 {
+        self.exec_live
+    }
+
+    fn writers(&mut self, node: u32) -> u32 {
+        self.write_live + self.lent_counts(node).1
+    }
+
+    fn take_let_go(&mut self) -> Option<u32> {
+        self.let_go.pop()
+    }
+
+    fn get_vmo(
+        &mut self,
+        node: u32,
+        _conn_rights: u32,
+        _lent: Lent,
+        exec: bool,
+    ) -> Result<(u64, u64), i32> {
         match self.fs.kind(node) {
-            Ok(memfs::Kind::File) => Ok((VMO_HANDLE, self.fs.size(node).unwrap_or(0))),
+            Ok(memfs::Kind::File) => {
+                self.exec_live += u32::from(exec);
+                let h = if exec { EXEC_HANDLE } else { VMO_HANDLE };
+                Ok((h, self.fs.size(node).unwrap_or(0)))
+            }
             Ok(_) => Err(status::BAD_REQUEST),
             Err(e) => Err(err_status(e, 0)),
         }

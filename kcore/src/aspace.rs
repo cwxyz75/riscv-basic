@@ -2171,7 +2171,7 @@ impl core::ops::AddAssign for VmoTotals {
 /// What a region says about its window onto the VMO (a copy kept in the VMO's `maps`; ML1 says it equals the region's own): its pages, the first VMO page it shows
 /// and whether its permissions allow writing now (NR7: kept current by whoever makes or changes the region: map, split, protect, replace; a shared PI futex's
 /// owner is asked of this, not of the owner's space, `Vmos::maps_writable_by`) and whether they allow execution now (DL3: `process_map` under the code-creation policy
-/// refuses to map a VMO writable where it is executable and the other way round, `Vmos::maps_any`). The two bits are the top two bits of the page count, so the entry
+/// refuses to map a VMO writable where it is executable and the other way round, `Vmos::maps_any`). Those and the three bits of a region mapped through a File are the top bits of the page count, so the entry
 /// keeps its 16 bytes (a region's record is charged by its size, `REGION_ENTRIES_BYTES`, and a VMO's slot is held at its own, KT13).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MapRef {
@@ -2184,7 +2184,12 @@ impl MapRef {
     const EXECUTABLE: u64 = 1 << 62;
     /// Made from a File (STR7): the file's `outside` counts this region.
     const VIEWED: u64 = 1 << 61;
-    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::VIEWED;
+    /// Of a viewed region, what its ceiling allows (`Region::max_perms`): the file's `write_out` and `exec_out` count by these and not by what the region allows now,
+    /// since `process_protect` can raise it to them without asking the file (OD426, as Linux counts the mode a mapped file was opened with).
+    const MAY_WRITE: u64 = 1 << 60;
+    const MAY_EXEC: u64 = 1 << 59;
+    const FILE: u64 = Self::VIEWED | Self::MAY_WRITE | Self::MAY_EXEC;
+    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::FILE;
 
     /// A window of `pages` pages from VMO page `vmo_page`, writable or not, and not executable (`with_exec` says it is).
     pub const fn new(pages: u64, vmo_page: u64, writable: bool) -> MapRef {
@@ -2215,13 +2220,33 @@ impl MapRef {
         }
     }
 
-    /// The same window, made from a File or not (STR7).
-    pub const fn with_view(self, viewed: bool) -> MapRef {
+    /// The same window, made from a File or not (STR7), with the ceiling `max` of its region.
+    pub const fn with_view(self, viewed: bool, max: Perms) -> MapRef {
         MapRef {
-            pages_and_write: (self.pages_and_write & !Self::VIEWED)
-                | if viewed { Self::VIEWED } else { 0 },
+            pages_and_write: (self.pages_and_write & !Self::FILE)
+                | if viewed { Self::VIEWED } else { 0 }
+                | if viewed && max.write {
+                    Self::MAY_WRITE
+                } else {
+                    0
+                }
+                | if viewed && max.exec {
+                    Self::MAY_EXEC
+                } else {
+                    0
+                },
             vmo_page: self.vmo_page,
         }
+    }
+
+    /// May a viewed region be writable, now or by a `process_protect`?
+    pub const fn may_write(&self) -> bool {
+        self.pages_and_write & Self::MAY_WRITE != 0
+    }
+
+    /// May a viewed region be executable, now or by a `process_protect`?
+    pub const fn may_exec(&self) -> bool {
+        self.pages_and_write & Self::MAY_EXEC != 0
     }
 
     /// Was the region made from a File of its VMO (STR7)?
@@ -2257,15 +2282,15 @@ impl MapRef {
     }
 
     fn set_pages(&mut self, pages: u64) {
-        *self = MapRef::new(pages, self.vmo_page, self.writable())
-            .with_exec(self.executable())
-            .with_view(self.viewed());
+        let file = self.pages_and_write & Self::FILE;
+        *self = MapRef::new(pages, self.vmo_page, self.writable()).with_exec(self.executable());
+        self.pages_and_write |= file;
     }
 
     fn set_perms(&mut self, writable: bool, exec: bool) {
-        *self = MapRef::new(self.pages(), self.vmo_page, writable)
-            .with_exec(exec)
-            .with_view(self.viewed());
+        let file = self.pages_and_write & Self::FILE;
+        *self = MapRef::new(self.pages(), self.vmo_page, writable).with_exec(exec);
+        self.pages_and_write |= file;
     }
 }
 
@@ -3934,9 +3959,9 @@ impl Vmos {
         }
     }
 
-    /// The region at `key` was made from a File of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if it can execute or write. `false` (and nothing counted) for
+    /// The region at `key` was made from a File of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if its ceiling `max` allows it to. `false` (and nothing counted) for
     /// a VMO with no file record or an entry already counted or not there: the region is then not marked as viewed either.
-    pub fn maps_set_view(&mut self, id: u64, key: (u64, u64)) -> bool {
+    pub fn maps_set_view(&mut self, id: u64, key: (u64, u64), max: Perms) -> bool {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
             return false;
         };
@@ -3949,7 +3974,7 @@ impl Vmos {
         if old.viewed() {
             return false;
         }
-        let new = old.with_view(true);
+        let new = old.with_view(true, max);
         if let Some(e) = v.maps.get_mut(&key) {
             *e = new;
         }
@@ -3968,7 +3993,7 @@ impl Vmos {
 
     /// A region's permissions changed (`protect`): whether it allows writing and executing now.
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
-        // (a permission change keeps the view bit: the count of holders is unchanged, `exec_out` and `write_out` follow the permissions)
+        // (a permission change keeps the view bits: the file's counts go by the ceiling, which it does not change)
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
                 let (was_x, was_w) = (m.executable(), m.writable());
@@ -4977,7 +5002,7 @@ impl Vmos {
                         if [r.perms.get().write, true].iter().any(|&w| {
                                 *m == MapRef::new(r.pages, r.vmo_page, w)
                                     .with_exec(r.perms.get().exec)
-                                    .with_view(r.shape.viewed())
+                                    .with_view(r.shape.viewed(), r.max_perms.get())
                             }) => {}
                     other => {
                         return Err(format!(
@@ -5646,27 +5671,18 @@ impl Vmos {
         Some((pfn, own && self.writable_page(id, page)))
     }
 
-    /// The frames a fault-around may map of the pages `first .. first + out.len()` of VMO `id` that inherits nothing, all at once: which of them (bit `i` is
-    /// page `first + i`) and which may be mapped writable, as `neighbour_frame` says of each. `None` for a VMO that has a parent or is gone: the caller asks
-    /// page by page.
+    /// The frames a fault-around may map of the pages `first .. first + out.len()` of VMO `id`, all at once: which of them (bit `i` is page `first + i`) and
+    /// which may be mapped writable, as `neighbour_frame` says of each. Answered for a VMO that inherits nothing, and for one that only shows a root
+    /// (`shown_root`). `None` for any other and for one that is gone: the caller asks page by page.
     #[inline(never)]
     pub fn window_lookup(&self, id: u64, first: u64, out: &mut [Pfn]) -> Option<(u64, u64)> {
-        let v = self.vmo(id).filter(|v| v.parent.is_none())?;
-        let (mask, transit, dirty) = v.committed.frames_in(first, out);
+        let v = self.vmo(id)?;
+        if v.parent.is_some() {
+            return self.shown_window(v, first, out);
+        }
+        let (mask, dirty) = Self::root_frames(v, first, out);
         // (STR3: a frame at or past the end of a file a pager made is no page of the file)
-        let room = v.file_end().saturating_sub(first);
-        let mut mask = mask
-            & 1u64
-                .checked_shl(u32::try_from(room).unwrap_or(u32::MAX))
-                .map_or(u64::MAX, |b| b.wrapping_sub(1));
-        // (T324: a page in transit to swap is not mapped by a fault-around, PIN4)
-        if v.pager.is_none() {
-            mask &= !transit;
-        }
-        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence ends)
-        if v.pend == Pend::Child && v.holder.walk & WALK_SNAPSHOT != 0 {
-            mask = 0;
-        }
+        let mask = mask & Self::low_pages(v.file_end().saturating_sub(first));
         let writable = if v.pager.is_some() {
             dirty
         } else if v.read_only || Self::source_fenced(v) {
@@ -5677,12 +5693,72 @@ impl Vmos {
         Some((mask, writable & mask))
     }
 
-    /// Are the bytes of VMO `id` fixed for good, in frames of its own: sealed against writes and shrinking, with no parent and no pager? Nothing writes,
-    /// decommits, resizes, copies or reclaims such a page; swap-out alone may take its frame, and a reference on the frame stops that.
+    /// The frames the root `v` holds in the window at `first` that a fault-around may map, and which of them are dirty. A frame of its own (KT13).
+    #[inline(never)]
+    fn root_frames(v: &Vmo, first: u64, out: &mut [Pfn]) -> (u64, u64) {
+        let (mut mask, transit, dirty) = v.committed.frames_in(first, out);
+        // (T324: a page in transit to swap is not mapped by a fault-around, PIN4)
+        if v.pager.is_none() {
+            mask &= !transit;
+        }
+        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence ends)
+        if v.pend == Pend::Child && v.holder.walk & WALK_SNAPSHOT != 0 {
+            mask = 0;
+        }
+        (mask, dirty)
+    }
+
+    /// The bits of the first `n` pages of a window.
+    fn low_pages(n: u64) -> u64 {
+        1u64.checked_shl(u32::try_from(n).unwrap_or(u32::MAX))
+            .map_or(u64::MAX, |b| b.wrapping_sub(1))
+    }
+
+    /// **A VMO that only shows a root** (DL4): a read-only child (never written, committed, decommitted or resized) that holds no entry of its own, of a
+    /// node with no parent. Each of its pages is the parent's at the link's offset, up to what it inherits: the parent and that offset.
+    fn shown_root<'a>(&'a self, v: &Vmo) -> Option<(&'a Vmo, u64)> {
+        let link = v.parent?;
+        let own_nothing = v.read_only && v.committed.next_entry_at_or_after(0).is_none();
+        if !own_nothing || v.kind != VmoKind::Plain || v.large || v.has_pager() {
+            return None;
+        }
+        let p = self.vmo(link.id.get()).filter(|p| p.parent.is_none())?;
+        Some((p, link.offset))
+    }
+
+    /// `window_lookup` of a child that only shows a root: the parent's window at the child's offset, never writable. A frame of its own (KT13).
+    #[inline(never)]
+    fn shown_window(&self, v: &Vmo, first: u64, out: &mut [Pfn]) -> Option<(u64, u64)> {
+        let (p, offset) = self.shown_root(v)?;
+        let at = first.checked_add(offset)?;
+        let (mask, _) = Self::root_frames(p, at, out);
+        // (STR3, STR24, as `found_past_end` judges the climb's answer for a fault-around, which is always through a File: the end of the file is that of
+        // the pager's node, else of the child if a File was made from it, else of the parent's File)
+        let end = if p.has_pager() {
+            p.file_end().saturating_sub(at)
+        } else if v.fbits & FB_FILED != 0 {
+            v.file_end().saturating_sub(first)
+        } else if p.fbits & FB_FILED != 0 {
+            p.file_end().saturating_sub(at)
+        } else {
+            u64::MAX
+        };
+        // (past what the child inherits its pages read as zeros: no frame of the parent's)
+        let room = end.min(v.inherit.saturating_sub(first));
+        Some((mask & Self::low_pages(room), 0))
+    }
+
+    /// Are the bytes VMO `id` shows fixed for good, in frames `window_lookup` can name: its own, sealed against writes and shrinking, with no parent and no
+    /// pager, or those of such a parent that it only shows (`shown_root`)? Nothing writes, decommits, resizes, copies or reclaims such a page; swap-out
+    /// alone may take its frame, and a reference on the frame stops that.
     #[inline(never)]
     pub fn frozen(&self, id: u64) -> bool {
         const FIXED: u64 = abi::vmo_seals::WRITE | abi::vmo_seals::SHRINK;
-        self.vmo(id).is_some_and(|v| {
+        let holder = self.vmo(id).and_then(|v| match v.parent {
+            None => Some(v),
+            Some(_) => self.shown_root(v).map(|(p, _)| p),
+        });
+        holder.is_some_and(|v| {
             v.kind == VmoKind::Plain
                 && v.parent.is_none()
                 && v.pager.is_none()
@@ -13391,7 +13467,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         true
     }
 
-    /// Mark the region at `start` as made from a File of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
+    /// Mark the region at `start` as made from a File of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its ceiling says) until the region goes, and a clone
     /// of it that shares the VMO is counted too. Called with the space's lock held, right after the region was made and before any merge (a merge needs both halves to agree). `false`
     /// (nothing changed, nothing counted) when no region starts there or its VMO has no content size.
     pub fn set_viewed(&mut self, vmos: &mut Vmos, start: u64) -> bool {
@@ -13402,7 +13478,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if r.shape.viewed() {
             return true;
         }
-        if !vmos.maps_set_view(r.vmo.id, (owner, start)) {
+        if !vmos.maps_set_view(r.vmo.id, (owner, start), r.max_perms.get()) {
             return false;
         }
         r.shape = r.shape.with_viewed(true);
@@ -13989,7 +14065,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 perms.get().write,
             )
             .with_exec(perms.get().exec)
-            .with_view(viewed),
+            .with_view(viewed, max_perms.get()),
             self.meter,
         )
         .reserved(); // (`split_at` made the room, `vmos` is `&mut` from its `maps_reserve` to here, and nothing between touches this VMO's list)
@@ -14360,7 +14436,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 r.vmo_page += n;
                 let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
                     .with_exec(r.perms.get().exec)
-                    .with_view(r.shape.viewed());
+                    .with_view(r.shape.viewed(), r.max_perms.get());
                 let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);
@@ -16632,8 +16708,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Fault-around (`fault_map`): the pages the VMO has committed in the 64 KiB aligned window of `plan`'s page, clipped to the region, that
-    /// are not mapped yet are mapped, until one cannot be; `out` grows to cover them. A VMO that inherits nothing is looked up once for the whole
-    /// window (`Vmos::window_lookup`); a child's pages one by one. A frame of its own (KT13).
+    /// are not mapped yet are mapped, until one cannot be; `out` grows to cover them. A VMO that inherits nothing, or only shows a root, is looked up once
+    /// for the whole window (`Vmos::window_lookup`); any other's pages one by one. A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the window arithmetic is on page-aligned addresses inside the region
     #[inline(never)]
     fn fault_around<M: PhysMem>(

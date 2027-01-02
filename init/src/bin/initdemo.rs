@@ -709,8 +709,7 @@ fn sessions_test(
             return None;
         }
         let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
-        let stack =
-            start_stack(&powers, Term::Socket(theirs), image_vmo, img, entries, who).ok()?;
+        let stack = start_stack(&powers, Term::Socket(theirs), image_vmo, entries, who).ok()?;
         Some((stack, mine))
     };
     for (name, profile_name, script) in SESSION_SCRIPTS {
@@ -944,8 +943,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
     let Some((mut mine, theirs)) = pair() else {
         return 21;
     };
-    let Ok(stack) = start_stack(&powers, Term::Backend(theirs), image_vmo, img, entries, who)
-    else {
+    let Ok(stack) = start_stack(&powers, Term::Backend(theirs), image_vmo, entries, who) else {
         say("the session could not start");
         return 22;
     };

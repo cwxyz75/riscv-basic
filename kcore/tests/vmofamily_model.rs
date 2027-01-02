@@ -1504,8 +1504,8 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
             }
             for r in &regions {
                 out += 1;
-                ex += u32::from(r.perms.exec);
-                wr += u32::from(r.perms.write);
+                ex += u32::from(r.max_perms.exec);
+                wr += u32::from(r.max_perms.write);
             }
             for (_, exec) in &children {
                 out += 1;

@@ -861,6 +861,7 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::LOCK_BUSY => 11, // EAGAIN: a lock another process holds
         ps::LOCK_LIMIT => 37, // ENOLCK: the process holds or waits for as many locks as one may
         -11 => 95, // EOPNOTSUPP: NOT_SUPPORTED (a server that cannot hold a channel: `fsd` refuses a bind, SKT6)
+        ps::TEXT_BUSY => 26, // ETXTBSY: a running program's file opened for writing or cut, or a file open for writing run (OD426)
         ps::IS_SOCKET => 6, // ENXIO: an `open` of a socket node, as Linux answers an `open` of a socket (SKT6, OD442 (8))
         -3 => 13,           // EACCES
         EPERM_STATUS => 1,  // EPERM: a write on a memfd sealed against it
@@ -1205,9 +1206,15 @@ fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Resu
         f |= pf::DIRECTORY;
         r |= rights::ENUMERATE;
     }
-    let opened = match table {
+    let one = |r: u32| match table {
         Some(t) => open_path_in(t, path, f, r),
         None => open_path(path, f, r),
+    };
+    // (a directory's descriptor is handed on to children, which run files below it)
+    let opened = if f & pf::DIRECTORY != 0 {
+        with_execute(r, one)
+    } else {
+        one(r)
     };
     match opened {
         Ok((mut fs, abs)) => {
@@ -1300,8 +1307,20 @@ fn open_cwd(table: Option<&pathres::Table>, p: &[u8]) -> Result<(Fs, pathres::Co
         Some(t) => open_path_in(t, p, pf::DIRECTORY, r),
         None => open_path(p, pf::DIRECTORY, r),
     };
-    one(rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE)
-        .or_else(|_| one(rights::READ | rights::ENUMERATE))
+    with_execute(
+        rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE,
+        one,
+    )
+    .or_else(|_| with_execute(rights::READ | rights::ENUMERATE, one))
+}
+
+/// `open` asking for EXECUTE beside `r`, and without it where the connection it is asked of has none (`/proc`, `/dev`, `/run`: rights are never gained). EXECUTE
+/// goes with READ on a connection made for a program (OD517), so a directory that is opened to work below keeps it.
+pub(crate) fn with_execute<T>(r: u32, open: impl Fn(u32) -> Result<T, i32>) -> Result<T, i32> {
+    match open(r | rights::EXECUTE) {
+        Err(e) if e == rt::abi::status::Status::AccessDenied.code() => open(r),
+        other => other,
+    }
 }
 
 /// `chdir`: open the directory (following links), make it the cwd and remember its path.

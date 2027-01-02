@@ -4,7 +4,7 @@
 //! stages the page and fails.
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, VmoRef, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, VmoRef, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, JobsAt, Limits, SwapAttach};
 use kcore::pagetable::{PageTable, Perms};
@@ -73,6 +73,16 @@ impl<'a, F: FnMut(&mut Single<'a, FakeMem>)> MemAccess<FakeMem> for Meanwhile<'a
 
 #[test]
 fn a_write_out_between_the_references_and_the_entries_gives_up() {
+    write_out_in_the_gap(false);
+}
+
+/// (DL4: the same through a read-only child that only shows the sealed root; the pages are the root's, so the write-out is tried on the root)
+#[test]
+fn a_write_out_of_the_parents_page_gives_up_under_a_childs_fault() {
+    write_out_in_the_gap(true);
+}
+
+fn write_out_in_the_gap(through_child: bool) {
     let mut mm = Mm {
         db: FrameDb::new(4000, 2000),
         mem: FakeMem::default(),
@@ -100,6 +110,26 @@ fn a_write_out_between_the_references_and_the_entries_gives_up() {
     vmos.seal(v.id, abi::vmo_seals::WRITE | abi::vmo_seals::SHRINK)
         .unwrap();
     assert!(vmos.frozen(v.id));
+    let mapped = if through_child {
+        vmos.reserve_n(2).unwrap();
+        let c = vmos
+            .child_prepare_as(
+                &mut jobs,
+                v.id,
+                0,
+                PAGES,
+                job,
+                ChildMode::Private,
+                false,
+                vmos.host_uids(2),
+            )
+            .unwrap();
+        vmos.child_attach(&mut jobs, c.id, v.id, 0, PAGES, ChildMode::Private);
+        assert!(vmos.frozen(c.id));
+        c
+    } else {
+        v
+    };
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let text = Perms {
         read: true,
@@ -107,7 +137,8 @@ fn a_write_out_between_the_references_and_the_entries_gives_up() {
         exec: true,
         user: true,
     };
-    a.map_region(&mut vmos, BASE, PAGES, v, 0, text).unwrap();
+    a.map_region(&mut vmos, BASE, PAGES, mapped, 0, text)
+        .unwrap();
 
     let mut answers = Vec::new();
     let mut acc = Meanwhile {

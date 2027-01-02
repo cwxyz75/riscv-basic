@@ -30,6 +30,14 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
         let _ = self.accounts().close(account);
     }
 
+    fn charge_held(&mut self, account: AccountId, bytes: u32) -> Result<(), Refuse> {
+        self.accounts().charge_held(account, bytes)
+    }
+
+    fn release_held(&mut self, account: AccountId, bytes: u32) {
+        Core::release_held(self, account, bytes);
+    }
+
     fn try_add_conn(
         &mut self,
         ch: u64,
@@ -41,6 +49,15 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
 
     fn close_conn(&mut self, key: u64) {
         Core::close_conn(self, key);
+    }
+
+    fn peer_closed(&mut self, key: u64) -> bool {
+        let Some(ch) = self.channel_of(key) else {
+            return false;
+        };
+        let r = rt::sys::object_signals(ch);
+        let pending = r.a1 as u32 & (rt::abi::signals::PEER_CLOSED | rt::abi::signals::READABLE);
+        r.status == 0 && pending == rt::abi::signals::PEER_CLOSED
     }
 
     fn pop_closed(&mut self) -> Option<Conn<N, E>> {

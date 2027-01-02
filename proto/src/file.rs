@@ -55,7 +55,25 @@ pub mod rights {
     pub const CREATE: u32 = 8;
     /// May publish and unpublish service names (the registry, slice SD). Meaningless on a filesystem.
     pub const PUBLISH: u32 = 16;
-    pub const ALL: u32 = 31;
+    /// May run a file of the connection (OD423, OD517): `GETVMO` with [`super::getvmo::EXEC`] answers a File with EXECUTE. It is granted and narrowed like the
+    /// others, and goes with READ wherever a connection is made for a program; it is the right to run, whatever a file's mode bits say.
+    pub const EXECUTE: u32 = 32;
+    pub const ALL: u32 = 63;
+}
+
+/// `GETVMO`'s `flags` word. Any other bit is `BAD_REQUEST`.
+pub mod getvmo {
+    /// The exec form: on a connection with EXECUTE (and READ, as every `GETVMO`) the File has READ, MAP, EXECUTE, INSPECT, DUPLICATE and TRANSFER and never WRITE,
+    /// whatever the connection may write. On a connection without EXECUTE the answer is the plain form's: never EXECUTE. A server that makes a File of its own for
+    /// each such request charges the asking account for it (`held_bytes`) until the File has gone.
+    pub const EXEC: u16 = 1;
+}
+
+/// `ACCOUNT`'s `flags` word.
+pub mod account {
+    /// The new root has the rights of the connection the request is sent on, which the sender need not know; the request's rights field is 0. A connection
+    /// with no rights is `ACCESS_DENIED`.
+    pub const SAME_RIGHTS: u16 = 1;
 }
 
 /// `Open` flags.
@@ -307,6 +325,9 @@ pub mod status {
     pub const LOCK_LIMIT: i32 = -122;
     /// `OPEN` (or `CLONE`) of a socket node (SKT6, OD442 (8)): a socket is reached with `CONNSOCK`, not opened. The library says `ENXIO`, as Linux answers an `open` of a socket.
     pub const IS_SOCKET: i32 = -123;
+    /// A running program's file is not written, and a file open for writing is not run (OD426): an open for writing or `SETSIZE` while the file is held with EXECUTE, or the
+    /// exec form of `GETVMO` while it is held with WRITE. The library says `ETXTBSY`.
+    pub const TEXT_BUSY: i32 = -124;
 }
 
 /// The operands of `MKSOCK` and `CONNSOCK` (SKT6).

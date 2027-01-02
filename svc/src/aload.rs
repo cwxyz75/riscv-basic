@@ -15,7 +15,7 @@
 //! machine and the one-shot loader accept and refuse the same images with the same error, by the same code. A piece is read a window at a time, the window doubling
 //! (16 KiB up to 1 MiB) as misses go on, so the parses a load makes are logarithmic in the image's tables, not one per window.
 
-use abi::rights::ProcessRights;
+use abi::rights::{ProcessRights, Rights, VmoRights};
 use abi::user::STACK_TOP;
 use core::cell::Cell;
 use falloc::FVec;
@@ -84,7 +84,7 @@ pub trait Env {
     fn channel_create(&mut self) -> Result<(u64, u64), i32>;
     fn channel_write(&mut self, ch: u64, bytes: &[u8], handles: &[u64]) -> i32;
     fn process_start(&mut self, proc: u64, entry: u64, stack_top: u64, arg: u64) -> i32;
-    /// `handle_replace` narrowing `proc` to [`caller_rights`].
+    /// `handle_replace`: `h` narrowed to `rights` (a process to [`caller_rights`], a segment's VMO to READ and MAP); `h` is kept on an error.
     fn handle_replace(&mut self, h: u64, rights: u32) -> Result<u64, i32>;
     fn process_kill(&mut self, proc: u64);
     fn close(&mut self, h: u64);
@@ -104,12 +104,12 @@ pub trait Env {
 /// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
 /// MAP_INTO, THREADS, EXCEPTION or CLONE_FROM (the caller cannot map into the child, add threads to it or handle its faults).
 pub fn caller_rights() -> u32 {
-    abi::rights::Rights::WAIT.0
-        | abi::rights::Rights::INSPECT.0
+    Rights::WAIT.0
+        | Rights::INSPECT.0
         | ProcessRights::KILL.bits()
         | ProcessRights::SUSPEND.bits()
-        | abi::rights::Rights::DUPLICATE.0
-        | abi::rights::Rights::TRANSFER.0
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
 }
 
 fn sys_err(status: i32) -> SpawnError {
@@ -174,7 +174,8 @@ pub fn make_segment<E: Env>(
 }
 
 /// The segment's VMO is full: apply a static-PIE's relocations in place, map it into `proc` with the segment's protection, and give up our handle (the mapping
-/// keeps the memory alive). **The VMO handle is closed whatever the outcome.**
+/// keeps the memory alive). A segment that ends neither writable nor executable (RELRO among them) is mapped from the handle narrowed to READ and MAP, so that
+/// nothing can make it writable (DL4). **The VMO handle is closed whatever the outcome.**
 pub fn seal_segment<E: Env>(
     env: &mut E,
     proc: u64,
@@ -198,6 +199,17 @@ pub fn seal_segment<E: Env>(
     if perms.exec {
         flags |= PF_X;
     }
+    let vmo = if perms.write || perms.exec {
+        vmo
+    } else {
+        match env.handle_replace(vmo, Rights::READ.0 | VmoRights::MAP.bits()) {
+            Ok(h) => h,
+            Err(e) => {
+                env.close(vmo);
+                return Err(sys_err(e));
+            }
+        }
+    };
     let first = seg.pages().0 + at.base / 4096;
     let m = env.map(proc, vmo, first * 4096, pages * 4096, flags);
     env.close(vmo);
@@ -375,9 +387,73 @@ pub fn shared_at(parsed: &elf::Image, seg: &elf::Segment, image: Backing, len: u
     image.at.checked_add(seg.offset - seg.offset % 4096)
 }
 
+/// The memory of `backing` a load of `parsed` (the `len`-byte image) may map from: `None` for an image to copy whole. A held file
+/// ([`Backing::held`]) keeps its bytes only while its text is mapped from it, so nothing of one is mapped whose text is not, all of it.
+pub fn usable(parsed: &elf::Image, backing: Option<Backing>, len: u64) -> Option<Backing> {
+    let b = backing?;
+    if b.held {
+        let mut text = parsed.segments.iter().filter(|s| s.perms.exec).peekable();
+        text.peek()?;
+        if !text.all(|s| shared_at(parsed, s, b, len).is_some()) {
+            return None;
+        }
+    }
+    Some(b)
+}
+
+/// What a load does with one segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentPlan {
+    /// Mapped from the image's memory at this offset of it, one copy for every process that runs the program; `None`: copied into ordinary memory of
+    /// the process's job (and relocated there).
+    pub from: Option<u64>,
+    /// Whether it ends writable: what does not, and is not executable (RELRO among it), is mapped from a handle that cannot write.
+    pub write: bool,
+    pub exec: bool,
+}
+
+/// DL4 item 3: the plan of `seg`, for a load that may map from `backing` ([`usable`]'s answer).
+pub fn segment_plan(
+    parsed: &elf::Image,
+    seg: &elf::Segment,
+    backing: Option<Backing>,
+    len: u64,
+) -> SegmentPlan {
+    // (the parser refuses an image with a relocation outside a writable segment, RELRO being in one: `-z text`, DL2)
+    debug_assert!(seg.perms.write || !parsed.relocs_in(seg));
+    let perms = parsed.mapped_perms(seg);
+    SegmentPlan {
+        from: backing.and_then(|b| shared_at(parsed, seg, b, len)),
+        write: perms.write,
+        exec: perms.exec,
+    }
+}
+
+/// Map `seg` into `proc` from the image's memory, if the plan says so; `false`: it is to be copied.
+fn share_segment<E: Env>(
+    env: &mut E,
+    proc: u64,
+    parsed: &elf::Image,
+    seg: &elf::Segment,
+    (backing, len): (Option<Backing>, u64),
+    at: &Placement,
+) -> Result<bool, SpawnError> {
+    let plan = segment_plan(parsed, seg, backing, len);
+    let (Some(b), Some(offset)) = (backing, plan.from) else {
+        return Ok(false);
+    };
+    let (first, end) = seg.pages();
+    let addr = (first + at.base / 4096) * 4096;
+    let m = env.map_image(proc, b, offset, addr, (end - first) * 4096, plan.exec);
+    if m != 0 {
+        return Err(sys_err(m));
+    }
+    Ok(true)
+}
+
 /// Map `parsed` (the ELF in `image`) and a stack into `proc`, which has not started, charged to `job`; returns the entry point and the initial stack pointer to start
-/// it with. A segment [`shared_at`] answers for is mapped from the image's own memory (DL4); each other one's file bytes are copied from the source to the segment's
-/// VMO through one buffer of 32 KiB (KLIM4), so nothing the size of the image is held.
+/// it with. A segment [`segment_plan`] says to share is mapped from the image's own memory (DL4); each other one's file bytes are copied from the source to the
+/// segment's VMO through one buffer of 32 KiB (KLIM4), so nothing the size of the image is held.
 pub fn map_sync<E: Env, S: Source + ?Sized>(
     env: &mut E,
     proc: u64,
@@ -390,16 +466,9 @@ pub fn map_sync<E: Env, S: Source + ?Sized>(
     if piece.try_reserve_exact(COPY_PIECE).is_err() || piece.try_resize(COPY_PIECE, 0).is_err() {
         return Err(sys_err(abi::status::Status::NoMemory.code()));
     }
-    let backing = image.backing();
+    let backing = usable(parsed, image.backing(), image.len());
     for seg in &parsed.segments {
-        let shared = backing.and_then(|b| Some((b, shared_at(parsed, seg, b, image.len())?)));
-        if let Some((b, offset)) = shared {
-            let (first, end) = seg.pages();
-            let addr = (first + at.base / 4096) * 4096;
-            let m = env.map_image(proc, b, offset, addr, (end - first) * 4096, seg.perms.exec);
-            if m != 0 {
-                return Err(sys_err(m));
-            }
+        if share_segment(env, proc, parsed, seg, (backing, image.len()), &at)? {
             continue;
         }
         let (vmo, pages, lead) = make_segment(env, seg, &at, job)?;
@@ -611,6 +680,9 @@ pub struct Machine {
     /// Asked for last: the `Vec` read's offset and length.
     asked: Option<(u64, u64)>,
     parsed: Option<elf::Image>,
+    /// What the image may be mapped from ([`Machine::backed`]; [`usable`]'s answer once the image is parsed), and the image's length.
+    backing: Option<Backing>,
+    len: u64,
     proc: u64,
     at: Placement,
     /// The next segment to make, and the one being filled: `(vmo, pages, lead)`.
@@ -632,6 +704,8 @@ impl Machine {
             misses: 0,
             asked: None,
             parsed: None,
+            backing: None,
+            len,
             proc: 0,
             at: Placement {
                 base: 0,
@@ -640,6 +714,12 @@ impl Machine {
             next: 0,
             cur: None,
         }
+    }
+
+    /// The load of an image that `backing` may be mapped from (DL4): what [`segment_plan`] says to share is mapped from it and never read.
+    pub fn backed(mut self, backing: Option<Backing>) -> Machine {
+        self.backing = backing;
+        self
     }
 
     /// Whether the load has ended (done, failed or aborted).
@@ -755,6 +835,7 @@ impl Machine {
             Ok(at) => self.at = at,
             Err(e) => return self.fail(env, e),
         }
+        self.backing = usable(&parsed, self.backing, self.len);
         self.parsed = Some(parsed);
         self.segments(env)
     }
@@ -770,6 +851,21 @@ impl Machine {
             let Some(seg) = seg else {
                 return self.finish(env);
             };
+            let shared = match self.parsed.as_ref() {
+                Some(p) => {
+                    let from = (self.backing, self.len);
+                    share_segment(env, self.proc, p, &seg, from, &self.at)
+                }
+                None => Err(SpawnError::BadElf),
+            };
+            match shared {
+                Ok(true) => {
+                    self.next += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => return self.fail(env, e),
+            }
             let (vmo, pages, lead) = match make_segment(env, &seg, &self.at, self.job) {
                 Ok(m) => m,
                 Err(e) => return self.fail(env, e),

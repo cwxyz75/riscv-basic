@@ -24,6 +24,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_models
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 ENV_KEYS = ("OS_SHARD", "OS_KPART", "OS_KSLICE", "OS_KFAST", "OS_SMP", "OS_RAM", "OS_RELEASE_SUITE")
 
@@ -112,6 +115,8 @@ def compile_test_parts(makefile):
     for half, var in (("compile-tests-kcore", "COMPILE_PKGS_KCORE"), ("compile-tests-rest", "COMPILE_PKGS_REST")):
         if not re.search(rf"^{half}:\n\tcargo test --no-run \$\({var}\)$", makefile, re.M):
             bad.append(f"Makefile: `{half}` must be `cargo test --no-run $({var})`")
+    if not re.search(r"^compile-models:\n\tpython3 scripts/check_models\.py$", makefile, re.M):
+        bad.append("Makefile: `compile-models` must be `python3 scripts/check_models.py` (OD519)")
     return bad + compile_test_steps(open(os.path.join(ROOT, ".github/workflows/ci.yml")).read())
 
 
@@ -130,6 +135,18 @@ def compile_test_steps(ci):
                  ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", f"run: make {half}"]]
         if f"    {job_if}" not in head.split("\n") or "continue-on-error" in live or len(build) != 1 or not deny or deny[0] > build[0]:
             bad.append(f"ci.yml: job {job} must run `make {half}` in one feature-gate step, after ci_deny_warnings.sh, with no `continue-on-error`, under `{job_if}`")
+        if job == "host":
+            models = [i for i, s in enumerate(steps) if len(s) == 5 and s[0].startswith("name: ") and s[1:] ==
+                      ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", "run: make compile-models"]]
+            if len(models) != 1 or not deny or deny[0] > models[0]:
+                bad.append("ci.yml: job host must run `make compile-models` in one feature-gate step, after ci_deny_warnings.sh (OD519)")
+    # ... and at the epic gate, where `host` skips it: an unconditional step of a job of the models
+    m = re.search(r"^  models-futex-requeue:\n((?:(?:    .*|  #.*)?\n)+)", ci, re.M)
+    body = "\n".join(l for l in (m.group(1) if m else "").split("\n") if not l.lstrip().startswith("#"))
+    if not re.search(r"^      - name: .*\n        run: make compile-models$", body, re.M) or "continue-on-error" in body:
+        bad.append("ci.yml: job models-futex-requeue must run `make compile-models` with no `if:` (the epic gate, OD519)")
+    if not re.search(r"^      - run: python3 -I scripts/check_models\.py --self-test$", ci, re.M):
+        bad.append("ci.yml: `check_models.py --self-test` must run in the docs job (OD519)")
     return bad
 
 
@@ -150,6 +167,10 @@ def compile_test_self_test():
         assert text != release and compile_test_steps(ci.replace(release, text)), f"not refused: {what}"
     moved = ci.replace(release, release.replace(step, "")).replace("\n  build:\n", "\n" + step + "\n  build:\n")
     assert compile_test_steps(moved), "not refused: the step in another job"
+    assert compile_test_steps(ci.replace("        run: make compile-models\n", "        run: true\n")), "not refused: the model tests not checked"
+    for old in ("        run: make compile-models\n", "      - run: python3 -I scripts/check_models.py --self-test\n"):
+        head, tail = ci.rsplit(old, 1)
+        assert compile_test_steps(head + tail), f"not refused: {old.strip()} removed"
 
 
 def make_rules(makefile):
@@ -325,7 +346,7 @@ def main():
     ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
     action = open(os.path.join(ROOT, ".github/actions/prebuilt-kernels/action.yml")).read()
     prebuilt_self_test(ci, makefile, action)
-    bad = kcore_test_files() + compile_test_parts(makefile) + prebuilt_jobs(ci, makefile, action)
+    bad = check_models.unrun_problems(ci, makefile) + kcore_test_files() + compile_test_parts(makefile) + prebuilt_jobs(ci, makefile, action)
     who = {n: [] for n in suite}
     for job, _, _, _, tests in runs:
         for n in tests:

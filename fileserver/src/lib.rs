@@ -27,7 +27,7 @@
 #![forbid(unsafe_code)]
 
 use abi::status::Status;
-use falloc::{FMap, FVec, NoMemory};
+use falloc::{FMap, FVec, NoMemory, Reserved};
 use filelock::{Kind as LockKind, Locks, Range, Refused, Reply as LockReply, Sink};
 use proto::file::{self, flags, lock, op, rights as pr, status, StatInfo};
 use svc::{AccountId, Limits, Refuse};
@@ -79,6 +79,17 @@ pub enum Role {
     LockOwner,
     /// A connection to a socket node (`OPEN_NODE`, SKT6): it answers `FSTAT`, the attribute operations and `SYNC`, and nothing else.
     NodeOnly,
+}
+
+/// What each File the exec form of `GETVMO` makes is charged to the asking account's `held_bytes` (as `procd` charges a rendering's): the kernel counts objects, and
+/// a client that keeps the File keeps an object of the server's job. Returned when the kernel says fewer can be left than were charged.
+pub const EXEC_FILE_COST: u32 = 1024;
+
+/// The exec Files charged to one account for one node.
+struct ExecCharge<N> {
+    node: N,
+    account: AccountId,
+    files: u32,
 }
 
 /// What a connection holds of its file's lender (STR17): the server keeps up to two Files of a file's VMO, a **read** lender and a **write** lender, and each
@@ -214,9 +225,14 @@ pub trait Transport<C> {
     fn admit(&mut self, account: AccountId) -> Result<(), Refuse>;
     fn open_account(&mut self, parent: AccountId, limits: Limits) -> Result<AccountId, Refuse>;
     fn close_account(&mut self, account: AccountId);
+    /// Charge `bytes` to the account's (and its parents') `held_bytes`, and return them.
+    fn charge_held(&mut self, account: AccountId, bytes: u32) -> Result<(), Refuse>;
+    fn release_held(&mut self, account: AccountId, bytes: u32);
     /// Serve `ch` as a connection. On a refusal the state is dropped and the handle stays the caller's.
     fn try_add_conn(&mut self, ch: u64, account: AccountId, conn: C) -> Result<u64, Refuse>;
     fn close_conn(&mut self, key: u64);
+    /// Has the client's end of connection `key`'s channel closed, with nothing left to read (the close may not have been taken yet)?
+    fn peer_closed(&mut self, key: u64) -> bool;
     /// A connection that ended, its state handed back (`None`: none left).
     fn pop_closed(&mut self) -> Option<C>;
     fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent;
@@ -239,7 +255,7 @@ pub trait Transport<C> {
 /// The methods with a body are optional. An operation a server does not have answers `NOT_SUPPORTED`.
 pub trait Backend {
     /// A node of the tree.
-    type Node: Copy + Eq;
+    type Node: Copy + Ord;
     /// What a connection keeps for the backend. `Copy`: the handler keeps a copy to give back what `child_ext` took when a connection is refused.
     type Ext: Copy;
     /// What an attempt that missed waits for (given back to [`Backend::park`]).
@@ -379,13 +395,33 @@ pub trait Backend {
         }))
     }
     /// A File over the file's VMO that reads and maps (writes, for a connection that may): and the file's length. `lent` is the lender the connection is counted at
-    /// (`open_data`): a server that keeps lenders answers a duplicate of that one, so that the call makes no object (STR17).
+    /// (`open_data`): a server that keeps lenders answers a duplicate of that one, so that the call makes no object (STR17). `exec` (the exec form, OD423; the handler
+    /// has checked the connection's EXECUTE): the File has EXECUTE and never WRITE.
     fn get_vmo(
         &mut self,
         node: Self::Node,
         conn_rights: u32,
         lent: Lent,
+        exec: bool,
     ) -> Result<(u64, u64), i32>;
+    /// Does the exec form of `get_vmo` on `node` make a File of its own (which the handler then charges to the asking account, [`EXEC_FILE_COST`])?
+    fn exec_makes_file(&mut self, _node: Self::Node) -> bool {
+        false
+    }
+    /// An upper bound of the Files with EXECUTE of `node` that are still held (the kernel's `exec_out` of the file's VMO, its executable mappings included; 0 when there is
+    /// none): the charges of those that have gone are returned by it, and a file that has one is not written (OD426).
+    fn exec_files(&mut self, _node: Self::Node) -> u32 {
+        0
+    }
+    /// The kernel's count of the holders that can write `node`'s bytes (`write_out` of the file's VMO: the write lender, streams, Files and mappings; 0 when there is none).
+    fn writers(&mut self, _node: Self::Node) -> u32 {
+        0
+    }
+    /// A node the backend has let go (its last holder went, so no exec File of it is left), one for each call until `None`: the charges of
+    /// its exec Files are returned. A backend that could not note one leaves it to [`Server::sweep_exec`].
+    fn take_let_go(&mut self) -> Option<Self::Node> {
+        None
+    }
     /// What the reply of `OPEN` and `CLONE` carries for a regular file that was just opened or cloned (STR17): **the handle the client makes its stream from**, a duplicate
     /// of the file's lender (a File of its VMO) with READ if the connection has READ and WRITE if it has WRITE, and the lender the connection is counted at. `rights` are the
     /// connection's, `append` says the open asked for APPEND (a flag of the stream, which the client sets). The client makes the stream, in its own job, and closes the handle:
@@ -521,6 +557,11 @@ pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     /// A reply buffer made ahead (OOM1): every small reply (a status, a `STAT`) is built in it, so that a server whose heap is full still answers what keeps
     /// nothing. Refilled after each use when the heap has room, and before the next.
     spare: Option<FVec<u8>>,
+    /// The exec Files charged and not yet returned ([`Server::sweep_exec`]).
+    exec_charges: FVec<ExecCharge<B::Node>>,
+    /// The connections counted at a write lender (their node and lock identity to their key), so that those whose client has closed can be found before a file is said to be
+    /// open for writing ([`Server::reap_writers`]).
+    write_conns: FMap<(B::Node, u64), u64>,
 }
 
 /// The size of the spare reply buffer: the biggest reply it serves is a `STAT`'s (header and attributes).
@@ -573,6 +614,18 @@ fn lock_range(a: u64, b: u64) -> Option<Range> {
     Range::new(a, b)
 }
 
+/// The rights of a new account's root (`ACCOUNT`): the request's, no more than the connection's, or, with `SAME_RIGHTS`, the connection's own.
+pub fn account_rights(flags: u16, asked: u32, conn: u32) -> Result<u32, i32> {
+    match flags {
+        0 if asked & !conn == 0 => Ok(asked),
+        0 => Err(Status::AccessDenied.code()),
+        file::account::SAME_RIGHTS if asked != 0 => Err(status::BAD_REQUEST),
+        file::account::SAME_RIGHTS if conn == 0 => Err(Status::AccessDenied.code()),
+        file::account::SAME_RIGHTS => Ok(conn),
+        _ => Err(status::BAD_REQUEST),
+    }
+}
+
 /// The kind of a lock request (its payload's one byte).
 fn lock_kind(payload: &[u8]) -> Option<LockKind> {
     match payload {
@@ -617,6 +670,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             next_lid: 0,
             owner_keys: FMap::new(),
             spare: FVec::try_with_capacity(SPARE_REPLY).ok(),
+            exec_charges: FVec::new(),
+            write_conns: FMap::new(),
         }
     }
 
@@ -711,6 +766,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         let key = self.try_conn(account, ch, node, rights, is_dir, ext)?;
         if let Some(c) = self.link.conn_mut(key) {
             c.lent = lent;
+            if lent == Lent::Write {
+                self.write_conns
+                    .insert_reserved((node, c.lid), key)
+                    .map(drop)
+                    .reserved();
+            }
         }
         Ok(key)
     }
@@ -723,6 +784,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// What a connection that ended held in the lock tables goes, and what that lets others have is granted.
     fn release_locks(&mut self, c: &Conn<B::Node, B::Ext>) {
+        if c.lent == Lent::Write {
+            self.write_conns.remove(&(c.node, c.lid));
+        }
         let mut sink = LinkSink::of(&mut self.link);
         match c.role {
             Role::LockOwner => {
@@ -747,6 +811,27 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
+    /// A writer's close is on the port, and may be taken after a request its client sent once it had closed. So before the exec form of `GETVMO` looks at the count of
+    /// writers (OD426), the connections that have ended are handed back, and the write connections of `node` whose client has gone are ended. One call of the kernel when
+    /// nothing writes the file; else one for each write connection of it.
+    fn reap_writers(&mut self, node: B::Node) {
+        if self.backend.writers(node) == 0 {
+            return;
+        }
+        self.release_closed();
+        let mut from = 0;
+        while let Some((&(n, lid), &key)) = self.write_conns.range((node, from)..).next() {
+            if n != node {
+                break;
+            }
+            from = lid + 1;
+            if self.link.peer_closed(key) {
+                self.close_conn(key);
+            }
+        }
+        self.close_dead_sockets();
+    }
+
     /// The answer of a `MAKE_ROOM` the backend kept ([`Room::Later`]): the figures, or the status that ended it. A connection that has gone is not answered.
     pub fn room_done(&mut self, rq: Req, txid: u32, r: Result<file::room::Answer, i32>) {
         match r {
@@ -760,6 +845,21 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// One request arrived on connection `rq.key` (the runtime's `Service::request`), with the handle that came with it: this takes the handle.
     pub fn request(&mut self, rq: Req, msg: &[u8], handle: Option<u64>) {
+        // (ahead of the attempt: ending a connection is not a thing an attempt that misses may run again)
+        // (only a connection that may ask for the exec form: READ and EXECUTE)
+        let may_run = pr::READ | pr::EXECUTE;
+        if let Some(node) = self
+            .link
+            .conn(rq.key)
+            .filter(|c| c.rights & may_run == may_run)
+            .map(|c| c.node)
+        {
+            if file::decode_request(msg)
+                .is_ok_and(|r| r.op == op::GETVMO && r.flags & file::getvmo::EXEC != 0)
+            {
+                self.reap_writers(node);
+            }
+        }
         if let Some(wait) = self.attempt(rq, msg, handle, 0) {
             self.keep(rq, msg, handle, wait, 1);
         }
@@ -1124,10 +1224,13 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 // limit (high 32), `b` the bytes held for slow readers. The rights field names the new root's rights, which may not exceed this
                 // connection's (refused as a `Clone` is; OD194). They are the connection's nominal rights (the open skips the node's own
                 // restrictions, which the data layer enforces whatever a connection says: a root with every right on a read-only node writes nothing there).
-                if req.rights & !conn_rights != 0 {
-                    self.close_ep(endpoint);
-                    return self.fail(rq, txid, denied);
-                }
+                let rights = match account_rights(req.flags, req.rights, conn_rights) {
+                    Ok(r) => r,
+                    Err(st) => {
+                        self.close_ep(endpoint);
+                        return self.fail(rq, txid, st);
+                    }
+                };
                 let Ok(held_bytes) = u32::try_from(req.b) else {
                     self.close_ep(endpoint);
                     return self.fail(rq, txid, status::BAD_REQUEST);
@@ -1150,7 +1253,13 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     self.close_ep(endpoint);
                     return self.fail(rq, txid, status::BAD_REQUEST);
                 };
-                let account = match self.link.open_account(parent, limits) {
+                let mut opened = self.link.open_account(parent, limits);
+                // (exec Files that have gone may still be charged: they do not refuse an account)
+                if matches!(opened, Err(Refuse::Quota)) && !self.exec_charges.is_empty() {
+                    self.sweep_exec();
+                    opened = self.link.open_account(parent, limits);
+                }
+                let account = match opened {
                     Ok(a) => a,
                     Err(Refuse::Quota) => {
                         self.close_ep(endpoint);
@@ -1173,7 +1282,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     conn_rights,
                     &[],
                     0,
-                    req.rights,
+                    rights,
                     true,
                     Some(file_bytes),
                     endpoint,
@@ -1282,6 +1391,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 if !need(pr::WRITE) {
                     return self.fail(rq, txid, denied);
                 }
+                // (OD426: a file that runs is not cut or grown)
+                if self.backend.exec_files(node) > 0 {
+                    return self.fail(rq, txid, status::TEXT_BUSY);
+                }
                 let r = self.backend.set_size(node, req.a);
                 self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
             }
@@ -1375,10 +1488,16 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 if !need(pr::READ) {
                     return self.fail(rq, txid, denied);
                 }
-                match self.backend.get_vmo(node, conn_rights, lent) {
-                    Ok((h, len)) => self.send(rq, txid, 0, 0, &len.to_le_bytes(), Some(h)),
-                    Err(st) => self.fail(rq, txid, st),
+                if req.flags & !file::getvmo::EXEC != 0 {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
                 }
+                // (without EXECUTE the exec form answers as the plain one does)
+                let exec = req.flags & file::getvmo::EXEC != 0 && need(pr::EXECUTE);
+                // (OD426: a file open for writing is not run; the File this makes is counted from its making, so no writer gets between)
+                if exec && self.backend.writers(node) > 0 {
+                    return self.fail(rq, txid, status::TEXT_BUSY);
+                }
+                self.get_vmo(rq, txid, (node, conn_rights, lent), exec);
             }
             op::SYNC => {
                 let r = self.backend.sync(node);
@@ -1515,6 +1634,141 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 self.close_ep(endpoint);
                 self.fail(rq, txid, status::BAD_REQUEST);
             }
+        }
+    }
+
+    /// `GETVMO`, the connection's rights checked. An exec form that makes a File of its own is charged before the File is made, and the charge goes back if none is.
+    fn get_vmo(
+        &mut self,
+        rq: Req,
+        txid: u32,
+        (node, conn_rights, lent): (B::Node, u32, Lent),
+        exec: bool,
+    ) {
+        let mut charged = None;
+        if exec && self.backend.exec_makes_file(node) {
+            let Some(account) = self.link.account_of(rq.key) else {
+                return self.fail(rq, txid, status::BAD_REQUEST);
+            };
+            if let Err(st) = self.charge_exec(node, account) {
+                return self.fail(rq, txid, st);
+            }
+            charged = Some(account);
+        }
+        let made = self.backend.get_vmo(node, conn_rights, lent, exec);
+        // (an attempt that missed is run again: it keeps neither the File nor the charge)
+        let missed = self.backend.before_reply() == Outcome::Suspend;
+        if let Some(account) = charged {
+            if missed || made.is_err() {
+                self.uncharge_exec(node, account);
+            }
+        }
+        match made {
+            Ok((h, _)) if missed => self.link.close_handle(h),
+            Ok((h, len)) => self.send(rq, txid, 0, 0, &len.to_le_bytes(), Some(h)),
+            Err(st) => self.fail(rq, txid, st),
+        }
+    }
+
+    /// One more exec File of `node` is charged to `account`. The node's charges are first brought down to the Files that can be left, so
+    /// that what a file is charged, all accounts together, is never more than one over the Files of it that are held. A refusal sweeps
+    /// every node and tries once more.
+    fn charge_exec(&mut self, node: B::Node, account: AccountId) -> Result<(), i32> {
+        self.sweep_let_go();
+        self.trim_exec(node);
+        self.exec_charges.retain(|c| c.files != 0);
+        self.exec_charges.try_reserve(1).map_err(nm)?;
+        let mut charge = self.link.charge_held(account, EXEC_FILE_COST);
+        if matches!(charge, Err(Refuse::Quota)) {
+            self.sweep_exec();
+            charge = self.link.charge_held(account, EXEC_FILE_COST);
+        }
+        match charge {
+            Ok(()) => {}
+            Err(Refuse::Quota) => return Err(status::QUOTA),
+            Err(_) => return Err(no_memory()),
+        }
+        match self
+            .exec_charges
+            .iter_mut()
+            .find(|c| c.node == node && c.account == account)
+        {
+            Some(c) => c.files += 1,
+            // (the room was made above, and a sweep only removes)
+            None => self
+                .exec_charges
+                .try_push(ExecCharge {
+                    node,
+                    account,
+                    files: 1,
+                })
+                .map_err(nm)?,
+        }
+        Ok(())
+    }
+
+    fn uncharge_exec(&mut self, node: B::Node, account: AccountId) {
+        if let Some(c) = self
+            .exec_charges
+            .iter_mut()
+            .find(|c| c.node == node && c.account == account)
+        {
+            c.files -= 1;
+            self.link.release_held(account, EXEC_FILE_COST);
+        }
+        self.exec_charges.retain(|c| c.files != 0);
+    }
+
+    /// Bring the charges of `node`'s exec Files down to the kernel's count of those that can be left, the latest account charged for the node first. The kernel counts
+    /// per file, not per account: while one account holds a File, the charge of it may stand at another that has let its own go (so an account may
+    /// pass its limit by what others are still charged for; all together are charged for every File held). The entries that reach 0 stay for the
+    /// caller to drop.
+    fn trim_exec(&mut self, node: B::Node) {
+        let total: u32 = self
+            .exec_charges
+            .iter()
+            .filter(|c| c.node == node)
+            .map(|c| c.files)
+            .sum();
+        if total == 0 {
+            return;
+        }
+        let mut gone = total.saturating_sub(self.backend.exec_files(node));
+        for i in (0..self.exec_charges.len()).rev() {
+            let c = &mut self.exec_charges[i];
+            if c.node == node && gone != 0 {
+                let n = c.files.min(gone);
+                c.files -= n;
+                gone -= n;
+                let account = c.account;
+                self.link.release_held(account, n * EXEC_FILE_COST);
+            }
+        }
+    }
+
+    /// [`Server::trim_exec`] for every node: before a refusal for `held_bytes`.
+    fn sweep_exec(&mut self) {
+        for i in 0..self.exec_charges.len() {
+            let node = self.exec_charges[i].node;
+            if !self.exec_charges[..i].iter().any(|c| c.node == node) {
+                self.trim_exec(node);
+            }
+        }
+        self.exec_charges.retain(|c| c.files != 0);
+    }
+
+    /// Return the charges of the exec Files of the nodes the backend has let go: the server's loop calls this after what can end a file's last holder.
+    pub fn sweep_let_go(&mut self) {
+        while let Some(node) = self.backend.take_let_go() {
+            for i in 0..self.exec_charges.len() {
+                let c = &mut self.exec_charges[i];
+                if c.node == node {
+                    let (account, n) = (c.account, c.files);
+                    c.files = 0;
+                    self.link.release_held(account, n * EXEC_FILE_COST);
+                }
+            }
+            self.exec_charges.retain(|c| c.files != 0);
         }
     }
 
@@ -1979,6 +2233,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         endpoint: u64,
     ) -> Result<(u8, Option<u64>), OpenErr> {
         let denied = Status::AccessDenied.code();
+        // An open of the node itself (`chmod`, `chown`) is not given the file's data: it is no writer (OD426).
+        let data = with_stream && fl & NODE_ONLY == 0;
         // The connection limit comes first: nothing may be created or truncated for an open that is going to be refused.
         match self.link.admit(account) {
             Ok(()) => {}
@@ -2060,11 +2316,23 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         if fl & flags::APPEND != 0 && (is_dir || want & pr::WRITE == 0) {
             return Err(self.undo(made, status::BAD_REQUEST));
         }
+        // (OD426: a file that runs is not opened for writing, nor cut by the open. The server makes every exec File itself, one request at a time, so none can be made between
+        // here and the lender's count)
+        if kind == Kind::File
+            && (fl & flags::TRUNCATE != 0 || (data && want & pr::WRITE != 0))
+            && self.backend.exec_files(target) > 0
+        {
+            return Err(self.undo(made, status::TEXT_BUSY));
+        }
         // The handle the client makes its stream from (STR17), answered before the connection so that a refusal leaves nothing to end; the effects of an open that must not be
         // done twice come after this check, as the connection's does. A lender counted for it is given back if the connection is not made.
         let mut stream = None;
         let mut lent = Lent::None;
-        if with_stream && kind == Kind::File && self.backend.before_reply() == Outcome::Proceed {
+        // (the room to note a writer's connection, before the lender is counted: a connection that is made has its entry)
+        if data && want & pr::WRITE != 0 && self.write_conns.reserve(1).is_err() {
+            return Err(self.undo(made, no_memory()));
+        }
+        if data && kind == Kind::File && self.backend.before_reply() == Outcome::Proceed {
             match self
                 .backend
                 .open_data(&ext, target, want, fl & flags::APPEND != 0)

@@ -804,6 +804,9 @@ int pts_test(int argc, char **argv);
 #define RUN_PTS(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "pts") == 0 || (strcmp((argv)[1], "verify") == 0 && getenv("PTS_CASE"))))
 int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
+int execx_test(void);
+#define RUN_EXECX(argc, argv) ((argc) > 1 && strcmp((argv)[1], "execx") == 0)
+#define RUN_EXECX_CHILD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "execx-child") == 0)
 int edquot_test(void);
 #define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int bigwrite_test(void);
@@ -941,6 +944,9 @@ static int stdiojump_test(int reading) { (void)reading; return 99; }
 #define RUN_BIGWRITE(argc, argv) 0
 static int memlimit_test(void) { return 0; }
 static int mapfull_test(void) { return 0; }
+static int execx_test(void) { return 0; }
+#define RUN_EXECX(argc, argv) 0
+#define RUN_EXECX_CHILD(argc, argv) 0
 #define RUN_MAPFULL(argc, argv) 0
 #define RUN_MEMLIMIT(argc, argv) 0
 static int names_test(void) { return 0; }
@@ -1105,6 +1111,8 @@ int main(int argc, char **argv) {
     if (RUN_STDIOJUMP(argc, argv)) return stdiojump_test(!strcmp(argv[2], "read"));
     if (RUN_STDSTREAMS(argc, argv)) return stdstreams_test();
     if (RUN_TTYEOF(argc, argv)) return ttyeof_test(argv[2]);
+    if (RUN_EXECX(argc, argv)) return execx_test();
+    if (RUN_EXECX_CHILD(argc, argv)) return 7;
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_MAPFULL(argc, argv)) return mapfull_test();
     if (RUN_NAMES(argc, argv)) return names_test();

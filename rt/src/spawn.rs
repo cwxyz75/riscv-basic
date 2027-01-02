@@ -6,6 +6,9 @@
 //! image: the boot image, init's and the tests' starts. [`Load`] is for a **client's** image: the same load as a state machine over read requests
 //! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
 //! `svc::aload`, tested on the host.
+//!
+//! **What is shared** (DL4, `svc::aload::segment_plan`): text and plain read-only data of the boot image, and of a File of the file protocol's exec form given to [`Load`], are
+//! mapped from it into the new process; the rest is copied into ordinary memory of the process's job.
 
 use crate::sys;
 use abi::rights::{Rights, VmoRights};
@@ -52,28 +55,52 @@ impl Source for VmoSource {
         }
         sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
     }
-    /// A VMO sealed against writes, which the kernel holds every holder to (the boot image is, from boot): anything else, a File and a handle that merely
-    /// lacks WRITE included, is copied.
+    /// What [`image_backing`] says. (This source reads with `vmo_read`, which refuses a File: a File is [`Load`]'s.)
     fn backing(&self) -> Option<Backing> {
         image_backing(self.vmo, self.base)
     }
 }
 
-/// [`Source::backing`] of the image at `at` in `vmo`: what the kernel says of the VMO and of this handle to it. A kernel call that fails says no (the
-/// image is then copied).
+/// Is `image` a File this process may not run: one without EXECUTE (DL4, OD517)? What a file server hands a client is a File (STR20), and it has EXECUTE only by the
+/// exec form of `GETVMO` on a connection that has the EXECUTE right, so this is how a connection without it cannot run a file it can read. A VMO is not a file
+/// of a server's: it is memory its holder made or was given, and what is in it runs (a holder of READ can always copy bytes into its own).
+fn may_not_run(image: u64) -> bool {
+    sys::handle_basic(image).is_ok_and(|b| {
+        b.kind == abi::info::kind::FILE && b.rights & u64::from(VmoRights::EXECUTE.bits()) == 0
+    })
+}
+
+/// [`Source::backing`] of the image at `at` in `vmo`: what the kernel says of the object and of this handle to it. A kernel call that fails says no (the
+/// image is then copied). Two kinds of image are mapped: a VMO sealed against writes (the boot image, which the kernel holds every holder to), and a **File with
+/// EXECUTE and no WRITE**, the shape of the file protocol's exec form, whose server refuses writers while it is held. **That is the server's promise, not the
+/// kernel's:** a client can make such a File over memory it can still write, or over its own pager's, and then the program it started is not the bytes that were
+/// checked, and it can change them or hold them back. That hurts its own program only, which holds what that client forwarded and nothing more, in a job of that
+/// client's; the loader touches none of it.
 fn image_backing(vmo: u64, at: u64) -> Option<Backing> {
-    // (SHRINK too: a VMO sealed against writes alone can still be shrunk and grown again, and its bytes are then zeros)
-    let need = abi::info::vmo_info_flags::SEAL_WRITE | abi::info::vmo_info_flags::SEAL_SHRINK;
-    let sealed = sys::vmo_record(vmo).ok()?.flags & need == need;
-    let rights = sys::handle_basic(vmo).ok()?.rights;
-    let has = |r: u32| rights & u64::from(r) != 0;
-    if !sealed || !has(VmoRights::MAP.bits()) || !has(Rights::DUPLICATE.0) {
+    let basic = sys::handle_basic(vmo).ok()?;
+    let has = |r: u32| basic.rights & u64::from(r) != 0;
+    // (a File's rights are numbered as a VMO's, STR20)
+    if !has(VmoRights::MAP.bits()) || !has(Rights::DUPLICATE.0) {
         return None;
+    }
+    let held = basic.kind == abi::info::kind::FILE;
+    let exec = has(VmoRights::EXECUTE.bits());
+    if held {
+        if !exec || has(Rights::WRITE.0) {
+            return None;
+        }
+    } else {
+        // (SHRINK too: a VMO sealed against writes alone can still be shrunk and grown again, and its bytes are then zeros)
+        let need = abi::info::vmo_info_flags::SEAL_WRITE | abi::info::vmo_info_flags::SEAL_SHRINK;
+        if sys::vmo_record(vmo).ok()?.flags & need != need {
+            return None;
+        }
     }
     Some(Backing {
         vmo,
         at,
-        exec: has(VmoRights::EXECUTE.bits()),
+        exec,
+        held,
     })
 }
 
@@ -174,18 +201,6 @@ pub fn spawn_in_exact(
     job: u64,
 ) -> Result<u64, SpawnError> {
     spawn_src_exact(image, startup, handles, job)
-}
-
-/// [`spawn_in_exact`] of a process that is bound to the process server through `gate` before it starts: the process handle.
-pub fn spawn_in_gated(
-    image: &[u8],
-    startup: &[u8],
-    handles: &[u64],
-    job: u64,
-    gate: crate::pid::Gate,
-) -> Result<u64, SpawnError> {
-    let mut env = SysEnv { gate: Some(gate) };
-    aload::spawn_sync(&mut env, image, startup, handles, job)
 }
 
 /// Create a process from the ELF image in `len` bytes of `vmo` from `offset`, streamed segment by segment from the VMO (KLIM4): `spawn` for an image that is
@@ -416,7 +431,9 @@ impl aload::Env for SysEnv {
     ) -> i32 {
         // (a mapping's ceiling is its handle's rights: a handle narrowed to what the segment is, so that read-only data cannot be raised to execute)
         let mut rights = Rights::READ.0 | VmoRights::MAP.bits();
-        let mut flags = PF_R;
+        // (MAY_WAIT: a File's pages can come from a server's or a client's pager, and it is the new process that waits for them, not this one,
+        // which never touches the mapping)
+        let mut flags = PF_R | abi::map_flags::MAY_WAIT;
         if exec {
             rights |= VmoRights::EXECUTE.bits();
             flags |= PF_X;
@@ -524,6 +541,7 @@ pub struct Load {
 impl Load {
     /// Begin spawning the program in `image` (a VMO extent the caller keeps the handle to) with exactly `startup` and `handles` (no debug resource is added; the
     /// handles are consumed in every case, as [`spawn_exact`]'s), charged to `job` (a job handle with MANAGE; 0: the caller's own). The first read is made.
+    /// An image that is a File without EXECUTE is refused with ACCESS_DENIED before anything is made.
     pub fn start(
         image: ImageRef,
         startup: &[u8],
@@ -547,6 +565,9 @@ impl Load {
         {
             return early(SpawnError::BadElf);
         }
+        if may_not_run(image.vmo) {
+            return early(SpawnError::Sys(abi::status::Status::AccessDenied.code()));
+        }
         let (Ok(st), Ok(hs)) = (
             falloc::FVec::try_from_slice(startup),
             falloc::FVec::try_from_slice(handles),
@@ -554,7 +575,9 @@ impl Load {
             return early(SpawnError::Sys(abi::status::Status::NoMemory.code()));
         };
         let mut load = Load {
-            machine: aload::Machine::new(image.len, job, st, hs),
+            // (DL4: what can be shared is mapped from the image's File, in the new process, and never read)
+            machine: aload::Machine::new(image.len, job, st, hs)
+                .backed(image_backing(image.vmo, image.offset)),
             reader: None,
             image,
             job,
@@ -680,15 +703,26 @@ impl ImageRef {
         job: u64,
         gate: crate::pid::Gate,
     ) -> Result<u64, SpawnError> {
+        let (bytes, hs) = with_debug(startup, handles)?;
+        self.spawn_gated_exact(&bytes, &hs, job, gate)
+    }
+
+    /// [`ImageRef::spawn_gated`] with exactly the startup message and handles given, as [`spawn_in_exact`].
+    pub fn spawn_gated_exact(
+        &self,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+        gate: crate::pid::Gate,
+    ) -> Result<u64, SpawnError> {
         let Some(src) = VmoSource::new(self.vmo, self.offset, self.len) else {
             for &h in handles {
                 sys::handle_close(h);
             }
             return Err(SpawnError::BadElf);
         };
-        let (bytes, hs) = with_debug(startup, handles)?;
         let mut env = SysEnv { gate: Some(gate) };
-        aload::spawn_sync(&mut env, &src, &bytes, &hs, job)
+        aload::spawn_sync(&mut env, &src, startup, handles, job)
     }
 
     /// [`spawn_from_vmo_exact`] of this image.

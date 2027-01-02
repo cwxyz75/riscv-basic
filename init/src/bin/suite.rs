@@ -9713,6 +9713,8 @@ fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome
         );
     }
     // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    // (an earlier test's dead job may still wait for its burial, which the root's count follows with no event: let it be done before the two readings)
+    usage_quiet(job, R::Jobs, 20_000)?;
     let (jobs_before, _) = job_use(job, R::Jobs)?;
     let (procs, _) = job_use(job, R::Processes)?;
     ensure!(
@@ -43361,7 +43363,9 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     let tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let mut mine_root = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut mine_root = root
+        .clone_conn(RO_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
     let (off, len) = image_entry(bi, b"bin/sh")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
@@ -48331,7 +48335,9 @@ fn two_shells_append_to_one_log() -> Outcome {
     };
     let mut shells = Vec::new();
     for (who, launch) in [(b'a', rig.ch), (b'b', rig.ch2)] {
-        let fs = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let fs = root
+            .clone_conn(RO_DIR | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
         let tmp = root
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
@@ -49140,9 +49146,9 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
     let (_lp, lch, lbi) = start_launcher()?;
     let _ = lbi;
     let mut prog = root
-        .open(b"bin/hello", 0, prt::READ)
+        .open(b"bin/hello", 0, prt::READ | prt::EXECUTE)
         .map_err(|e| msg_e(e, line!()))?;
-    let (vmo, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let (vmo, off, len) = prog.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
     ensure!(len > 1000, "the program is {len} bytes");
     // (STR20: what a server gives is a File: no `vmo_write` of it at all)
     ensure_eq!(
@@ -49520,6 +49526,718 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     m.end();
     sys::handle_close(v);
     Ok(())
+}
+
+/// DL4 slice B (OD423, OD517): the checks of one file's two forms of `GETVMO`, on `f`, a connection to it that has READ and EXECUTE (and `plain`: READ and WRITE as the connection has them).
+fn exec_form_of(f: &mut Fs, writable: bool) -> Outcome {
+    let base = Rights::READ.0
+        | rt::abi::rights::FileRights::MAP.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0;
+    let exec = rt::abi::rights::FileRights::EXECUTE.bits();
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    is_file_with(v, base | if writable { Rights::WRITE.0 } else { 0 })?;
+    sys::handle_close(v);
+    // a connection that may write is itself a writer, and its file is not run (OD426)
+    if writable {
+        ensure_eq!(code(f.get_vmo_exec()), Some(TEXT_BUSY), "open for writing");
+        return Ok(());
+    }
+    // the exec form: EXECUTE and never WRITE; and it maps executable
+    let (x, _, _) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    is_file_with(x, base | exec)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, x, 0, 4096, PF_R | PF_X | MW),
+        "map it to execute",
+    )?
+    .a1;
+    ok(sys::process_unmap(me()?, at as u64), "unmap")?;
+    sys::handle_close(x);
+    // a connection without EXECUTE gets the plain File from either form, and cannot gain the right
+    let mut n = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = n.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    is_file_with(v, base)?;
+    sys::handle_close(v);
+    ensure_eq!(
+        code(n.clone_conn(prt::READ | prt::EXECUTE)),
+        Some(DENIED),
+        "rights only shrink"
+    );
+    n.close();
+    Ok(())
+}
+
+/// The exec Files of `name` in `dir` (a file the server makes a File of its own for) are charged to the asking account until they have gone: a client that closes each goes on
+/// for ever, one that keeps them is refused with QUOTA, and has its room back when it lets go.
+fn exec_files_are_charged(dir: &mut Fs, name: &[u8]) -> Outcome {
+    let lim = svc::Limits {
+        conns: 4,
+        held_bytes: 16 * 1024,
+        inflight: 4,
+        stream_bytes: 0,
+        file_bytes: u32::MAX,
+    };
+    // (the account's connection has the rights of the one it came from, EXECUTE among them)
+    let mut acct = dir
+        .account_same_rights(&lim)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut own = acct
+        .open(name, 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for _ in 0..64 {
+        let (x, _, _) = own.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(x);
+    }
+    let mut held = Vec::new();
+    let mut refused = None;
+    for _ in 0..64 {
+        match own.get_vmo_exec() {
+            Ok((x, _, _)) => held.push(x),
+            Err(e) => {
+                refused = Some(i32::from(e));
+                break;
+            }
+        }
+    }
+    ensure_eq!(
+        refused,
+        Some(pst::QUOTA),
+        "64 kept Files do not fit in 16 KiB"
+    );
+    ensure!(held.len() >= 8, "but some do: {}", held.len());
+    for x in held {
+        sys::handle_close(x);
+    }
+    let (x, _, _) = own.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(x);
+    own.close();
+    acct.close();
+    Ok(())
+}
+
+/// DL4 slice B (OD423, OD517): a connection's EXECUTE right and the exec form of `GETVMO`, at memfsd (a boot-image file, and a file of /tmp) and at fsd (a file of a disk).
+fn get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let want = prt::READ | prt::WRITE | prt::EXECUTE;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, want)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, b"code").map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, true)?;
+    f.close();
+    let mut f = tmp
+        .open(b"f", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, false)?;
+    f.close();
+    exec_files_are_charged(&mut tmp, b"f")?;
+    let mut bin = root
+        .open(b"bin/hello", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut bin, false)?;
+    let Some(mut rig) = DiskRig::start("fsdexec")? else {
+        return Ok(());
+    };
+    let (_p, mut disk, _fj) = rig.fsd(&[])?;
+    let mut f = disk
+        .open(b"f", pfl::CREATE, want)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, b"code").map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, true)?;
+    f.close();
+    let mut f = disk
+        .open(b"f", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, false)?;
+    f.close();
+    exec_files_are_charged(&mut disk, b"f")?;
+    Ok(())
+}
+
+/// DL4 slice C (OD426): the file status of a refusal because the file runs, or is open for writing.
+const TEXT_BUSY: i32 = pst::TEXT_BUSY;
+
+/// What starts programs from files (DL4): a launcher, and the bytes of `bin/hello`, which a test writes into the files it runs.
+struct Runner {
+    launcher: u64,
+    hello: falloc::FVec<u8>,
+    txid: u32,
+}
+
+/// A program running from a file: its process, and our ends of its standard streams.
+struct Running {
+    proc: u64,
+    input: u64,
+    output: u64,
+}
+
+/// The exec File of `name` in `dir` and the file's length, asked on a connection with no WRITE (one with WRITE is itself a writer) that is then closed; the
+/// status of a refusal, if the exec form is refused.
+fn exec_file(dir: &mut Fs, name: &[u8]) -> Result<Result<(u64, u64), i32>, Detail> {
+    let mut f = dir
+        .open(name, 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let got = f.get_vmo_exec();
+    f.close();
+    match got {
+        Ok((x, off, len)) => {
+            ensure_eq!(off, 0, "a file's File starts at the file's start");
+            Ok(Ok((x, len)))
+        }
+        Err(e) => Ok(Err(i32::from(e))),
+    }
+}
+
+impl Runner {
+    fn new() -> Result<Runner, Detail> {
+        let (_lp, launcher, bi) = start_launcher()?;
+        let (off, len) = image_entry(bi, b"bin/hello")?;
+        let hello = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read hello"))?;
+        Ok(Runner {
+            launcher,
+            hello,
+            txid: 0,
+        })
+    }
+
+    /// Start the program in the File `file` (`len` bytes, ours: closed here) through the launcher, with `args`.
+    fn start_file(&mut self, file: u64, len: u64, args: &[&[u8]]) -> Result<Running, Detail> {
+        self.txid += 1;
+        let (bytes, input, in_r, output, out_w) = hello_startup(args)?;
+        let (status, proc) = ask_launcher(
+            self.launcher,
+            file,
+            self.txid,
+            0,
+            len,
+            &bytes,
+            &[in_r, out_w],
+        )?;
+        sys::handle_close(file);
+        ensure_eq!(status, 0, "the program was started from its file");
+        let proc = proc.ok_or_else(|| msg_at(line!()))?;
+        Ok(Running {
+            proc,
+            input,
+            output,
+        })
+    }
+
+    /// Start `name` of `dir`, which is a copy of `hello`.
+    fn start(&mut self, dir: &mut Fs, name: &[u8]) -> Result<Running, Detail> {
+        let (x, len) = exec_file(dir, name)?
+            .map_err(|s| detail(&format!("the exec form was refused: {s}")))?;
+        let p = self.start_file(x, len, &[b"hello"])?;
+        p.answers()?;
+        Ok(p)
+    }
+}
+
+impl Running {
+    /// The program runs: what it is sent comes back.
+    fn answers(&self) -> Outcome {
+        rt::io::write_all(self.input, b"ping\n").map_err(|_| msg_at(line!()))?;
+        let mut said = Vec::new();
+        let mut buf = [0u8; 256];
+        while !said.ends_with(b"ping\n") {
+            let n = rt::io::read(self.output, &mut buf).map_err(|_| msg_at(line!()))?;
+            ensure!(
+                n != 0,
+                "the program ended: {:?}",
+                String::from_utf8_lossy(&said)
+            );
+            said.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    }
+
+    /// End it, by the end of its input or by a kill, and wait until it has ended.
+    fn end(self, kill: bool) -> Outcome {
+        if kill {
+            ok(sys::process_kill(self.proc, 0), "kill it")?;
+        }
+        sys::handle_close(self.input);
+        wait_ended(self.proc, 20_000)?;
+        sys::handle_close(self.proc);
+        sys::handle_close(self.output);
+        Ok(())
+    }
+}
+
+/// The first byte a mapping shows.
+fn first_byte(at: u64) -> u8 {
+    // SAFETY: `at` is a page this thread mapped with PF_R and has not unmapped.
+    unsafe { core::ptr::read_volatile(at as *const u8) }
+}
+
+/// A new file `name` of `dir` holding `bytes`, written and closed.
+fn write_file(dir: &mut Fs, name: &[u8], bytes: &[u8]) -> Outcome {
+    let mut f = dir
+        .open(name, pfl::CREATE | pfl::TRUNCATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, bytes).map_err(|e| msg_e(e, line!()))?;
+    f.close();
+    Ok(())
+}
+
+/// The status of an open of `name` for writing (0: it opened).
+fn write_open_status(dir: &mut Fs, name: &[u8], flags: u16) -> i32 {
+    match dir.open(name, flags, prt::READ | prt::WRITE) {
+        Ok(f) => {
+            f.close();
+            0
+        }
+        Err(e) => i32::from(e),
+    }
+}
+
+/// `check` on memfsd's `/tmp` and, where the machine has a disk, on fsd's volume.
+fn on_both_file_servers(disk: &str, check: fn(&mut Fs, &mut Runner) -> Outcome) -> Outcome {
+    let mut run = Runner::new()?;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    check(&mut tmp, &mut run)?;
+    let Some(mut rig) = DiskRig::start(disk)? else {
+        return Ok(());
+    };
+    let (_p, mut vol, _fj) = rig.fsd(&[])?;
+    check(&mut vol, &mut run)
+}
+
+/// DL4 (OD517): the right to run a file is EXECUTE on the connection. The launcher refuses a File that has no EXECUTE, which is what a connection without it
+/// answers, of a file it can read, to either form of `GETVMO`. With it the exec form's File runs, though the file has no execute bit: the kernel and the
+/// servers do not look at the bit.
+fn a_connection_without_execute_cannot_run_what_it_reads() -> Outcome {
+    let mut run = Runner::new()?;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    write_file(&mut tmp, b"p", &run.hello)?;
+    let mode = tmp.stat(b"p").map_err(|e| msg_e(e, line!()))?.info.mode;
+    ensure!(
+        mode == proto::file::ABSENT || mode & 0o111 == 0,
+        "the file has no execute bit: {mode:o}"
+    );
+    // (whoever may not run it: an /tmp file and one of the boot image)
+    for (dir, name) in [(&mut tmp, &b"p"[..]), (&mut root, b"bin/hello")] {
+        for (want, exec) in [
+            (prt::READ, true),
+            (prt::READ, false),
+            (prt::READ | prt::EXECUTE, false),
+        ] {
+            let mut f = dir.open(name, 0, want).map_err(|e| msg_e(e, line!()))?;
+            let got = if exec { f.get_vmo_exec() } else { f.get_vmo() };
+            f.close();
+            let (file, _, len) = got.map_err(|e| msg_e(e, line!()))?;
+            let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
+            run.txid += 1;
+            let (status, proc) =
+                ask_launcher(run.launcher, file, run.txid, 0, len, &bytes, &[in_r, out_w])?;
+            sys::handle_close(file);
+            sys::handle_close(input);
+            sys::handle_close(output);
+            ensure_eq!(
+                status,
+                DENIED,
+                "a File without EXECUTE is not run (rights {want}, exec form {exec})"
+            );
+            ensure!(proc.is_none(), "and no process is answered");
+        }
+    }
+    let (x, len) = exec_file(&mut tmp, b"p")?.map_err(|_| msg_at(line!()))?;
+    let p = run.start_file(x, len, &[b"hello"])?;
+    p.answers()?;
+    p.end(false)
+}
+
+/// DL4 (OD517): `ctest execx` (`libc/tests/c/posix2.c`): the C library's `execve` and `posix_spawn` of a file without an execute bit answer EACCES.
+fn execve_and_posix_spawn_of_a_file_without_x_are_eacces() -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"execx"], u64::MAX, None, true, true)?;
+    print_lines(&out);
+    ensure_eq!(code, 0, "ctest execx");
+    Ok(())
+}
+
+/// OD426 (DL4): while a program runs from a file, an open of it for writing, with or without TRUNCATE, and a `SETSIZE` of it are refused with TEXT_BUSY; a
+/// read, and an open of the node itself (`chmod`), are not. The file is written as soon as the wait for the program's end has answered, whether it ended of itself
+/// or was killed.
+fn a_running_programs_file_refuses_a_writer() -> Outcome {
+    on_both_file_servers("fsdbusy", |dir, run| {
+        write_file(dir, b"p", &run.hello)?;
+        for kill in [false, true] {
+            let p = run.start(dir, b"p")?;
+            ensure_eq!(write_open_status(dir, b"p", 0), TEXT_BUSY, "for writing");
+            ensure_eq!(
+                write_open_status(dir, b"p", pfl::TRUNCATE),
+                TEXT_BUSY,
+                "cut by the open"
+            );
+            let mut node = match dir.open_node_stop(b"p", 0, prt::READ | prt::WRITE) {
+                Ok(n) => n,
+                Err(_) => return Err(msg_at(line!())),
+            };
+            ensure_eq!(code(node.set_size(0)), Some(TEXT_BUSY), "SETSIZE");
+            node.close();
+            let mut r = dir
+                .open(b"p", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?;
+            let got = r.read_all().map_err(|e| msg_e(e, line!()))?;
+            ensure!(got[..] == run.hello[..], "nothing changed");
+            r.close();
+            p.answers()?;
+            p.end(kill)?;
+            ensure_eq!(write_open_status(dir, b"p", 0), 0, "it has ended");
+        }
+        an_unraised_instance(dir, b"p")
+    })
+}
+
+/// OD426: the exec form of `GETVMO` is refused with TEXT_BUSY while anything holds the file with WRITE: a connection (the asking one too), and a writable mapping
+/// that outlived its connection. The plain form is not refused, and the program runs once the writers are gone.
+fn a_file_open_for_writing_refuses_to_run() -> Outcome {
+    on_both_file_servers("fsdbusyw", |dir, run| {
+        write_file(dir, b"p", &run.hello)?;
+        let mut x = dir
+            .open(b"p", 0, prt::READ | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut w = dir
+            .open(b"p", 0, prt::READ | prt::WRITE | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(code(x.get_vmo_exec()), Some(TEXT_BUSY), "another's writer");
+        ensure_eq!(code(w.get_vmo_exec()), Some(TEXT_BUSY), "its own");
+        let (v, _, _) = w.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        // (mapped read-only: its ceiling is what counts, since `process_protect` can raise it without asking anybody)
+        let at = ok(
+            sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW),
+            "map it",
+        )?
+        .a1 as u64;
+        sys::handle_close(v);
+        w.close();
+        ensure_eq!(
+            code(x.get_vmo_exec()),
+            Some(TEXT_BUSY),
+            "a mapping that may be written alone"
+        );
+        ok(
+            sys::process_protect(me()?, at, 4096, PF_R | PF_W),
+            "raise it to writable",
+        )?;
+        let (p, _, _) = x.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(p);
+        ok(sys::process_unmap(me()?, at), "unmap")?;
+        x.close();
+        run.start(dir, b"p")?.end(false)
+    })
+}
+
+/// OD426: an installer writes a new file and renames it over a running one, which is not refused; the running program keeps the file it started from, and the
+/// name's new file runs. A running file can be removed too.
+fn a_running_program_can_be_replaced_by_rename() -> Outcome {
+    on_both_file_servers("fsdbusyr", |dir, run| {
+        write_file(dir, b"p", &run.hello)?;
+        let old = run.start(dir, b"p")?;
+        write_file(dir, b"p.new", &run.hello)?;
+        dir.rename(b"p.new", b"p").map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(write_open_status(dir, b"p", 0), 0, "the new file");
+        let new = run.start(dir, b"p")?;
+        ensure_eq!(
+            write_open_status(dir, b"p", 0),
+            TEXT_BUSY,
+            "the new one runs"
+        );
+        old.answers()?;
+        dir.unlink(b"p").map_err(|e| msg_e(e, line!()))?;
+        new.answers()?;
+        old.end(false)?;
+        new.end(false)
+    })
+}
+
+/// An instance whose mapping does not execute now, but may be protected to, holds the file as much (OD426).
+fn an_unraised_instance(dir: &mut Fs, name: &[u8]) -> Outcome {
+    let (x, _) = exec_file(dir, name)?.map_err(|_| msg_at(line!()))?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, x, 0, 4096, PF_R | MW),
+        "map it to read",
+    )?
+    .a1 as u64;
+    sys::handle_close(x);
+    ensure_eq!(write_open_status(dir, name, 0), TEXT_BUSY, "it may be run");
+    ensure_eq!(first_byte(at), 0x7f, "the file's first byte");
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    Ok(())
+}
+
+/// OD426: of two instances the file stays busy while either is left, and can be written as soon as the last one has ended.
+fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
+    on_both_file_servers("fsdbusyl", |dir, run| {
+        write_file(dir, b"p", &run.hello)?;
+        let a = run.start(dir, b"p")?;
+        let b = run.start(dir, b"p")?;
+        a.end(false)?;
+        ensure_eq!(write_open_status(dir, b"p", 0), TEXT_BUSY, "one is left");
+        b.answers()?;
+        b.end(true)?;
+        ensure_eq!(write_open_status(dir, b"p", 0), 0, "none is");
+        Ok(())
+    })
+}
+
+/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a hundred times over on each file
+/// server, and never TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What
+/// is written is four bytes after the program's last. No round's result hangs on timing: the server takes its ended writers before it reads the count
+/// (`fileserver`'s `reap_writers`), and an instance's count drops before TERMINATED is raised. A round is a program start, tens of milliseconds under QEMU: a
+/// thousand were over a third of a kernel-only boot's 300 s.)
+fn a_program_written_closed_and_run_over_and_over_is_never_busy() -> Outcome {
+    on_both_file_servers("fsdbusyk", |dir, run| {
+        write_file(dir, b"p", &run.hello)?;
+        let end = run.hello.len() as u64;
+        let mut x = dir
+            .open(b"p", 0, prt::READ | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        for i in 0..100u32 {
+            let mut w = dir
+                .open(b"p", 0, prt::READ | prt::WRITE)
+                .map_err(|e| msg_e(e, line!()))?;
+            w.write_all(end, &i.to_le_bytes())
+                .map_err(|e| msg_e(e, line!()))?;
+            w.close();
+            let (h, _, len) = x.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+            run.start_file(h, len, &[b"hello"])?.end(false)?;
+        }
+        x.close();
+        Ok(())
+    })
+}
+
+/// DL4 item 3: a program's RELRO is mapped from a handle that cannot write, so that it cannot be made writable, and a store to it faults.
+fn a_relro_page_cannot_be_written() -> Outcome {
+    let mut run = Runner::new()?;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    write_file(&mut tmp, b"p", &run.hello)?;
+    let (x, len) = exec_file(&mut tmp, b"p")?.map_err(|_| msg_at(line!()))?;
+    let p = run.start_file(x, len, &[b"hello", b"relro"])?;
+    let said = read_to_end(p.output)?;
+    ensure!(
+        said.ends_with(b"relro: protect refused\n"),
+        "what the program said: {:?}",
+        String::from_utf8_lossy(&said)
+    );
+    wait_ended(p.proc, 20_000)?;
+    // (the exit code of a process a fault ended: -1000 less the fault's kind, 1 for a page fault)
+    ensure_eq!(
+        sys::process_exit_code(p.proc).a1 as i64,
+        -1001,
+        "the store faulted"
+    );
+    sys::handle_close(p.proc);
+    sys::handle_close(p.input);
+    sys::handle_close(p.output);
+    Ok(())
+}
+
+/// DL4: a program whose text and rodata are mapped from a file of a disk forks (its child has the parent's File mappings and a copy of the rest).
+fn a_program_loaded_from_the_disk_forks() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdfork")? else {
+        return Ok(());
+    };
+    let (_p, mut disk, _fj) = rig.fsd(&[])?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read ctest"))?;
+    write_file(&mut disk, b"ctest", &image)?;
+    let (x, len) = exec_file(&mut disk, b"ctest")?.map_err(|_| msg_at(line!()))?;
+    let (_m, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let names: &[(&[u8], u32)] = &[(b"/", 0), (b".", 1), (b"/tmp", 2)];
+    let s = Startup::with(&[b"ctest", b"fork", b"snapshot"], &[], names, &[]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = load_file(x, len, &bytes, &[slash.ch, dot.ch, tmp.ch], j)?;
+    sys::handle_close(x);
+    wait_ended(p, 60_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "ctest fork snapshot"
+    );
+    sys::handle_close(p);
+    job_settled(j, R::Processes, 0)?;
+    job_is(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    text_of_a_disk_file_is_mapped(&mut disk)
+}
+
+/// A program started from a file of the disk has its text mapped from the file: a mapping that executes and that nothing could ever write (a copy's would keep
+/// write in its ceiling).
+fn text_of_a_disk_file_is_mapped(disk: &mut Fs) -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let hello = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read hello"))?;
+    write_file(disk, b"hello", &hello)?;
+    let (x, len) = exec_file(disk, b"hello")?.map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
+    let proc = load_file(x, len, &bytes, &[in_r, out_w], j)?;
+    sys::handle_close(x);
+    let p = Running {
+        proc,
+        input,
+        output,
+    };
+    p.answers()?;
+    let (mut at, mut text) = (0u64, 0u32);
+    loop {
+        let mut rec = [0u64; 8];
+        let r = ok(sys::process_map_info(p.proc, at, &mut rec), "map_info")?;
+        let (bytes, perms, ceiling) = (rec[1], rec[2], rec[3]);
+        if bytes == 0 {
+            break;
+        }
+        if perms & PF_X != 0 && ceiling & PF_W == 0 {
+            text += 1;
+        }
+        at = r.a1 as u64;
+        if at == 0 {
+            break;
+        }
+    }
+    ensure!(text > 0, "the text is the file's own pages");
+    p.end(false)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// A File with EXECUTE over a pager's VMO of the test's own, as a client that serves its program itself gives one.
+fn own_exec_file(pv: u64) -> Result<u64, Detail> {
+    use rt::abi::rights::FileRights;
+    let r = Rights::READ.0
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0
+        | FileRights::MAP.bits()
+        | FileRights::EXECUTE.bits();
+    Ok(ok(sys::file_create(pv, u64::from(r), 0), "a File with EXECUTE")?.a1 as u64)
+}
+
+/// DL4 item 3: a start waits on no client. Through the launcher: a program whose pager never answers stops its own start and no other's; and a program whose
+/// pager holds back a page of its text is started all the same, as the launcher reads none of it and touches none of it (the new process does, if it runs there).
+fn a_start_from_a_silent_pager_stops_nobody() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (off, len) = image_entry(rig.bi, b"bin/ctest")?;
+    let image = rt::spawn::read_bytes(rig.bi, off, len).ok_or_else(|| detail("read ctest"))?;
+    let (off, hlen) = image_entry(rig.bi, b"bin/hello")?;
+
+    // a pager that answers nothing
+    let silent = pager_copy_of_bytes(&image, 378)?;
+    let file = own_exec_file(silent.own)?;
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"ctest"])?;
+    send_launcher(rig.ch, file, 1, 0, len, &bytes, &[in_r, out_w], 0)?;
+    wait_pager(silent.requests)?;
+    // (the other connection's start goes on)
+    let (bytes, in_w2, in_r2, out_r2, out_w2) = hello_startup(&[b"hello"])?;
+    let (status, other) = ask_launcher(rig.ch2, rig.bi, 2, off, hlen, &bytes, &[in_r2, out_w2])?;
+    ensure_eq!(status, 0, "another client's start");
+    sys::handle_close(in_w2);
+    wait_ended(other.ok_or_else(|| msg_at(line!()))?, 20_000)?;
+    sys::handle_close(out_r2);
+    ensure_eq!(
+        sys::object_signals(rig.ch).a1 as u32 & sig::READABLE,
+        0,
+        "the stalled start is not answered"
+    );
+    supply_from(silent.pager, silent.own, silent.src, 0)?;
+    let (status, proc) = launcher_reply(rig.ch, 1, 60_000)?;
+    ensure_eq!(status, 0, "served, it starts");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    sys::process_kill(proc, 0);
+    wait_ended(proc, 20_000)?;
+    for h in [proc, file, in_w, out_r] {
+        sys::handle_close(h);
+    }
+
+    // a pager that holds back one page in the middle of the text
+    let parsed = kshared::elf::parse(&image).map_err(|e| detail(&format!("parse ctest: {e:?}")))?;
+    let text = parsed
+        .segments
+        .iter()
+        .find(|s| s.perms.exec)
+        .ok_or_else(|| msg_at(line!()))?;
+    ensure!(text.filesz > 512 * 1024, "ctest has text: {}", text.filesz);
+    let hole = (text.offset + text.filesz / 2) & !4095;
+    let part = pager_copy_of_bytes(&image, 379)?;
+    let end = len.next_multiple_of(4096);
+    for (from, to) in [(0, hole), (hole + 4096, end)] {
+        ok(
+            sys::pager_supply(part.pager, part.own, from, to - from, part.src, from),
+            "supply all but a page of text",
+        )?;
+    }
+    let file = own_exec_file(part.own)?;
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"ctest"])?;
+    send_launcher(rig.ch, file, 3, 0, len, &bytes, &[in_r, out_w], 0)?;
+    let (status, proc) = launcher_reply(rig.ch, 3, 20_000)?;
+    ensure_eq!(status, 0, "started with a page of its text not there");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    sys::process_kill(proc, 0);
+    wait_ended(proc, 20_000)?;
+    for h in [proc, file, in_w, out_r] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A pager's request channel has a request.
+fn wait_pager(requests: u64) -> Outcome {
+    wait_signal(requests, sig::READABLE, 20_000, "the pager was asked")?;
+    Ok(())
+}
+
+/// Start the program in the File `file` with the loader the launcher uses (`rt::spawn::Load`), charged to `job`: its process handle. `handles` go to it.
+fn load_file(
+    file: u64,
+    len: u64,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<u64, Detail> {
+    let image = rt::spawn::ImageRef {
+        vmo: file,
+        offset: 0,
+        len,
+    };
+    let failed = |e: rt::spawn::SpawnError| detail(&format!("load from a File: {e:?}"));
+    let mut load = rt::spawn::Load::start(image, startup, handles, job, None).map_err(failed)?;
+    for _ in 0..100_000 {
+        if let Some(h) = load.handle() {
+            wait_signal(h, sig::READABLE, 20_000, "a read of the image")?;
+        }
+        if let rt::spawn::LoadStep::Done(r) = load.advance() {
+            return r.map_err(failed);
+        }
+    }
+    Err(detail("the load did not end"))
 }
 
 /// T16: what `GetVmo` hands out. A read-only connection gets a handle that cannot write; a writable connection one that can; never COMMIT or a
@@ -60100,6 +60818,127 @@ fn serial_until(sock: u64, seen: &mut Vec<u8>, wants: &[&[u8]], ms: u64) -> Resu
             }
         }
     }
+}
+
+/// DL4 item 5: what the session manager starts shares its text and plain read-only data too. A session's job is charged at its first prompt; with
+/// the sealed boot image it is charged less than with the same bytes in a VMO anyone could write (which every loader copies), by at least what the
+/// shell, memfsd and the launcher have to share.
+fn a_sessions_services_share_their_text() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let mut shared = 0u64;
+    for name in [&b"bin/sh"[..], b"bin/memfsd", b"bin/launcher"] {
+        let (off, len) = image_entry(bi, name)?;
+        let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read a service"))?;
+        let parsed = kshared::elf::parse(&bytes).map_err(|_| msg_at(line!()))?;
+        shared += parsed
+            .segments
+            .iter()
+            .filter(|s| !s.perms.write && s.memsz == s.filesz)
+            .map(|s| s.pages().1 - s.pages().0)
+            .sum::<u64>();
+    }
+    ensure!(
+        shared > 100,
+        "the services have text to share: {shared} pages"
+    );
+    let size = ok(sys::vmo_size(bi), "the image's size")?.a1 as u64;
+    let copy = vmo(size.div_ceil(4096))?;
+    let mut piece = vec![0u8; 32 * 1024];
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(piece.len() as u64) as usize;
+        ensure_eq!(
+            sys::vmo_read(bi, at, piece.as_mut_ptr(), n).status,
+            0,
+            "read the image"
+        );
+        ensure_eq!(
+            sys::vmo_write(copy, at, piece.as_ptr(), n).status,
+            0,
+            "the copy of the image"
+        );
+        at += n as u64;
+    }
+    let sealed = session_pages_at_its_prompt(bi)?;
+    let copied = session_pages_at_its_prompt(copy)?;
+    sys::handle_close(copy);
+    println!("share: a session holds {sealed} pages from the boot image and {copied} from a copy of it; {shared} pages of three services are shareable");
+    ensure!(
+        copied >= sealed + shared,
+        "the session's services are copies: {sealed} pages against {copied}, {shared} shareable"
+    );
+    Ok(())
+}
+
+/// Start `sessiond` with `image` as its boot image, log in nobody beyond what the development image does by itself, and read what the job of its
+/// sessions is charged at the first prompt; then halt it.
+fn session_pages_at_its_prompt(image: u64) -> Result<u64, Detail> {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let bi = boot_image_vmo()?;
+    let root_j = root_job()?;
+    let own = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    let sessions = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root_j);
+    let mut guard_own = KillOnDrop(own);
+    let mut guard = KillOnDrop(sessions);
+    let s = ok(sys::socket_create(), "socket_create")?;
+    let (mine, theirs) = (s.a1 as u64, s.a2 as u64);
+    let dup = |h: u64| ok(sys::handle_duplicate(h, Rights::SAME.0), "dup").map(|r| r.a1 as u64);
+    let pids = PidRig::start()?;
+    let mut registered = rt::pid::reserve(pids.conn, 0).map_err(|e| pid_err(e, line!()))?;
+    let hs = [
+        dup(image)?,
+        theirs,
+        dup(sessions)?,
+        dup(res)?,
+        registered.take_conn(),
+    ];
+    let (off, len) = image_entry(bi, b"bin/sessiond")?;
+    let program = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let startup = Startup::with(
+        &[b"sessiond"],
+        &[],
+        &[],
+        &[
+            (Role::BootImage, 0),
+            (Role::Serial, 1),
+            (Role::Job, 2),
+            (Role::Resource, 3),
+            (Role::Process, 4),
+        ],
+    )
+    .unwrap();
+    let p = program
+        .spawn_in(
+            &startup.encode_inline().map_err(|_| msg_at(line!()))?,
+            &hs,
+            own,
+        )
+        .map_err(|_| msg_at(line!()))?;
+    rt::pid::bind(pids.conn, registered.take_token(), p, None).map_err(|e| pid_err(e, line!()))?;
+    let mut seen = Vec::new();
+    serial_until(mine, &mut seen, &[b"$ "], 60_000)?;
+    let pages = job_use(sessions, R::Pages)?.0;
+    ensure_eq!(rt::io::write_all(mine, b"halt\r"), Ok(()), "type halt");
+    wait_ended(p, 60_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "sessiond's exit code after halt"
+    );
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    for g in [&mut guard_own, &mut guard] {
+        sys::job_kill(g.0, -1);
+        job_settled(g.0, R::Processes, 0)?;
+        sys::handle_close(g.0);
+        g.0 = 0;
+    }
+    Ok(pages)
 }
 
 fn a_login_refused_for_memory_leaves_sessiond_running() -> Outcome {
@@ -71594,6 +72433,78 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     )
 }
 
+/// DL4: the same of a program started from a file: from a File of the exec form its text and plain read-only data are the file's pages, and from the same
+/// bytes in a VMO anyone can write they are a copy. The second start from the exec File charges its job for no page of them, and the
+/// file's owner for none either.
+fn programs_of_one_file_share_their_text() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let hello = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read hello"))?;
+    let parsed = kshared::elf::parse(&hello).map_err(|e| detail(&format!("parse hello: {e:?}")))?;
+    let shared: u64 = parsed
+        .segments
+        .iter()
+        .filter(|s| !s.perms.write && s.memsz == s.filesz)
+        .map(|s| s.pages().1 - s.pages().0)
+        .sum();
+    ensure!(shared > 8, "hello has text to share: {shared} pages");
+    let root = root_job()?;
+    let mj = job(root, 1, 16, 8192)?;
+    let (_p, mut fsroot, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    write_file(&mut tmp, b"p", &hello)?;
+    let mut f = tmp
+        .open(b"p", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut charged = [0u64; 3];
+    let mut owner = [0u64; 3];
+    for (i, exec) in [false, true, true].into_iter().enumerate() {
+        let (x, n) = if exec {
+            let (x, _, n) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+            (x, n)
+        } else {
+            let copy = vmo(len.div_ceil(4096))?;
+            ensure_eq!(sys::vmo_write_all(copy, 0, &hello), 0, "the copy of hello");
+            (copy, len)
+        };
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
+        let proc = load_file(x, n, &bytes, &[in_r, out_w], j)?;
+        sys::handle_close(x);
+        let p = Running {
+            proc,
+            input,
+            output,
+        };
+        p.answers()?;
+        charged[i] = job_use(j, R::Pages)?.0;
+        owner[i] = job_use(mj, R::Pages)?.0;
+        p.end(false)?;
+        sys::handle_close(j);
+    }
+    f.close();
+    println!(
+        "share: a load charges {} pages from a copy, {} and {} from the exec File; {shared} pages are shared; the owner {:?}",
+        charged[0], charged[1], charged[2], owner
+    );
+    for &own in &charged[1..] {
+        let saved = charged[0].saturating_sub(own);
+        ensure!(
+            saved + 4 >= shared && saved <= shared + 4,
+            "charged {own} pages against the copy's {}: {shared} are shared",
+            charged[0]
+        );
+    }
+    ensure!(
+        owner[2] < owner[1] + shared / 2,
+        "the second start is not charged to the file's owner: {owner:?}"
+    );
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// DL4 (first piece): a program started from the boot image is one copy of its text and plain read-only data for every process that runs it, by what
 /// each start charges its job; a start from memory anyone can write is a copy, and shares nothing; and nothing can make the shared pages writable, or the
 /// read-only data executable.
@@ -71618,6 +72529,13 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
         .map(|s| s.pages().1 - s.pages().0)
         .sum();
     ensure!(shared > 100, "ctest has text to share: {shared} pages");
+    // (what is shared, and what is a copy of the process's own that ends read-only, RELRO)
+    let read_only: u64 = parsed
+        .segments
+        .iter()
+        .filter(|s| !parsed.mapped_perms(s).write)
+        .map(|s| s.pages().1 - s.pages().0)
+        .sum();
     let root = root_job()?;
     let mut charged = [0u64; 4];
     for (i, source) in [&boot, &boot, &copy, &copy].into_iter().enumerate() {
@@ -71641,7 +72559,7 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
                 break;
             }
             let (base, bytes, perms, ceiling) = (rec[0], rec[1], rec[2], rec[3]);
-            // (what has no write and never can; the RELRO segment keeps write in its ceiling and is a copy of the process's own)
+            // (what has no write and never can: what is shared, and RELRO, mapped from a handle that cannot write)
             if i < 2 && perms & 2 == 0 && perms != 0 && ceiling & 2 == 0 {
                 mapped += bytes / 4096;
                 ensure!(
@@ -71660,7 +72578,11 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
             }
         }
         if i < 2 {
-            ensure_eq!(mapped, shared, "the pages with no write in their ceiling");
+            ensure_eq!(
+                mapped,
+                read_only,
+                "the pages with no write in their ceiling"
+            );
         }
         sys::process_kill(proc, 0);
         sys::handle_close(proc);
@@ -71706,7 +72628,7 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
     );
     let _ = sys::process_unmap(me, at);
     sys::handle_close(v);
-    Ok(())
+    programs_of_one_file_share_their_text()
 }
 
 /// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
@@ -71921,10 +72843,27 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     let PagerCopy {
         pager: ipg,
         requests: ipch,
-        sent: isent,
+        sent: plain,
         own: ipv,
         src: isrc,
     } = pager_copy_of_bytes(&image, 378)?;
+    // (an image must have EXECUTE, whoever made the File; without MAP the launcher still reads it, DL4)
+    sys::handle_close(plain);
+    let isent = ok(
+        sys::file_create(
+            ipv,
+            u64::from(
+                Rights::READ.0
+                    | Rights::TRANSFER.0
+                    | Rights::INSPECT.0
+                    | Rights::DUPLICATE.0
+                    | rt::abi::rights::FileRights::EXECUTE.bits(),
+            ),
+            0,
+        ),
+        "an image File over the pager's VMO",
+    )?
+    .a1 as u64;
     let (bytes, hs, in_w, out_r) = split_hello_request()?;
     send_launcher(ch, isent, 3, 0, len, &bytes, &hs, 0)?;
     let (key, _at, _n, kind) = pager_request_within(ipch, 30_000)?;
@@ -72002,13 +72941,18 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
     // (a start of the same size first, on the other connection, so that the launcher's heap has grown to what a start needs: what the heap's pages cost is the
     // launcher's own, once, and is not what is measured)
-    {
+    // (its job's handle is **kept** to the end: a job is counted until its record's last use goes, which its processes' teardown may drop after NO_PROCESSES,
+    // with no event, so a job let go here may or may not be counted below. Held, it is counted, whenever that is)
+    let warm_job = {
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
-        let (status, proc) = ask_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs)?;
+        send_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs, 0)?;
+        let (status, got) = launcher_reply_job(rig.ch2, 9, 10_000)?;
         ensure_eq!(status, 0, "the warm-up start");
-        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+        let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
+        hello_took_every_argument(in_w, out_r, proc)?;
         job_settled(rig.programs, R::Processes, 0)?;
-    }
+        pjob
+    };
     let own_before = ledger_of(rig.own)?;
     let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
@@ -72035,8 +72979,8 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     );
     ensure_eq!(
         job_use(rig.programs, R::Jobs)?.0,
-        1,
-        "the program's job is made"
+        2,
+        "the program's job is made, beside the warm-up's"
     );
     let below = ledger_of(rig.programs)?;
     ensure!(
@@ -72064,11 +73008,11 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 2)?;
     job_settled(rig.programs, R::Processes, 0)?;
     job_settled(rig.programs, R::Pages, 0)?;
-    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    usage_settles(rig.programs, R::Jobs, 1, 20_000)?;
     ensure_eq!(
         ledger_of(rig.programs)?,
         below_before,
-        "the program's job is gone and nothing is left below `programs`"
+        "the program's job is gone and nothing is left below `programs` but the warm-up's"
     );
     // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
     let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
@@ -72093,6 +73037,9 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         0,
         "the launcher ended with its clients"
     );
+    // (and the warm-up's job goes when its handle does: its burial is the collector's, with no event)
+    sys::handle_close(warm_job);
+    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
     for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
         sys::handle_close(h);
     }
@@ -78807,7 +79754,8 @@ fn jobs_do_not_leak() -> Outcome {
     }
     job_settled(top, R::Processes, 0)?;
     job_is(top, R::Pages, 0)?;
-    job_is(top, R::Jobs, 0)?;
+    // (a job is counted until its burial, which on another hart may still be under way: no event)
+    usage_settles(top, R::Jobs, 0, 5000)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -85592,6 +86540,26 @@ pub fn app_main() -> i32 {
             memfsd_gives_each_file_its_own_vmo,
         ),
         (
+            "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
+            get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone,
+        ),
+        ("a_relro_page_cannot_be_written", a_relro_page_cannot_be_written),
+        ("a_start_from_a_silent_pager_stops_nobody", a_start_from_a_silent_pager_stops_nobody),
+        ("a_program_loaded_from_the_disk_forks", a_program_loaded_from_the_disk_forks),
+        (
+            "a_connection_without_execute_cannot_run_what_it_reads",
+            a_connection_without_execute_cannot_run_what_it_reads,
+        ),
+        (
+            "execve_and_posix_spawn_of_a_file_without_x_are_eacces",
+            execve_and_posix_spawn_of_a_file_without_x_are_eacces,
+        ),
+        ("a_running_programs_file_refuses_a_writer", a_running_programs_file_refuses_a_writer),
+        ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
+        ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
+        ("the_file_can_be_written_when_the_last_instance_ends", the_file_can_be_written_when_the_last_instance_ends),
+        ("a_program_written_closed_and_run_over_and_over_is_never_busy", a_program_written_closed_and_run_over_and_over_is_never_busy),
+        (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
         ),
@@ -88302,6 +89270,10 @@ pub fn app_main() -> i32 {
             a_login_refused_for_memory_leaves_sessiond_running,
         ),
         (
+            "a_sessions_services_share_their_text",
+            a_sessions_services_share_their_text,
+        ),
+        (
             "volmgr_serves_volumes_by_the_table",
             volmgr_serves_volumes_by_the_table,
         ),
@@ -88615,7 +89587,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 356] = [
+    const SHARD_J: [&str; 367] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88758,6 +89730,17 @@ pub fn app_main() -> i32 {
         "memfsd_hands_out_programs_the_launcher_can_run",
         "memfsd_gives_each_file_its_own_vmo",
         "memfsd_get_vmo_answers_for_every_regular_file",
+        "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
+        "a_relro_page_cannot_be_written",
+        "a_start_from_a_silent_pager_stops_nobody",
+        "a_program_loaded_from_the_disk_forks",
+        "a_connection_without_execute_cannot_run_what_it_reads",
+        "execve_and_posix_spawn_of_a_file_without_x_are_eacces",
+        "a_running_programs_file_refuses_a_writer",
+        "a_file_open_for_writing_refuses_to_run",
+        "a_running_program_can_be_replaced_by_rename",
+        "the_file_can_be_written_when_the_last_instance_ends",
+        "a_program_written_closed_and_run_over_and_over_is_never_busy",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",

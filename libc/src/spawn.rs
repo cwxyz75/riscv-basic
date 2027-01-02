@@ -1114,7 +1114,9 @@ fn status_errno(st: i32) -> c_int {
         s if s == ps::BAD_REQUEST => 22,
         s if s == ps::ARG_TOO_BIG => 7,  // E2BIG
         s if s == ps::ABI_MISMATCH => 8, // ENOEXEC: built for another ABI than this kernel's, or no ABI note (AC1b)
-        -5 | -15 => 12,                  // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
+        s if s == ps::TEXT_BUSY => 26,   // ETXTBSY: the program's file is open for writing (OD426)
+        -3 => 13, // EACCES: the kernel's ACCESS_DENIED (an image that may not be run, DL4)
+        -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
         _ => 5,
     }
 }
@@ -1561,6 +1563,10 @@ fn command_name(file: &[u8]) -> Option<&[u8]> {
 /// `argv`. A bare name or `/bin/name` is a program of the image; **`sh` is the compat shell** (BusyBox `hush`, `ish` being the system
 /// shell, which programs do not talk to: T139), so `execl("/bin/sh", "sh", "-c", cmd)` and `system` work the way programs expect;
 /// a path to a file that starts with `#!` is that interpreter run on the file (`#!/bin/sh`, `#!/bin/busybox sh`).
+///
+/// **The only place that looks at the execute bit** (OD517): a file named by a path with none is `EACCES`, as on Linux, the script and each interpreter
+/// that is itself a path. A program of the image (bare or `/bin/name`) is not asked about: the shell runs `bin/<name>` of the boot image, every one of
+/// which the memory filesystem shows as executable and holds read-only with `/bin` itself, so none can be unmarked, replaced or added.
 unsafe fn plan(
     file: &[u8],
     args: Vec<Vec<u8>>,
@@ -1580,6 +1586,13 @@ unsafe fn plan(
     // a script: its first line names the interpreter
     let mut path = file.to_vec();
     path.push(0);
+    let mut st: crate::fd::Stat = core::mem::zeroed();
+    if crate::fd::stat(path.as_ptr() as *const c_char, &mut st) != 0 {
+        return Err(errno::get());
+    }
+    if st.st_mode & 0o170_000 != crate::fd::S_IFREG || st.st_mode & 0o111 == 0 {
+        return Err(13); // EACCES
+    }
     let fd = crate::fd::open(path.as_ptr() as *const c_char, 0, 0);
     if fd < 0 {
         return Err(2);

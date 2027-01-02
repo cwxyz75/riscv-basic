@@ -914,3 +914,21 @@ It changes section 8 and adds to the amendment of 2026-12-30 (sixth).
 It changes the amendment of 2026-12-17 (second), "Executing a file", third point.
 
 **The executable bit is information, not a check.** The amendment of 2026-12-17 (second) no longer requires it. `GetVmo` with its EXEC flag, on a connection with EXECUTE, returns a read-only handle with EXECUTE (never WRITE), whatever the file's permission bits say. Without EXECUTE on the connection it returns what it does today, never with EXECUTE. Neither the kernel nor a file server reads the bit to decide whether a file may run. A program that starts others, such as the shell, may refuse a file without it.
+
+## Amendment 2027-01-01: `Account`'s flags, and `QUOTA` from the exec form of `GetVmo` (DL4) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-01** ("let's say yes"), on the two numbered
+items below as put to the owner. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+1. `Account` carries a flags word. The one flag, `SAME_RIGHTS`, asks for the new account's connection to have the rights of the connection it is
+   asked on. Any other flag is `BAD_REQUEST`.
+2. `GetVmo` with `EXEC` may answer `QUOTA`: a File made for the request is charged to the asking account.
+
+## Amendment 2027-01-01 (second): an open that changes only attributes, on a running file (DL4) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-01** ("for your questions: 1 leave it for now 2 yes"), on
+the text below as put to the owner. The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-20 (sixth), "a file that is executing is not opened for writing".
+
+An open for changing only a file's attributes, without truncating, is not refused on a running file. It gives no access to the file's contents.

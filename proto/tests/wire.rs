@@ -785,6 +785,7 @@ fn the_socket_node_operations_status_and_operand_are_pinned() {
     // (SKT6, OD434: S4-SPEC section 7, as amended 2026-12-20 (fourth); the numbers are `proto::file`'s)
     assert_eq!((op::MKSOCK, op::CONNSOCK), (39, 40));
     assert_eq!(file::status::IS_SOCKET, -123);
+    assert_eq!(file::status::TEXT_BUSY, -124);
     // a bind carries the write end of the socket's channel and a connect none; both are a directory's
     assert_eq!(op::handles(op::MKSOCK), Some(1));
     assert_eq!(op::handles(op::CONNSOCK), Some(0));
