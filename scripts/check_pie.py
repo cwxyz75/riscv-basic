@@ -180,7 +180,7 @@ def dynamic_problems(data, phs, tags, needed):
 
 
 # the programs that test the library, which alone may bind its test hooks (`LIBOS_PRIVATE` is no interface: docs/reference/LIBOS-ABI.md)
-TEST_PROGRAMS = ("ctest", "suite")
+TEST_PROGRAMS = ("ctest", "suite", "dyntest", "dltest")
 
 
 def private_problems(name, data):

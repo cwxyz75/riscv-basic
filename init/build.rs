@@ -348,8 +348,16 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
         std::fs::write(
             &w,
             format!(
-                "{exec}#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define tst_process_state_wait3 pts_wait3_{i}\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
+                "{exec}{fix}#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define tst_process_state_wait3 pts_wait3_{i}\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
                 src.display(),
+                // (`sigwait/6-1` counts its five woken threads with `n_awaken++` on a `volatile int`, an increment two of them can lose, after which its
+                // main thread signals for ever, on Linux too (T423): here the count is atomic and the case checks what it did. The headers come first, so
+                // that the word is replaced in the case alone.)
+                fix = if n == "sigwait/6-1" {
+                    "#include <pthread.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n#include <errno.h>\n#include <stdarg.h>\n#define volatile _Atomic\n"
+                } else {
+                    ""
+                },
                 // (`timer_create/9-1` `exec`s `/bin/sleep`, `sem_unlink/2-2` `/bin/ls`: here the applets are BusyBox's, which takes its name from
                 // `argv[0]`. The system's own `ls` is no C program, and takes no `/dev/null` for its output, which is where `pts.c` puts this case's)
                 exec = if n == "timer_create/9-1" || n == "sem_unlink/2-2" {
