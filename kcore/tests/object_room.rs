@@ -347,3 +347,30 @@ fn the_object_cap_refuses_a_clock_and_makes_nothing() {
     assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
     assert_eq!(t.len(), 0, "and no handle either");
 }
+
+/// A `clock_create` its job has no room for takes no cell, so it makes no chunk (a chunk, once made, stays).
+#[test]
+fn a_clock_the_job_has_no_room_for_makes_no_chunk() {
+    use kcore::ipc::clock_create_in;
+    use kcore::job::{JobId, Limits, Payer};
+    let mut own_reg = kcore::ipc::KOwned::new();
+    own_reg.reg.timers.set_harts(1).unwrap();
+    let qs = own_reg.reg.timers.queues().unwrap().clone();
+    let mut jobs = Jobs::new();
+    let none = Limits {
+        objects: 0,
+        ..Limits::UNLIMITED
+    };
+    let j = jobs.create(JobId::ROOT, none).unwrap();
+    let mut t = HandleTable::new(8);
+    let mut reg = own_reg.cx();
+    let mut q = Quota::new(&mut jobs, Payer::unpoliced(j));
+    assert_eq!(
+        clock_create_in(&mut reg, &mut t, &mut q),
+        Err(Status::Quota)
+    );
+    assert_eq!(qs.clock_chunks_made(), 0);
+    let mut q = Quota::uncharged(&mut jobs);
+    clock_create_in(&mut reg, &mut t, &mut q).unwrap();
+    assert_eq!(qs.clock_chunks_made(), 1);
+}

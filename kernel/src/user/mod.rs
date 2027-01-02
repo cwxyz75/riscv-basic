@@ -491,7 +491,8 @@ fn fresh_state() {
         }
         Err(_) => panic!("no memory for the root job's object at boot"),
     }
-    timers::init(s.reg_boot());
+    let objects = s.backstops.objects;
+    timers::init(s.reg_boot(), objects);
     // (ORG4: the registry, kept for good: every call over it holds `&Registry`, `registry()`)
     REGISTRY.store(
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.shared.reg)).cast_mut(),

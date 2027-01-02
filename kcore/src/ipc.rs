@@ -2382,6 +2382,14 @@ impl<'a> Quota<'a> {
         reg.give_back(&mut self.tickets);
     }
 
+    /// `objects_with` undone, for a creating call that fails after it and before it makes anything: the charge and the slots go back.
+    fn refund(&mut self, reg: &mut Kobjs, n: u64, extra: u64) {
+        if let Some(job) = self.job() {
+            self.jobs.at(|j| uncharge_objects(j, job, n, extra));
+        }
+        reg.give_back(&mut self.tickets);
+    }
+
     /// The slots the call still holds (the tests' look).
     pub fn held(&self) -> usize {
         self.tickets.len()
@@ -4460,11 +4468,15 @@ pub fn clock_create_in(
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     let qs = reg.timers.queues().cloned().ok_or(Status::NoMemory)?;
-    let cell = qs.clock_new()?;
-    if let Err(e) = q.objects_with(reg, 1, clock_record_bytes(), abi::deny::CLOCK) {
-        qs.clock_retire(cell);
-        return Err(e);
-    }
+    // (charged first: a refused create takes no cell and so makes no chunk, which would stay)
+    q.objects_with(reg, 1, clock_record_bytes(), abi::deny::CLOCK)?;
+    let cell = match qs.clock_new() {
+        Ok(cell) => cell,
+        Err(e) => {
+            q.refund(reg, 1, clock_record_bytes());
+            return Err(e);
+        }
+    };
     let obj = q.make(
         reg,
         KObj::Clock(ClockObj {

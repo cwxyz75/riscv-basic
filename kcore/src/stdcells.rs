@@ -425,7 +425,7 @@ impl StdQueues {
             (0..harts.max(1))
                 .map(|_| Mutex::new(crate::timer::HartQueue::new()))
                 .collect(),
-            (0..crate::wallclock::CHUNKS)
+            (0..crate::wallclock::chunks_for(abi::limits::MAX_OBJECTS))
                 .map(|_| std::sync::OnceLock::new())
                 .collect(),
         )
@@ -446,6 +446,10 @@ impl crate::timer::QueueLocks for StdQueues {
             let mut g = m.lock().unwrap();
             f(&mut g);
         }
+    }
+
+    fn clock_chunks(&self) -> usize {
+        self.1.len()
     }
 
     fn clock_chunk(&self, i: usize) -> Option<&crate::wallclock::ClockChunk> {

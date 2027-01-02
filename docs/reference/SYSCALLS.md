@@ -2343,7 +2343,7 @@ A **clock object** holds how wall time follows from the monotonic clock: `wall(t
 
 ### clock_create(job) -> status, handle
 
-A clock at offset 0, rate correction 0, no step. `job` is as `timer_create`'s. It is charged to the job (an object, plus the cell's kernel bytes); the machine has at most 262,144.
+A clock at offset 0, rate correction 0, no step. `job` is as `timer_create`'s. It is charged to the job (an object, plus the cell's kernel bytes). There is no count of clocks of its own: the directory of their cells is sized from the live-objects backstop.
 Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job` without MANAGE, or a creation policy that denies clocks); QUOTA (table full, or the named job at its object or kernel-byte limit); NO_MEMORY (`MAX_OBJECTS` reached, every cell taken, or no memory for one). A refused create changes nothing.
 
 ### clock_set(clock, ptr, size) -> status
