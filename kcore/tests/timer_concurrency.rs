@@ -24,7 +24,7 @@ use kcore::object::ObjId;
 use kcore::observe::{Answer, View};
 use kcore::sync::{AtomicBool, AtomicU64, Ordering};
 use kcore::timer::{Env, Queues, Spec, BATCH};
-use kcore::wallclock::{ClockRef, Setting};
+use kcore::wallclock::{ClockRef, Setting, CHUNK};
 
 use shuttle::{
     sync::{Arc, RwLock},
@@ -751,4 +751,28 @@ fn clock_set_races_a_hart_going_offline() {
 #[test]
 fn shuttle_clock_set_races_a_hart_going_offline() {
     shuttle::check_random(clock_set_races_a_hart_going_offline, 5000);
+}
+
+/// A `clock_new` that found a chunk full against a `clock_retire` of one of its cells: the search's mark does not pass the freed cell, so no chunk is made
+/// while one has room.
+fn clock_new_races_clock_retire() {
+    let s = setup();
+    let cells: std::vec::Vec<ClockRef> = (0..CHUNK).map(|_| s.qs.clock_new().unwrap()).collect();
+    let retirer = {
+        let (qs, cell) = (s.qs.clone(), cells[0]);
+        thread::spawn(move || qs.clock_retire(cell))
+    };
+    s.qs.clock_new().unwrap();
+    retirer.join().unwrap();
+    // (the chunk's cells but one, and the searcher's)
+    let made = s.qs.clock_chunks_made();
+    for _ in 0..made * CHUNK - CHUNK {
+        s.qs.clock_new().unwrap();
+    }
+    assert_eq!(s.qs.clock_chunks_made(), made, "a freed cell was passed");
+}
+
+#[test]
+fn shuttle_clock_new_races_clock_retire() {
+    shuttle::check_random(clock_new_races_clock_retire, 5000);
 }

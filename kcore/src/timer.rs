@@ -1098,7 +1098,8 @@ impl Queues {
 
     /// A new clock's cell, its setting 0 (no lock; NO_MEMORY when a chunk cannot be made, or every cell of every chunk has an owner).
     pub fn clock_new(&self) -> Result<ClockRef, Status> {
-        // (each turn returns, moves the mark up, or saw another move it: the full chunks below the mark are not looked at again)
+        // (each turn returns, moves the mark up, or saw another move it. A retire brings the mark down to its chunk, so a search can walk the full chunks
+        // above that one again: a load or two for each 64 live clocks, at most)
         loop {
             let low = self.clock_low.load(Ordering::Acquire);
             let c = low as u32 as usize;
