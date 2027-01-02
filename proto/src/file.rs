@@ -325,6 +325,9 @@ pub mod status {
     pub const LOCK_LIMIT: i32 = -122;
     /// `OPEN` (or `CLONE`) of a socket node (SKT6, OD442 (8)): a socket is reached with `CONNSOCK`, not opened. The library says `ENXIO`, as Linux answers an `open` of a socket.
     pub const IS_SOCKET: i32 = -123;
+    /// A running program's file is not written, and a file open for writing is not run (OD426): an open for writing or `SETSIZE` while the file is held with EXECUTE, or the
+    /// exec form of `GETVMO` while it is held with WRITE. The library says `ETXTBSY`.
+    pub const TEXT_BUSY: i32 = -124;
 }
 
 /// The operands of `MKSOCK` and `CONNSOCK` (SKT6).

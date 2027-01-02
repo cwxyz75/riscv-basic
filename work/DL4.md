@@ -134,3 +134,12 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
 - **For slice E:** only a directory opened with `O_DIRECTORY`, and the working directory, ask for EXECUTE in the C library, and a file opened for
   reading does not: `fexecve` and `execveat` of a descriptor open the file again by its path with EXECUTE, or `open` asks for it.
 
+
+**Slice C is written.** `TEXT_BUSY` (-124, `ETXTBSY`) is answered by the shared handler from the kernel's `exec_out` and `write_out` (INVARIANTS FC2).
+An `OPEN_NODE` open (`chmod`) is given no data handle, so that it is no writer.
+- **For slice D:** the five OD426 tests stand an executable mapping of the exec File in for a running program. Once programs are mapped from
+  Files, start real ones in them, and check that an instance that has exited (the wait has answered) no longer counts. A starter must open the program
+  without WRITE: a connection with WRITE is itself a writer, and its exec form is refused.
+- **For the owner, S4-SPEC is behind the code** (the spec is not touched): its sixth amendment of 2026-12-20, item 1, refuses an `Open` with WRITE of a running file. An `OPEN` with
+  `OPEN_NODE` is not refused (without `TRUNCATE`), so that `chmod` of a running program works; such a connection is given no data handle. A dated amendment needs permission.
+- **The kernel counts a region mapped through a File by its ceiling**, so that `process_protect` cannot add a writer or an executor after the server has looked (Q-EXEC-PIN: who may pin).

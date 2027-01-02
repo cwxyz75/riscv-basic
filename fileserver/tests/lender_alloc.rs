@@ -178,10 +178,11 @@ fn every_refused_allocation_of_an_open_is_a_plain_status_with_the_counts_balance
                 }
                 n += 1;
             }
-            // (a clone walks no path: all it asks of this heap is its reply, which is sent from the stack when there is none, so it is never refused here)
+            // (a clone walks no path: all it asks of this heap is its reply, which is sent from the stack when there is none, so it is never refused here, unless it makes a
+            // writer, which is noted (OD426))
             assert_eq!(
                 refused > 0,
-                !clone,
+                !clone || rights & pr::WRITE != 0,
                 "what of an open is refusable (clone {clone})"
             );
         }

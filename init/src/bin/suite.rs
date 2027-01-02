@@ -49390,7 +49390,12 @@ fn exec_form_of(f: &mut Fs, writable: bool) -> Outcome {
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     is_file_with(v, base | if writable { Rights::WRITE.0 } else { 0 })?;
     sys::handle_close(v);
-    // the exec form: EXECUTE and never WRITE, whatever the connection may write; and it maps executable
+    // a connection that may write is itself a writer, and its file is not run (OD426)
+    if writable {
+        ensure_eq!(code(f.get_vmo_exec()), Some(TEXT_BUSY), "open for writing");
+        return Ok(());
+    }
+    // the exec form: EXECUTE and never WRITE; and it maps executable
     let (x, _, _) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
     is_file_with(x, base | exec)?;
     let at = ok(
@@ -49474,6 +49479,12 @@ fn get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone() -> Out
         .map_err(|e| msg_e(e, line!()))?;
     f.write_all(0, b"code").map_err(|e| msg_e(e, line!()))?;
     exec_form_of(&mut f, true)?;
+    f.close();
+    let mut f = tmp
+        .open(b"f", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, false)?;
+    f.close();
     exec_files_are_charged(&mut tmp, b"f")?;
     let mut bin = root
         .open(b"bin/hello", 0, prt::READ | prt::EXECUTE)
@@ -49488,8 +49499,227 @@ fn get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone() -> Out
         .map_err(|e| msg_e(e, line!()))?;
     f.write_all(0, b"code").map_err(|e| msg_e(e, line!()))?;
     exec_form_of(&mut f, true)?;
+    f.close();
+    let mut f = disk
+        .open(b"f", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, false)?;
+    f.close();
     exec_files_are_charged(&mut disk, b"f")?;
     Ok(())
+}
+
+/// DL4 slice C (OD426): the file status of a refusal because the file runs, or is open for writing.
+const TEXT_BUSY: i32 = pst::TEXT_BUSY;
+
+/// An **instance** of the file `name` of `dir`: its exec File mapped to execute, with the File and the connection closed, so that the mapping alone holds the
+/// file with EXECUTE (as a program's text does). The status of a refusal, if the exec form is refused.
+fn instance(dir: &mut Fs, name: &[u8]) -> Result<u64, Detail> {
+    let mut f = dir
+        .open(name, 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (x, _, _) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, x, 0, 4096, PF_R | PF_X | MW),
+        "map it to execute",
+    )?
+    .a1;
+    sys::handle_close(x);
+    f.close();
+    Ok(at as u64)
+}
+
+fn end_instance(at: u64) -> Outcome {
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    Ok(())
+}
+
+/// The first byte a mapping shows.
+fn first_byte(at: u64) -> u8 {
+    // SAFETY: `at` is a page this thread mapped with PF_R and has not unmapped.
+    unsafe { core::ptr::read_volatile(at as *const u8) }
+}
+
+/// A new file `name` of `dir` holding `bytes`, written and closed.
+fn write_file(dir: &mut Fs, name: &[u8], bytes: &[u8]) -> Outcome {
+    let mut f = dir
+        .open(name, pfl::CREATE | pfl::TRUNCATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, bytes).map_err(|e| msg_e(e, line!()))?;
+    f.close();
+    Ok(())
+}
+
+/// The status of an open of `name` for writing (0: it opened).
+fn write_open_status(dir: &mut Fs, name: &[u8], flags: u16) -> i32 {
+    match dir.open(name, flags, prt::READ | prt::WRITE) {
+        Ok(f) => {
+            f.close();
+            0
+        }
+        Err(e) => i32::from(e),
+    }
+}
+
+/// `check` on memfsd's `/tmp` and, where the machine has a disk, on fsd's volume.
+fn on_both_file_servers(disk: &str, check: fn(&mut Fs) -> Outcome) -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    check(&mut tmp)?;
+    let Some(mut rig) = DiskRig::start(disk)? else {
+        return Ok(());
+    };
+    let (_p, mut vol, _fj) = rig.fsd(&[])?;
+    check(&mut vol)
+}
+
+/// OD426 (DL4 slice C): while a mapping executes a file, an open of it for writing, with or without TRUNCATE, and a `SETSIZE` of it are refused with TEXT_BUSY; a
+/// read, and an open of the node itself (`chmod`), are not. (Until slice D maps programs from Files, the mapping stands for the running program.)
+fn a_running_programs_file_refuses_a_writer() -> Outcome {
+    on_both_file_servers("fsdbusy", |dir| {
+        write_file(dir, b"p", b"code")?;
+        let at = instance(dir, b"p")?;
+        ensure_eq!(write_open_status(dir, b"p", 0), TEXT_BUSY, "for writing");
+        ensure_eq!(
+            write_open_status(dir, b"p", pfl::TRUNCATE),
+            TEXT_BUSY,
+            "cut by the open"
+        );
+        let mut node = match dir.open_node_stop(b"p", 0, prt::READ | prt::WRITE) {
+            Ok(n) => n,
+            Err(_) => return Err(msg_at(line!())),
+        };
+        ensure_eq!(code(node.set_size(0)), Some(TEXT_BUSY), "SETSIZE");
+        node.close();
+        let mut r = dir
+            .open(b"p", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let got = r.read_all().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(&got[..], b"code", "nothing changed");
+        r.close();
+        end_instance(at)?;
+        an_unraised_instance(dir, b"p")
+    })
+}
+
+/// OD426: the exec form of `GETVMO` is refused with TEXT_BUSY while anything holds the file with WRITE: a connection (the asking one too), and a writable mapping
+/// that outlived its connection. The plain form is not refused.
+fn a_file_open_for_writing_refuses_to_run() -> Outcome {
+    on_both_file_servers("fsdbusyw", |dir| {
+        write_file(dir, b"p", b"code")?;
+        let mut x = dir
+            .open(b"p", 0, prt::READ | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut w = dir
+            .open(b"p", 0, prt::READ | prt::WRITE | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(code(x.get_vmo_exec()), Some(TEXT_BUSY), "another's writer");
+        ensure_eq!(code(w.get_vmo_exec()), Some(TEXT_BUSY), "its own");
+        let (v, _, _) = w.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        // (mapped read-only: its ceiling is what counts, since `process_protect` can raise it without asking anybody)
+        let at = ok(
+            sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW),
+            "map it",
+        )?
+        .a1 as u64;
+        sys::handle_close(v);
+        w.close();
+        ensure_eq!(
+            code(x.get_vmo_exec()),
+            Some(TEXT_BUSY),
+            "a mapping that may be written alone"
+        );
+        ok(
+            sys::process_protect(me()?, at, 4096, PF_R | PF_W),
+            "raise it to writable",
+        )?;
+        let (p, _, _) = x.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(p);
+        ok(sys::process_unmap(me()?, at), "unmap")?;
+        let (e, _, _) = x.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(e);
+        x.close();
+        Ok(())
+    })
+}
+
+/// OD426: an installer writes a new file and renames it over a running one, which is not refused; the instance keeps the file it started from, and the name's new
+/// file runs. A running file can be removed too.
+fn a_running_program_can_be_replaced_by_rename() -> Outcome {
+    on_both_file_servers("fsdbusyr", |dir| {
+        write_file(dir, b"p", b"old")?;
+        let old = instance(dir, b"p")?;
+        write_file(dir, b"p.new", b"new")?;
+        dir.rename(b"p.new", b"p").map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(write_open_status(dir, b"p", 0), 0, "the new file");
+        let new = instance(dir, b"p")?;
+        ensure_eq!(
+            (first_byte(old), first_byte(new)),
+            (b'o', b'n'),
+            "each its own"
+        );
+        dir.unlink(b"p").map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(first_byte(new), b'n', "a removed file still runs");
+        end_instance(old)?;
+        end_instance(new)
+    })
+}
+
+/// An instance whose mapping does not execute now, but may be protected to, holds the file as much (OD426).
+fn an_unraised_instance(dir: &mut Fs, name: &[u8]) -> Outcome {
+    let mut f = dir
+        .open(name, 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (x, _, _) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, x, 0, 4096, PF_R | MW),
+        "map it to read",
+    )?
+    .a1 as u64;
+    sys::handle_close(x);
+    f.close();
+    ensure_eq!(write_open_status(dir, name, 0), TEXT_BUSY, "it may be run");
+    end_instance(at)
+}
+
+/// OD426: of two instances the file stays busy while either is left, and can be written as soon as the last one's last mapping is gone.
+fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
+    on_both_file_servers("fsdbusyl", |dir| {
+        write_file(dir, b"p", b"code")?;
+        let a = instance(dir, b"p")?;
+        let b = instance(dir, b"p")?;
+        end_instance(a)?;
+        ensure_eq!(write_open_status(dir, b"p", 0), TEXT_BUSY, "one is left");
+        end_instance(b)?;
+        ensure_eq!(write_open_status(dir, b"p", 0), 0, "none is");
+        Ok(())
+    })
+}
+
+/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a thousand times over, and never
+/// TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it.
+fn a_program_written_closed_and_run_a_thousand_times_is_never_busy() -> Outcome {
+    on_both_file_servers("fsdbusyk", |dir| {
+        write_file(dir, b"p", b"code")?;
+        let mut x = dir
+            .open(b"p", 0, prt::READ | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        for i in 0..1000u32 {
+            write_file(dir, b"p", &i.to_le_bytes())?;
+            let (h, _, _) = x.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+            let at = ok(
+                sys::process_map_anywhere(me()?, h, 0, 4096, PF_R | PF_X | MW),
+                "map it to execute",
+            )?
+            .a1 as u64;
+            sys::handle_close(h);
+            end_instance(at)?;
+        }
+        x.close();
+        Ok(())
+    })
 }
 
 /// T16: what `GetVmo` hands out. A read-only connection gets a handle that cannot write; a writable connection one that can; never COMMIT or a
@@ -85551,6 +85781,11 @@ pub fn app_main() -> i32 {
             "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
             get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone,
         ),
+        ("a_running_programs_file_refuses_a_writer", a_running_programs_file_refuses_a_writer),
+        ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
+        ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
+        ("the_file_can_be_written_when_the_last_instance_ends", the_file_can_be_written_when_the_last_instance_ends),
+        ("a_program_written_closed_and_run_a_thousand_times_is_never_busy", a_program_written_closed_and_run_a_thousand_times_is_never_busy),
         (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
@@ -88575,7 +88810,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 357] = [
+    const SHARD_J: [&str; 362] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88719,6 +88954,11 @@ pub fn app_main() -> i32 {
         "memfsd_gives_each_file_its_own_vmo",
         "memfsd_get_vmo_answers_for_every_regular_file",
         "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
+        "a_running_programs_file_refuses_a_writer",
+        "a_file_open_for_writing_refuses_to_run",
+        "a_running_program_can_be_replaced_by_rename",
+        "the_file_can_be_written_when_the_last_instance_ends",
+        "a_program_written_closed_and_run_a_thousand_times_is_never_busy",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",

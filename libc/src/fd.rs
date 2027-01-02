@@ -861,6 +861,7 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::LOCK_BUSY => 11, // EAGAIN: a lock another process holds
         ps::LOCK_LIMIT => 37, // ENOLCK: the process holds or waits for as many locks as one may
         -11 => 95, // EOPNOTSUPP: NOT_SUPPORTED (a server that cannot hold a channel: `fsd` refuses a bind, SKT6)
+        ps::TEXT_BUSY => 26, // ETXTBSY: a running program's file opened for writing or cut, or a file open for writing run (OD426)
         ps::IS_SOCKET => 6, // ENXIO: an `open` of a socket node, as Linux answers an `open` of a socket (SKT6, OD442 (8))
         -3 => 13,           // EACCES
         EPERM_STATUS => 1,  // EPERM: a write on a memfd sealed against it
