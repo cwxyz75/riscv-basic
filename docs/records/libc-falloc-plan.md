@@ -195,3 +195,10 @@ The C ABI needs nothing: abort becoming `ENOMEM` is compatible.
 - I did not read S7-SPEC.
 
 The planner's per-site scratch lists were not committed; each slice recounts its own sites.
+
+## Appended 2027-01-02: the owner's answers to Q2 and Q4, and a further request
+
+- **Q4:** "This runs before the freeze." All of A to H (OD522).
+- **Q2:** "Test build only. Don't like the risk of having a secret symbol." (OD523). This replaces the recommendation above and slice A's "exported at `LIBOS_PRIVATE`": the hook is compiled only into a test build of `libos.so`, the sweep runs against that build as a program of its own, and the build checks prove the hook absent from the shipped library. The fast-path risk is gone with it. LF1 says what is built.
+- **Further:** the owner asked for the same for every hidden symbol `libos` already has (OD524, LF9, after E to G and before H). Later the same day: only those whose purpose is strictly testing move; LF9 classifies them first.
+- **Q1 and Q3:** "The c library may have a reference counted shared pointer and may abort during startup." (OD525, OD526). No question is open.
