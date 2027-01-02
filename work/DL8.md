@@ -66,6 +66,6 @@ DL0 still needs both: the `dynlink` umbrella closes only with DL8 and DL9.
 `bin/oshello-dyn` are `bin/lua`, `bin/sqlite3` and `bin/oshello`. Figures are in 8D's pull request: RAM after boot and the image fell; the spawn time,
 what a live child costs and the boot image family's lock waits rose.
 
-**2027-01-02, 8E built (OD529).** The system set is dynamic: the 21 daemons (`init` is `sysinit/`, static), and `sh`, `ping`, `netinfo` (`systools/`).
+**2027-01-02, 8E built (OD530).** The system set is dynamic: the 21 daemons (`init` is `sysinit/`, static), and `sh`, `ping`, `netinfo` (`systools/`).
 Left static: `init` and the tests of `init/` (`scripts/static_programs.txt`). Figures are in 8E's pull request. `docs/specs/SHELL-SPEC.md` (line 9) and
 `docs/specs/USER-VIEW-SPEC.md` (line 16) still name the shell `init/src/bin/sh.rs`, which is `systools/src/bin/sh.rs`: spec files are the owner's.
