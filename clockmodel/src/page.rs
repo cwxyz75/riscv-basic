@@ -54,6 +54,10 @@ impl Params {
         if wall == u64::MAX {
             return u64::MAX;
         }
+        // (every time has reached 0; and with a negative offset the walk down below would take a step for each nanosecond of it)
+        if wall == 0 {
+            return 0;
+        }
         let w = i128::from(wall) - i128::from(self.offset);
         if w <= 0 {
             return 0;

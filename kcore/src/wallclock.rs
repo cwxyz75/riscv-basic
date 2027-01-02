@@ -6,6 +6,9 @@
 //! reference** to the clock object. When the object ends the cell is retired (its generation moves on), a timer that names it reads nothing any more and
 //! keeps the last reading it had, so it fires when the clock last said.
 //!
+//! **What stays.** A job is charged its live clocks' cells; a chunk, once made for the most clocks that were alive at a time, is kept (at most [`CHUNKS`] of
+//! them, about 16 MiB of heap in the worst case).
+//!
 //! **Reading.** The cell is the clock page's type (`clockmodel::page::Page`: two copies under a count), so the kernel and a program convert by the same
 //! arithmetic, and a reader waits for nobody: it looks again only when the writer published during the look. There is one writer at a time, the holder of
 //! the clock object's `OBJ`.

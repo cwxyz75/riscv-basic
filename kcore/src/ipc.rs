@@ -815,6 +815,8 @@ pub struct ClockObj {
     pub cell: crate::wallclock::ClockRef,
     /// The clock has stepped: `STEPPED` is up.
     pub stepped: bool,
+    /// What was last published in the cell, for a call that still holds the cell's name after the object ended.
+    pub last: crate::wallclock::Setting,
 }
 
 /// A timer object (OF1, KERNEL-V1-SPEC 3.6): its own state (the deadline, the period, the slack, the count, the signal, its home hart and its arming's
@@ -4468,6 +4470,7 @@ pub fn clock_create_in(
         KObj::Clock(ClockObj {
             cell,
             stepped: false,
+            last: Default::default(),
         }),
     );
     Ok(table
@@ -4485,16 +4488,16 @@ pub fn clock_set_check(reg: &Registry<KObj>, table: &dyn Lookup, h: Handle) -> R
     clock_of(reg, table, h, abi::rights::ClockRights::SET.rights()).map(|_| ())
 }
 
-/// The clock behind a handle that carries `need`: its cell's name.
+/// The clock behind a handle that carries `need`: its cell's name and what it last said.
 fn clock_of(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
     need: Rights,
-) -> Result<crate::wallclock::ClockRef, Status> {
+) -> Result<(crate::wallclock::ClockRef, crate::wallclock::Setting), Status> {
     // (the kind first, then the right: as every handle argument)
     let (r, at) = resolve_with(reg, table, h, None, Rights::NONE, |o| match o {
-        KObj::Clock(c) => Some(c.cell),
+        KObj::Clock(c) => Some((c.cell, c.last)),
         _ => None,
     })?;
     match at {
@@ -4520,7 +4523,7 @@ pub fn clock_publish_in(
         clock_set_check(reg, table, h)?;
         return Err(Status::InvalidArgs);
     }
-    let (_, at) = resolve_settled_id(
+    let (_, (at, published)) = resolve_settled_id(
         &mut reg.view(),
         table,
         h,
@@ -4528,30 +4531,36 @@ pub fn clock_publish_in(
         abi::rights::ClockRights::SET.rights(),
         |timers, o, _| match (o, timers.queues()) {
             (KObj::Clock(c), Some(qs)) => {
-                qs.clock_publish(c.cell, offset, ppb, step)
+                c.last = qs
+                    .clock_publish(c.cell, offset, ppb, step)
                     .ok_or(Status::BadHandle)?;
                 c.stepped |= step;
-                Ok((c.cell, step.then_some(signals::STEPPED)))
+                Ok(((c.cell, c.last), step.then_some(signals::STEPPED)))
             }
             _ => Err(Status::WrongType),
         },
     )?;
-    Ok(ClockWalk::new(at))
+    Ok(ClockWalk::new(at, published))
 }
 
 /// Where `clock_set`'s walk of the timers armed on a clock is: a hart and a place in its queue.
 #[derive(Clone, Copy, Debug)]
 pub struct ClockWalk {
     at: crate::wallclock::ClockRef,
+    published: crate::wallclock::Setting,
     hart: usize,
     cursor: u32,
     end: Option<u32>,
+    /// A timer of `hart`'s queue has been turned.
+    any: bool,
 }
 
 impl ClockWalk {
-    pub fn new(at: crate::wallclock::ClockRef) -> ClockWalk {
+    pub fn new(at: crate::wallclock::ClockRef, published: crate::wallclock::Setting) -> ClockWalk {
         ClockWalk {
             at,
+            published,
+            any: false,
             hart: 0,
             cursor: 0,
             end: None,
@@ -4565,7 +4574,7 @@ const WALL_NAMES: usize = 8;
 /// What one [`clock_walk_step`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockStep {
-    /// The hart whose queue had timers turned: its hardware timer is armed for the old keys.
+    /// The hart whose queue had timers turned and is done with: its hardware timer is armed for the old keys (named once, not once a slice).
     pub turned: Option<usize>,
     pub done: bool,
 }
@@ -4588,10 +4597,12 @@ pub fn clock_walk_step(v: &mut View<'_, KObj>, walk: &mut ClockWalk, now: u64) -
     let mut named = [None; WALL_NAMES];
     let (n, hart_done) = clock_slice(v, walk, &mut named);
     for &id in named.iter().take(n).flatten() {
-        clock_turn(v, id, walk.at, now);
+        clock_turn(v, id, walk.at, walk.published, now);
     }
-    let turned = (n > 0).then_some(walk.hart);
+    walk.any |= n > 0;
+    let turned = (hart_done && walk.any).then_some(walk.hart);
     if hart_done {
+        walk.any = false;
         walk.hart = walk.hart.saturating_add(1);
         walk.cursor = 0;
         walk.end = None;
@@ -4617,10 +4628,16 @@ fn clock_slice(
 /// One timer a slice of the walk named, under its `OBJ`. A timer destroyed since is not found; one set again or moved since is turned by what it is now.
 /// A frame of its own (KT13).
 #[inline(never)]
-fn clock_turn(v: &mut View<'_, KObj>, id: ObjId, at: crate::wallclock::ClockRef, now: u64) {
+fn clock_turn(
+    v: &mut View<'_, KObj>,
+    id: ObjId,
+    at: crate::wallclock::ClockRef,
+    published: crate::wallclock::Setting,
+    now: u64,
+) {
     v.with_pair_settled(id, None, |cx, s, _| {
         let (changed, up) = match (s.obj.as_mut(), cx.timers.queues()) {
-            (Some(KObj::Timer(t)), Some(qs)) => (true, t.timer.turn(qs, id, at, now)),
+            (Some(KObj::Timer(t)), Some(qs)) => (true, t.timer.turn(qs, id, at, published, now)),
             _ => (false, false),
         };
         Settled {
@@ -9644,7 +9661,7 @@ pub fn timer_set_wall_in(
     if spec.clock != abi::timer::CLOCK_WALL {
         return Err(Status::InvalidArgs);
     }
-    let at = clock_of(reg, table, Handle(clock), Rights::INSPECT)?;
+    let (at, last) = clock_of(reg, table, Handle(clock), Rights::INSPECT)?;
     let (_, cancelled) = timer_with_settled(
         reg,
         table,
@@ -9654,7 +9671,7 @@ pub fn timer_set_wall_in(
             let was = t.cpu_wait().map(|w| w.subject);
             let told = t.cancel_due();
             let (changed, cancelled) =
-                t.set_wall(qs, id, env.hart, env.now, spec, at, cancel_on_set);
+                t.set_wall(qs, id, env.hart, env.now, spec, at, last, cancel_on_set);
             // (a wall timer is in no CPU list: it leaves the bucket it was in, under the timer's `OBJ` still)
             if was.is_some() {
                 timers.cpu_sync(id, was, t, None);

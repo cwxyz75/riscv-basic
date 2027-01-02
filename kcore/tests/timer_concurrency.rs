@@ -516,23 +516,37 @@ fn set_wall(c: &Clocked, hart: usize, now: u64, cancel_on_set: bool) -> bool {
         slack: Some(0),
     };
     on_timer(&g.reg, c.s.obj, |t, qs| {
-        t.set_wall(qs, c.s.obj, hart, now, spec, c.at, cancel_on_set)
-            .1
+        t.set_wall(
+            qs,
+            c.s.obj,
+            hart,
+            now,
+            spec,
+            c.at,
+            Default::default(),
+            cancel_on_set,
+        )
+        .1
     })
     .unwrap_or(false)
 }
 
 /// `clock_set` with a step, at monotonic time `now`.
 fn clock_set(c: &Clocked, offset: i64, now: u64) {
-    {
+    let published = {
         let g = c.s.w.read().unwrap();
         let Some(qs) = g.reg.timers.queues() else {
             return;
         };
-        g.reg.with_obj(c.clock, |_| {
-            qs.clock_publish(c.at, offset, 0, true);
-        });
-    }
+        let published = g
+            .reg
+            .with_obj(c.clock, |_| qs.clock_publish(c.at, offset, 0, true))
+            .flatten();
+        let Some(published) = published else {
+            return;
+        };
+        published
+    };
     for hart in 0..2 {
         let (mut cursor, mut end) = (0, None);
         loop {
@@ -542,7 +556,7 @@ fn clock_set(c: &Clocked, offset: i64, now: u64) {
                     .wall_slice(hart, c.at, &mut cursor, &mut end, &mut named);
             for &id in named.iter().take(n).flatten() {
                 let g = c.s.w.read().unwrap();
-                on_timer(&g.reg, id, |t, qs| t.turn(qs, id, c.at, now));
+                on_timer(&g.reg, id, |t, qs| t.turn(qs, id, c.at, published, now));
             }
             if done {
                 break;

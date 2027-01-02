@@ -971,7 +971,9 @@ pub unsafe extern "C" fn timerfd_settime(
             cancel,
         )
     } else {
-        let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
+        let deadline = if flags & TFD_TIMER_ABSTIME != 0 && f.clock == CLOCK_REALTIME {
+            crate::wallclock::params().mono_of(value_ns).max(1)
+        } else if flags & TFD_TIMER_ABSTIME != 0 {
             value_ns
         } else {
             sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)

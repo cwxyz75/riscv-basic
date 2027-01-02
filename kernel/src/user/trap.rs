@@ -4072,15 +4072,23 @@ fn timer_set_record(
 /// A hart whose timers were turned is poked, so that it arms its hardware timer for the new keys.
 #[inline(never)]
 fn clock_set_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let mut walk = {
-        let (mut objs, caller) = cx.split();
-        let (offset, ppb, step) =
-            clock_set_record(&mut objs, &caller, &a).map_err(|e| (e, None, None))?;
-        ipc::clock_publish_in(&mut objs, caller.handles, Handle(a[0]), offset, ppb, step)
-            .map_err(|e| (e, None, None))?
-    };
+    let mut walk = clock_set_publish(cx, &a)?;
     clock_set_walk(cx, &mut walk);
     Ok((None, None))
+}
+
+/// The record read and the new setting published. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)] // INVARIANT: the error is a `Reply`'s
+fn clock_set_publish(
+    cx: &mut super::call::CallCx,
+    a: &[u64; 6],
+) -> Result<ipc::ClockWalk, (Status, Option<u64>, Option<u64>)> {
+    let (mut objs, caller) = cx.split();
+    let (offset, ppb, step) =
+        clock_set_record(&mut objs, &caller, a).map_err(|e| (e, None, None))?;
+    ipc::clock_publish_in(&mut objs, caller.handles, Handle(a[0]), offset, ppb, step)
+        .map_err(|e| (e, None, None))
 }
 
 /// `clock_set`'s walk, to its end. A frame of its own (KT13).

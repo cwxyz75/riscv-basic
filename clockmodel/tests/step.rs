@@ -60,3 +60,14 @@ fn extreme_values_saturate() {
     assert_eq!(at(i64::MAX, 0).mono_of(1), 0);
     assert_eq!(at(i64::MIN, 0).mono_of(u64::MAX - 1), u64::MAX);
 }
+
+/// The wall time 0 is reached from the start, whatever the offset: no walk down from `-offset` (the kernel asks under a queue lock).
+#[test]
+fn the_wall_time_zero_is_reached_at_once_however_far_behind_the_clock_is() {
+    let p = clockmodel::page::Params {
+        generation: 0,
+        offset: i64::MIN,
+        ppb: 0,
+    };
+    assert_eq!(p.mono_of(0), 0);
+}

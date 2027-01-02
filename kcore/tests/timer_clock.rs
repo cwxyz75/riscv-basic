@@ -359,3 +359,29 @@ fn a_clock_set_returns_with_every_timer_of_a_full_hart_turned() {
     );
     assert!(NEVER > spec.deadline);
 }
+
+/// A clock whose last handle is closed between the publish and the walk: its timers still take what was published, and fire by it.
+#[test]
+fn a_clock_that_ends_during_its_walk_has_said_what_it_published() {
+    let mut w = World::new();
+    let (ch, _) = w.live[0];
+    let h = w.timers[0].0;
+    let spec = Spec {
+        clock: abi::timer::CLOCK_WALL,
+        deadline: 2_000_000,
+        period: 0,
+        slack: Some(0),
+    };
+    timer_set_wall_in(&mut w.reg.cx(), &w.table, h, &w.env, (spec, ch.0, false)).unwrap();
+    let mut walk = clock_publish_in(&mut w.reg.cx(), &w.table, ch, 1_000_000, 0, true).unwrap();
+    w.table.close(&mut w.reg.cx(), ch).unwrap();
+    {
+        let mut k = w.reg.cx();
+        let mut v = k.view();
+        while !clock_walk_step(&mut v, &mut walk, w.env.now).done {}
+    }
+    assert_eq!(
+        signals_of(&w.reg.reg, &w.table, h).unwrap() & signals::SIGNALED,
+        signals::SIGNALED
+    );
+}

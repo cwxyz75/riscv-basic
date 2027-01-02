@@ -358,12 +358,13 @@ impl Timer {
         mono: u64,
         spec: Spec,
         clock: ClockRef,
+        last: Setting,
         cancel_on_set: bool,
     ) -> (bool, bool) {
         let before = self.signaled();
         let cancelled = cancel_on_set && self.step_unanswered(qs);
-        // (the caller holds a handle to the clock, so its cell is live unless the object ends under the call: then the clock never said anything)
-        let setting = qs.clock_read(clock).unwrap_or_default();
+        // (the clock object may end under the call, retiring its cell: then it says what it last said when the caller looked, `last`)
+        let setting = qs.clock_read(clock).unwrap_or(last);
         self.clock = abi::timer::CLOCK_WALL;
         self.subject = Subject::None;
         self.deadline = spec.deadline;
@@ -416,11 +417,24 @@ impl Timer {
 
     /// `clock_set`'s change of one timer of clock `at`, at monotonic time `mono`, under its `OBJ`: keyed by the new setting, fired at once if its wall
     /// time has passed, its signal raised for a step it is to be told of. Returns whether its signal was asserted. A timer no longer on the clock is left.
-    pub fn turn(&mut self, qs: &Queues, obj: ObjId, at: ClockRef, mono: u64) -> bool {
+    pub fn turn(
+        &mut self,
+        qs: &Queues,
+        obj: ObjId,
+        at: ClockRef,
+        published: Setting,
+        mono: u64,
+    ) -> bool {
         if self.clock_ref() != Some(at) {
             return false;
         }
         let told = self.cancel_due();
+        // (what this `clock_set` published: kept if the clock object has ended and its cell reads nothing; a later publish is newer and stays)
+        if let Some(w) = self.wall.as_mut() {
+            if published.version >= w.setting.version {
+                w.setting = published;
+            }
+        }
         self.place(qs, obj, None);
         let mut up = !told && self.cancel_due();
         if self.armed && !self.pending && self.due_mono() <= mono {
