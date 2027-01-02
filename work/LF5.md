@@ -17,4 +17,5 @@ Files: `libc/src/fd.rs`, `fdkinds.rs`, `file.rs`, `file/lock.rs`, `fd/locks.rs`,
 
 - `open` stops copying the mount table on every call (`fd.rs:1064`, `1243`): the table becomes a shared snapshot swapped on mount and `chdir`.
 - What libc hands to a C caller (`glob`'s vector, `getaddrinfo`'s list, `realpath`'s result) is `malloc`'s, so its free is plain `free`.
+- The `os` crate, the plan's one recommendation for it: `Dir::next_entry` returns `Result<Option<DirEntry>>` before `LIBOS_1` is released.
 - Acceptance: the sweep's `open`, `fopen`, `opendir`, `getcwd`, `realpath`, `glob`, `regcomp`, `getaddrinfo`, `hcreate`, `tsearch`, `setenv`, `mmap`, `flock` and `fcntl` lock scenarios.

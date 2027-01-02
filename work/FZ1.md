@@ -4,7 +4,7 @@ kind: slice
 title: The freeze: the last review, three green soak and long runs started by the owner, the declaration
 area: kernel
 horizon: long
-blocked_by: [DL0, Q-LF4]
+blocked_by: [DL0, LF0, LF9]
 refs: [KERNEL-V1-SPEC, OD126, AC0]
 ---
 
@@ -22,4 +22,4 @@ refs: [KERNEL-V1-SPEC, OD126, AC0]
 
 **2026-12-20 (OD433).** The freeze waits for the umbrellas of `streams`, `descriptors`, `ipc-kernel`, `sockets`, `signals` and `dynlink`. OD387 already put the kernel parts and signals before it, but only T364 was a blocker here; the user-space epics come before it too, because they are the first users of the new calls. T364 is replaced by IPK1 to IPK5.
 
-**2027-01-02.** Whether the `libc-falloc` epic (LF0) comes before the freeze is Q-LF4; when answered, replace it here with what the answer makes a blocker.
+**2027-01-02 (OD522, OD524).** The `libc-falloc` epic (LF0) comes before the freeze, and so does taking every test hook out of the release `libos.so` (LF9, in that epic). Each is removed from `blocked_by` when it closes.
