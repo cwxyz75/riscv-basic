@@ -5707,18 +5707,13 @@ impl Vmos {
         let (p, offset) = self.shown_root(v)?;
         let at = first.checked_add(offset)?;
         let (mask, _) = Self::root_frames(p, at, out);
-        // (STR3, STR24, as `found_past_end` judges the climb's answer: the end of the file is that of the pager's node, else of the child if a File was
-        // made from it, else of the parent; one a pager did not make ends the window only for a private copy of a File)
-        let copy = v.fbits & FB_COPY != 0;
+        // (STR3, STR24, as `found_past_end` judges the climb's answer for a fault-around, which is always through a File: the end of the file is that of
+        // the pager's node, else of the child if a File was made from it, else of the parent's File)
         let end = if p.has_pager() {
             p.file_end().saturating_sub(at)
         } else if v.fbits & FB_FILED != 0 {
-            if copy {
-                v.file_end().saturating_sub(first)
-            } else {
-                u64::MAX
-            }
-        } else if p.fbits & FB_FILED != 0 && copy {
+            v.file_end().saturating_sub(first)
+        } else if p.fbits & FB_FILED != 0 {
             p.file_end().saturating_sub(at)
         } else {
             u64::MAX

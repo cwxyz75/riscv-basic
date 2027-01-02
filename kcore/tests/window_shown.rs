@@ -2,7 +2,7 @@
 //! oracle is the answer page by page (`Vmos::neighbour_frame`). `Vmos::frozen` follows the parent's seals.
 mod common;
 use common::FakeMem;
-use kcore::aspace::{ChildMode, VmoRef, Vmos};
+use kcore::aspace::{ChildMode, FileAt, VmoRef, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits};
 use kcore::Mm;
@@ -11,6 +11,7 @@ const PAGE: u64 = 4096;
 const PAGES: u64 = 96;
 
 struct World {
+    mm: Mm<FakeMem>,
     jobs: Jobs,
     job: JobId,
     vmos: Vmos,
@@ -34,7 +35,15 @@ impl World {
             vmos.write(&mut mm, &mut jobs, root.id, p * PAGE, &[p as u8 + 1])
                 .unwrap();
         }
-        (World { jobs, job, vmos }, root)
+        (
+            World {
+                mm,
+                jobs,
+                job,
+                vmos,
+            },
+            root,
+        )
     }
 
     fn child(&mut self, of: VmoRef, offset: u64, pages: u64, writable: bool) -> VmoRef {
@@ -61,6 +70,21 @@ impl World {
             ChildMode::Private,
         );
         c
+    }
+
+    /// Cut the content of the filed VMO `v` to `pages` pages (in bounded steps).
+    fn cut(&mut self, v: VmoRef, pages: u64) {
+        let mut at = FileAt::NEW;
+        for _ in 0..1000 {
+            let done = self
+                .vmos
+                .set_content_size_step(&mut self.mm, &mut self.jobs, v.id, pages * PAGE, 2, &mut at)
+                .unwrap();
+            if done {
+                return;
+            }
+        }
+        panic!("the cut did not end");
     }
 
     /// The window's answer for `v` at `first` is the page-by-page one; how many pages it had.
@@ -122,4 +146,31 @@ fn a_childs_bytes_are_frozen_when_its_parents_are() {
     assert!(w.vmos.frozen(root.id));
     assert!(w.vmos.frozen(read_only.id));
     assert!(!w.vmos.frozen(writable.id));
+}
+
+/// (STR3: a fault-around maps no frame past the end of a file, whether the File is the parent's or the child's, a private copy or not)
+#[test]
+fn a_filed_childs_window_ends_where_the_page_by_page_answer_ends() {
+    for copy in [false, true] {
+        // (a File of the parent, its content cut: the parent keeps its frames past the end)
+        let (mut w, root) = World::new();
+        let c = w.child(root, 0, PAGES, false);
+        w.vmos.file_mark(root.id);
+        w.cut(root, 40);
+        if copy {
+            w.vmos.file_copy_mark(c.id);
+        }
+        for first in [32, 48] {
+            w.same_as_page_by_page(c, first);
+        }
+        // (a File of the child itself, shorter than what it inherits)
+        let (mut w, root) = World::new();
+        let c = w.child(root, 0, PAGES, false);
+        w.vmos.child_born(c.id, 3 * PAGE, 1);
+        w.vmos.file_mark(c.id);
+        if copy {
+            w.vmos.file_copy_mark(c.id);
+        }
+        w.same_as_page_by_page(c, 0);
+    }
 }
