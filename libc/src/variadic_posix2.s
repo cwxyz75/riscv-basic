@@ -3,6 +3,7 @@
 .macro variadic name, target, nfixed, offset
 .section .text.\name,"ax",@progbits
 .globl \name
+.type \name,@function
 \name:
     addi sp, sp, -80
     sd ra, 0(sp)
@@ -19,6 +20,7 @@
     ld ra, 0(sp)
     addi sp, sp, 80
     ret
+.size \name, .-\name
 .endm
 variadic error, verror, 3, 40
 variadic error_at_line, verror_at_line, 5, 56

@@ -1583,6 +1583,7 @@ core::arch::global_asm!(
     r#"
     .section .text.vfork,"ax",@progbits
     .globl vfork
+    .type vfork,@function
 vfork:
     addi sp, sp, -16
     sd ra, 8(sp)
@@ -1591,6 +1592,7 @@ vfork:
     addi sp, sp, 16
     la a0, VFORK_BUF
     tail setjmp
+    .size vfork, .-vfork
 "#
 );
 

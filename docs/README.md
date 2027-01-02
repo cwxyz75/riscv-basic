@@ -58,6 +58,7 @@ dated; a later record may correct an earlier one, which stays as written.
 | `records/done.md` | Every closed work item, one line each (`scripts/work.py done` appends). |
 | `records/reviews/` | Independent reviews and their findings (`records/reviews/README.md`). |
 | `records/notes/` | Notes left by unattended runs. |
+| `records/dynlink-plan.md` | The plan of the `dynlink` epic's libos.so and loader slices (2027-01-02). |
 | `records/roadmap-2026-11-18.md` | The old roadmap, frozen when the work queue replaced it: how each slice was built. |
 | `records/work-plan-2026-11-17.md` | The work plans of 2026-11-17. |
 | `records/testing-2026-11-20.md` | The testing reference as it stood before it became a policy document: measurements, profiles, first findings. |
