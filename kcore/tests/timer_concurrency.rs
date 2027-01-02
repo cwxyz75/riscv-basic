@@ -24,7 +24,7 @@ use kcore::object::ObjId;
 use kcore::observe::{Answer, View};
 use kcore::sync::{AtomicBool, AtomicU64, Ordering};
 use kcore::timer::{Env, Queues, Spec, BATCH};
-use kcore::wallclock::ClockRef;
+use kcore::wallclock::{ClockRef, Setting};
 
 use shuttle::{
     sync::{Arc, RwLock},
@@ -456,9 +456,8 @@ fn shuttle_a_set_races_the_charge_of_the_thread() {
     shuttle::check_random(a_set_races_the_charge_of_the_thread, 5000);
 }
 
-// ---- clock_set (D41, CLK1): the writer's publish under the clock's `OBJ`, then the walk (a hart's `TIMERQ` to name the timers, let go; each timer's `OBJ`
-// to turn it), against the calls on a timer armed on the clock, its close, the expiry and a hart's queue moved to another. `clock_walk_step` wants the
-// registry whole, which here would serialise it against the others: the walk below is its two lock holds, with the world shared between them ----
+// ---- clock_set (D41, CLK1): the writer's publish under the clock's `OBJ`, then the walk the kernel runs, step by step (a hart's `TIMERQ` to name the timers,
+// let go; each timer's `OBJ` to turn it), against the calls on a timer armed on the clock, its close, the expiry and a hart's queue moved to another ----
 
 const WALL: u64 = 1_000;
 
@@ -532,21 +531,43 @@ fn set_wall(c: &Clocked, hart: usize, now: u64, cancel_on_set: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// The publish of a `clock_set` with a step (`None`: the clock has ended).
+fn publish(c: &Clocked, offset: i64) -> Option<Setting> {
+    let g = c.s.w.read().unwrap();
+    let qs = g.reg.timers.queues()?;
+    g.reg
+        .with_obj(c.clock, |_| qs.clock_publish(c.at, offset, 0, true))
+        .flatten()
+}
+
+/// `clock_set` with its walk's two lock holds apart, the world let go between: a close (which takes the world exclusive) can fall between a timer's naming and
+/// its turning, which [`clock_set`] holds the world across.
+fn clock_set_apart(c: &Clocked, offset: i64, now: u64) {
+    let Some(published) = publish(c, offset) else {
+        return;
+    };
+    for hart in 0..2 {
+        let (mut cursor, mut end) = (0, None);
+        loop {
+            let mut named = [None; BATCH];
+            let (n, done) =
+                c.s.qs
+                    .wall_slice(hart, c.at, &mut cursor, &mut end, &mut named);
+            for &id in named.iter().take(n).flatten() {
+                let g = c.s.w.read().unwrap();
+                on_timer(&g.reg, id, |t, qs| t.turn(qs, id, c.at, published, now));
+            }
+            if done {
+                break;
+            }
+        }
+    }
+}
+
 /// `clock_set` with a step, at monotonic time `now`: its publish, then the walk the kernel runs, step by step (`ipc::clock_walk_step`).
 fn clock_set(c: &Clocked, offset: i64, now: u64) {
-    let published = {
-        let g = c.s.w.read().unwrap();
-        let Some(qs) = g.reg.timers.queues() else {
-            return;
-        };
-        let published = g
-            .reg
-            .with_obj(c.clock, |_| qs.clock_publish(c.at, offset, 0, true))
-            .flatten();
-        let Some(published) = published else {
-            return;
-        };
-        published
+    let Some(published) = publish(c, offset) else {
+        return;
     };
     let mut walk = ipc::ClockWalk::new(c.at, published);
     let mut ans = Answer::new();
@@ -665,6 +686,24 @@ fn clock_set_races_close() {
 #[test]
 fn shuttle_clock_set_races_close() {
     shuttle::check_random(clock_set_races_close, 5000);
+}
+
+/// The same close between a slice's naming of the timer and its turn.
+fn clock_set_apart_races_close() {
+    let c = armed_on_a_clock(0, false);
+    let closer = {
+        let c = clocked(&c);
+        thread::spawn(move || close(&c.s.w, c.s.h))
+    };
+    clock_set_apart(&c, 2_000, 0);
+    closer.join().unwrap();
+    assert_eq!(c.s.qs.homed(0), 0, "a closed timer is in a queue");
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_apart_races_close() {
+    shuttle::check_random(clock_set_apart_races_close, 5000);
 }
 
 /// A step backwards against the tick that finds the deadline passed by the old setting: fired by that tick, or keyed for the new time and fired then.

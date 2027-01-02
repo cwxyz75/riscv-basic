@@ -22,7 +22,7 @@ use falloc::{FVec, NoMemory};
 /// The cells of a chunk (one bit each in its free word).
 pub const CHUNK: usize = 64;
 const SLOT_BITS: u32 = 28;
-/// What of a cell's generation a name holds (the bits left beside the slot).
+/// The largest generation a name can hold (the bits left beside the slot). A cell whose names are spent is not used again, so no name is ever given twice.
 const GEN_MASK: u64 = u64::MAX >> SLOT_BITS;
 /// The most chunks a directory can have: what a [`ClockRef`]'s slot can name.
 const MAX_CHUNKS: usize = (1 << SLOT_BITS) / CHUNK;
@@ -53,11 +53,6 @@ impl ClockRef {
 
     fn gen(self) -> u64 {
         self.0 >> SLOT_BITS
-    }
-
-    /// Does a cell at generation `gen` answer to this name?
-    fn names(self, gen: u64) -> bool {
-        gen & GEN_MASK == self.gen()
     }
 }
 
@@ -139,11 +134,14 @@ impl ClockChunk {
     pub fn retire(&self, at: ClockRef) {
         let Some(cell) = self.cell(at) else { return };
         let gen = cell.gen.load(Ordering::Relaxed);
-        if !at.names(gen) {
+        if gen != at.gen() {
             debug_assert!(false, "a clock's cell retired twice");
             return;
         }
         cell.gen.store(gen.wrapping_add(1), Ordering::Release);
+        if gen >= GEN_MASK {
+            return;
+        }
         self.free
             .fetch_or(1u64 << (at.slot() % CHUNK), Ordering::AcqRel);
     }
@@ -151,13 +149,12 @@ impl ClockChunk {
     /// The clock `at` as it is; `None` once its cell is retired.
     pub fn read(&self, at: ClockRef) -> Option<Setting> {
         let cell = self.cell(at)?;
-        if !at.names(cell.gen.load(Ordering::Acquire)) {
+        if cell.gen.load(Ordering::Acquire) != at.gen() {
             return None;
         }
         let (params, version) = cell.page.read_versioned();
         fence(Ordering::Acquire);
-        at.names(cell.gen.load(Ordering::Relaxed))
-            .then_some(Setting { params, version })
+        (cell.gen.load(Ordering::Relaxed) == at.gen()).then_some(Setting { params, version })
     }
 
     /// Publish a new setting of `at` (`step`: the time jumped, counted in `generation`); what was published. The caller holds the clock object's `OBJ`.
@@ -175,5 +172,23 @@ impl ClockChunk {
     /// The chunk that holds `at`.
     pub fn index_of(at: ClockRef) -> usize {
         at.slot() / CHUNK
+    }
+}
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+#[allow(clippy::unwrap_used)] // INVARIANT: a test
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_whose_names_are_spent_is_not_used_again() {
+        let chunk = ClockChunk::try_new().unwrap();
+        // (cell 0 at its last free generation: its next name is the last there is)
+        chunk.cells[0].gen.store(GEN_MASK - 1, Ordering::Relaxed);
+        let last = chunk.take(0).unwrap();
+        assert!(chunk.read(last).is_some());
+        chunk.retire(last);
+        assert!(chunk.read(last).is_none());
+        assert_ne!(chunk.take(0).unwrap().slot(), last.slot());
     }
 }

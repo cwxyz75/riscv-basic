@@ -986,6 +986,9 @@ pub struct Queues {
     hints: Hints,
     /// Timers that exist or are being made: every hart keeps room for an entry of each (`reserve_one`, `uncount`).
     counted: AtomicUsize,
+    /// Where `clock_new` starts looking: no chunk below it has a free cell. The chunk in the low half; the high half counts the cells retired, so a
+    /// search that raced one does not move the mark past it.
+    clock_low: AtomicU64,
 }
 
 impl Queues {
@@ -996,6 +999,7 @@ impl Queues {
             locks,
             hints: Hints::new(harts),
             counted: AtomicUsize::new(0),
+            clock_low: AtomicU64::new(0),
         }
     }
 
@@ -1094,13 +1098,25 @@ impl Queues {
 
     /// A new clock's cell, its setting 0 (no lock; NO_MEMORY when a chunk cannot be made, or every cell of every chunk has an owner).
     pub fn clock_new(&self) -> Result<ClockRef, Status> {
-        for c in 0..self.locks.clock_chunks() {
+        // (each turn returns, moves the mark up, or saw another move it: the full chunks below the mark are not looked at again)
+        loop {
+            let low = self.clock_low.load(Ordering::Acquire);
+            let c = low as u32 as usize;
+            if c >= self.locks.clock_chunks() {
+                return Err(Status::NoMemory);
+            }
             let chunk = self.locks.clock_chunk_or_make(c).ok_or(Status::NoMemory)?;
             if let Some(at) = chunk.take(c) {
                 return Ok(at);
             }
+            // (refused if a cell was retired or another searcher moved the mark since it was read: look again)
+            let _ = self.clock_low.compare_exchange(
+                low,
+                low.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
-        Err(Status::NoMemory)
     }
 
     /// The chunks of clocks' cells made so far (the tests' look).
@@ -1115,6 +1131,19 @@ impl Queues {
     pub fn clock_retire(&self, at: ClockRef) {
         if let Some(chunk) = self.locks.clock_chunk(ClockChunk::index_of(at)) {
             chunk.retire(at);
+            let c = ClockChunk::index_of(at) as u64;
+            let mut low = self.clock_low.load(Ordering::Acquire);
+            loop {
+                let count = (low >> 32).wrapping_add(1);
+                let new = (count << 32) | c.min(low & u64::from(u32::MAX));
+                match self
+                    .clock_low
+                    .compare_exchange(low, new, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    Err(now) => low = now,
+                }
+            }
         }
     }
 

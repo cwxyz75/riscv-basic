@@ -425,3 +425,22 @@ fn a_wall_timer_carried_after_its_pop_fires_once_from_its_new_hart() {
     assert_eq!(timers_expire(&mut w.reg.cx(), 0, due), 0);
     timers_audit(&w.reg.reg).unwrap();
 }
+
+/// Many chunks' worth of clocks: a cell given back below the chunks being filled is the next one taken, and no chunk is made while one has room.
+#[test]
+fn a_cell_given_back_is_used_before_a_new_chunk_is_made() {
+    let w = World::new();
+    let qs = w.reg.reg.timers.queues().unwrap().clone();
+    let cells: Vec<_> = (0..200).map(|_| qs.clock_new().unwrap()).collect();
+    let made = qs.clock_chunks_made();
+    qs.clock_retire(cells[0]);
+    let again = qs.clock_new().unwrap();
+    assert!(qs.clock_read(again).is_some() && qs.clock_read(cells[0]).is_none());
+    let room = made * kcore::wallclock::CHUNK - (CLOCKS + cells.len());
+    for _ in 0..room {
+        qs.clock_new().unwrap();
+    }
+    assert_eq!(qs.clock_chunks_made(), made);
+    qs.clock_new().unwrap();
+    assert_eq!(qs.clock_chunks_made(), made + 1);
+}
