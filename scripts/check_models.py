@@ -104,11 +104,23 @@ def recipes(makefile):
     return out
 
 
+def command(line):
+    """`line` of a recipe or of ci.yml as a command that runs and can fail its job: None for a comment, an `echo`, a forgiven line (`-`, `||`)."""
+    line = line.strip().lstrip("@")
+    return None if line.startswith(("#", "echo", "-")) and not line.startswith("- ") or "||" in line else line
+
+
+def made(arguments):
+    """The targets of a `make` call's arguments; none if it has an option or a variable (`-n` runs nothing, and a variable may change what runs)."""
+    words = arguments.split()
+    return [] if any(w.startswith("-") or "=" in w for w in words) else words
+
+
 def ci_commands(ci, makefile):
     """The command lines CI runs: ci.yml's own, and the recipes of every target it makes, with their prerequisites and `$(MAKE)` calls."""
     rules = recipes(makefile)
-    lines = [x for x in ci.replace("\\\n", " ").split("\n") if not x.lstrip().startswith("#")]
-    todo = [t for x in lines for m in re.findall(r"(?:^\s*(?:- )?(?:run:\s*)?|&&\s*)make ([^#&|;]+)", x) for t in m.split()]
+    lines = [c for c in map(command, ci.replace("\\\n", " ").split("\n")) if c is not None]
+    todo = [t for x in lines for m in re.findall(r"(?:^(?:- )?(?:run:\s*)?|&&\s*)make ([^#&;]+)", x) for t in made(m)]
     done = set()
     while todo:
         target = todo.pop()
@@ -116,28 +128,28 @@ def ci_commands(ci, makefile):
             continue
         done.add(target)
         pre, recipe = rules[target]
-        todo += pre + [t for x in recipe for m in re.findall(r"\$\(MAKE\) ([^#&|;]+)", x) for t in m.split()]
+        recipe = [c for c in map(command, recipe) if c is not None]
+        todo += pre + [t for x in recipe for m in re.findall(r"\$\(MAKE\) ([^#&;]+)", x) for t in made(m)]
         lines += recipe
     return lines
 
 
 def whole_runs(lines):
-    """{(cfg, package, test)} that `lines` run to pass, every function of it."""
+    """{(cfg, package, test)} that `lines` run to pass, every function of it. An allow-list: a line with any argument but these four of cargo's (a test-name
+    filter, `--features` in any spelling, `--no-run`) or any but these two of the test binary's (`--skip`, `--ignored`) is not counted."""
     out = set()
     for line in lines:
-        line = line.strip().lstrip("@-")
-        flags = re.search(r'RUSTFLAGS="([^"]*)"', line)
-        if line.startswith(("#", "echo")) or not flags or not re.search(r"\bcargo test\b", line):
+        line = command(line)
+        flags = line and re.search(r'RUSTFLAGS="([^"]*)"', line)
+        if not flags:
             continue
-        cargo, _, harness = line.partition(" -- ")
-        if re.search(r"neg_control|--no-run|--features[ =]\S*fault-|\|\|", line):
-            continue
-        # (a filter, `--skip` or `--ignored` runs a choice of the functions)
-        if any(not re.fullmatch(r"--(nocapture|test-threads=\d+)", a) for a in harness.split()):
+        m = re.fullmatch(r'(?:- )?(?:run:\s*)?RUSTFLAGS="[^"]*"\s+cargo test((?:\s+(?:--release|(?:-p|--test|--target-dir)[ =][\w./-]+))+)'
+                         r'(?:\s+--(?:\s+--(?:nocapture|test-threads=\d+))*)?', line)
+        if not m:
             continue
         for c in re.findall(r"--cfg (loom|shuttle)\b", flags.group(1)):
-            for package in re.findall(r"\s-p[ =](\S+)", cargo):
-                out |= {(c, package, t) for t in re.findall(r"\s--test[ =](\S+)", cargo)}
+            for package in re.findall(r"\s-p[ =](\S+)", m.group(1)):
+                out |= {(c, package, t) for t in re.findall(r"\s--test[ =](\S+)", m.group(1))}
     return out
 
 
@@ -174,9 +186,16 @@ def self_test():
     assert whole_runs(ci_commands(ci, mk)) == {("loom", "k", "x"), ("shuttle", "k", "x"), ("shuttle", "k", "y")}
     # (none of these is a run: nobody makes the target, a negative control, a choice of functions, a commented-out line)
     assert whole_runs(ci_commands(ci.replace("make a", "make z"), mk)) == set()
-    for bad in ('--features fault-z --test x', '--test x -- --exact one', '--test x -- --ignored', '--test x one_function -- --skip two', '--test x --no-run'):
+    for bad in ('--features fault-z --test x', '--features "a fault-z" --test x', '-F fault-z --test x', '--all-features --test x', '--test x one_function',
+                'one_function --test x', '--test x -- --exact one', '--test x -- --ignored', '--test x -- --skip two', '--test x --no-run', '--test x || true'):
         assert whole_runs([f'\tRUSTFLAGS="--cfg loom" cargo test -p k {bad}']) == set(), bad
-    assert whole_runs(['\t# RUSTFLAGS="--cfg loom" cargo test -p k --test x']) == set()
+    for prefix in ("# ", "-", "@echo "):
+        assert whole_runs([f'\t{prefix}RUSTFLAGS="--cfg loom" cargo test -p k --test x']) == set(), prefix
+    # (a sub-make or a `make` line that is commented out, only printed, forgiven or a dry run makes nothing)
+    for sub in ("# $(MAKE) c", '@echo "run $(MAKE) c by hand"', "-$(MAKE) c", "$(MAKE) c || true", "$(MAKE) -n c"):
+        assert not {r for r in whole_runs(ci_commands(ci, mk.replace("@$(MAKE) c", sub))) if r[0] == "shuttle"}, sub
+    for call in ("make a || true", "make -n a", "# make a"):
+        assert whole_runs(ci_commands(ci.replace("make a", call), mk)) == set(), call
     # the tree: no model is unrun, and each is missed once its runs are gone
     assert not unrun_problems(), unrun_problems()
     real_ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()

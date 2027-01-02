@@ -408,9 +408,9 @@ os-models-loom-core:
 	@scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_model' cargo test -p kcore --features fault-backstop-no-drain --test backstop_model --target-dir target/neg-backstop
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-spawn-unlocked was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-spawn-unlocked --test proc_state_model --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-teardown-pushed-twice was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-teardown-pushed-twice --test proc_state_model --target-dir target/neg-loom
-	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	# OD519: the correct-code runs no target had: a held-off call's join against the operation's end (NR5), the count of destroyed peers (KSC4) and the per-call dying list (ORG1)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test spaceop_loom --test closed_log --test dying_list_concurrency --target-dir target/loom
+	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-vector-no-repend was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-vector-no-repend --test iovec_notice_loom --target-dir target/neg-loom
