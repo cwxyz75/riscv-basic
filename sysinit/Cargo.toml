@@ -1,0 +1,12 @@
+[package]
+name = "sysinit"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (DL8 8E): `init`, the kernel's first process, the one program of the system set that is linked statically: a package of its own, so that the daemons can be dynamic beside it, and a root of `scripts/alloc_check.py` (FA2, OD422)"
+
+# (alloc-free, as the daemons: `scripts/alloc_check.py` holds this closure too)
+[dependencies]
+abi = { path = "../abi" }
+proto = { path = "../proto" }
+rt = { path = "../rt", features = ["heap"] }
+falloc = { path = "../falloc" }

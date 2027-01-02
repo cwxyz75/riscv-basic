@@ -57,9 +57,6 @@ check fails unless they are exactly the programs of `init/src/bin/`:
 
 | program | why it is not written on `os` |
 |---|---|
-| `sh` | system set: the shell speaks the launcher's and the session's protocols |
-| `ping` | system set: ICMP echo is the network service's protocol, and `libos.so` has no socket for it |
-| `netinfo` | system set: reads the network service's interface state, for which `libos.so` has no call |
 | `suite` | test: speaks every protocol to test the servers; the kernel starts it first in a test boot |
 | `abi_conformance` | test: the kernel's ABI, call by call |
 | `kfuzz` | test: random kernel calls |
@@ -71,11 +68,21 @@ check fails unless they are exactly the programs of `init/src/bin/`:
 | `initdemo` | test: compiles the session manager's code and drives it |
 | `waitkid` | test: reads its startup message and streams as the kernel ABI gives them |
 
+## The tools of the system set
+
+`systools/` holds the programs that are no daemon and speak a service's protocol. `scripts/check_os.py` fails one that is not listed here.
+
+| program | why it is of the system set |
+|---|---|
+| `sh` | the shell speaks the launcher's and the session's protocols |
+| `ping` | ICMP echo is the network service's protocol, and `libos.so` has no socket for it |
+| `netinfo` | reads the network service's interface state, for which `libos.so` has no call |
+
 ## Which programs are dynamic
 
-Every program is a dynamic program, `libos.so` its interpreter, but for the ones `scripts/static_programs.txt` lists with their reasons: `init` and the
-programs of `init/` above, which are written on `rt`, and the daemons that are not yet dynamic (`clockd` is; DL8 8E makes the rest of the system set so). `scripts/check_pie.py --linkage`, which
-every user build runs, fails one that is on the wrong side or a line of the list that names no program.
+Every program is a dynamic program, `libos.so` its interpreter, but for the ones `scripts/static_programs.txt` lists with their reasons: `init`
+(`sysinit/`), which the kernel starts before there is any loader service, and the tests of `init/` above, which are written on `rt`.
+`scripts/check_pie.py --linkage`, which every user build runs, fails one that is on the wrong side or a line of the list that names no program.
 
 The C programs, `ctest`, `forkbomb` and the ports, are compiled by `init/build.rs` and linked by `scripts/build_dynamic.py`: `libc/crt/crt1.S`, the
 program's archive, `libos.so` and the compiler's builtins. A program of `apps/` is linked by cargo against `libos.so` (`apps/build.rs`).
@@ -97,23 +104,27 @@ Panics inside the library have no file and line (`-Zlocation-detail=none` on the
 
 ## The system set (DL8 8C, OD527)
 
-A dynamic program of the system set (the daemons; today `clockd`, the others with DL8 8E) runs under `libos.so` and links `rt`, `svc` and `proto`
-statically. Its entry is `rt`'s own (`rt/src/system.rs`, the `system` feature), which calls `app_main`, never `__libos_start_main`: the C library's signal
-thread, descriptor table and working directory are never made for it. What a process has one of is the library's, reached through `LIBOS_SYSTEM`
+A dynamic program of the system set (every daemon of `daemons/`, and the tools of `systools/`) runs under `libos.so` and links `rt`, `svc` and `proto`
+statically (the `system` feature of `rt`). A daemon and `sh` enter at `rt`'s own `_start` (`rt/src/system.rs`), which calls `app_main`, never
+`__libos_start_main`: the C library's signal thread, descriptor table and working directory are never made for them. `ping` and `netinfo` start as C
+programs do, so that their standard streams are the library's descriptors: `app_main` asks for its `/svc` handle (`__libos_sys_namespace`), then calls
+`__libos_start_main`, and writes through `os`. Their own calls of the network service are outside the library's signal machinery, so such a tool installs no
+handler and uses no cancellation. What a process has one of is the library's, reached through `LIBOS_SYSTEM`
 (declared by `rt::system_surface!`, defined by the crate `rtcore`, which does not depend on the C library):
 
 | name | what it is |
 |---|---|
 | `__libos_sys_alloc`, `__libos_sys_free`, `__libos_sys_realloc` | the process's heap (`rt::heap`), the program's global allocator; null is no memory |
 | `__libos_sys_startup` | moves out the startup message the loader read (an `rt::startup::Env` of the same build), once |
+| `__libos_sys_namespace` | the handle of a namespace entry of the held startup message, asked before the C start takes the message (`ping`, `netinfo`) |
 | `__libos_sys_libsys_base` | where `libsys.so` is mapped, for the program's own table of entry points |
 | `__libos_sys_panic` | `rt::die`: the `##PANIC` line and a `##TRACE` line that names the program's frames as a module; exit 101 |
 
 The program's own `rt` has no thread registry: a program of the system set makes no thread (`rt::tls` is not in its build, so one that needed to would
 not compile, and the surface would gain the call). It keeps one set of file message buffers for the process, not one per thread.
 
-Held by: `check_pie.py` (`SYSTEM_PROGRAMS`: `libos.so` alone in `DT_NEEDED`, every undefined symbol at `LIBOS_SYSTEM`, `mem*` at `LIBOS_1` apart, and no init or fini array, which nothing would run; and no other module binds
-`LIBOS_SYSTEM`);
+Held by: `check_pie.py` (`SYSTEM_PROGRAMS`: `libos.so` alone in `DT_NEEDED`, every undefined symbol at `LIBOS_SYSTEM`, `mem*` at `LIBOS_1` apart, and no
+init or fini array, which nothing would run; `C_START`, `ping` and `netinfo`, may bind `LIBOS_1` too; no other module binds `LIBOS_SYSTEM`);
 the suite's `a_daemon_linked_dynamically_serves_and_refuses_for_memory` (the panic's `##TRACE` too);
 `check_libos.py` (the names at `LIBOS_SYSTEM` are exactly `rtcore`'s); `alloc_check.py` (`rtcore`'s closure is a root, without the C library).
 

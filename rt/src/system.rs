@@ -22,6 +22,9 @@ struct LibraryHeap;
 // SAFETY: the library's allocator (`rt::heap`, as `rtcore` exports it), which hands a block to one owner until it is freed, aligned as asked.
 unsafe impl GlobalAlloc for LibraryHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if refusing() {
+            return core::ptr::null_mut();
+        }
         // SAFETY: a layout's size and alignment.
         unsafe { __libos_sys_alloc(layout.size(), layout.align()) }
     }
@@ -32,6 +35,9 @@ unsafe impl GlobalAlloc for LibraryHeap {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if refusing() {
+            return core::ptr::null_mut();
+        }
         // SAFETY: as the contract of `GlobalAlloc::realloc`.
         unsafe { __libos_sys_realloc(ptr, layout.size(), layout.align(), new_size) }
     }
@@ -39,6 +45,26 @@ unsafe impl GlobalAlloc for LibraryHeap {
 
 #[global_allocator]
 static HEAP: LibraryHeap = LibraryHeap;
+
+/// FA13's negative control (`netd`, never in a shipped image): while set, this program's allocator refuses every allocation, as the static
+/// heap does.
+#[cfg(feature = "fault-alloc-refuse-every")]
+pub(crate) static FAULT_REFUSE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn refusing() -> bool {
+    #[cfg(feature = "fault-alloc-refuse-every")]
+    return FAULT_REFUSE.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "fault-alloc-refuse-every"))]
+    false
+}
+
+/// [`crate::startup::namespace`].
+pub(crate) fn namespace(prefix: &[u8]) -> Option<u64> {
+    // SAFETY: `prefix` is readable for its length.
+    let h = unsafe { __libos_sys_namespace(prefix.as_ptr(), prefix.len()) };
+    (h != 0).then_some(h)
+}
 
 /// The startup message, moved out of the library, whose heap it is on and this program's too.
 pub(crate) fn startup() -> Result<Env, EnvError> {

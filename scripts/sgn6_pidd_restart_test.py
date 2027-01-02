@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SGN6 item 7 (OD476): if the process server dies, `init` ends the sessions and the services and starts them again.
 
-Boots the `repl` kernel and types `pidd-restart` at init's test prompt: initdemo then runs init's own supervision (`daemons/src/init_stack.rs`)
+Boots the `repl` kernel and types `pidd-restart` at init's test prompt: initdemo then runs init's own supervision (`sysinit/src/init_stack.rs`)
 and kills `pidd` once twelve processes run, which the script brings about with a pipeline. Expectations are derived from OD476, not from a run:
 
   * the first session works, and its programs have PIDs;

@@ -8,7 +8,7 @@ test=netd_out_of_memory_refuses_and_lives
 features=$1
 export OS_SUITE_ONLY=$test
 scripts/user_cargo.sh build
-scripts/user_cargo.sh -C daemons build -p daemons --features "$features"
+LIBOS_SO="$PWD/target/user/riscv64gc-unknown-riscv-os/debug/libos.so" scripts/user_cargo.sh -C daemons build -p daemons --features "$features"
 # (cargo puts an already built feature variant back with its old mtime, which `kernel/build.rs` watches: without this the kernel could keep the
 # `netd` of the boot before)
 touch target/user/riscv64gc-unknown-riscv-os/debug/netd target/user/riscv64gc-unknown-riscv-os/debug/suite

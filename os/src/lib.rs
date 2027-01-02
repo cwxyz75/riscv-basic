@@ -20,7 +20,7 @@ pub use net::*;
 #[cfg(target_os = "riscv-os")]
 pub use sys::*;
 
-#[cfg(target_os = "riscv-os")]
+#[cfg(all(target_os = "riscv-os", not(feature = "foreign-runtime")))]
 mod dynamic;
 
 /// The program's body: `os::entry!(run)`, where `fn run(args: os::Args) -> i32` answers the exit status. The library's start

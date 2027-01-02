@@ -4244,6 +4244,44 @@ fn relay(tag: &str, out: &[u8]) {
     }
 }
 
+/// DL8 8E: `ping` and `netinfo`, the system set's tools that start as C programs, run from the boot image: each finds the stack through the `/svc`
+/// handle it asks of the library before its start, and says its line on the descriptor it was given (`systools/src/tool.rs`).
+pub fn net_ping_and_netinfo_run_as_programs() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s8: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let (code, out) = run_with_svc(&mut f, b"bin/netinfo", &[b"netinfo"], vec![], 10_000)?;
+        ensure_eq!(code, 0, "netinfo exits 0");
+        ensure!(
+            out.starts_with(b"netinfo: addr=10.0.2.15 mask=255.255.255.0 gateway=10.0.2.2 "),
+            "netinfo said {}",
+            alloc::string::String::from_utf8_lossy(&out)
+        );
+        // (the first echo may go before the link is up and the gateway's address is known)
+        let (code, out) = run_with_svc(
+            &mut f,
+            b"bin/ping",
+            &[b"ping", b"-c", b"3", b"10.0.2.2"],
+            vec![],
+            15_000,
+        )?;
+        let text = alloc::string::String::from_utf8_lossy(&out);
+        ensure_eq!(code, 0, "ping exits 0: {}", text);
+        ensure!(
+            text.contains("ping: reply from 10.0.2.2 ") && text.contains("ping: 3 sent, "),
+            "ping said {}",
+            text
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// `fetch` against the host's own HTTP server (10.0.2.2, at the port the kernel line names: T195; started by the harness): the digest of a 256 KiB file comes out
 /// the same as the host computed, by address, by name through the harness's DNS server (A, CNAME, a dropped first query that
 /// the resolver retries), and the failure exits: 404, no such name, connection refused.

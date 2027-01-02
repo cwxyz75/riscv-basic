@@ -7,5 +7,7 @@
 # 2027-01-02 (DL8 8D, ordinary programs, `ctest` and the ports dynamic): debug 22773760, release 15790080, measured, plus 512 KiB.
 # 2027-01-02 (DL9 9A, the protocol-change test's files in every kernel that runs the suite: a second `libos.so` and `memfsd` with the file protocol
 # changed, built optimised for size, and the stored `dyncat`; 1.4 MiB): debug 23879680, release 16896000, measured, plus 512 KiB.
-debug 24403968
-release 17420288
+# 2027-01-02 (DL8 8E merged with it, the system set dynamic: every daemon but `init`, `sh`, `ping`, `netinfo`): debug 21385216, release 15335424, measured,
+# plus 512 KiB (8E alone, before 9A: 19992576 and 13946880).
+debug 21909504
+release 15859712

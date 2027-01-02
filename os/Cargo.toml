@@ -10,5 +10,9 @@ falloc = { path = "../falloc" }
 # A program on `os` is dynamic (`libos.so` is its interpreter): its closure is `os` and `falloc` alone, and this crate brings the entry, the allocator
 # and the panic handler.
 
+[features]
+# A program that brings an allocator and a panic handler of its own (`systools`, DL8 8E, whose `rt` does): neither is made here.
+foreign-runtime = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("riscv-os"))'] }
