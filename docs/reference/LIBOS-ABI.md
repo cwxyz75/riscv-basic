@@ -49,11 +49,38 @@ A program's entry calls `__libos_start_main(main)` once, with nothing of the lib
 bundle, sets up the environment, the descriptor table (0 to 2 are never empty) and signals, calls `main(argc, argv, envp)` and `exit`s with its answer. A
 second call ends the process. The startup message arrives once: what reads it before the start (the loader) leaves it with `rt::startup::hold`.
 
+In a dynamic program the call also runs the init arrays, once the library is set up and before `main`, and `exit` runs the fini arrays after the
+`atexit` handlers ("The loader").
+
 A dynamic program's `_start` is only that call (`crt1` for C, `os::entry!` for Rust). A static program's entry is `rt`'s, which calls the same code.
 A dynamic C module is linked with `libos.so` and then, as a static archive, the compiler's builtins (`__multi3`, quad-precision arithmetic), which the library
 does not export (`scripts/build_dynamic.py`).
 
 Panics inside the library have no file and line (`-Zlocation-detail=none` on the library's build): the `##TRACE` line says where.
+
+## The loader
+
+`libos.so` is the interpreter of a dynamic program (`PT_INTERP`). Its starter maps and relocates it as any static PIE and gives it two roles:
+`ProgramImage` (the program, from its first byte) and `LoaderService` (`proto::ldsvc`). It runs on the process's one thread before any code of the
+program (`libos/src/loader.rs`; the pure half is the crate `dynload`).
+
+- **What it maps.** The program, then the `DT_NEEDED` closure, breadth-first, each library asked of the service by its bare name. `libos.so` and
+  `libsys.so` are there already and never asked for. A program with no `LoaderService` loads nothing else. Code and read-only data are mapped from
+  the image itself (so they are shared); data and RELRO are new memory, read from it. Every image is mapped with `MAY_WAIT`.
+- **Binding.** Symbols are searched in the program, the libraries in load order, `libos.so`, `libsys.so`; a versioned reference binds only to its
+  version. Every relocation is made at load. There is no interposition on the library's own calls (`-Bsymbolic`).
+- **RELRO** is mapped again through a handle without WRITE before any code of the program runs: the mapping cannot be made writable, and no handle of
+  its memory is left.
+- **TLS.** The program and its libraries have static TLS, in load order, the program first; each thread is made with every module's initial image.
+- **Init and fini.** The program's `DT_PREINIT_ARRAY`, then each module's `DT_INIT_ARRAY` after those of what it needs, the program last, each called
+  with `argc`, `argv`, `envp`; the fini arrays at `exit` (a return from `main` included), in the reverse order, each from its end, each function once,
+  of the modules whose turn to initialise has come. Not run by `_exit`. `DT_INIT` and `DT_FINI` are refused.
+- **A load that fails** (a library not served, a symbol or a version missing, a module the loader refuses, no memory) ends the process with exit
+  status -3004 (`rt::EXIT_LOAD_FAILED`; the C library's `wait` shows 127), and `##LOAD <module>: <reason>` on the debug output. For any reason but
+  memory the program's standard error also gets `<program>: cannot load: <module>: <reason>`. No code of the program or its libraries has run. The standard
+  error line needs the library's own start; if that cannot be had (a job with no room left), the status is the start's and only `##LOAD` is said.
+- **`##TRACE`** writes a return address in the program or a library of it as `<module>+<link address>`; the program's name there is the base name of `argv[0]`, so a
+  program started under another name than its file's has its addresses unnamed.
 
 ## What every process pays
 

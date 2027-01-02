@@ -2822,6 +2822,10 @@ fn set_thread_pointer(tp: usize) {
 /// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
 pub const EXIT_ABI_MISMATCH: i32 = -3003;
 
+/// The exit code of a dynamic program whose load failed (DL1): a library not found, a symbol or a version missing, no memory. Beside [`EXIT_ABI_MISMATCH`],
+/// outside the ranges libc reads as a signal.
+pub const EXIT_LOAD_FAILED: i32 = -3004;
+
 /// The ABI note (AC1b, `abi::version`): the version pair this program was built against, as a standard ELF note in the section the linker scripts
 /// collect into a `PT_NOTE`. Every program links `rt`, so every program carries it; the kernel's loader and `rt::spawn` read it from the file.
 #[repr(C, align(4))]
@@ -2846,7 +2850,7 @@ fn print_trace() {
         static __ehdr_start: u8;
     }
     let base = core::ptr::addr_of!(__ehdr_start) as usize;
-    let mut line = Buf::<{ 32 * 20 }>::new();
+    let mut line = Buf::<{ 32 * 32 }>::new();
     let _ = write!(
         line,
         "##TRACE rt_start={:#x} app_main={:#x}",
@@ -2856,7 +2860,16 @@ fn print_trace() {
     let mut n = 0;
     trace::walk(trace::frame_pointer(), &mut |ra| {
         if n < 24 {
-            let _ = write!(line, " {:#x}", ra.wrapping_sub(base));
+            // (DL1: an address in a module of a dynamic program is that module's; any other is this program's, `libos.so` there)
+            let _ = match trace::module_of(ra) {
+                Some(m) => write!(
+                    line,
+                    " {}+{:#x}",
+                    core::str::from_utf8(m.name).unwrap_or("?"),
+                    ra.wrapping_sub(m.base)
+                ),
+                None => write!(line, " {:#x}", ra.wrapping_sub(base)),
+            };
             n += 1;
         }
     });

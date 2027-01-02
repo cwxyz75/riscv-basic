@@ -310,6 +310,54 @@ extern "C" {
     static __ehdr_start: u8;
 }
 
+/// The static modules a dynamic loader found (DL1): their number (0: none, the executable's own `PT_TLS` stands) and where their images are. Set once,
+/// before the process has a second thread ([`adopt_static`]).
+static LOADED: AtomicPtr<Image> = AtomicPtr::new(core::ptr::null_mut());
+static LOADED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// The static modules, in id order (id 1 first): what a dynamic loader set, else the executable's own.
+fn statics() -> impl Iterator<Item = Image> + Clone {
+    let n = LOADED_COUNT.load(Ordering::Acquire);
+    let loaded: &'static [Image] = if n == 0 {
+        &[]
+    } else {
+        // SAFETY: `adopt_static` leaked this many images and stored the pointer before the count.
+        unsafe { core::slice::from_raw_parts(LOADED.load(Ordering::Acquire), n) }
+    };
+    let own = if n == 0 { executable() } else { None };
+    own.into_iter().chain(loaded.iter().copied())
+}
+
+/// The static TLS a dynamic loader found (DL1): `modules` in load order, each with its initial image, which lives as long as the process and is
+/// relocated already. The calling thread is given a block laid out by them, in place of the one it entered with (which held no module's).
+///
+/// # Safety
+/// The caller is the process's one thread, no code that uses thread-local storage has run, each `at` is readable for its module's `filesz`, and this
+/// is called once.
+#[cfg(feature = "heap")]
+pub unsafe fn adopt_static(
+    modules: impl Iterator<Item = (Module, *const u8)>,
+) -> Result<(), falloc::NoMemory> {
+    let mut images: falloc::FVec<Image> = falloc::FVec::new();
+    for (module, at) in modules {
+        images.try_push(Image { module, at })?;
+    }
+    let n = images.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let images = images.leak();
+    LOADED.store(images.as_mut_ptr(), Ordering::Release);
+    LOADED_COUNT.store(n, Ordering::Release);
+    let arg = current().map_or(0, |t| (*t.as_ptr()).start_arg);
+    let t = new_thread()?;
+    (*t).start_arg = arg;
+    (*t).entry = true;
+    retire_entry_thread();
+    set_thread_pointer(tp_of(t));
+    Ok(())
+}
+
 /// The executable's TLS module, from its own program headers. A program whose `PT_TLS` makes no sense cannot run.
 fn executable() -> Option<Image> {
     let ehdr = core::ptr::addr_of!(__ehdr_start);
@@ -336,7 +384,7 @@ fn executable() -> Option<Image> {
 impl Registry {
     /// Every module, in id order (id 1 first).
     fn modules(&self) -> impl Iterator<Item = Image> + Clone + '_ {
-        executable().into_iter().chain(self.added.iter().copied())
+        statics().chain(self.added.iter().copied())
     }
 
     /// Put `t` on the list.
@@ -534,7 +582,7 @@ extern "C" fn entered(mem: *mut u8, ctx: *const u8) -> ! {
     let mem = mem.wrapping_add((mem as usize).wrapping_neg() & (entry.layout.align - 1));
     // SAFETY: as above; the layout is the static modules'.
     let t = unsafe {
-        let t = init_block(mem, &entry.layout, executable().into_iter());
+        let t = init_block(mem, &entry.layout, statics());
         (*t).start_arg = entry.arg;
         (*t).entry = true;
         t
@@ -570,7 +618,7 @@ fn no_memory() -> ! {
 
 /// The start of a thread that entered at the program's entry with no `tp`: its block on its own stack, `arg` its start argument, then `then`.
 pub(crate) fn enter(arg: usize, then: extern "C" fn() -> !) -> ! {
-    let Some(layout) = layout_of(executable().into_iter()) else {
+    let Some(layout) = layout_of(statics()) else {
         crate::println!("##PANIC user program: its thread-local storage does not fit");
         sys::exit(101)
     };
@@ -624,18 +672,14 @@ pub(crate) fn retire_entry_thread() {
 /// module added from now on reaches it. NO_MEMORY if the heap refuses it.
 #[cfg(feature = "heap")]
 pub fn new_thread() -> Result<*mut Tcb, falloc::NoMemory> {
-    let exe = executable();
-    let first = usize::from(exe.is_some());
+    let first = statics().count();
     let (count, layout) = {
         let reg = THREADS.lock();
         (reg.modules().count(), layout_of(reg.modules()))
     };
     let layout = layout.ok_or(falloc::NoMemory)?;
     // (modules are only ever added, so the first `count` stay what they were: each is read under the lock, and the block filled outside it)
-    let modules = (0..count).map(move |i| match exe {
-        Some(exe) if i == 0 => exe,
-        _ => THREADS.lock().added[i - first],
-    });
+    let modules = statics().chain((first..count).map(move |i| THREADS.lock().added[i - first]));
     let of = core::alloc::Layout::from_size_align(layout.size, layout.align)
         .map_err(|_| falloc::NoMemory)?;
     // SAFETY: the size is not 0 (it holds a `Tcb`).

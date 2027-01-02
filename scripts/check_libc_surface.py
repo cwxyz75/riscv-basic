@@ -455,7 +455,7 @@ def main(argv):
     private = [line.split("@")[0] for line in names(SYMBOLS) if line.endswith("@LIBOS_PRIVATE")]
     local, declared_only = names(LOCAL), names(DECLARED_ONLY)
     exported = {n: what for n, what in exported.items() if n not in local}
-    tests = "".join(open(p).read() for p in glob.glob(os.path.join(ROOT, "libc", "tests", "c", "*.c")))
+    tests = "".join(open(p).read() for p in glob.glob(os.path.join(ROOT, "libc", "tests", "c", "**", "*.c"), recursive=True))
     declared, records = declarations()
     faults = judge(exported, declared, private, declared_only, tests) + unlisted(records) + stale(header_values())
     for f in faults:

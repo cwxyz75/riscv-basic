@@ -121,3 +121,12 @@ unversioned definition ahead in search order does not interpose on it (glibc and
 is built (not `init/build.rs`: cargo links only what rustc makes, and a build script also runs where there is no library), makes `bin/cdyn`, `lib/libdyna.so`, `lib/libdynb.so` and
 `bin/oshello-dyn`, and holds them to `check_pie.py --fixtures`. `cdyn` must print `libc/tests/c/dyn/cdyn.expected`, which is what a host's own loader prints: slice 1D's suite test
 compares it. In the boot image a shared object other than `libos.so` carries no ABI note.
+
+**2027-01-02 (slice 1D, the loader: OD524).** `libos/src/loader.rs` over `dynload`; the contract is LIBOS-ABI "The loader". The suite's tests are the
+`a_dynamic_*`, `a_missing_library_*`, `a_program_loads_only_*`, `relro_cannot_*`, `a_librarys_thread_local_*` and `a_load_refused_*` ones, with the
+programs `dyntest` and `dynmissing` (`libc/tests/c/dyn/`). Closes with the epic's smoke.
+- **For 1E's wiring and DL8:** the suite starts dynamic programs with the boot-image service on a thread of its own and `rt::spawn::set_interpreter`;
+  a launcher started by `sessiond` starts them with `memfsd`'s.
+- **Not measured in 1D** (the plan's private-page and risk notes): the shared lock of libos's VMO family, and spawn time of a dynamic program
+  (`spawn_bench.py` times static programs in the interactive session): there are no dynamic programs there until DL8, which measures both.
+- **For DL7:** the loader keeps the module list nowhere: `dlopen` needs it kept (the objects, bases and TLS slots `load` builds).

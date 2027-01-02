@@ -58,6 +58,7 @@ mod sigthread;
 mod socket;
 mod spawn;
 mod start;
+pub use start::set_module_arrays;
 mod stdio;
 mod stdlib;
 mod string;

@@ -12,3 +12,7 @@ crate-type = ["staticlib"]
 [dependencies]
 rt = { path = "../rt", features = ["heap", "bundle"] }
 oslibc = { path = "../libc" }
+dynload = { path = "../dynload" }
+falloc = { path = "../falloc" }
+kshared = { path = "../kshared" }
+proto = { path = "../proto" }

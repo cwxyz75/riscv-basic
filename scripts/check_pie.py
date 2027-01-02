@@ -224,8 +224,9 @@ def problems(d, stats=False):
 
 
 class Fixture:
-    def __init__(self, needed, program=False, init=True, fini=True, tls=False, relocs=(), imports=()):
+    def __init__(self, needed, program=False, init=True, fini=True, tls=False, relocs=(), imports=(), versions=(b"LIBOS_1",)):
         self.needed, self.program, self.init, self.fini, self.tls, self.relocs, self.imports = needed, program, init, fini, tls, relocs, imports
+        self.versions = list(versions)
 
 
 R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64, R_RISCV_TLS_TPREL64 = 2, 5, 7, 9, 11
@@ -236,6 +237,10 @@ R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64, R_RIS
 FIXTURES = {
     "libdyna.so": Fixture([b"libos.so"], tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
     "libdynb.so": Fixture([b"libdyna.so", b"libos.so"], relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
+    # the loader's tests' programs: `dyntest` also binds a test hook of `libos.so`, and `dynmissing` needs a library that is shipped nowhere
+    "dynversion": Fixture([b"libdyna.so", b"libos.so"], program=True, fini=False),
+    "dyntest": Fixture([b"libdyna.so", b"libos.so"], program=True, init=False, versions=[b"LIBOS_1", b"LIBOS_PRIVATE"]),
+    "dynmissing": Fixture([b"libgone.so", b"libos.so"], program=True, fini=False),
     "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_TPREL64),
                     # (the compiler's builtins are linked in statically, and must not take `mem*` from the library)
                     imports=(b"memcpy",)),
@@ -260,8 +265,8 @@ def fixture_problems_of(name, data, want):
         bad.append(f"its interpreter is {interp}")
     if needed != want.needed:
         bad.append(f"DT_NEEDED is {needed}, want {want.needed}")
-    if versions != [b"LIBOS_1"]:
-        bad.append(f"the version needs of libos.so are {versions}, want [b'LIBOS_1']")
+    if sorted(versions) != want.versions:
+        bad.append(f"the version needs of libos.so are {versions}, want {want.versions}")
     soname = string(tags[DT_SONAME]) if DT_SONAME in tags else None
     if not want.program and soname != name.encode():
         bad.append(f"DT_SONAME is {soname}")

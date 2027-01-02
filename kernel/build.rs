@@ -115,6 +115,10 @@ fn main() {
         // DL1: the dynamic programs (`scripts/build_dynamic.py`): the C one with its two libraries, and `oshello` linked against `libos.so`
         "cdyn",
         "oshello-dyn",
+        // DL1: the dynamic loader's tests' two programs (`libc/tests/c/dyn/`)
+        "dyntest",
+        "dynmissing",
+        "dynversion",
         "libdyna.so",
         "libdynb.so",
     ] {
@@ -141,7 +145,14 @@ fn main() {
             };
         // (and only those are dynamic that are meant to be: `apps/`'s two builds share a binary name, and an interrupted `build_dynamic.py` must not put the
         // dynamic one in the static one's place)
-        if !bytes.is_empty() && !library && dynamic != matches!(name, "cdyn" | "oshello-dyn") {
+        if !bytes.is_empty()
+            && !library
+            && dynamic
+                != matches!(
+                    name,
+                    "cdyn" | "oshello-dyn" | "dyntest" | "dynmissing" | "dynversion"
+                )
+        {
             panic!(
                 "{}: dynamic is {dynamic}, which this program is not meant to be",
                 src.display()
@@ -250,7 +261,7 @@ fn main() {
     std::fs::write(out.join("bootimg.bin"), image).expect("write the boot image");
 }
 
-/// The functions of one program from its linker map: `= <program> <rt_start> <app_main>`, then `<address> <size> <name>` for each symbol of
+/// The functions of one program from its linker map: `= <program> <rt_start> <app_main>` (a module of a dynamic program: `@ <module>`), then `<address> <size> <name>` for each symbol of
 /// `.text`. The map's columns are VMA, LMA, Size and Align (49 characters), and a symbol is indented 16 more; an output section not at all.
 fn add_symbols(out: &mut String, program: &str, map: &str) {
     use std::fmt::Write;
@@ -284,5 +295,8 @@ fn add_symbols(out: &mut String, program: &str, map: &str) {
     }
     if let (Some(start), Some(main)) = (start, main) {
         write!(out, "= {program} {start} {main}\n{rows}").unwrap();
+    } else if !rows.is_empty() {
+        // (DL1: a module of a dynamic program, which has no start of its own: `##TRACE` names it)
+        write!(out, "@ {program}\n{rows}").unwrap();
     }
 }

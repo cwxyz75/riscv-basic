@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build the dynamically linked programs (DL1) and check them: `cdyn`, a C program with two shared libraries of its own (`libc/tests/c/dyn/`), linked against
-`libos.so` with `libc/crt/crt1.S`; and `oshello-dyn`, `apps/oshello` built without the `static` feature. `scripts/user_cargo.sh build` runs this once
+"""Build the dynamically linked programs (DL1) and check them: `cdyn`, a C program with two shared libraries of its own, and the loader's tests' `dyntest`
+and `dynmissing` (`libc/tests/c/dyn/`), linked against `libos.so` with `libc/crt/crt1.S`; and `oshello-dyn`, `apps/oshello` built without the `static` feature. `scripts/user_cargo.sh build` runs this once
 `libos.so` is built; its arguments are cargo's (`--release`). The outputs go
 beside the other programs (`target/user/<target>/<profile>/`), where `kernel/build.rs` takes them for the boot image.
 
@@ -17,7 +17,7 @@ import build_libos  # noqa: E402
 import check_pie  # noqa: E402
 
 ROOT = build_libos.ROOT
-C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn")
+C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn", "dyntest", "dynmissing", "dynversion")
 RUST_OUTPUTS = ("oshello-dyn",)
 # the same set as `init/build.rs`'s `probe_march`: the profile by name, else its mandatory extensions
 MARCH = (
@@ -127,10 +127,16 @@ def build_c(out, work):
     # `DT_NEEDED` alone does not give the order of the constructors)
     a = link("libdyna.so", ["-shared", "-soname=libdyna.so", compile(os.path.join(src, "liba.c")), libos])
     b = link("libdynb.so", ["-shared", "-soname=libdynb.so", compile(os.path.join(src, "libb.c")), a, libos])
-    link("cdyn", [
-        "-pie", "--dynamic-linker=libos.so", "-e", "_start", compile(os.path.join(ROOT, "libc", "crt", "crt1.S")), compile(os.path.join(src, "main.c")),
-        b, a, libos,
-    ])
+    crt1 = compile(os.path.join(ROOT, "libc", "crt", "crt1.S"))
+    program = ["-pie", "--dynamic-linker=libos.so", "-e", "_start", crt1]
+    link("cdyn", [*program, compile(os.path.join(src, "main.c")), b, a, libos])
+    link("dyntest", [*program, compile(os.path.join(src, "dyntest.c")), a, libos])
+    # (linked against a library that is shipped nowhere, and that the boot image does not hold: the load of it fails)
+    gone = link("libgone.so", ["-shared", "-soname=libgone.so", compile(os.path.join(src, "gone.c"))])
+    link("dynmissing", [*program, compile(os.path.join(src, "missing.c")), gone, libos])
+    # (and against a `libdyna.so` that has a versioned symbol the shipped one lacks: the binding of it fails)
+    stub = link("libdynastub.so", ["-shared", "-soname=libdyna.so", "--version-script=" + os.path.join(src, "stub.map"), compile(os.path.join(src, "stub.c"))])
+    link("dynversion", [*program, compile(os.path.join(src, "version.c")), stub, libos])
     return True
 
 

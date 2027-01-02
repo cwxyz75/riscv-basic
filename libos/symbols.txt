@@ -657,6 +657,7 @@ __os_test_depth@LIBOS_PRIVATE
 __os_test_hold@LIBOS_PRIVATE
 __os_test_in_library@LIBOS_PRIVATE
 __os_test_library@LIBOS_PRIVATE
+__os_test_mapping_handles@LIBOS_PRIVATE
 __os_test_parked@LIBOS_PRIVATE
 __os_test_read@LIBOS_PRIVATE
 __os_test_refuse_fork_child@LIBOS_PRIVATE

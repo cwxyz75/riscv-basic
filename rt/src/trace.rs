@@ -7,7 +7,7 @@
 //! the walk reads the interrupted `pc`, `ra` and `s0` from the frame's `ucontext`. Stacks may change on the way (an alternate stack, a
 //! handler's), so the addresses need not rise: a walk is bounded in length instead.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::abi::status::Status;
 use crate::sys;
@@ -89,4 +89,32 @@ pub fn walk_from(ra: usize, fp: usize, f: &mut dyn FnMut(usize)) {
         f(ra);
         fp = up;
     }
+}
+
+/// A module of a dynamic program, for `##TRACE` (DL1): where it is mapped and what it is called.
+pub struct Module {
+    /// Where link address 0 is, and the end of what is mapped.
+    pub base: usize,
+    pub end: usize,
+    pub name: &'static [u8],
+}
+
+static MODULES: AtomicPtr<Module> = AtomicPtr::new(core::ptr::null_mut());
+static MODULE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Name the modules a dynamic loader mapped, once: a return address in one is written as `name+0x<link address>`.
+pub fn set_modules(modules: &'static [Module]) {
+    MODULES.store(modules.as_ptr().cast_mut(), Ordering::Release);
+    MODULE_COUNT.store(modules.len(), Ordering::Release);
+}
+
+/// The module that `at` is in.
+pub fn module_of(at: usize) -> Option<&'static Module> {
+    let n = MODULE_COUNT.load(Ordering::Acquire);
+    if n == 0 {
+        return None;
+    }
+    // SAFETY: `set_modules` was given this many, which live as long as the process.
+    let all = unsafe { core::slice::from_raw_parts(MODULES.load(Ordering::Acquire), n) };
+    all.iter().find(|m| m.base <= at && at < m.end)
 }

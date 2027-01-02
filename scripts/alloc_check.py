@@ -32,6 +32,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALLOW = os.path.join("docs", "reference", "ALLOC-ALLOW.md")
 PACKAGE = "daemons"  # the package whose closure is checked
+LOADER = "dynload"  # (DL1) the loader's crate, a second root
 EXEMPT = "falloc"  # the one crate that may declare `extern crate alloc`
 SKIP_CFG = re.compile(r"^cfg\(\s*(?:(?:loom|shuttle)|any\(\s*(?:loom|shuttle)(?:\s*,\s*(?:loom|shuttle))*\s*,?\s*\))\s*\)$")
 SKIP_TARGETS = ("loom", "shuttle")  # a `[target.'cfg(...)'.dependencies]` table that names one of these is not linked into the user target
@@ -663,6 +664,17 @@ def check(root, report=False, registry=None, strict=False):
         if hatch:
             errs.append("crate `%s` uses `into_box`, `from_box` or `try_to_vec` (%s): they hand out `alloc` types" % (c, rel(hatch[0])))
 
+    # (DL1) the second root: the dynamic loader, which runs in the start of every dynamic program. Its pure half is the crate `dynload` and all it links;
+    # the other half is `libos/src` (`libos` also holds the C library, which may allocate, so its dependencies are not walked).
+    if LOADER in ws.crates:
+        for c in sorted(ws.closure(LOADER)[0]):
+            if c != EXEMPT and scan(rust_files(os.path.join(ws.crates[c]["dir"], "src")))[0]:
+                errs.append("crate `%s` links alloc and is in the loader's closure: convert it to `falloc`" % c)
+    alloc = scan(rust_files(os.path.join(root, "libos", "src")))[0]
+    if alloc:
+        errs.append("the loader's own file %s links alloc: use `falloc`" % rel(alloc[0]))
+    ws.closure(PACKAGE)  # (the third-party requests below are the daemons' closure's)
+
     # 2. the daemons' own files
     pdir = ws.crates[PACKAGE]["dir"]
     bins = sorted(rust_files(os.path.join(pdir, "src", "bin")))
@@ -801,6 +813,12 @@ def build(root, fault=None):
             f.write(text)
 
     members = ["daemons", "falloc", "good", "bad", "gated"]
+    if fault == "loader-crate":
+        members.append("dynload")
+        w("dynload/Cargo.toml", '[package]\nname = "dynload"\nversion = "0.1.0"\n\n[dependencies]\nbad = { path = "../bad" }\n')
+        w("dynload/src/lib.rs", "#![no_std]\n")
+    if fault == "loader-file":
+        w("libos/src/loader.rs", "use alloc::vec::Vec;\n")
     w("Cargo.toml", "[workspace]\nmembers = [%s]\n" % ", ".join('"%s"' % m for m in members))
     lock = LOCK
     deps = '\ngood = { path = "../good" }\nfalloc = { path = "../falloc" }\ntp = { version = "1", default-features = false }\n'
@@ -919,6 +937,8 @@ def self_test():
 
     expect(None, None)  # the clean tree passes: prose, strings, `core::alloc`, a `cfg(loom)` dependency, a dev-dependency and an unset feature are nothing
     expect("alloc-crate", "crate `bad` links alloc")
+    expect("loader-crate", "in the loader's closure")
+    expect("loader-file", "the loader's own file")
     expect("not-loom", "names loom or shuttle in a form")  # `cfg(not(loom))` is linked: refused, not skipped (only `cfg(loom)`, `cfg(shuttle)` and `any` of them are)
     expect("ghost", "not a workspace member")
     expect("tp-features", "[direct: default-features=off features=std]")
