@@ -90,8 +90,8 @@ pub unsafe extern "C" fn lsearch(
 
 #[repr(C)]
 pub struct Entry {
-    key: *mut c_char,
-    data: *mut c_void,
+    pub(crate) key: *mut c_char,
+    pub(crate) data: *mut c_void,
 }
 
 struct HTable {
@@ -342,8 +342,8 @@ pub unsafe extern "C" fn tdestroy(root: *mut c_void, free_node: unsafe extern "C
 
 #[repr(C)]
 pub struct IoVec {
-    base: *mut c_void,
-    len: usize,
+    pub(crate) base: *mut c_void,
+    pub(crate) len: usize,
 }
 
 /// The vector as the pairs of `(address, length)` the kernel's vectored calls take (the layout of `IoVec` is theirs).

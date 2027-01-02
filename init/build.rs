@@ -229,6 +229,8 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
         "ctests",
         &[
             Path::new(dir).join("../libc/tests/c/transcript.c"),
+            // (the headers' layouts, asserted at compile time: `scripts/check_libc_surface.py`)
+            Path::new(dir).join("../libc/tests/c/layout.c"),
             Path::new(dir).join("../libc/tests/c/sockets.c"),
             Path::new(dir).join("../libc/tests/c/sockets_threads.c"),
             Path::new(dir).join("../libc/tests/c/mount.c"),

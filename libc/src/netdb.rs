@@ -19,14 +19,14 @@ const AI_NUMERICHOST: c_int = 4;
 
 #[repr(C)]
 pub struct AddrInfo {
-    ai_flags: c_int,
-    ai_family: c_int,
-    ai_socktype: c_int,
-    ai_protocol: c_int,
-    ai_addrlen: u32,
-    ai_addr: *mut c_void,
-    ai_canonname: *mut c_char,
-    ai_next: *mut AddrInfo,
+    pub(crate) ai_flags: c_int,
+    pub(crate) ai_family: c_int,
+    pub(crate) ai_socktype: c_int,
+    pub(crate) ai_protocol: c_int,
+    pub(crate) ai_addrlen: u32,
+    pub(crate) ai_addr: *mut c_void,
+    pub(crate) ai_canonname: *mut c_char,
+    pub(crate) ai_next: *mut AddrInfo,
 }
 
 fn parse_server(s: &[u8]) -> Option<([u8; 4], u16)> {

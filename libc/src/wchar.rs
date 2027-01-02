@@ -10,9 +10,9 @@ use core::ffi::{c_char, c_int, c_uint};
 /// how many).
 #[repr(C)]
 pub struct MbState {
-    bytes: [u8; 4],
-    len: u8,
-    _pad: [u8; 3],
+    pub(crate) bytes: [u8; 4],
+    pub(crate) len: u8,
+    pub(crate) _pad: [u8; 3],
 }
 
 impl MbState {

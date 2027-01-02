@@ -638,21 +638,22 @@ impl Drop for Room {
 }
 
 /// `struct signalfd_siginfo`.
-#[repr(C)]
+// (aligned as the header's, whose later fields are `uint64_t`)
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
-struct Siginfo {
-    signo: u32,
-    errno: i32,
-    code: i32,
-    pid: u32,
-    uid: u32,
-    fd: i32,
-    tid: u32,
-    band: u32,
-    overrun: u32,
-    trapno: u32,
-    status: i32,
-    rest: [u8; 84],
+pub(crate) struct Siginfo {
+    pub(crate) signo: u32,
+    pub(crate) errno: i32,
+    pub(crate) code: i32,
+    pub(crate) pid: u32,
+    pub(crate) uid: u32,
+    pub(crate) fd: i32,
+    pub(crate) tid: u32,
+    pub(crate) band: u32,
+    pub(crate) overrun: u32,
+    pub(crate) trapno: u32,
+    pub(crate) status: i32,
+    pub(crate) rest: [u8; 84],
 }
 
 const SIGINFO_BYTES: usize = core::mem::size_of::<Siginfo>();
@@ -844,15 +845,15 @@ pub extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Timespec {
-    sec: i64,
-    nsec: i64,
+    pub(crate) sec: i64,
+    pub(crate) nsec: i64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Itimerspec {
-    interval: Timespec,
-    value: Timespec,
+    pub(crate) interval: Timespec,
+    pub(crate) value: Timespec,
 }
 
 fn ns_of(t: Timespec) -> Option<u64> {

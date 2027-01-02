@@ -1460,7 +1460,7 @@ const FD_SETSIZE: usize = 1024;
 /// A set as `select` sees it: the words at the pointer, as many as `n` reaches.
 #[repr(C)]
 pub struct FdSet {
-    bits: [u64; FD_SETSIZE / 64],
+    pub(crate) bits: [u64; FD_SETSIZE / 64],
 }
 
 #[no_mangle]
@@ -1548,8 +1548,8 @@ const EXCLUSIVE_OK: u32 =
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EpollEvent {
-    events: u32,
-    data: u64,
+    pub(crate) events: u32,
+    pub(crate) data: u64,
 }
 
 #[no_mangle]
