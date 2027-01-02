@@ -586,7 +586,7 @@ fn ran_asids(removed: &ksys::RemovedProc) -> kcore::asid::AsidSnapshot {
 /// Free the memory of a process that is gone from the table (L19). **No big kernel lock**: the process is private to this thread (nothing can fault in
 /// its space, no call can name it), so what is left is the memory locks, taken for one chunk of at most `TEARDOWN_CHUNK` pages at a time and let go
 /// between chunks, which are switch points even for a caller whose trap left interrupts off, so that no section is proportional to what the process
-/// mapped or owned. Each chunk is shot down before its locks are let go (TLB2).
+/// mapped or owned. Each chunk is shot down in the section that unmapped it, with interrupts off (TLB2, a dying space).
 #[inline(never)]
 pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
@@ -713,8 +713,10 @@ fn teardown_mappings(
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
-    // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
-    // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
+    // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section (X6: the hart cannot change under the
+    // shootdown). No hart translates through a dead space (no thread is left to run in it, and its ASIDs are reused only after the cell goes back), so
+    // the shootdown is owed before that and before the tables are freed, not before a data frame is (TLB2); the VMOs' references are held until
+    // after it (`Gone`);
     // then a preemption point (X4, KW1: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick is taken)
     irq::window(); // (what came before in this trap is a stretch of its own: B1)
     let mut gone = kcore::aspace::Gone::new();
@@ -766,7 +768,7 @@ fn teardown_user_chunk(
     let mut mem = crate::vmofam::Session::call();
     let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, gone);
     // (DL10, CONCURRENCY rule 8: the lock of a family with a frozen image, which every program comes to, is not held across the flush. The space is
-    // dead, and this chunk has let the lock of every family it left go before this flush already)
+    // dead, so no hart translates through it: a frame another holder frees meanwhile is reached by nobody)
     if crate::vmofam::frozen_family_open() {
         mem.end();
     }
