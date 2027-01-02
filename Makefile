@@ -77,6 +77,8 @@ lint-target:
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
 	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
+	# (DL6: `libos.so`'s package, the same)
+	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
 	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
@@ -1603,6 +1605,8 @@ libc-gap: fetch-third-party
 # Contract-document checks (work item T55): known-stale statements and the decision log's bookkeeping.
 docs-check:
 	python3 scripts/check_docs.py
+	# DL6: the check of `libos.so`'s own rules (the built library is checked by every user build, `scripts/build_libos.py`)
+	python3 -I scripts/check_libos.py --self-test
 	# the shards' name rules agree between the harness and the suite, and every test of the suite runs in exactly one job of each boot (TESTING.md, Budgets)
 	python3 scripts/check_shard_rules.py
 	python3 scripts/check_job_coverage.py

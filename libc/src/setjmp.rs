@@ -19,6 +19,10 @@ core::arch::global_asm!(
     .globl _setjmp
     .globl __os_setjmp_keep
     .globl siglongjmp
+    .type setjmp,@function
+    .type _setjmp,@function
+    .type __os_setjmp_keep,@function
+    .type siglongjmp,@function
 setjmp:
 _setjmp:
     sd zero, {mask_saved}(a0)
@@ -53,6 +57,8 @@ __os_setjmp_keep:
 
     .globl longjmp
     .globl _longjmp
+    .type longjmp,@function
+    .type _longjmp,@function
 siglongjmp:
 longjmp:
 _longjmp:

@@ -1,0 +1,27 @@
+# The global names `rt` and the C library define that `libos.so` keeps local (DL6): with `symbols.txt`, every such name is accounted for, and
+# `scripts/check_libos.py --surface` fails the build on one that is in neither.
+
+# `rt`'s entry and what it calls
+_start
+rt_start
+# the halves of `fork` and `vfork`, and vfork's saved frame
+os_fork_child_entry
+os_fork_child_main
+os_fork_parent
+vfork_prepare
+VFORK_ACTIVE
+VFORK_BUF
+# the targets of the variadic assembly stubs that are no C interface of their own
+vexecl
+vexecle
+vexeclp
+verror
+verror_at_line
+# internal assembly of signals, contexts and jumps
+__os_call_below
+__os_call_on
+__os_context_call
+__os_longjmp_mark
+__os_setjmp_mark
+__os_sigreturn
+__os_sigstub

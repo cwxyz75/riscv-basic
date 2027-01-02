@@ -80,6 +80,7 @@ jobs:
       - run: python3 -I scripts/check_models.py --self-test
       - run: python3 -I scripts/alloc_check.py --self-test
       - run: python3 scripts/ci_changes.py --self-test
+      - run: python3 scripts/check_libos.py --self-test
 
   # CI's QEMU (TEST-TOOLS.md, "CI's QEMU"): the release pinned in .github/actions/install-qemu/build-qemu.sh, built from its tarball
   # and kept in the Actions cache. Every job that boots needs this one and restores the entry (failing if it is not there, never

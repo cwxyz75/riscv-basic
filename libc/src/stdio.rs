@@ -22,6 +22,10 @@ macro_rules! variadic {
             ".globl ",
             $name,
             "\n",
+            // (a function by type: a program may take its address)
+            ".type ",
+            $name,
+            ",@function\n",
             $name,
             ":\n",
             "    addi sp, sp, -80\n",
@@ -45,6 +49,11 @@ macro_rules! variadic {
             "    ld ra, 0(sp)\n",
             "    addi sp, sp, 80\n",
             "    ret\n",
+            ".size ",
+            $name,
+            ", .-",
+            $name,
+            "\n",
         ));
     };
 }

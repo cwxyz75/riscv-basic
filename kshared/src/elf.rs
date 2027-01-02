@@ -9,7 +9,8 @@
 //!   the `PT_GNU_RELRO` range, which must lie in one): **the loader applies them** (`Image::relocate`) to its copy of the bytes before it maps them, so
 //!   read-only data stays read-only and the program needs no startup code of its own (KERNEL-V1-SPEC amendment 2026-11-23, HD2 as tightened by DL2). A
 //!   relocation of a read-only segment is refused, and so is `DT_TEXTREL`: the toolchain links with `-z text`, which fails a link that would need either.
-//!   No `DT_NEEDED`, no symbol relocations, no `DT_REL`/`DT_JMPREL`. `PT_GNU_RELRO` is recorded (`Image::relro`) and must be one range inside one writable segment.
+//!   What a shared object that needs nothing says of itself is tolerated and not read (DL6, `libos.so`: `DT_SONAME`, `DT_SYMBOLIC`, `DT_VERSYM`, `DT_VERDEF`).
+//!   No `DT_NEEDED`, no `DT_VERNEED`, no symbol relocations, no `DT_REL`/`DT_JMPREL`. `PT_GNU_RELRO` is recorded (`Image::relro`) and must be one range inside one writable segment.
 //! * only `PT_LOAD` segments produce mappings; `PT_GNU_STACK` may not ask for an
 //!   executable stack; other program headers are ignored.
 //! * a segment must lie inside the user half, inside the file, with
@@ -272,6 +273,11 @@ impl Image {
 }
 
 const DT_NULL: u64 = 0;
+const DT_SONAME: u64 = 14;
+const DT_SYMBOLIC: u64 = 16;
+const DT_VERSYM: u64 = 0x6fff_fff0;
+const DT_VERDEF: u64 = 0x6fff_fffc;
+const DT_VERDEFNUM: u64 = 0x6fff_fffd;
 const DT_HASH: u64 = 4;
 const DT_STRTAB: u64 = 5;
 const DT_SYMTAB: u64 = 6;
@@ -599,8 +605,11 @@ fn check_relocations<S: Source + ?Sized>(
             DT_RELRENT => relrent = val,
             // (tolerated and ignored: a static link may leave an empty symbol table and its hash, the flags, the count of relative relocations and an empty
             // `DT_DEBUG`; `DT_TEXTREL` is not among them: it says the loader must write into read-only segments, which it does not do)
+            // (DL6: nor does anything a shared object that needs nothing says of itself: its name, that it binds its own symbols, and the versions it
+            // defines. The versions it would need from another object, `DT_VERNEED`, are not among them)
             DT_HASH | DT_GNU_HASH | DT_STRTAB | DT_SYMTAB | DT_STRSZ | DT_SYMENT | DT_FLAGS
-            | DT_FLAGS_1 | DT_RELACOUNT | DT_DEBUG => {}
+            | DT_FLAGS_1 | DT_RELACOUNT | DT_DEBUG | DT_SONAME | DT_SYMBOLIC | DT_VERSYM
+            | DT_VERDEF | DT_VERDEFNUM => {}
             _ => return Err(ElfError::Dynamic),
         }
     }

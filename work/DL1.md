@@ -92,6 +92,14 @@ know about) is DL9.
 
 **2026-12-20 (OD433).** The startup message already carries DSC2's `Descriptors` role and SGN6's `Process` role: number `ProgramImage` and `LoaderService` beside them. The signal thread (SGN3) must not start before relocation is done, and `exec` (SGN9) starts an image by this loader's path.
 
+**2027-01-02: the slices** (`docs/records/dynlink-plan.md`, which also says what of this ticket's text is out of date).
+- **1A, the crate `dynload`**: pure and host-tested: the dynamic section, GNU hash (and `DT_HASH` for libsys), versions, the relocations, load and init
+  order, static TLS offsets.
+- **1B, `proto::ldsvc`, the two roles and the spawner's half** (needs DL6's 6A).
+- **1C, dynamic programs exist**: `crt1`, the build rules and the fixtures, `check_pie.py`'s dynamic rule (needs 6A).
+- **1D, the loader in libos** (needs 1A, 1B, 1C and DL6's 6C): its own pull request and Fable review.
+- **1E, the loader services** (needs 1B).
+
 **2027-01-02 (slice 1A, `dynload`).** The pure half is the crate `dynload` (parse, lookup, binding, relocation, load and init order, static TLS).
 RISC-V has no `R_RISCV_GLOB_DAT`: a GOT word is `R_RISCV_64`. "A reference to `name@V` binds only to that version" is taken to the letter: an
 unversioned definition ahead in search order does not interpose on it (glibc and musl would let it).
