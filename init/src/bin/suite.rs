@@ -49379,6 +49379,119 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     Ok(())
 }
 
+/// DL4 slice B (OD423, OD517): the checks of one file's two forms of `GETVMO`, on `f`, a connection to it that has READ and EXECUTE (and `plain`: READ and WRITE as the connection has them).
+fn exec_form_of(f: &mut Fs, writable: bool) -> Outcome {
+    let base = Rights::READ.0
+        | rt::abi::rights::FileRights::MAP.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0;
+    let exec = rt::abi::rights::FileRights::EXECUTE.bits();
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    is_file_with(v, base | if writable { Rights::WRITE.0 } else { 0 })?;
+    sys::handle_close(v);
+    // the exec form: EXECUTE and never WRITE, whatever the connection may write; and it maps executable
+    let (x, _, _) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    is_file_with(x, base | exec)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, x, 0, 4096, PF_R | PF_X | MW),
+        "map it to execute",
+    )?
+    .a1;
+    ok(sys::process_unmap(me()?, at as u64), "unmap")?;
+    sys::handle_close(x);
+    // a connection without EXECUTE gets the plain File from either form, and cannot gain the right
+    let mut n = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = n.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    is_file_with(v, base)?;
+    sys::handle_close(v);
+    ensure_eq!(
+        code(n.clone_conn(prt::READ | prt::EXECUTE)),
+        Some(DENIED),
+        "rights only shrink"
+    );
+    n.close();
+    Ok(())
+}
+
+/// The exec Files of `name` in `dir` (a file the server makes a File of its own for) are charged to the asking account until they have gone: a client that closes each goes on
+/// for ever, one that keeps them is refused with QUOTA, and has its room back when it lets go.
+fn exec_files_are_charged(dir: &mut Fs, name: &[u8]) -> Outcome {
+    let lim = svc::Limits {
+        conns: 4,
+        held_bytes: 16 * 1024,
+        inflight: 4,
+        stream_bytes: 0,
+        file_bytes: u32::MAX,
+    };
+    // (the account's connection has the rights of the one it came from, EXECUTE among them)
+    let mut acct = dir
+        .account_same_rights(&lim)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut own = acct
+        .open(name, 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for _ in 0..64 {
+        let (x, _, _) = own.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(x);
+    }
+    let mut held = Vec::new();
+    let mut refused = None;
+    for _ in 0..64 {
+        match own.get_vmo_exec() {
+            Ok((x, _, _)) => held.push(x),
+            Err(e) => {
+                refused = Some(i32::from(e));
+                break;
+            }
+        }
+    }
+    ensure_eq!(
+        refused,
+        Some(pst::QUOTA),
+        "64 kept Files do not fit in 16 KiB"
+    );
+    ensure!(held.len() >= 8, "but some do: {}", held.len());
+    for x in held {
+        sys::handle_close(x);
+    }
+    let (x, _, _) = own.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(x);
+    own.close();
+    acct.close();
+    Ok(())
+}
+
+/// DL4 slice B (OD423, OD517): a connection's EXECUTE right and the exec form of `GETVMO`, at memfsd (a boot-image file, and a file of /tmp) and at fsd (a file of a disk).
+fn get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let want = prt::READ | prt::WRITE | prt::EXECUTE;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, want)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, b"code").map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, true)?;
+    exec_files_are_charged(&mut tmp, b"f")?;
+    let mut bin = root
+        .open(b"bin/hello", 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut bin, false)?;
+    let Some(mut rig) = DiskRig::start("fsdexec")? else {
+        return Ok(());
+    };
+    let (_p, mut disk, _fj) = rig.fsd(&[])?;
+    let mut f = disk
+        .open(b"f", pfl::CREATE, want)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, b"code").map_err(|e| msg_e(e, line!()))?;
+    exec_form_of(&mut f, true)?;
+    exec_files_are_charged(&mut disk, b"f")?;
+    Ok(())
+}
+
 /// T16: what `GetVmo` hands out. A read-only connection gets a handle that cannot write; a writable connection one that can; never COMMIT or a
 /// way to take the file's pages; a file of the boot image is read-only whatever the connection says; an empty file has a page that can be
 /// mapped; a directory has none. And the file's pages are memfsd's job's, given back when the file goes.
@@ -85435,6 +85548,10 @@ pub fn app_main() -> i32 {
             memfsd_gives_each_file_its_own_vmo,
         ),
         (
+            "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
+            get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone,
+        ),
+        (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
         ),
@@ -88458,7 +88575,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 356] = [
+    const SHARD_J: [&str; 357] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -88601,6 +88718,7 @@ pub fn app_main() -> i32 {
         "memfsd_hands_out_programs_the_launcher_can_run",
         "memfsd_gives_each_file_its_own_vmo",
         "memfsd_get_vmo_answers_for_every_regular_file",
+        "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",

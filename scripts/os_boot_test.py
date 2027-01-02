@@ -1643,7 +1643,7 @@ SHARD_J_TESTS = [
     "an_unlinked_file_opened_and_not_yet_streamed_keeps_its_data", "a_kept_handle_keeps_an_unlinked_file_held_and_charged",
     "an_open_whose_stream_is_refused_leaves_the_server_balanced", "a_read_only_open_cannot_make_a_write_stream", "a_duplicate_has_no_commit_resize_or_wait",
     "memfsd_refuses_endpoints_it_cannot_serve_and_orphans", "memfsd_rights_are_checked_op_by_op", "memfsd_unlinked_open_files_live_until_closed",
-    "memfsd_hands_out_programs_the_launcher_can_run", "memfsd_gives_each_file_its_own_vmo", "memfsd_get_vmo_answers_for_every_regular_file",
+    "memfsd_hands_out_programs_the_launcher_can_run", "memfsd_gives_each_file_its_own_vmo", "memfsd_get_vmo_answers_for_every_regular_file", "get_vmo_has_execute_by_the_exec_form_and_the_connections_right_alone",
     "memfsd_a_private_child_lets_the_file_grow_and_be_cut", "a_file_reads_the_same_through_read_write_and_a_shared_mapping", "an_unlinked_mapped_file_keeps_its_data",
     "a_vmo_mapped_by_a_stranger_still_cannot_be_shrunk", "memfsd_holds_each_client_account_to_a_file_bytes_quota", "memfsd_exits_when_every_client_is_gone",
     "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass", "a_creation_short_of_room_takes_no_second_section", "a_call_that_reaps_at_its_send_takes_no_second_section", "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section", "a_thread_joined_at_its_jobs_limit_can_be_made_again", "threads_that_end_together_are_uncharged_one_a_hart_at_most", "a_cpu_timer_set_on_an_ending_thread_fires", "a_threads_cpu_time_never_steps_back_as_it_ends", "job_syscalls_check_handles_rights_and_arguments", "object_get_info_topics",

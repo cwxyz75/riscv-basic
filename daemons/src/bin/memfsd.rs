@@ -13,7 +13,7 @@ use fileserver::{Backend, Kind, Lent};
 use memfs::{AttrType, Error, Limits, NodeId, PagedStore, StoreError, Vmos, ROOT};
 use proto::file::{self, rights as pr, status};
 use proto::startup::Role;
-use rt::abi::rights::{Rights, VmoRights};
+use rt::abi::rights::{FileRights, Rights, VmoRights};
 use rt::abi::status::Status;
 use rt::println;
 use rt::service::{self, Core, Req, Service};
@@ -222,6 +222,8 @@ struct Tree {
     /// no NO_HOLDERS to wait for, so one lender for good, and no more than the number of image files: the bound of what a client can make the server spend on them). It is that
     /// file's bytes only, so a client allowed to read one file learns nothing of another.
     image_lenders: FMap<NodeId, u64>,
+    /// A file's last holder has gone since the handler last asked ([`Backend::take_let_go`]).
+    let_go: bool,
     /// The pager of the /tmp files' growth and its request channel (the port's `PAGER_KEY`), and the port.
     pager: u64,
     requests: u64,
@@ -326,6 +328,8 @@ impl Service for Server {
             t.owner_gone((key & KEY_NODE) as NodeId, (key >> 32) & SOCK_TAG_MASK);
             self.srv.close_dead_sockets();
         }
+        // (a file let go here returns what its exec Files were charged)
+        self.srv.sweep_let_go();
     }
 }
 
@@ -693,15 +697,35 @@ impl Backend for Tree {
             .map_err(|e| err_status(e, 0))
     }
 
-    fn get_vmo(&mut self, node: NodeId, conn_rights: u32, lent: Lent) -> Result<(u64, u64), i32> {
-        // The File's rights: WRITE only on a connection that may write (Q-PXM Q3). A file of the boot image is read-only whatever the connection says.
+    fn exec_makes_file(&mut self, node: NodeId) -> bool {
+        // (an image file's exec form duplicates its lender: nothing is made)
+        matches!(self.fs.kind(node), Ok(memfs::Kind::File))
+    }
+
+    fn exec_files(&mut self, node: NodeId) -> u32 {
+        self.vmo_of(node).map_or(0, exec_out)
+    }
+
+    fn take_let_go(&mut self) -> bool {
+        core::mem::take(&mut self.let_go)
+    }
+
+    fn get_vmo(
+        &mut self,
+        node: NodeId,
+        conn_rights: u32,
+        lent: Lent,
+        exec: bool,
+    ) -> Result<(u64, u64), i32> {
+        // The File's rights: WRITE only on a connection that may write (Q-PXM Q3), and never with EXECUTE. A file of the boot image is read-only whatever the connection says.
         let write = conn_rights & pr::WRITE == pr::WRITE;
         match self.fs.kind(node) {
             Ok(memfs::Kind::Image) => {
                 let (_, len) = self.fs.image_extent(node).unwrap_or((0, 0));
                 // (STR20: what a client holds of a file's VMO is a File, whatever backs it: the lender of the file's copy, which `GETVMO` duplicates and no object is made)
                 let l = self.image_lender(node)?;
-                let d = self.dup(l, Self::lender_rights(true, false))?;
+                let x = if exec { FileRights::EXECUTE.bits() } else { 0 };
+                let d = self.dup(l, Self::lender_rights(true, false) | x)?;
                 Ok((d, len))
             }
             Ok(memfs::Kind::File) => {
@@ -723,6 +747,9 @@ impl Backend for Tree {
                         other => break other.map_err(|e| err_status(e, 0))?,
                     }
                 };
+                if exec {
+                    return Ok((self.exec_file(node)?, len));
+                }
                 // (a duplicate of the connection's own lender, not a new File: the lender counts as a holder from its making, so the file's unused grant goes back when the last
                 // holder leaves, and `GETVMO` costs the server no object)
                 let l = self
@@ -764,6 +791,15 @@ impl Backend for Tree {
             .attr_remove(node, name)
             .map_err(|e| err_status(e, name.len()))
     }
+}
+
+/// The kernel's count of what can run the bytes of VMO `v` (Files with EXECUTE and executable mappings).
+fn exec_out(v: u64) -> u32 {
+    let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+    if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
+        return u32::MAX;
+    }
+    u32::try_from(rt::abi::info::VmoInfo::from_bytes(&buf).exec_out).unwrap_or(u32::MAX)
 }
 
 fn page(n: usize) -> usize {
@@ -880,6 +916,25 @@ impl Tree {
         Ok(h)
     }
 
+    /// The File the exec form of `GETVMO` answers for /tmp file `node`: one of its own for each request (the server keeps no handle to it, so that the kernel's
+    /// `exec_out` of the file counts only what clients hold and map). The node is held from here, as for a lender.
+    fn exec_file(&mut self, node: NodeId) -> Result<u64, i32> {
+        let maker = self.file_stream_vmo(node)?;
+        self.hold(node)?;
+        let v = sys::file_create(maker, u64::from(Self::exec_rights()), 0);
+        // (the binding is oneshot: armed again now that something was made from the VMO, and quiet while it lives)
+        self.rearm(NOHOLD_KEY | u64::from(node));
+        if v.status != 0 {
+            return Err(v.status);
+        }
+        Ok(v.a1 as u64)
+    }
+
+    /// READ, MAP, EXECUTE, INSPECT, DUPLICATE and TRANSFER: never WRITE.
+    fn exec_rights() -> u32 {
+        Self::lender_rights(true, false) | FileRights::EXECUTE.bits()
+    }
+
     /// The read lender of boot-image file `node` (STR19): a File over a private child of the image's VMO at the file's **exact** length, made at the first open and kept. Nothing is copied
     /// (the child shares the image's pages and is charged none), and its content size is the length (STR18), so a stream a client makes from a duplicate of the lender, or from the File
     /// `GETVMO` answers, ends at the file's last byte. What a client can see is the child's whole last page: a mapping and `vmo_read` show the bytes past the file, which are the image's
@@ -909,7 +964,11 @@ impl Tree {
             return Err(made.status);
         }
         let child = made.a1 as u64;
-        let v = sys::file_create(child, u64::from(Self::lender_rights(true, false)), 0);
+        // (EXECUTE for the exec form, if the image's handle gave the child it (DL3); every plain duplicate narrows it away. An image file is never written, so
+        // its lender may count as an executor for as long as the server lives)
+        let x =
+            sys::handle_basic(child).map_or(0, |b| b.rights as u32 & FileRights::EXECUTE.bits());
+        let v = sys::file_create(child, u64::from(Self::lender_rights(true, false) | x), 0);
         // (the File holds the child: the server's own handle to it is of no more use)
         sys::handle_close(child);
         if v.status != 0 {
@@ -1116,6 +1175,7 @@ impl Tree {
         self.held.remove(&node);
         self.closing.lower_for(self.held.len());
         self.fs.release(node);
+        self.let_go = true;
     }
 
     /// A connection to `node` has ended: if the file is held, its last holder may be gone. Allocates nothing (`hold` made the room).
@@ -1342,6 +1402,7 @@ pub fn app_main() -> i32 {
                 fs,
                 image_vmo,
                 image_lenders: FMap::new(),
+                let_go: false,
                 pager,
                 requests,
                 port: p.a1 as u64,

@@ -64,7 +64,7 @@ use fsfmt::{DevError, Device, BLOCK};
 use memfs::{Error, Kind};
 use proto::file::{self, op, rights as pr, status};
 use proto::startup::Role;
-use rt::abi::rights::{Rights, VmoRights};
+use rt::abi::rights::{FileRights, Rights, VmoRights};
 use rt::abi::status::Status;
 use rt::blk::BlkDevice;
 use rt::pipeline::{Backend, Event};
@@ -430,6 +430,8 @@ struct Volume {
     /// What a forwarded open is connected to, and the most rights it may have (`ro` and `sub=` of the mount table).
     base: NodeId,
     allowed: u32,
+    /// A file's last holder has gone since the handler last asked ([`Backend::take_let_go`]).
+    gone: bool,
     /// The wall clock (`/svc/clock`), if the volume manager gave a view of it: file times are the service's time, kept as an
     /// offset to the monotonic clock and re-read every `WALL_RESYNC` ticks. Without it they are nanoseconds since boot.
     /// One request outstanding at most; its token is the tick it was sent at.
@@ -583,6 +585,8 @@ impl Service for Fsd {
             sys::port_unbind(self.srv.link.port(), BLK_KEY);
             sys::port_unbind(self.srv.link.port(), BLK_GONE_KEY);
         }
+        // (a file let go here returns what its exec Files were charged)
+        self.srv.sweep_let_go();
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
@@ -608,6 +612,8 @@ impl Service for Fsd {
 
     fn tick(&mut self) {
         self.srv.backend.retry_frees();
+        // (a writeback that let a file go, in this pass or in a request's: its exec Files' charges go back)
+        self.srv.sweep_let_go();
         self.report_to_memd(false);
         if let Some(t) = self
             .srv
@@ -1014,6 +1020,20 @@ impl Volume {
         base | (u32::from(read) * Rights::READ.0) | (u32::from(write) * Rights::WRITE.0)
     }
 
+    /// The File the exec form of `GETVMO` answers: one of its own for each request, with READ, MAP, EXECUTE, INSPECT, DUPLICATE and TRANSFER and never WRITE.
+    /// The server keeps no handle to it, so that the kernel's `exec_out` of the file counts only what clients hold and map.
+    fn exec_file(&mut self, node: NodeId, len: u64) -> Result<u64, i32> {
+        let maker = self.file_vmo(node, len)?;
+        let rights = Self::lender_rights(true, false) | FileRights::EXECUTE.bits();
+        let v = sys::file_create(maker, u64::from(rights), 0);
+        // (the binding is oneshot: armed again now that something was made from the VMO, and quiet while it lives)
+        let _ = sys::port_rearm(self.port, NOHOLD_KEY | node);
+        if v.status != 0 {
+            return Err(v.status);
+        }
+        Ok(v.a1 as u64)
+    }
+
     /// A duplicate of the lender of kind `write` of `node`, made if the file has none, with the rights of the connection, and the connection counted at it. Nothing is counted if a step fails.
     fn dup_lender(&mut self, node: NodeId, len: u64, read: bool, write: bool) -> Result<u64, i32> {
         let maker = self.file_vmo(node, len)?;
@@ -1133,6 +1153,7 @@ impl Volume {
             sys::handle_close(v);
         }
         self.let_go(node);
+        self.gone = true;
         self.changed();
     }
 
@@ -1768,7 +1789,32 @@ impl FileBackend for Volume {
         }
     }
 
-    fn get_vmo(&mut self, node: NodeId, conn_rights: u32, lent: Lent) -> Result<(u64, u64), i32> {
+    fn exec_makes_file(&mut self, node: NodeId) -> bool {
+        matches!(self.fs.kind(node), Ok(Kind::File))
+    }
+
+    fn exec_files(&mut self, node: NodeId) -> u32 {
+        let Some(&v) = self.kernel.vmos.get(&node) else {
+            return 0;
+        };
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
+            return u32::MAX;
+        }
+        u32::try_from(rt::abi::info::VmoInfo::from_bytes(&buf).exec_out).unwrap_or(u32::MAX)
+    }
+
+    fn take_let_go(&mut self) -> bool {
+        core::mem::take(&mut self.gone)
+    }
+
+    fn get_vmo(
+        &mut self,
+        node: NodeId,
+        conn_rights: u32,
+        lent: Lent,
+        exec: bool,
+    ) -> Result<(u64, u64), i32> {
         // A regular file has a VMO; a directory or a symlink has no bytes to map. The File is a duplicate of the connection's own lender, so that `GETVMO` costs no object (STR20).
         match self.fs.kind(node) {
             Ok(Kind::File) => {}
@@ -1780,6 +1826,10 @@ impl FileBackend for Volume {
             Lent::Read => false,
             Lent::Write => true,
         };
+        if exec {
+            let (len, _) = self.figures_of(node)?;
+            return Ok((self.exec_file(node, len)?, len));
+        }
         let l = self
             .kernel
             .lenders
@@ -2021,8 +2071,9 @@ pub fn app_main() -> i32 {
         next_wall_sync: 0,
         memd: None,
         base: ROOT,
+        gone: false,
         allowed: if readonly {
-            pr::READ | pr::ENUMERATE
+            pr::READ | pr::ENUMERATE | pr::EXECUTE
         } else {
             pr::ALL
         },

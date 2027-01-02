@@ -676,7 +676,11 @@ pub fn start_stack(
     b.give(fs_mine);
     boot_root.close();
     let sh_fs = root
-        .clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE)
+        .clone_conn(
+            proto::file::rights::READ
+                | proto::file::rights::ENUMERATE
+                | proto::file::rights::EXECUTE,
+        )
         .map_err(|e| {
             rt::println!("sessiond: clone of the root failed: {e:?}");
             fs_failed(e)
@@ -689,7 +693,8 @@ pub fn start_stack(
         proto::file::rights::READ
             | proto::file::rights::WRITE
             | proto::file::rights::CREATE
-            | proto::file::rights::ENUMERATE,
+            | proto::file::rights::ENUMERATE
+            | proto::file::rights::EXECUTE,
     );
     b.give(root.ch);
     root.close();

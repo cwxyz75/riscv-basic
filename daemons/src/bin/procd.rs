@@ -990,10 +990,13 @@ impl Procd {
                     sys::handle_close(ep);
                     return self.send(rq, txid, status::NOT_DIRECTORY, 0, &[]);
                 }
-                if req.rights & !rights != 0 {
-                    sys::handle_close(ep);
-                    return self.send(rq, txid, denied, 0, &[]);
-                }
+                let new_rights = match fileserver::account_rights(req.flags, req.rights, rights) {
+                    Ok(r) => r,
+                    Err(st) => {
+                        sys::handle_close(ep);
+                        return self.send(rq, txid, st, 0, &[]);
+                    }
+                };
                 let (Ok(held_bytes), Some(file_bytes)) = (
                     u32::try_from(req.b),
                     file::account_file_bytes(req.payload).and_then(Limits::file_bytes_from_wire),
@@ -1029,7 +1032,7 @@ impl Procd {
                     let (me, scope) = self.view(key);
                     Conn {
                         node,
-                        rights: req.rights,
+                        rights: new_rights,
                         key: 0,
                         size: 0,
                         snap: 0,

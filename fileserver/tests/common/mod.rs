@@ -98,6 +98,14 @@ impl Transport<Conn<u32, ()>> for Model {
         let _ = self.accounts.close(account);
     }
 
+    fn charge_held(&mut self, account: AccountId, bytes: u32) -> Result<(), Refuse> {
+        self.accounts.charge_held(account, bytes)
+    }
+
+    fn release_held(&mut self, account: AccountId, bytes: u32) {
+        self.accounts.release_held(account, bytes);
+    }
+
     fn try_add_conn(
         &mut self,
         ch: u64,
@@ -212,6 +220,9 @@ fn kind_of(k: memfs::Kind) -> Kind {
 /// The handle `get_vmo` hands out (a made-up number: the model has no kernel).
 pub const VMO_HANDLE: u64 = 7777;
 
+/// The handle the exec form hands out.
+pub const EXEC_HANDLE: u64 = 7778;
+
 /// The tree under test, and the simulation of a storage that misses.
 pub struct MemBackend {
     pub fs: memfs::Fs,
@@ -248,6 +259,10 @@ pub struct MemBackend {
     /// The duplicates `connsock` made (`DUP_BASE` and up), each with the node's handle it is a duplicate of.
     pub dups: u64,
     pub dup_of: BTreeMap<u64, u64>,
+    /// The exec Files the kernel would say are held (each exec `get_vmo` adds one; a test takes them away).
+    pub exec_live: u32,
+    /// A file was let go since the handler last asked.
+    pub let_go: bool,
 }
 
 /// The first number `connsock` hands out for a duplicate (a made-up number: the model has no kernel).
@@ -281,6 +296,8 @@ impl MemBackend {
             no_sockets: false,
             dups: 0,
             dup_of: BTreeMap::new(),
+            exec_live: 0,
+            let_go: false,
         }
     }
 
@@ -610,9 +627,31 @@ impl Backend for MemBackend {
             .map_err(|e| err_status(e, 0))
     }
 
-    fn get_vmo(&mut self, node: u32, _conn_rights: u32, _lent: Lent) -> Result<(u64, u64), i32> {
+    fn exec_makes_file(&mut self, _node: u32) -> bool {
+        true
+    }
+
+    fn exec_files(&mut self, _node: u32) -> u32 {
+        self.exec_live
+    }
+
+    fn take_let_go(&mut self) -> bool {
+        std::mem::take(&mut self.let_go)
+    }
+
+    fn get_vmo(
+        &mut self,
+        node: u32,
+        _conn_rights: u32,
+        _lent: Lent,
+        exec: bool,
+    ) -> Result<(u64, u64), i32> {
         match self.fs.kind(node) {
-            Ok(memfs::Kind::File) => Ok((VMO_HANDLE, self.fs.size(node).unwrap_or(0))),
+            Ok(memfs::Kind::File) => {
+                self.exec_live += u32::from(exec);
+                let h = if exec { EXEC_HANDLE } else { VMO_HANDLE };
+                Ok((h, self.fs.size(node).unwrap_or(0)))
+            }
             Ok(_) => Err(status::BAD_REQUEST),
             Err(e) => Err(err_status(e, 0)),
         }

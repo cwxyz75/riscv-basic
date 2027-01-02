@@ -320,7 +320,10 @@ fn mint_account(src: &mut Fs, l: &svc::Limits) -> Result<Fs, i32> {
 const PROGRAM_RIGHTS: u32 = rights::ALL & !rights::PUBLISH;
 
 /// The rights a working directory that may be written is opened with (OD495).
-const CWD_WRITE: u32 = rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE;
+const CWD_WRITE: u32 =
+    rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE | rights::EXECUTE;
+/// A read-only connection made for a program: it reads, lists and runs (EXECUTE goes with READ, OD517).
+const PROGRAM_READ: u32 = rights::READ | rights::ENUMERATE | rights::EXECUTE;
 
 /// What a program holds in the file servers' accounts (T293, OD191): one account per server, minted by the shell from a root
 /// connection it holds, with every connection of the program's namespace on that server derived from it (clone, open). The shell
@@ -356,10 +359,13 @@ impl Accts {
     /// Connections of its own in the accounts of `of` (`Clone`, which makes no account below them).
     fn share(&mut self, of: &mut Accts) -> Result<(), i32> {
         let same = |c: &mut Fs| {
+            let denied = |e: &rt::fs::FsError| e.status() == Status::AccessDenied.code();
             match c.clone_conn_bare(PROGRAM_RIGHTS) {
-                Err(e) if e.status() == Status::AccessDenied.code() => {
-                    c.clone_conn_bare(rights::READ | rights::ENUMERATE)
-                }
+                // (a read-only mount; then `/proc`, which has nothing to run)
+                Err(e) if denied(&e) => match c.clone_conn_bare(PROGRAM_READ) {
+                    Err(e) if denied(&e) => c.clone_conn_bare(rights::READ | rights::ENUMERATE),
+                    other => other,
+                },
                 other => other,
             }
             .map_err(|e| e.status())
@@ -2415,7 +2421,7 @@ impl Os {
                 Err(e) => return Err(e),
             }
         }
-        let c = self.mem_conn(accts, rel, rights::READ | rights::ENUMERATE)?;
+        let c = self.mem_conn(accts, rel, PROGRAM_READ)?;
         Ok((c, false))
     }
 
@@ -2469,7 +2475,7 @@ impl Os {
 
     /// The directory `name` of the shell's `/tmp` area, as a writable connection in the program's account.
     fn tmp_conn(&mut self, accts: &mut Accts, name: &[u8]) -> Result<Fs, i32> {
-        let want = rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE;
+        let want = CWD_WRITE;
         match accts.mem.as_mut() {
             Some(a) => Ok(a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want)?),
             None => match self.tmp.as_mut() {
@@ -2533,9 +2539,7 @@ impl Os {
             };
             // (the volume may allow less than the grant asks, and the open used to give what it allowed)
             return match go(p, want) {
-                Err(e) if e == Status::AccessDenied.code() => {
-                    go(p, want & (rights::READ | rights::ENUMERATE))
-                }
+                Err(e) if e == Status::AccessDenied.code() => go(p, want & PROGRAM_READ),
                 other => other,
             }
             .map_err(i32::from);
@@ -2598,7 +2602,7 @@ impl Os {
             drop_stdio(stdio);
             no_image(e.status())
         })?;
-        let want = rights::READ | rights::ENUMERATE;
+        let want = PROGRAM_READ;
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
         let (stdin, stdout, stderr) = match stdio {
@@ -3038,7 +3042,7 @@ impl Os {
                     continue;
                 }
                 let want = if ro {
-                    rights::READ | rights::ENUMERATE
+                    PROGRAM_READ
                 } else {
                     rights::ALL & !rights::PUBLISH
                 };
@@ -4193,7 +4197,7 @@ impl Host for Os {
             return Err(HostError::NotFound);
         }
         let rel: &[u8] = &abs[1..]; // without the leading slash
-        let want = rights::READ | rights::ENUMERATE;
+        let want = PROGRAM_READ;
         let opened = if rel.is_empty() {
             self.root.clone_conn(want)
         } else {
@@ -4234,7 +4238,7 @@ impl Os {
         let want = if rw == "rw" {
             rights::ALL & !rights::PUBLISH
         } else {
-            rights::READ | rights::ENUMERATE
+            PROGRAM_READ
         };
         let abs = shell_core::resolve(b"/", path.as_bytes()).map_err(|_| no_memory())?;
         let rel: &[u8] = &abs[1..];
@@ -4318,7 +4322,7 @@ pub fn app_main() -> i32 {
     }
     let port = port.a1 as u64;
     let mut root = Fs::new(root_ch);
-    let Ok(cwd) = root.open(b"home", flags::DIRECTORY, rights::READ | rights::ENUMERATE) else {
+    let Ok(cwd) = root.open(b"home", flags::DIRECTORY, PROGRAM_READ) else {
         return 4;
     };
     // the process server: the shell waits for its programs' ends by their handles; an interactive one is
