@@ -206,7 +206,7 @@ static int read_to_end(int fd, char *buf, int cap) {
     }
 }
 
-/* (the suite gives a program no standard streams: a pipe made then would be descriptors 0 and 1, and the cases move descriptors onto those numbers) */
+/* (the cases move descriptors onto 0 to 2: any of them that is empty is filled with a pipe end first. The library puts a dead end there at start, so none is) */
 static void fill_standard_streams(void) {
     for (int i = 0; i < 3; i++) {
         int p[2];
@@ -267,8 +267,8 @@ static int run_exec(int use_vfork) {
     return 0;
 }
 
-/* a standard stream marked close-on-exec is not passed (`posix_spawn` and `exec`): the program sees it closed, and the pipe's reader hears the end at once, with the
- * program still running */
+/* a standard stream marked close-on-exec is not passed (`posix_spawn` and `exec`): the program has a dead end there, and the pipe's reader hears the end at once,
+ * with the program still running */
 static int spawn_without_stdout(void) {
     int out[2], cmd[2];
     if (pipe2(out, O_CLOEXEC) || pipe2(cmd, O_CLOEXEC)) return 20;

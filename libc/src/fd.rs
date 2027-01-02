@@ -1992,13 +1992,14 @@ pub const SEEK_END: c_int = 2;
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
     let _entry = crate::sig::enter();
-    // (a dead end is at 0, whatever is asked, as `/dev/null`)
-    if matches!(lookup(fd), Some(Entry::Dead(_))) {
-        return 0;
-    }
-    let Some(f) = file(fd) else {
-        errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
-        return -1;
+    let f = match lookup(fd) {
+        Some(Entry::File(f)) => f,
+        // (a dead end is at 0, whatever is asked, as `/dev/null`)
+        Some(Entry::Dead(_)) => return 0,
+        _ => {
+            errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
+            return -1;
+        }
     };
     if f.stream != 0 {
         if !(SEEK_SET..=SEEK_END).contains(&whence) {

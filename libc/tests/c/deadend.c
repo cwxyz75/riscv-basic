@@ -16,6 +16,8 @@
 #include <poll.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -70,6 +72,29 @@ static int run(const char *self) {
     if (dup2(2, 9) != 9) return 105;
     DEAD(9);
     if (close(9) != 0) return 106;
+    /* it has no record, so it does not go over a socket either (`SCM_RIGHTS`) */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 111;
+    union {
+        struct cmsghdr h;
+        char b[CMSG_SPACE(sizeof(int))];
+    } control;
+    char byte = 'r';
+    struct iovec iov = {&byte, 1};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = control.b;
+    m.msg_controllen = sizeof control.b;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    int two = 2;
+    memcpy(CMSG_DATA(c), &two, sizeof two);
+    if (sendmsg(sv[0], &m, 0) != -1 || errno != EINVAL) return 112;
+    if (close(sv[0]) != 0 || close(sv[1]) != 0) return 113;
     /* `posix_spawn` with descriptor 1 closed by a file action */
     posix_spawn_file_actions_t fa;
     if (posix_spawn_file_actions_init(&fa) != 0 || posix_spawn_file_actions_addclose(&fa, 0) != 0 || posix_spawn_file_actions_addclose(&fa, 1) != 0) return 107;
