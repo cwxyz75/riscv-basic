@@ -351,8 +351,7 @@ fn run_program(
         return String::from("run: could not make pipes\r\n");
     };
     let mut startup = Startup::default();
-    let mut built =
-        startup.push_role(Role::Stdin, 0).is_ok() && startup.push_role(Role::Stdout, 1).is_ok();
+    let mut built = startup.push_role(Role::Descriptors, 0).is_ok();
     for w in words.iter() {
         built = built && startup.push_arg(w).is_ok();
     }
@@ -362,13 +361,20 @@ fn run_program(
         }
         return String::from("run: out of memory\r\n");
     }
+    // (descriptor 0 is the pipe, 1 and 2 the one the output is read from; the bundle takes the two handles)
+    let pipe = |handle| Some(rt::bundle::Stream { handle, tty: false });
+    let Ok(std) = rt::bundle::standard([pipe(in_r), pipe(out_w), pipe(out_w)], None) else {
+        sys::handle_close(in_w);
+        sys::handle_close(out_r);
+        return String::from("run: could not make the descriptors\r\n");
+    };
     let proc = rt::launch::spawn_via(
         launch_ch,
         image_vmo,
         u64::from(e.offset),
         u64::from(e.size),
         &startup,
-        &[in_r, out_w],
+        &[std],
         txid,
         0,
         0,

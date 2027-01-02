@@ -3556,11 +3556,14 @@ fn run_ctest_over_the_stack(f: &mut Full, mode: &[u8]) -> Result<Vec<u8>, Detail
             .into_iter()
             .collect(),
         vec![(b"/svc".to_vec(), 1)],
-        vec![(Role::Stdout, 0)],
+        vec![(Role::Descriptors, 0)],
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn(&bytes, &[out_theirs, svc_view.ch])
+        .spawn(
+            &bytes,
+            &[crate::stdio_bundle(None, out_theirs)?, svc_view.ch],
+        )
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -3945,11 +3948,19 @@ fn prefork_over_the_stack(mode: &str, want: &str) -> Outcome {
             ],
             vec![],
             vec![(b"/svc".to_vec(), 1)],
-            vec![(Role::Stdout, 0), (Role::ServiceSpawn, 2)],
+            vec![(Role::Descriptors, 0), (Role::ServiceSpawn, 2)],
         );
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let p = image
-            .spawn_in(&bytes, &[out_theirs, svc_view.ch, spawn_theirs], j)
+            .spawn_in(
+                &bytes,
+                &[
+                    crate::stdio_bundle(None, out_theirs)?,
+                    svc_view.ch,
+                    spawn_theirs,
+                ],
+                j,
+            )
             .map_err(|e| {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -4107,7 +4118,7 @@ fn spawn_with_svc(
     };
     let (out_mine, out_theirs) = socket()?;
     let svc_view = f.view(b"net")?;
-    let mut handles = vec![out_theirs, svc_view.ch];
+    let mut handles = vec![crate::stdio_bundle(None, out_theirs)?, svc_view.ch];
     let mut namespace = vec![(b"/svc".to_vec(), 1u32)];
     for (i, (n, h)) in extra_ns.into_iter().enumerate() {
         namespace.push((n, 2 + i as u32));
@@ -4117,7 +4128,7 @@ fn spawn_with_svc(
         args.iter().map(|a| a.to_vec()).collect(),
         vec![],
         namespace,
-        vec![(Role::Stdout, 0)],
+        vec![(Role::Descriptors, 0)],
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &handles).map_err(|e| {
