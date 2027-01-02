@@ -186,6 +186,7 @@ int posix2_test(void) {
     {
         FILE *f = fopen("/tmp/script.sh", "w");
         if (f) { fputs("#!/bin/sh\necho from-script $1\n", f); fclose(f); }
+        chmod("/tmp/script.sh", 0755);
         fflush(stdout);
         int st = system("/tmp/script.sh arg");
         CHECK(st == 0, "a script with a #! line runs");
@@ -200,6 +201,7 @@ int posix2_test(void) {
         CHECK(posix_spawn(&sp, "/tmp/nothere.sh", NULL, NULL, bad_argv, environ) == ENOENT, "a missing script is ENOENT");
         FILE *g = fopen("/tmp/plain.txt", "w");
         if (g) { fputs("not a script\n", g); fclose(g); }
+        chmod("/tmp/plain.txt", 0755);
         CHECK(posix_spawn(&sp, "/tmp/plain.txt", NULL, NULL, bad_argv, environ) == ENOEXEC, "a file with no #! line is ENOEXEC");
     }
     /* the rest of POSIX's error list, in Linux numbers, each with its own message (the library publishes Linux's numbering) */
@@ -646,5 +648,24 @@ int edquot_test(void) {
     close(fc);
     unlink("/tmp/quota-c");
     printf("edquot: %d failures\n", failures);
+    return failures;
+}
+
+/* DL4 (OD517): only this library refuses to run a file without an execute bit, with EACCES as Linux does (the programs of `/bin` are all marked, and
+   `/bin` is read-only, so only a file named by a path can be without one). `ctest execx`, whose script runs `ctest execx-child`, which ends with 7. */
+int execx_test(void) {
+    failures = 0;
+    FILE *f = fopen("/tmp/noexec.sh", "w");
+    if (f) { fputs("#!/bin/ctest execx-child\n", f); fclose(f); }
+    char *av[] = {"noexec.sh", NULL};
+    pid_t p;
+    CHECK(posix_spawn(&p, "/tmp/noexec.sh", NULL, NULL, av, environ) == EACCES, "posix_spawn of a script without x is EACCES");
+    errno = 0;
+    CHECK(execve("/tmp/noexec.sh", av, environ) == -1 && errno == EACCES, "execve of a script without x is EACCES");
+    chmod("/tmp/noexec.sh", 0755);
+    int rc = posix_spawn(&p, "/tmp/noexec.sh", NULL, NULL, av, environ);
+    int st = 0;
+    if (rc == 0) waitpid(p, &st, 0);
+    CHECK(rc == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 7, "and with x it runs");
     return failures;
 }

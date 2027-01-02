@@ -43218,7 +43218,9 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     let tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let mut mine_root = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut mine_root = root
+        .clone_conn(RO_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
     let (off, len) = image_entry(bi, b"bin/sh")?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
@@ -48188,7 +48190,9 @@ fn two_shells_append_to_one_log() -> Outcome {
     };
     let mut shells = Vec::new();
     for (who, launch) in [(b'a', rig.ch), (b'b', rig.ch2)] {
-        let fs = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let fs = root
+            .clone_conn(RO_DIR | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
         let tmp = root
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
@@ -49659,6 +49663,61 @@ fn on_both_file_servers(disk: &str, check: fn(&mut Fs, &mut Runner) -> Outcome) 
     };
     let (_p, mut vol, _fj) = rig.fsd(&[])?;
     check(&mut vol, &mut run)
+}
+
+/// DL4 (OD517): the right to run a file is EXECUTE on the connection. The launcher refuses a File that has no EXECUTE, which is what a connection without it
+/// answers, of a file it can read, to either form of `GETVMO`. With it the exec form's File runs, though the file has no execute bit: the kernel and the
+/// servers do not look at the bit.
+fn a_connection_without_execute_cannot_run_what_it_reads() -> Outcome {
+    let mut run = Runner::new()?;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    write_file(&mut tmp, b"p", &run.hello)?;
+    let mode = tmp.stat(b"p").map_err(|e| msg_e(e, line!()))?.info.mode;
+    ensure!(
+        mode == proto::file::ABSENT || mode & 0o111 == 0,
+        "the file has no execute bit: {mode:o}"
+    );
+    // (whoever may not run it: an /tmp file and one of the boot image)
+    for (dir, name) in [(&mut tmp, &b"p"[..]), (&mut root, b"bin/hello")] {
+        for (want, exec) in [
+            (prt::READ, true),
+            (prt::READ, false),
+            (prt::READ | prt::EXECUTE, false),
+        ] {
+            let mut f = dir.open(name, 0, want).map_err(|e| msg_e(e, line!()))?;
+            let got = if exec { f.get_vmo_exec() } else { f.get_vmo() };
+            f.close();
+            let (file, _, len) = got.map_err(|e| msg_e(e, line!()))?;
+            let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
+            run.txid += 1;
+            let (status, proc) =
+                ask_launcher(run.launcher, file, run.txid, 0, len, &bytes, &[in_r, out_w])?;
+            sys::handle_close(file);
+            sys::handle_close(input);
+            sys::handle_close(output);
+            ensure_eq!(
+                status,
+                DENIED,
+                "a File without EXECUTE is not run (rights {want}, exec form {exec})"
+            );
+            ensure!(proc.is_none(), "and no process is answered");
+        }
+    }
+    let (x, len) = exec_file(&mut tmp, b"p")?.map_err(|_| msg_at(line!()))?;
+    let p = run.start_file(x, len, &[b"hello"])?;
+    p.answers()?;
+    p.end(false)
+}
+
+/// DL4 (OD517): `ctest execx` (`libc/tests/c/posix2.c`): the C library's `execve` and `posix_spawn` of a file without an execute bit answer EACCES.
+fn execve_and_posix_spawn_of_a_file_without_x_are_eacces() -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"execx"], u64::MAX, None, true, true)?;
+    print_lines(&out);
+    ensure_eq!(code, 0, "ctest execx");
+    Ok(())
 }
 
 /// OD426 (DL4): while a program runs from a file, an open of it for writing, with or without TRUNCATE, and a `SETSIZE` of it are refused with TEXT_BUSY; a
@@ -86173,6 +86232,14 @@ pub fn app_main() -> i32 {
         ("a_relro_page_cannot_be_written", a_relro_page_cannot_be_written),
         ("a_start_from_a_silent_pager_stops_nobody", a_start_from_a_silent_pager_stops_nobody),
         ("a_program_loaded_from_the_disk_forks", a_program_loaded_from_the_disk_forks),
+        (
+            "a_connection_without_execute_cannot_run_what_it_reads",
+            a_connection_without_execute_cannot_run_what_it_reads,
+        ),
+        (
+            "execve_and_posix_spawn_of_a_file_without_x_are_eacces",
+            execve_and_posix_spawn_of_a_file_without_x_are_eacces,
+        ),
         ("a_running_programs_file_refuses_a_writer", a_running_programs_file_refuses_a_writer),
         ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
         ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
@@ -89202,7 +89269,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 365] = [
+    const SHARD_J: [&str; 367] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -89349,6 +89416,8 @@ pub fn app_main() -> i32 {
         "a_relro_page_cannot_be_written",
         "a_start_from_a_silent_pager_stops_nobody",
         "a_program_loaded_from_the_disk_forks",
+        "a_connection_without_execute_cannot_run_what_it_reads",
+        "execve_and_posix_spawn_of_a_file_without_x_are_eacces",
         "a_running_programs_file_refuses_a_writer",
         "a_file_open_for_writing_refuses_to_run",
         "a_running_program_can_be_replaced_by_rename",

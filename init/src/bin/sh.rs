@@ -2593,19 +2593,30 @@ impl Os {
             return Err(HostError::Other(String::from("bad command name")));
         }
         let path: Vec<u8> = [&b"bin/"[..], name].concat();
-        // (a file server with no memory to answer is no memory, not a missing program: ENOMEM and not ENOENT)
+        // (a file server with no memory to answer is no memory, not a missing program: ENOMEM and not ENOENT; a file that is open for writing is not run,
+        // OD426: the requester's ETXTBSY)
         let no_image = |e: i32| {
             if shell_core::out_of_room(e) {
                 refused("the program's image", e)
+            } else if e == proto::file::status::TEXT_BUSY {
+                HostError::Refused(
+                    e,
+                    format!("{}: text file busy", String::from_utf8_lossy(&path)),
+                )
             } else {
                 HostError::NotFound
             }
         };
-        let mut file = self.root.open(&path, 0, rights::READ).map_err(|e| {
+        // (DL4: the exec form of the file, on a connection with no WRITE, which would itself be a writer. Where the shell's root has no EXECUTE the
+        // answer is the plain File, which the launcher refuses)
+        let mut file = with_execute(rights::READ | rights::EXECUTE, |w| {
+            Ok(self.root.open(&path, 0, w)?)
+        })
+        .map_err(|e| {
             drop_stdio(stdio);
-            no_image(e.status())
+            no_image(e)
         })?;
-        let image = file.get_vmo();
+        let image = file.get_vmo_exec();
         file.close();
         let (vmo, offset, len) = image.map_err(|e| {
             drop_stdio(stdio);
@@ -3258,6 +3269,10 @@ impl Os {
                         proto::file::status::ABI_MISMATCH,
                         String::from(ABI_MISMATCH_MSG),
                     ));
+                }
+                if e == Status::AccessDenied.code() {
+                    // (DL4: the launcher refuses an image the shell may not run: the requester's EACCES)
+                    return Err(HostError::Refused(e, String::from("permission denied")));
                 }
                 Err(refused("the launcher", e))
             }

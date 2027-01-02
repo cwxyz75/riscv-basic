@@ -1,5 +1,8 @@
 //! The launcher protocol (S4-SPEC section 6): `Spawn` carries the image's extent in a VMO
 //! (element 0 of the message's handles) and the startup message to deliver to the child.
+//!
+//! The image is a VMO, or a **File with EXECUTE** (DL4, OD517): the exec form of the file protocol's `GETVMO` on a connection that has the EXECUTE right. A File
+//! without it, which is what any other `GETVMO` answers, is refused with ACCESS_DENIED.
 
 use crate::Enc;
 use crate::{rd_u16, rd_u32, rd_u64, startup};
