@@ -2520,12 +2520,9 @@ impl Os {
                     .map(|(_, p)| mint_account(p, &l)),
                 None => match self.registry.as_mut() {
                     Some(r) => {
-                        let mut c = open_volume_name(
-                            r,
-                            name,
-                            flags::DIRECTORY,
-                            rights::ALL & !rights::PUBLISH,
-                        )?;
+                        let mut c = with_execute(rights::ALL & !rights::PUBLISH, |w| {
+                            Ok(open_volume_name(r, name, flags::DIRECTORY, w)?)
+                        })?;
                         let a = mint_account(&mut c, &l);
                         c.close();
                         Some(a)

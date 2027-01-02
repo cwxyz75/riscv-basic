@@ -1656,7 +1656,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         self.exec_charges.retain(|c| c.files != 0);
     }
 
-    /// Bring the charges of `node`'s exec Files down to the kernel's count of those that can be left, the account that took one last first. The kernel counts
+    /// Bring the charges of `node`'s exec Files down to the kernel's count of those that can be left, the latest account charged for the node first. The kernel counts
     /// per file, not per account: while one account holds a File, the charge of it may stand at another that has let its own go (so an account may
     /// pass its limit by what others are still charged for; all together are charged for every File held). The entries that reach 0 stay for the
     /// caller to drop.
