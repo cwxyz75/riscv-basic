@@ -116,3 +116,8 @@ know about) is DL9.
 **2027-01-02 (slice 1A, `dynload`).** The pure half is the crate `dynload` (parse, lookup, binding, relocation, load and init order, static TLS).
 RISC-V has no `R_RISCV_GLOB_DAT`: a GOT word is `R_RISCV_64`. "A reference to `name@V` binds only to that version" is taken to the letter: an
 unversioned definition ahead in search order does not interpose on it (glibc and musl would let it).
+
+**2027-01-02 (slice 1C, dynamic programs exist).** `libc/crt/crt1.S` jumps to `__libos_start_main`. `scripts/build_dynamic.py`, run by `scripts/user_cargo.sh build` after `libos.so`
+is built (not `init/build.rs`: cargo links only what rustc makes, and a build script also runs where there is no library), makes `bin/cdyn`, `lib/libdyna.so`, `lib/libdynb.so` and
+`bin/oshello-dyn`, and holds them to `check_pie.py --fixtures`. `cdyn` must print `libc/tests/c/dyn/cdyn.expected`, which is what a host's own loader prints: slice 1D's suite test
+compares it. In the boot image a shared object other than `libos.so` carries no ABI note.

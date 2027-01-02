@@ -50,6 +50,8 @@ bundle, sets up the environment, the descriptor table (0 to 2 are never empty) a
 second call ends the process. The startup message arrives once: what reads it before the start (the loader) leaves it with `rt::startup::hold`.
 
 A dynamic program's `_start` is only that call (`crt1` for C, `os::entry!` for Rust). A static program's entry is `rt`'s, which calls the same code.
+A dynamic C module is linked with `libos.so` and then, as a static archive, the compiler's builtins (`__multi3`, quad-precision arithmetic), which the library
+does not export (`scripts/build_dynamic.py`).
 
 Panics inside the library have no file and line (`-Zlocation-detail=none` on the library's build): the `##TRACE` line says where.
 

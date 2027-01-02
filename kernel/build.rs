@@ -112,6 +112,11 @@ fn main() {
         "oshello",
         // (DL1: the shared library a dynamic program is started as; in the boot image as `lib/libos.so`)
         "libos.so",
+        // DL1: the dynamic programs (`scripts/build_dynamic.py`): the C one with its two libraries, and `oshello` linked against `libos.so`
+        "cdyn",
+        "oshello-dyn",
+        "libdyna.so",
+        "libdynb.so",
     ] {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());
@@ -123,7 +128,8 @@ fn main() {
         // AC1b (P10): a program that lost its ABI note, or carries another pair than this build's, fails the build (a missing program is an empty
         // entry, so that a bare `cargo clippy` still builds). The loaders refuse such a program at run time; this is the same check made before any boot.
         // DL1: a dynamic program carries no note (its ABI check is `libos.so`'s symbol versions, made as it loads) and names `libos.so`, which carries one
-        // and is checked here as every static program is.
+        // and is checked here as every static program is. No other shared object carries one either.
+        let library = name.ends_with(".so") && name != "libos.so";
         let dynamic = !bytes.is_empty()
             && match kcore::elf::interpreter_source(bytes.as_slice(), b"libos.so") {
                 Ok(kcore::elf::Interpreter::Static) => false,
@@ -133,7 +139,15 @@ fn main() {
                     src.display()
                 ),
             };
-        if !bytes.is_empty() && !dynamic {
+        // (and only those are dynamic that are meant to be: `apps/`'s two builds share a binary name, and an interrupted `build_dynamic.py` must not put the
+        // dynamic one in the static one's place)
+        if !bytes.is_empty() && !library && dynamic != matches!(name, "cdyn" | "oshello-dyn") {
+            panic!(
+                "{}: dynamic is {dynamic}, which this program is not meant to be",
+                src.display()
+            );
+        }
+        if !bytes.is_empty() && !dynamic && !library {
             let want = (abi::version::MAJOR, abi::version::MINOR);
             match kcore::elf::abi_note(&bytes) {
                 Ok(pair) if pair == want => {}
