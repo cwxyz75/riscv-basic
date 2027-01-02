@@ -4,5 +4,6 @@
 # 2027-01-02 (DL8 8B, before any program is dynamic): debug 40476672, release 27631616, measured, plus 512 KiB.
 # 2027-01-02 (epic dynlink's DL7 merged into epic dynamic): debug 42344448, release 29315072, measured, plus 512 KiB. DL7 adds `lua-dyn`, `sqlite3-dyn`
 # and the loader's test modules beside the static `lua` and `sqlite3`; DL8 8D (ordinary programs dynamic) lowers the figures.
-debug 42868736
-release 29839360
+# 2027-01-02 (DL8 8D, ordinary programs, `ctest` and the ports dynamic): debug 22773760, release 15790080, measured, plus 512 KiB.
+debug 23298048
+release 16314368

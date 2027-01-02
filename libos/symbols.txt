@@ -692,3 +692,11 @@ __os_unix_test_record@LIBOS_PRIVATE
 __os_unix_test_record_gone@LIBOS_PRIVATE
 __os_walk_hold@LIBOS_PRIVATE
 __os_word_gap@LIBOS_PRIVATE
+# (DL8: LIBOS_SYSTEM is the system surface, what the system set's dynamic programs take from the library: `rtcore` defines it, no interface, version-locked to
+# the boot image.)
+__libos_sys_alloc@LIBOS_SYSTEM
+__libos_sys_free@LIBOS_SYSTEM
+__libos_sys_libsys_base@LIBOS_SYSTEM
+__libos_sys_panic@LIBOS_SYSTEM
+__libos_sys_realloc@LIBOS_SYSTEM
+__libos_sys_startup@LIBOS_SYSTEM

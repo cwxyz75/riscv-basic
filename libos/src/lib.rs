@@ -5,6 +5,8 @@
 // (linked in whole: the exports are their `#[no_mangle]` functions; `rt` also brings the entry, `_start`, the panic handler, the heap and the ABI note)
 extern crate oslibc;
 extern crate rt;
+// (DL8: the system surface, `LIBOS_SYSTEM`)
+extern crate rtcore;
 
 mod dl;
 mod loader;

@@ -57,3 +57,7 @@ DL0 still needs both: the `dynlink` umbrella closes only with DL8 and DL9.
 | 8C | The core seam (`LIBOS_SYSTEM`), one daemon dynamic as the spike | — |
 | 8D | Ordinary programs and the ports go dynamic | 8A, 8B, DL7 |
 | 8E | The system set goes dynamic | 8B, 8C |
+
+**2027-01-02, 8C built (OD527).** `clockd` is dynamic under `LIBOS_SYSTEM` (six names, `rtcore`); the contract is LIBOS-ABI "The system set". Left for
+8E: the other daemons, `sh`, `ping`, `netinfo` (`check_pie.SYSTEM_PROGRAMS` and each one's `required-features = ["system"]`), netd's heap fault hook
+(`rt::heap::fault_refuse`, a `LIBOS_PRIVATE` name), and `sh`'s C start beside its `rt` clients.

@@ -44804,6 +44804,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"devd".to_vec(),
             b"devmgr".to_vec(),
             b"dhcpc".to_vec(),
+            b"dltest".to_vec(),
             b"dynmissing".to_vec(),
             b"dyntest".to_vec(),
             b"dynversion".to_vec(),
@@ -47540,80 +47541,124 @@ fn a_large_request_is_read_with_no_memory(
 }
 
 fn clockd_and_rngd_out_of_memory() -> Outcome {
-    let requests = [
-        (
-            &b"clockd"[..],
-            proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?,
-        ),
-        (
-            b"rngd",
-            proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?,
-        ),
-    ];
-    for (name, probe) in requests {
-        let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
-        let j = server_job()?;
-        // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
-        let (dm, dm_theirs) = channel()?;
-        sys::handle_close(dm);
-        // the test is the registry: it takes the listener the server publishes
-        let (reg, reg_theirs) = channel()?;
-        let s = Startup::with(
-            &[name],
-            &[],
-            &[],
-            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        )
-        .unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
-        let mut procs = KillProcsOnDrop(vec![p]);
-        ensure_eq!(
-            st(sys::object_wait(
-                reg,
-                sig::READABLE,
-                sys::clock_get() + 10_000
-            )),
-            Some(S::Ok),
-            "the server publishes its name"
-        );
-        let mut buf = [0u8; 256];
-        let mut hs = [0u64; 1];
-        let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
-        ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
-        let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
-        let reply = proto::file::Reply {
-            txid: req.txid,
-            status: 0,
-            a: 0,
-            payload: &[],
-        }
-        .encode()
-        .map_err(|_| msg_at(line!()))?;
-        // (a publish is a call: it is answered by the reply id the read gave)
-        ensure_eq!(
-            st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
-            Some(S::Ok),
-            "the publish is answered"
-        );
-        let want = if name == b"clockd" {
-            proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
-                .map_err(|_| msg_at(line!()))?
-                .to_vec()
-        } else {
-            proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
-                .map_err(|_| msg_at(line!()))?
-                .to_vec()
-        };
-        a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
-        fill_a_listener(what, p, j, hs[0], &probe)?;
-        procs.done(p);
-        kill_process_and_wait(p, -1);
-        sys::handle_close(p);
-        for h in [hs[0], reg, j] {
-            sys::handle_close(h);
-        }
+    server_with_no_device_out_of_memory(b"clockd")?;
+    server_with_no_device_out_of_memory(b"rngd")
+}
+
+/// `name` (`clockd` or `rngd`), started with no device, in a job whose pages are capped: it serves, refuses for memory and serves again.
+fn server_with_no_device_out_of_memory(name: &[u8]) -> Outcome {
+    let probe = if name == b"clockd" {
+        proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?
+    } else {
+        proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?
+    };
+    let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
+    let (dm, dm_theirs) = channel()?;
+    sys::handle_close(dm);
+    // the test is the registry: it takes the listener the server publishes
+    let (reg, reg_theirs) = channel()?;
+    let s = Startup::with(
+        &[name],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
+    let mut procs = KillProcsOnDrop(vec![p]);
+    ensure_eq!(
+        st(sys::object_wait(
+            reg,
+            sig::READABLE,
+            sys::clock_get() + 10_000
+        )),
+        Some(S::Ok),
+        "the server publishes its name"
+    );
+    let mut buf = [0u8; 256];
+    let mut hs = [0u64; 1];
+    let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
+    ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
+    let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    let reply = proto::file::Reply {
+        txid: req.txid,
+        status: 0,
+        a: 0,
+        payload: &[],
     }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    // (a publish is a call: it is answered by the reply id the read gave)
+    ensure_eq!(
+        st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
+        Some(S::Ok),
+        "the publish is answered"
+    );
+    let want = if name == b"clockd" {
+        proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
+            .map_err(|_| msg_at(line!()))?
+            .to_vec()
+    } else {
+        proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
+            .map_err(|_| msg_at(line!()))?
+            .to_vec()
+    };
+    if name == b"clockd" {
+        let c = MemdRig::client(hs[0])?;
+        let got = answer_of(c, &probe)?.ok_or_else(|| msg_at(line!()))?;
+        sys::handle_close(c);
+        ensure_eq!(
+            proto::clock::decode_reply(&got).map(|(txid, status, ..)| (txid, status)),
+            Some((1, proto::clock::status::OK)),
+            "clockd answers Now"
+        );
+    }
+    a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
+    fill_a_listener(what, p, j, hs[0], &probe)?;
+    procs.done(p);
+    kill_process_and_wait(p, -1);
+    sys::handle_close(p);
+    for h in [hs[0], reg, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DL8 8C: `clockd` is a dynamic program (its interpreter is `libos.so`, whose system surface, `LIBOS_SYSTEM`, is its heap, its startup message and its
+/// panic), and as one it answers `Now`, refuses for memory in a capped job and serves again.
+fn a_daemon_linked_dynamically_serves_and_refuses_for_memory() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/clockd")?;
+    let program = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    ensure!(
+        matches!(
+            kshared::elf::interpreter_source(program.as_slice(), b"libos.so"),
+            Ok(kshared::elf::Interpreter::Named)
+        ),
+        "bin/clockd does not name libos.so as its interpreter"
+    );
+    server_with_no_device_out_of_memory(b"clockd")?;
+    // (and it ends on a panic as every dynamic program does: `scripts/os_boot_test.py` holds the `##TRACE` line to name `clockd`'s own `app_main`)
+    let s = startup_of_vecs(
+        vec![b"clockd".to_vec()],
+        vec![b"FAULT=panic".to_vec()],
+        vec![],
+        vec![],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    let p = spawn_in_job(b"clockd", &bytes, &[], j)?;
+    wait_ended(p, 10_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit status"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -51527,9 +51572,8 @@ fn a_start_from_a_silent_pager_stops_nobody() -> Outcome {
     }
 
     // a pager that holds back one page in the middle of the text
-    let parsed = kshared::elf::parse(&image).map_err(|e| detail(&format!("parse ctest: {e:?}")))?;
-    let text = parsed
-        .segments
+    let segments = program_segments(&image[..])?;
+    let text = segments
         .iter()
         .find(|s| s.perms.exec)
         .ok_or_else(|| msg_at(line!()))?;
@@ -73543,16 +73587,71 @@ fn child_footprint() -> Result<u64, Detail> {
     })
 }
 
-/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows).
+/// The `PT_LOAD` segments of the program `src` holds. A dynamic program's too, which `kshared::elf` refuses (its loader is `libos.so`).
+fn program_segments<S: kshared::elf::Source + ?Sized>(
+    src: &S,
+) -> Result<Vec<kshared::elf::Segment>, Detail> {
+    let mut head = [0u8; 64];
+    ensure!(
+        src.read(0, &mut head) && head.starts_with(b"\x7fELF"),
+        "an ELF header"
+    );
+    let (phoff, count) = (le(&head, 32, 8), le(&head, 56, 2));
+    let mut out = Vec::new();
+    for i in 0..count {
+        let mut ph = [0u8; 56];
+        ensure!(src.read(phoff + i * 56, &mut ph), "a program header");
+        // (PT_LOAD)
+        if le(&ph, 0, 4) != 1 {
+            continue;
+        }
+        let flags = le(&ph, 4, 4);
+        out.push(kshared::elf::Segment {
+            offset: le(&ph, 8, 8),
+            vaddr: le(&ph, 16, 8),
+            filesz: le(&ph, 32, 8),
+            memsz: le(&ph, 40, 8),
+            perms: kshared::perms::Perms {
+                read: flags & 4 != 0,
+                write: flags & 2 != 0,
+                exec: flags & 1 != 0,
+                user: true,
+            },
+        });
+    }
+    ensure!(!out.is_empty(), "a segment to load");
+    Ok(out)
+}
+
+/// Whether the program `src` holds is dynamic.
+fn is_dynamic<S: kshared::elf::Source + ?Sized>(src: &S) -> Result<bool, Detail> {
+    kshared::elf::interpreter_source(src, b"libos.so")
+        .map(|i| i == kshared::elf::Interpreter::Named)
+        .map_err(|e| detail(&format!("the image's interpreter: {e:?}")))
+}
+
+/// The pages of `libos.so` that each process running it has of its own: its writable segments (`libos/budget.txt`).
+fn libos_private_pages() -> Result<u64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"lib/libos.so")?;
+    let src = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("read libos.so"))?;
+    let segments = program_segments(&src)?;
+    let own = segments.iter().filter(|s| s.perms.write);
+    Ok(own.map(|s| s.pages().1 - s.pages().0).sum())
+}
+
+/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows);
+/// of a dynamic program, `libos.so`'s private pages too.
 fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed =
-        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
-    for seg in &parsed.segments {
+    for seg in &program_segments(&src)? {
         let (first, end) = seg.pages();
         pages += end - first;
+    }
+    if is_dynamic(&src)? {
+        pages += libos_private_pages()?;
     }
     Ok(pages)
 }
@@ -73561,10 +73660,8 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
 fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed =
-        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut shared = 0;
-    for seg in &parsed.segments {
+    for seg in &program_segments(&src)? {
         if !seg.perms.write && seg.memsz == seg.filesz {
             let (first, end) = seg.pages();
             shared += end - first;
@@ -74151,7 +74248,8 @@ fn programs_of_one_file_share_their_text() -> Outcome {
 /// read-only data executable.
 fn two_instances_of_a_program_share_their_text() -> Outcome {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    // (a static program: this test maps it by hand, as the loader of a static program does)
+    let (off, len) = image_entry(bi, b"bin/probe")?;
     let boot = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
     // (the same bytes where this process could write them: an ordinary VMO)
     let writable = vmo(len.div_ceil(4096))?;
@@ -74169,7 +74267,7 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
         .filter(|s| !s.perms.write && s.memsz == s.filesz)
         .map(|s| s.pages().1 - s.pages().0)
         .sum();
-    ensure!(shared > 100, "ctest has text to share: {shared} pages");
+    ensure!(shared > 100, "probe has text to share: {shared} pages");
     // (what is shared, and what is a copy of the process's own that ends read-only, RELRO)
     let read_only: u64 = parsed
         .segments
@@ -87418,6 +87516,10 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_starts_from_every_starter",
             a_dynamic_program_starts_from_every_starter,
+        ),
+        (
+            "a_daemon_linked_dynamically_serves_and_refuses_for_memory",
+            a_daemon_linked_dynamically_serves_and_refuses_for_memory,
         ),
         (
             "a_dynamic_program_with_two_libraries_runs",

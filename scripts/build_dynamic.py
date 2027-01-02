@@ -79,6 +79,23 @@ def build_rust(out, argv):
     )
 
 
+def build_system(out, argv):
+    """DL8: the daemons that are dynamic (`check_pie.SYSTEM_PROGRAMS`), built with `daemons/`'s `system` feature, which they require, so the static build of
+    the package that follows leaves them alone. Held to the system set's rule."""
+    names = [a for n in check_pie.SYSTEM_PROGRAMS for a in ("--bin", n)]
+    build_libos.run(
+        [os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "daemons", "build", *names, "--features", "system", *argv],
+        env={**os.environ, "LIBOS_SO": os.path.join(out, "libos.so")},
+    )
+    bad = []
+    for name in check_pie.SYSTEM_PROGRAMS:
+        with open(os.path.join(out, name), "rb") as f:
+            data = f.read()
+        bad += [f"{name}: {m}" for m in check_pie.problems_of(data)[0] + check_pie.system_problems(name, data)]
+    if bad:
+        sys.exit("build_dynamic:\n" + "\n".join(bad))
+
+
 def build_builtins(out, work):
     """The compiler's builtins (`__multi3`, quad-precision arithmetic) as a static archive: `compiler_builtins`' members of the library's own build, with
     every name `libos.so` exports made local in them. Its members define weak hidden `mem*` and the like beside what they are linked for, and one hidden
@@ -200,6 +217,7 @@ def main(argv):
     made = ()
     try:
         build_rust(out, argv)
+        build_system(out, argv)
         c = build_c(out, work)
         names = C_OUTPUTS + PORTS + (SQLITE_OUTPUTS if has_sqlite() else ()) if c else ()
         fixtures = {n: check_pie.FIXTURES[n] for n in names if n in check_pie.FIXTURES}
@@ -216,10 +234,10 @@ def main(argv):
             new, old = os.path.join(work, name), os.path.join(out, name)
             if not (os.path.exists(old) and filecmp.cmp(new, old, shallow=False)):
                 shutil.copy(new, old)
-        made = names + apps()
+        made = names + apps() + check_pie.SYSTEM_PROGRAMS
     finally:
         # (a build or check that fails, or that could not be made, leaves nothing behind for a later step to take)
-        for name in C_OUTPUTS + PORTS + SQLITE_OUTPUTS + apps():
+        for name in C_OUTPUTS + PORTS + SQLITE_OUTPUTS + apps() + check_pie.SYSTEM_PROGRAMS:
             if name not in made and os.path.exists(os.path.join(out, name)):
                 os.remove(os.path.join(out, name))
 

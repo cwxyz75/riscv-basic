@@ -12,6 +12,7 @@ exactly that list.
   `LIBOS_2`. An export is never changed in place: a new meaning is a new name or a new version.
 - What a release fixes is in `libos/released.txt` too (empty until then): the build fails if a line of it left `symbols.txt` or moved.
 - The check sees names, not signatures: a `#[no_mangle]` function with Rust's ABI would pass it. An export is `extern "C"`.
+- `LIBOS_SYSTEM` is the system surface, for the dynamic programs of the system set alone ("The system set"). No interface: version-locked to the boot image.
 - `LIBOS_PRIVATE` is the library's test hooks. No interface: they may change and go, and a program that is not a test of the library binds none.
 - A C name the library defines and does not export is in `libos/local.txt`. No Rust-ABI name is exported.
 - A Rust program declares exports only in `os/src/ffi.rs`; `scripts/check_os.py` fails a declaration that the list does not have at `LIBOS_1` or whose
@@ -73,7 +74,7 @@ check fails unless they are exactly the programs of `init/src/bin/`:
 ## Which programs are dynamic
 
 Every program is a dynamic program, `libos.so` its interpreter, but for the ones `scripts/static_programs.txt` lists with their reasons: `init` and the
-programs of `init/` above, which are written on `rt`, and the daemons (DL8 8E makes the system set dynamic). `scripts/check_pie.py --linkage`, which
+programs of `init/` above, which are written on `rt`, and the daemons that are not yet dynamic (`clockd` is; DL8 8E makes the rest of the system set so). `scripts/check_pie.py --linkage`, which
 every user build runs, fails one that is on the wrong side or a line of the list that names no program.
 
 The C programs, `ctest`, `forkbomb` and the ports, are compiled by `init/build.rs` and linked by `scripts/build_dynamic.py`: `libc/crt/crt1.S`, the
@@ -88,11 +89,33 @@ second call ends the process. The startup message arrives once: what reads it be
 In a dynamic program the call also runs the init arrays, once the library is set up and before `main`, and `exit` runs the fini arrays after the
 `atexit` handlers ("The loader").
 
-A dynamic program's `_start` is only that call (`crt1` for C, `os::entry!` for Rust). A static program's entry is `rt`'s, which calls the same code.
+A dynamic program's `_start` is only that call (`crt1` for C, `os::entry!` for Rust; a program of the system set is the exception, below). A static program's entry is `rt`'s, which calls the same code.
 A dynamic C module is linked with `libos.so` and then, as a static archive, the compiler's builtins (`__multi3`, quad-precision arithmetic), which the library
 does not export (`scripts/build_dynamic.py`).
 
 Panics inside the library have no file and line (`-Zlocation-detail=none` on the library's build): the `##TRACE` line says where.
+
+## The system set (DL8 8C, OD527)
+
+A dynamic program of the system set (the daemons; today `clockd`, the others with DL8 8E) runs under `libos.so` and links `rt`, `svc` and `proto`
+statically. Its entry is `rt`'s own (`rt/src/system.rs`, the `system` feature), which calls `app_main`, never `__libos_start_main`: the C library's signal
+thread, descriptor table and working directory are never made for it. What a process has one of is the library's, reached through `LIBOS_SYSTEM`
+(declared by `rt::system_surface!`, defined by the crate `rtcore`, which does not depend on the C library):
+
+| name | what it is |
+|---|---|
+| `__libos_sys_alloc`, `__libos_sys_free`, `__libos_sys_realloc` | the process's heap (`rt::heap`), the program's global allocator; null is no memory |
+| `__libos_sys_startup` | moves out the startup message the loader read (an `rt::startup::Env` of the same build), once |
+| `__libos_sys_libsys_base` | where `libsys.so` is mapped, for the program's own table of entry points |
+| `__libos_sys_panic` | `rt::die`: the `##PANIC` line and a `##TRACE` line that names the program's frames as a module; exit 101 |
+
+The program's own `rt` has no thread registry: a program of the system set makes no thread (`rt::tls` is not in its build, so one that needed to would
+not compile, and the surface would gain the call). It keeps one set of file message buffers for the process, not one per thread.
+
+Held by: `check_pie.py` (`SYSTEM_PROGRAMS`: `libos.so` alone in `DT_NEEDED`, every undefined symbol at `LIBOS_SYSTEM`, `mem*` at `LIBOS_1` apart, and no init or fini array, which nothing would run; and no other module binds
+`LIBOS_SYSTEM`);
+the suite's `a_daemon_linked_dynamically_serves_and_refuses_for_memory` (the panic's `##TRACE` too);
+`check_libos.py` (the names at `LIBOS_SYSTEM` are exactly `rtcore`'s); `alloc_check.py` (`rtcore`'s closure is a root, without the C library).
 
 ## The loader
 

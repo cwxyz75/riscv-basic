@@ -32,7 +32,10 @@ DT_NULL, DT_NEEDED, DT_STRTAB, DT_RELA, DT_RELASZ, DT_SONAME, DT_REL, DT_JMPREL 
 DT_RUN = {12: "DT_INIT", 13: "DT_FINI", 25: "DT_INIT_ARRAY", 26: "DT_FINI_ARRAY", 32: "DT_PREINIT_ARRAY"}
 STT_OBJECT, STT_FUNC = 1, 2
 # the members of the archive whose names are the library's surface
-OWN_CRATES = ("oslibc-", "rt-")
+OWN_CRATES = ("oslibc-", "rt-", "rtcore-")
+# (DL8) the crate that defines the system surface: every `@LIBOS_SYSTEM` name and no other. It does not depend on the C library, so no name of the surface can
+# reach it.
+CORE_CRATE = "rtcore-"
 R_RISCV_RELATIVE = 3
 NOTE_OWNER, NOTE_TYPE = b"SYSABI\0", 1
 
@@ -135,12 +138,12 @@ def has_abi_note(data, phs):
     return False
 
 
-def surface_of(symtabs):
+def surface_of(symtabs, crates=OWN_CRATES):
     """The C names the library's own objects define for others: global or weak, of default visibility, not mangled."""
     names, own = set(), False
     for line in symtabs.splitlines():
         if line.startswith("File:"):
-            own = line.split("(", 1)[-1].startswith(OWN_CRATES)
+            own = line.split("(", 1)[-1].startswith(crates)
             continue
         f = line.split()
         if own and len(f) == 8 and f[4] in ("GLOBAL", "WEAK") and f[5] in ("DEFAULT", "PROTECTED") and f[6] != "UND":
@@ -158,6 +161,10 @@ def surface_problems(symtabs, symbols, local):
     bad = [f"defined by the library and in neither list (symbols.txt to export it, local.txt to keep it): {n}" for n in sorted(built - exported - set(local))]
     bad += [f"in both symbols.txt and local.txt: {n}" for n in sorted(exported & set(local))]
     bad += [f"in local.txt and not defined by the library: {n}" for n in sorted(set(local) - built)]
+    system = {s.split("@")[0] for s in symbols if s.endswith("@LIBOS_SYSTEM")}
+    core = surface_of(symtabs, CORE_CRATE)
+    bad += [f"at LIBOS_SYSTEM and not defined by the core crate (`rtcore`): {n}" for n in sorted(system - core)]
+    bad += [f"defined by the core crate (`rtcore`) and not at LIBOS_SYSTEM: {n}" for n in sorted(core - system)]
     return bad
 
 
@@ -330,6 +337,13 @@ def self_test():
                                   (["open@LIBOS_1"], ["strlen", "gone"], "not defined")):
         assert any(word in m for m in surface_problems(tables, symbols_, local)), (symbols_, local, word)
     assert surface_problems("", [], []), "nothing read is a failure"
+    # DL8: the system surface is the core crate's
+    entry = lambda crate, name: f"File: liblibos.a({crate}-1.{crate}.2.rcgu.o)\n    1: 0000000000000000     8 FUNC    GLOBAL DEFAULT     2 {name}\n"
+    held = entry("rtcore", "__libos_sys_alloc") + entry("oslibc", "open")
+    listed_ = ["__libos_sys_alloc@LIBOS_SYSTEM", "open@LIBOS_1"]
+    assert surface_problems(held, listed_, []) == [], surface_problems(held, listed_, [])
+    assert any("not defined by the core" in m for m in surface_problems(entry("oslibc", "__libos_sys_alloc") + entry("oslibc", "open"), listed_, []))
+    assert any("and not at LIBOS_SYSTEM" in m for m in surface_problems(held + entry("rtcore", "stray"), listed_, ["stray"]))
     assert released_problems(["open@LIBOS_1"], symbols) == []
     for gone in ("gone@LIBOS_1", "__os_hook@LIBOS_1"):
         assert released_problems([gone], symbols), gone

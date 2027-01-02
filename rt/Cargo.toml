@@ -25,6 +25,9 @@ heap = ["dep:fsfmt", "dep:proto", "dep:heapcore", "dep:svc"]
 # OT1: the writer of a descriptor bundle (`rt::bundle`), for a program that starts others with descriptors. Its own feature: `fdbundle` links `alloc`, which no daemon may (OD422),
 # and no daemon starts a program with descriptors of its own.
 bundle = ["heap", "dep:fdbundle"]
+# DL8 8C: a dynamic program of the system set. Its static `rt` has none of the process's singletons (the heap, the thread registry, the startup message,
+# the program's entry): they are `libos.so`'s, reached through `LIBOS_SYSTEM` (`src/system.rs`, defined by `rtcore`).
+system = ["heap"]
 # FA13 (D20), a negative control only: `rt::heap::fault_refuse(true)` makes the heap refuse every allocation until it is turned off. The daemon that is
 # built with it calls it (netd, on a datagram of its test); nothing else is changed.
 fault-alloc-refuse-every = ["heap"]
