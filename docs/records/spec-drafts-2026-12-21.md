@@ -88,3 +88,5 @@ This takes the place of the text the owner approved for STR17 on 2026-12-21, whi
    keeps its name.
 3. In the sixth amendment of 2026-12-20, "a view" becomes "a File", and item 3's "The server keeps no count of its own, since it hears of a closed connection later and a stream may outlive its
    connection" becomes "The server counts its writable connections through the write File it keeps for them".
+
+**Applied 2027-01-02.** The fourth amendment (`vmo_seal`), not appended by its ticket, was appended word for word. The sixth (program loading) was appended to KERNEL-V1-SPEC as "Amendment 2027-01-02: how a program's image is loaded", rewritten to what the code does: the text above differs from it (who reads with read requests, when a segment is copied, a File's bytes on the server's word, a File without EXECUTE, the dynamic loader). The owner answered "all approved" to the waiting amendments that day.
