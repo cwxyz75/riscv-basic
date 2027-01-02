@@ -7,13 +7,13 @@ horizon: long
 complexity: H
 change_risk: H
 epic: libc-falloc
-blocked_by: [LF1, DL8, Q-LF1]
-refs: [LF0, Q-LF1, OD422]
+blocked_by: [LF1, DL8]
+refs: [LF0, OD525, OD422]
 ---
 
 Slice B of the `libc-falloc` epic (LF0; `docs/records/libc-falloc-plan.md`). Slice letters in the text: A=LF1, B=LF2, C=LF3, D=LF4, E=LF5, F=LF6, G=LF7, H=LF8.
 
-Files: a new small crate (or a `falloc` module, per Q-LF1), its tests, then every `Arc<` in `libc/src` and `unixshim/src`.
+Files: a new small crate beside `falloc` (OD525; the plan's shape), its tests, then every `Arc<` in `libc/src` and `unixshim/src`.
 
 - `try_new -> Result<_, NoMemory>`, `clone`, `downgrade`/`upgrade`, `into_raw`/`from_raw`, `ptr_eq`, `strong_count`. Nothing else allocates.
 - Acceptance, written first: a `failalloc` sweep (`try_new` refused at N=1 returns `NoMemory`, nothing leaks), a loom model of clone, drop and upgrade racing, and Miri over the unit tests. These are host tests, so they fail before the crate exists.

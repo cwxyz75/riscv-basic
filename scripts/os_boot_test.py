@@ -45,7 +45,7 @@ import host_cores  # noqa: E402  (OD183: no more harts in flight than the host h
 import qemu_monitor  # noqa: E402  (QEMU's listeners on unix sockets, and host forwards slirp binds itself: no loopback-port race)
 from host_fixtures import file21, tcp_pattern  # noqa: E402
 
-# The suite boots' memory. 272M and not 256M while the user programs are statically linked beside the dynamic ones (OD533): the boot image is resident twice
+# The suite boots' memory. 272M and not 256M while the user programs are statically linked beside the dynamic ones (OD538): the boot image is resident twice
 # (the kernel's own bytes and the suite's VMO of them), and at 256M the tests that take the whole machine had no room left. DL8 takes it back (work/DL8.md).
 DEFAULT_RAM = "272M"
 # The machine the OS track runs on (OD75): AIA (APLIC + IMSIC), required since PL6 (inter-hart interrupts are IMSIC messages).
