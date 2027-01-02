@@ -6,7 +6,9 @@
 extern crate oslibc;
 extern crate rt;
 
+mod dl;
 mod loader;
+mod map;
 
 /// What `rt`'s entry calls. The library is a program's interpreter: it loads the program it was started for (DL1).
 #[no_mangle]

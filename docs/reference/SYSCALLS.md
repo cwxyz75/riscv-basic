@@ -2523,7 +2523,7 @@ must not call into the runtime or the C library's allocator.
 
 The static modules are the executable's `PT_TLS` (and, with the dynamic loader, its initial libraries'), each at an offset from `tp` congruent to its `p_vaddr` modulo `p_align`, `.tdata` copied
 and `.tbss` zeroed. A thread that enters at the program's entry carves its block from its own stack (one of more than 64 KiB is the heap's) and lets go of it in `thread_exit`; one that cannot have the memory its thread-local storage needs (no heap for a large block, or for the modules added since) ends by itself with code 101; `pthread_create` and `rt::tls::spawn` allocate it from the heap (a refusal is EAGAIN, NO_MEMORY)
-and it holds a block for every module loaded at that moment. `rt::tls::add_module` (what `dlopen` calls) gives every thread a block and a new DTV out of one allocation, or changes nothing
+and it holds a block for every module loaded at that moment. `rt::tls::add_modules` (what `dlopen` calls) gives every thread the blocks of the modules it adds and a new DTV out of one allocation, or changes nothing
 (NO_MEMORY); `__tls_get_addr` takes the psABI's `{module, offset}` pair (its `DTPREL` bias is 0x800), allocates nothing and cannot fail. A `fork` child keeps the calling thread's block.
 
 ### thread_set_sched(thread, priority, flags, slack) -> status

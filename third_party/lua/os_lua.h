@@ -5,5 +5,10 @@
 #undef LUA_USE_POSIX
 #undef LUA_USE_LINUX
 #undef LUA_USE_MACOSX
+/* (DL7: the dynamically linked build has `dlopen`, and with it C modules) */
+#ifdef OS_LUA_DYNAMIC
+#define LUA_USE_DLOPEN
+#else
 #undef LUA_USE_DLOPEN
+#endif
 #undef LUA_USE_READLINE

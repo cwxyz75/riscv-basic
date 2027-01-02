@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the dynamically linked programs (DL1) and check them: `cdyn`, a C program with two shared libraries of its own, and the loader's tests' `dyntest`
-and `dynmissing` (`libc/tests/c/dyn/`), linked against `libos.so` with `libc/crt/crt1.S`; and `oshello-dyn`, `apps/oshello` built without the `static` feature. `scripts/user_cargo.sh build` runs this once
+and `dynmissing` (`libc/tests/c/dyn/`), linked against `libos.so` with `libc/crt/crt1.S`; `dlopen`'s (DL7): `dltest` with the modules it loads, and
+`lua-dyn` and `sqlite3-dyn` with a C module and an extension; and `oshello-dyn`, `apps/oshello` built without the `static` feature. `scripts/user_cargo.sh build` runs this once
 `libos.so` is built; its arguments are cargo's (`--release`). The outputs go
 beside the other programs (`target/user/<target>/<profile>/`), where `kernel/build.rs` takes them for the boot image.
 
@@ -17,7 +18,17 @@ import build_libos  # noqa: E402
 import check_pie  # noqa: E402
 
 ROOT = build_libos.ROOT
-C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn", "dyntest", "dynmissing", "dynversion")
+C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn", "dyntest", "dynmissing", "dynversion",
+             # DL7: `dlopen`'s tests, and its two upstream oracles (`lua-hello.so` and `sqlite-double.so` are what they load)
+             "libplugdep.so", "libplug.so", "libglob.so", "libmiss.so", "libbigtls.so", "dltest", "lua-dyn", "lua-hello.so")
+# made where SQLite's sources have been fetched (`make suite-sources`), as `sqlite3` is (`init/build.rs`)
+SQLITE_OUTPUTS = ("sqlite3-dyn", "sqlite-double.so")
+SQLITE = os.path.join(ROOT, "third_party", "fetched", "sqlite", "src", "sqlite-amalgamation-3450100")
+# `init/build.rs`'s flags for `sqlite3`, but for the extensions, which this build has
+SQLITE_FLAGS = [
+    "-w", "-O2", "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_SHARED_CACHE", "-DSQLITE_DEFAULT_MEMSTATUS=0", "-DSQLITE_MAX_MMAP_SIZE=0x7fff0000",
+    "-DSQLITE_OS_UNIX=1", "-DHAVE_READLINE=0", "-DSQLITE_TEMP_STORE=3", "-I" + SQLITE,
+]
 RUST_OUTPUTS = ("oshello-dyn",)
 # the same set as `init/build.rs`'s `probe_march`: the profile by name, else its mandatory extensions
 MARCH = (
@@ -107,20 +118,34 @@ def build_c(out, work):
     builtins = build_builtins(out, work)
     src = os.path.join(ROOT, "libc", "tests", "c", "dyn")
 
-    def compile(path):
+    def compile(path, flags=("-O2", "-Wall", "-Werror"), cache=False):
         obj = os.path.join(work, os.path.splitext(os.path.basename(path))[0] + ".o")
         # (`-fPIC` in the program too: its references to another module's data go through the GOT)
-        build_libos.run([
+        command = [
             clang, "--target=riscv64-unknown-elf", f"-march={march}", "-mabi=lp64d", "-ffreestanding", "-nostdlibinc", "-fPIC", "-fno-stack-protector",
-            "-fno-omit-frame-pointer", "-momit-leaf-frame-pointer", "-O2", "-Wall", "-Werror", "-I" + os.path.join(ROOT, "libc", "include"), "-c", path,
-            "-o", obj,
-        ])
+            "-fno-omit-frame-pointer", "-momit-leaf-frame-pointer", *flags, "-I" + os.path.join(ROOT, "libc", "include"), "-c", path, "-o", obj,
+        ]
+        # (a source that takes long to compile is compiled again only if it or the command changed; its headers are its own directory's)
+        stamp, said = obj + ".cmd", " ".join(command)
+        headers = [os.path.join(os.path.dirname(path), h) for h in os.listdir(os.path.dirname(path)) if h.endswith(".h")]
+        if cache and os.path.exists(obj) and os.path.exists(stamp):
+            with open(stamp) as f:
+                if f.read() == said and os.path.getmtime(obj) > max(os.path.getmtime(p) for p in [path, *headers]):
+                    return obj
+        build_libos.run(command)
+        with open(stamp, "w") as f:
+            f.write(said)
         return obj
 
-    def link(name, args):
+    def link(name, args, undefined=False):
         made = os.path.join(work, name)
+        # (a module that is loaded into one program leaves that program's names undefined)
+        flags = LINK
+        if undefined:
+            at = LINK.index("defs")
+            flags = LINK[: at - 1] + LINK[at + 1 :]
         # (the builtins after `libos.so`, so that what the library has, `memcpy` among it, is taken from the library)
-        build_libos.run([lld, "-flavor", "gnu", *args, builtins, *LINK, "-Map=" + os.path.join(out, name + ".map"), "-o", made])
+        build_libos.run([lld, "-flavor", "gnu", *args, builtins, *flags, "-Map=" + os.path.join(out, name + ".map"), "-o", made])
         return made
 
     # (the diamond: both libraries need `libos.so`, `libdynb.so` needs `libdyna.so`, and the program needs all three, `libdynb.so` first, so that the order of
@@ -137,7 +162,35 @@ def build_c(out, work):
     # (and against a `libdyna.so` that has a versioned symbol the shipped one lacks: the binding of it fails)
     stub = link("libdynastub.so", ["-shared", "-soname=libdyna.so", "--version-script=" + os.path.join(src, "stub.map"), compile(os.path.join(src, "stub.c"))])
     link("dynversion", [*program, compile(os.path.join(src, "version.c")), stub, libos])
+
+    # DL7: what `dltest` loads at run time (through the loader service, by name)
+    def module(name, sources, *needed, **how):
+        return link(name, ["-shared", "-soname=" + name, *[compile(os.path.join(src, s)) for s in sources], *needed, libos], **how)
+
+    dep = module("libplugdep.so", ["plugdep.c"])
+    module("libplug.so", ["plug.c"], dep)
+    module("libglob.so", ["glob.c"])
+    module("libmiss.so", ["miss.c"], gone)
+    module("libbigtls.so", ["bigtls.c"])
+    # (`--export-dynamic`: `dlsym` of the program's own, and a module's references to its names)
+    link("dltest", [*program, "--export-dynamic", compile(os.path.join(src, "dltest.c")), libos])
+
+    # the oracles: Lua with its C modules, SQLite with its extensions
+    lua = os.path.join(ROOT, "third_party", "lua")
+    flags = ("-w", "-O2", "-DOS_LUA_DYNAMIC", "-include", os.path.join(lua, "os_lua.h"))
+    objects = [compile(os.path.join(lua, "src", f), flags, cache=True) for f in sorted(os.listdir(os.path.join(lua, "src"))) if f.endswith(".c") and f != "luac.c"]
+    link("lua-dyn", [*program, "--export-dynamic", *objects, libos])
+    hello = compile(os.path.join(src, "luahello.c"), (*flags, "-I" + os.path.join(lua, "src")))
+    link("lua-hello.so", ["-shared", "-soname=lua-hello.so", hello, libos], undefined=True)
+    if has_sqlite():
+        objects = [compile(os.path.join(SQLITE, f), tuple(SQLITE_FLAGS), cache=True) for f in ("sqlite3.c", "shell.c")]
+        link("sqlite3-dyn", [*program, *objects, libos])
+        link("sqlite-double.so", ["-shared", "-soname=sqlite-double.so", compile(os.path.join(src, "sqlitedouble.c"), ("-O2", "-I" + SQLITE)), libos])
     return True
+
+
+def has_sqlite():
+    return os.path.exists(os.path.join(SQLITE, "sqlite3.c"))
 
 
 def main(argv):
@@ -147,7 +200,7 @@ def main(argv):
     made = ()
     try:
         build_rust(out, work, argv)
-        names = RUST_OUTPUTS + (C_OUTPUTS if build_c(out, work) else ())
+        names = RUST_OUTPUTS + (C_OUTPUTS + (SQLITE_OUTPUTS if has_sqlite() else ()) if build_c(out, work) else ())
         bad = check_pie.fixture_problems(work, report=True, fixtures={n: check_pie.FIXTURES[n] for n in names})
         if bad:
             sys.exit("build_dynamic:\n" + "\n".join(bad))
@@ -159,7 +212,7 @@ def main(argv):
         made = names
     finally:
         # (a build or check that fails, or that could not be made, leaves nothing behind for a later step to take)
-        for name in RUST_OUTPUTS + C_OUTPUTS:
+        for name in RUST_OUTPUTS + C_OUTPUTS + SQLITE_OUTPUTS:
             if name not in made and os.path.exists(os.path.join(out, name)):
                 os.remove(os.path.join(out, name))
 

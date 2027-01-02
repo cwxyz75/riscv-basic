@@ -15203,6 +15203,287 @@ fn loader_service_of_the_boot_image_serves_by_offset() -> Outcome {
     Ok(())
 }
 
+// ---- `dlopen` (DL7) ----
+
+/// `dltest <mode>` with the boot image's loader service and a job of at most `pages` pages: exit 0 and `want`.
+fn dlopen_case(mode: &[u8], pages: u64, want: &str) -> Outcome {
+    let ran = dynamic_start_served(b"bin/dltest", &[mode], pages)?;
+    let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// DL7: a module with what it needs, a function, a global and a thread-local: looked up by handle, by version, by address; `dlerror` says each
+/// failure once; its RELRO cannot be written; its destructors run at `exit`.
+fn dlopen_dlsym_dladdr_and_dlclose() -> Outcome {
+    dlopen_case(
+        b"basic",
+        u64::MAX,
+        "plugdep init\nplug init\nadd: 36, value: 5\nadd after a write: 38\nof what it needs: 30, who: 3\n\
+         local: 1\nlocal: undefined symbol: plug_add\nmissing: 1\nmissing: undefined symbol: plug_nothing\n\
+         version: 1\nversion: undefined symbol: plug_add@NONE_1\nlibrary's: 1 1\nagain: 1\nself: 1\n\
+         dladdr: libplug.so plug_add 1\ndladdr: libplug.so plug_value\ndladdr: dltest\ndladdr of no module: 0\n\
+         relro: SIGSEGV\ntls: 101 101\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: `dlclose` counts and unloads nothing: the module's function still runs, it is still loaded, and its destructors run at `exit`.
+fn dlclose_keeps_the_module_mapped() -> Outcome {
+    dlopen_case(
+        b"close",
+        u64::MAX,
+        "plugdep init\nplug init\nclose: 0 0\nclose once more: 1\nclose once more: not a handle of an open object\n\
+         still: 36, modules: 0\nnoload: 1\nno handle: 1\nno handle: not a handle of an open object\ndone\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: threads made before the `dlopen` and after it each have the module's thread-local from its initial value.
+fn dlopen_of_a_tls_module_gives_every_existing_thread_its_block() -> Outcome {
+    dlopen_case(
+        b"tls",
+        u64::MAX,
+        "plugdep init\nplug init\nmain: 101\nthread before 0: 101 then 102\nthread before 1: 101 then 102\n\
+         thread after 0: 101 then 102\nthread after 1: 101 then 102\nmain: 102\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: a module whose dependency is not served fails the `dlopen`, by name, and leaves nothing loaded.
+fn a_module_with_a_missing_dependency_fails_dlopen_with_dlerror() -> Outcome {
+    dlopen_case(
+        b"missing",
+        u64::MAX,
+        "missing dependency: 1\nmissing dependency: libgone.so: not found\nmissing: 1\nmissing: libnone.so: not found\n\
+         missing file: 1\nnoload: 1, modules: 0\nplugdep init\nplug init\nafter: loaded\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: 32 MiB of thread-local storage in a job that cannot pay for it: `dlopen` says no memory, loads nothing and runs no constructor, and the
+/// process goes on.
+fn dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing() -> Outcome {
+    dlopen_case(
+        b"nomem",
+        6000,
+        "refused: 1\nrefused: libbigtls.so: no memory\nmodules: 0, symbol: 1\nplugdep init\nplug init\nafter: loaded\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// DL7: `RTLD_GLOBAL` and `RTLD_LOCAL`, `RTLD_NEXT`, and a constructor that loads a module itself.
+fn dlopen_global_local_and_next() -> Outcome {
+    dlopen_case(
+        b"global",
+        u64::MAX,
+        "plugdep init\nplug init\nlocal: 1\nglob init: 30\ndefault: 1, next: -1\ndefault: 1, next: 3\nhandle: 3\nplug fini\nplugdep fini\n",
+    )
+}
+
+/// One of the dynamic programs with a root namespace of its own: `memfsd`'s, read-only and executable, which is where `dlopen` of a path opens.
+fn dlopen_in_a_namespace(bin: &[u8], args: &[&[u8]], want: &str) -> Outcome {
+    let (_fsd, mut root, bi) = start_memfsd()?;
+    let slash = root
+        .clone_conn(RO_DIR | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let loader = loader_for_children(bi)?;
+    let end = rt::ldsvc::clone_of(loader.0, 0).map_err(|_| msg_at(line!()))?;
+    let (offset, len) = image_entry(bi, bin)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        args,
+        &[],
+        &[(b"/", 2)],
+        &[(Role::Descriptors, 0), (Role::LoaderService, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let p = image
+        .spawn(&bytes, &[bundle, end, slash.ch])
+        .map_err(|_| detail("not started"))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    sys::handle_close(out_theirs);
+    loader_done(loader)?;
+    root.close();
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
+/// What a test that is `dltest`'s loader service answers: every name is the one File it has.
+struct OneLibrary {
+    file: u64,
+    len: u64,
+}
+
+impl proto::ldsvc::Libraries for OneLibrary {
+    fn load(&mut self, _name: &[u8]) -> Result<proto::ldsvc::Image, i32> {
+        let d = sys::handle_duplicate(self.file, Rights::SAME.0);
+        if d.status != 0 {
+            return Err(proto::ldsvc::status::NO_MEMORY);
+        }
+        Ok(proto::ldsvc::Image {
+            handle: d.a1 as u64,
+            offset: 0,
+            len: self.len,
+        })
+    }
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        sys::handle_close(end);
+        Err(proto::ldsvc::status::NO_MEMORY)
+    }
+    fn close(&mut self, handle: u64) {
+        sys::handle_close(handle);
+    }
+}
+
+/// DL7: a `dlopen` whose reads wait for a slow pager goes through while another thread of the process keeps signalling the loading one. The test is
+/// the loader service and the pager: each page of `libplugdep.so` comes a while after it was asked for, so that the loader sleeps for it.
+fn dlopen_goes_on_under_signals() -> Outcome {
+    let (_, _, bi) = start_memfsd()?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (at, len) = image_entry(bi, b"lib/libplugdep.so")?;
+    let (pager, requests, pv) = pager_vmo_of(len.div_ceil(4096))?;
+    let file = own_exec_file(pv)?;
+    let mut library = OneLibrary { file, len };
+    let (service, theirs_service) = channel()?;
+    let (offset, size) = image_entry(bi, b"bin/dltest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len: size,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"dltest", b"signals"],
+        &[],
+        &[],
+        &[(Role::Descriptors, 0), (Role::LoaderService, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let p = image
+        .spawn(&bytes, &[bundle, theirs_service])
+        .map_err(|_| detail("not started"))?;
+    let end = sys::clock_get() + 60_000;
+    let mut served = 0;
+    while sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0 {
+        ensure!(sys::clock_get() < end, "the process ended");
+        let mut msg = [0u8; 512];
+        let mut got = [0u64; 1];
+        let r = sys::channel_read(service, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 1);
+        if r.status == 0 {
+            let handle = (r.a2 != 0).then_some(got[0]);
+            if let Some(a) = proto::ldsvc::answer(&mut library, &msg[..r.a1], handle) {
+                let h = a.handle.unwrap_or(0);
+                let n = usize::from(a.handle.is_some());
+                ok(
+                    sys::channel_reply(
+                        service,
+                        r.a3 as u64,
+                        a.bytes.as_ptr(),
+                        a.bytes.len(),
+                        &h,
+                        n,
+                    ),
+                    "the answer",
+                )?;
+            }
+        }
+        if sys::object_wait(requests, sig::READABLE, sys::clock_get() + 1).status != 0 {
+            continue;
+        }
+        let (_, off, n, kind) = pager_request(requests)?;
+        ensure_eq!(kind, rt::abi::pager::READ, "a read request");
+        // (the loader is asleep by now, and signals keep arriving)
+        let _ = sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 20);
+        let src = sys::vmo_create(n / 4096).a1 as u64;
+        for page in 0..n / 4096 {
+            let from = off + page * 4096;
+            let mut buf = [0u8; 4096];
+            let have = len.saturating_sub(from).min(4096) as usize;
+            if have != 0 {
+                ensure_eq!(
+                    sys::vmo_read(bi, at + from, buf.as_mut_ptr(), have).status,
+                    0,
+                    "the library's page"
+                );
+            }
+            sys::vmo_write(src, page * 4096, buf.as_ptr(), 4096);
+        }
+        ok(
+            sys::pager_supply(pager, pv, off, n, src, 0),
+            "supply the page",
+        )?;
+        sys::handle_close(src);
+        served += 1;
+    }
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let out = read_to_end(out_mine)?;
+    for h in [out_mine, out_theirs, service, file, pv, requests, pager] {
+        sys::handle_close(h);
+    }
+    if code != 0 {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(served > 0, "the library's pages were asked for");
+    ensure!(
+        out == b"plugdep init\nloaded under signals\nplugdep fini\n",
+        "the transcript"
+    );
+    Ok(())
+}
+
+/// DL7, the oracle: Lua's own loader (`LUA_USE_DLOPEN`) requires a C module, which calls the interpreter's API.
+fn lua_requires_a_c_module() -> Outcome {
+    dlopen_in_a_namespace(
+        b"bin/lua-dyn",
+        &[
+            b"lua",
+            b"-e",
+            b"package.cpath='/lib/lua/?.so' local h = require('hello') print(h.greet('suite')) \
+              print(type(package.loadlib('/lib/lua/hello.so', 'luaopen_hello'))) \
+              print(select(2, package.loadlib('/lib/lua/hello.so', 'nothing')))",
+        ],
+        "hello, suite, from a C module\nfunction\nundefined symbol: nothing\tinit\n",
+    )
+}
+
+/// DL7, the oracle: SQLite's own loader (`.load`) loads an extension and its SQL function runs.
+fn sqlite_loads_an_extension() -> Outcome {
+    dlopen_in_a_namespace(
+        b"bin/sqlite3-dyn",
+        &[
+            b"sqlite3",
+            b":memory:",
+            b".load /lib/sqlite/double",
+            b"select double_it(21);",
+        ],
+        "42\n",
+    )
+}
+
 // ---- the loader in `libos.so` (DL1, slice 1D) ----
 
 /// The boot image's dynamic programs.
@@ -15212,6 +15493,9 @@ const DYNAMIC_BINS: &[&[u8]] = &[
     b"bin/dynmissing",
     b"bin/dynversion",
     b"bin/oshello-dyn",
+    b"bin/dltest",
+    b"bin/lua-dyn",
+    b"bin/sqlite3-dyn",
 ];
 
 /// What the dynamic programs of these tests are started by: the suite's `libos.so` (set once), and the boot image's loader service on a thread of
@@ -86737,6 +87021,42 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_loads_from_files",
             a_dynamic_program_loads_from_files,
+        ),
+        (
+            "dlopen_dlsym_dladdr_and_dlclose",
+            dlopen_dlsym_dladdr_and_dlclose,
+        ),
+        (
+            "dlclose_keeps_the_module_mapped",
+            dlclose_keeps_the_module_mapped,
+        ),
+        (
+            "dlopen_of_a_tls_module_gives_every_existing_thread_its_block",
+            dlopen_of_a_tls_module_gives_every_existing_thread_its_block,
+        ),
+        (
+            "a_module_with_a_missing_dependency_fails_dlopen_with_dlerror",
+            a_module_with_a_missing_dependency_fails_dlopen_with_dlerror,
+        ),
+        (
+            "dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing",
+            dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing,
+        ),
+        (
+            "dlopen_global_local_and_next",
+            dlopen_global_local_and_next,
+        ),
+        (
+            "dlopen_goes_on_under_signals",
+            dlopen_goes_on_under_signals,
+        ),
+        (
+            "lua_requires_a_c_module",
+            lua_requires_a_c_module,
+        ),
+        (
+            "sqlite_loads_an_extension",
+            sqlite_loads_an_extension,
         ),
         (
             "a_dynamic_hello_runs",
