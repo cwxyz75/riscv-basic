@@ -1,7 +1,8 @@
 //! The shell (S4e, S4-SPEC section 8; step SH4): `ish`, the native shell (`SHELL-SPEC.md`), running on this machine. It reads
 //! lines from the console server's terminal socket and runs each with the `ish` evaluator over [`Os`], the host: starting a
-//! program means the launcher with only what it needs (STDIN/STDOUT/STDERR, its working directory, writable where that may be written (OD495), `/dev`, a private
-//! `/tmp`, and for the programs named in `/etc/trusted` a read-only root and their volumes). The stages of a pipeline are one
+//! program means the launcher with only what it needs (a descriptor bundle of its three standard
+//! streams and working directory, writable where that may be written (OD495), `/dev`, a private `/tmp`, and for the programs named in
+//! `/etc/trusted` a read-only root and their volumes). The stages of a pipeline are one
 //! process group, and the foreground one is given the terminal (`tcsetpgrp`), so that its keys signal the whole of it (SGN10).
 //!
 //! The S4e behaviour the suite checks is kept by the evaluator's compatibility profile (`legacy`: `sh:` messages, one
@@ -33,6 +34,9 @@ use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use shell_core::keys::EarlyKeys;
 use shell_core::{may_pass_on, Held};
+
+/// The exit code of a process the C library ended by `SIGPIPE`: `-(2000 + 13)` (`libc/src/sig.rs`, `terminate`).
+const ENDED_BY_SIGPIPE: i32 = -2013;
 
 const BANNER: &[u8] = b"riscv-os S4 ready\n";
 const HELP: &str =
@@ -1220,6 +1224,8 @@ impl Os {
         } else {
             -1
         };
+        // (a program on the C library's start ends by `SIGPIPE` as the signal it is: to the shell that is status 141, S4-SPEC section 8)
+        let code = if code == ENDED_BY_SIGPIPE { 141 } else { code };
         let koid = sys::koids(h).a1 as u64;
         sys::handle_close(h);
         self.orphan_chain(pid);
@@ -2064,6 +2070,82 @@ impl Os {
         dup(h, want)
     }
 
+    /// What a program the shell starts itself is given (OT3, OD498; S4-SPEC, amendment 2026-12-30 (seventh)): a descriptor bundle of its
+    /// standard streams, the terminal marked as the terminal, and the working directory (its path from the root, and a duplicate of the
+    /// connection `cwd`). One stream at both 1 and 2 (`>[2=1]`) is one description. Each stream is also given by its role, beside the
+    /// bundle, until the roles are withdrawn (OT6). What is pushed to `forward` is the caller's to close; on an error the rest is closed here.
+    fn hand_over(
+        &mut self,
+        io: ProcIo,
+        (path, cwd): (&[u8], u64),
+        startup: &mut Startup,
+        forward: &mut Vec<u64>,
+    ) -> Result<(), HostError> {
+        let streams = [io.stdin, io.stdout, io.stderr];
+        let mut std: [Option<rt::bundle::Stream>; 3] = [None; 3];
+        let close_std = |std: &[Option<rt::bundle::Stream>; 3]| {
+            // (one handle at two places is closed once)
+            for (i, s) in std.iter().enumerate() {
+                if let Some(s) = s {
+                    if !std[..i].iter().flatten().any(|e| e.handle == s.handle) {
+                        sys::handle_close(s.handle);
+                    }
+                }
+            }
+        };
+        for i in 0..3 {
+            let s = streams[i];
+            let one = if i == 2 && s == streams[1] {
+                std[1]
+            } else {
+                // (0 to 2 are the shell's own streams, which are its terminal)
+                self.forward_stream(s, i == 0)
+                    .map(|handle| rt::bundle::Stream {
+                        handle,
+                        tty: s.0 < 3,
+                    })
+            };
+            let Some(one) = one else {
+                close_std(&std);
+                let which = if i == 0 { "input" } else { "output" };
+                return Err(HostError::Other(format!(
+                    "this {which} cannot be given to a program"
+                )));
+            };
+            std[i] = Some(one);
+        }
+        let no_room = |what: &str| refused(what, Status::NoMemory.code());
+        for (s, role) in std
+            .iter()
+            .flatten()
+            .zip([Role::Stdin, Role::Stdout, Role::Stderr])
+        {
+            let Some(h) = dup(s.handle, Rights::SAME.0) else {
+                close_std(&std);
+                return Err(no_room("the program's standard streams"));
+            };
+            let at = forward.len() as u32;
+            forward.push(h);
+            if startup.push_role(role, at).is_err() {
+                close_std(&std);
+                return Err(no_room("the program's roles"));
+            }
+        }
+        let Some(cwd) = dup(cwd, Rights::SAME.0) else {
+            close_std(&std);
+            return Err(no_room("the working directory for the program"));
+        };
+        // (the handles are the bundle's from here: closed there on an error)
+        let b = rt::bundle::standard(std, Some((path, cwd)))
+            .map_err(|_| no_room("the program's descriptors"))?;
+        let at = forward.len() as u32;
+        forward.push(b);
+        if startup.push_role(Role::Descriptors, at).is_err() {
+            return Err(no_room("the program's roles"));
+        }
+        Ok(())
+    }
+
     /// A redirected output file for a program: a socket pair, the write end for the program, the read end drained by the shell.
     fn pump_out(&mut self, id: u32) -> Option<u64> {
         let s = sys::socket_create();
@@ -2625,43 +2707,17 @@ impl Os {
         let want = PROGRAM_READ;
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
-        let (stdin, stdout, stderr) = match stdio {
-            Stdio::Handles([a, b, c], _) => (a, b, c),
-            Stdio::Streams(io) => {
-                let Some(stdin) = self.forward_stream(io.stdin, true) else {
-                    sys::handle_close(vmo);
-                    return Err(HostError::Other(String::from(
-                        "this input cannot be given to a program",
-                    )));
-                };
-                let Some(stdout) = self.forward_stream(io.stdout, false) else {
-                    sys::handle_close(vmo);
-                    sys::handle_close(stdin);
-                    return Err(HostError::Other(String::from(
-                        "this output cannot be given to a program",
-                    )));
-                };
-                let Some(stderr) = self.forward_stream(io.stderr, false) else {
-                    sys::handle_close(vmo);
-                    close_all(&[stdin, stdout]);
-                    return Err(HostError::Other(String::from(
-                        "this output cannot be given to a program",
-                    )));
-                };
-                (stdin, stdout, stderr)
-            }
-        };
         // (the working directory is always a path from the memory filesystem's root: `chdir` opens it that way)
         let cwd_path = match parent.as_deref() {
             Some(p) => p.cwd_path.clone(),
             None => self.cwd_path.clone(),
         };
-        let mut forward: Vec<u64> = alloc::vec![stdin, stdout, stderr];
-        let bundle = match stdio {
-            Stdio::Handles(_, b) => b,
-            Stdio::Streams(_) => 0,
+        // (what a spawn request carries: the three standard streams and, unopened, the descriptor bundle (DSC2). The shell's own programs get theirs
+        // below, once the working directory's connection is open, which goes in their bundle)
+        let (mut forward, bundle) = match stdio {
+            Stdio::Handles(std, b) => (std.to_vec(), b),
+            Stdio::Streams(_) => (Vec::new(), 0),
         };
-        // (DSC2: the descriptor bundle goes on as the role `Descriptors`, unopened, after the three)
         if bundle != 0 {
             forward.push(bundle);
         }
@@ -2676,12 +2732,14 @@ impl Os {
         }
         let mut startup = Startup::default();
         {
-            let mut built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
-                .iter()
-                .all(|&(r, i)| startup.push_role(r, i).is_ok());
-            let next = 3;
-            if bundle != 0 {
-                built = built && startup.push_role(Role::Descriptors, next).is_ok();
+            let mut built = true;
+            if let Stdio::Handles(..) = stdio {
+                built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
+                    .iter()
+                    .all(|&(r, i)| startup.push_role(r, i).is_ok());
+                if bundle != 0 {
+                    built = built && startup.push_role(Role::Descriptors, 3).is_ok();
+                }
             }
             if argv.is_empty() {
                 built = built && startup.push_arg(prog).is_ok();
@@ -2704,15 +2762,6 @@ impl Os {
         if startup.push_var(b"PWD", &cwd_path).is_err() {
             refuse_room!("the program's environment", Status::NoMemory.code());
         }
-        // which of the standard streams are the terminal (a program tells a tty from a pipe by this)
-        if let Stdio::Streams(io) = stdio {
-            if io.stdin == Stream(0) && startup.push_env(b"STDIN=tty").is_err() {
-                refuse_room!("the program's environment", Status::NoMemory.code());
-            }
-            if io.stdout == Stream(1) && startup.push_env(b"STDOUT=tty").is_err() {
-                refuse_room!("the program's environment", Status::NoMemory.code());
-            }
-        }
         // (OD495: a program's program may write where its starter may; one of the shell's, where no `confine` block says otherwise)
         let ask_write = match allow.as_deref() {
             Some(held) => held.iter().any(|m| m.name[..] == *b"." && m.writable),
@@ -2726,6 +2775,19 @@ impl Os {
         };
         match cwd {
             Ok((c, writable)) => {
+                if let Stdio::Streams(io) = stdio {
+                    if let Err(e) =
+                        self.hand_over(io, (&cwd_path, c.ch), &mut startup, &mut forward)
+                    {
+                        sys::handle_close(vmo);
+                        close_all(&forward);
+                        c.close();
+                        if let Some(Ok(r)) = root {
+                            r.close();
+                        }
+                        return Err(e);
+                    }
+                }
                 if ns_push(
                     &mut startup,
                     &mut forward,

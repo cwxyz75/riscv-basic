@@ -23,39 +23,25 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use basic::{Interpreter, Io, Line};
-use proto::file::rights;
-use rt::fs::Fs;
-use rt::io;
+use oslibc::native;
 
 /// The console behind the program's stdin and stdout.
 struct StdioIo {
-    stdin: Option<u64>,
-    stdout: Option<u64>,
     /// Bytes read from stdin and not yet turned into a line.
     pending: Vec<u8>,
     memory: BTreeMap<u64, u8>,
     eof: bool,
-    /// stdin is a terminal: `0x04` at the start of a line is end of input (on a pipe it is data).
-    tty_in: bool,
 }
 
 impl Io for StdioIo {
     fn write_str(&mut self, s: &str) {
-        if let Some(h) = self.stdout {
-            if io::write_all(h, s.as_bytes()).is_err() {
-                rt::sys::exit(prog::EXIT_PIPE); // the reader is gone
-            }
+        if native::write_all(prog::STDOUT, s.as_bytes()).is_err() {
+            rt::sys::exit(1); // (a reader that is gone is `SIGPIPE`: this is every other failure, and the signal ignored)
         }
     }
 
     fn read_line(&mut self) -> Line {
         loop {
-            // end of input: 0x04 as the first byte of a line (a terminal's Ctrl-D)
-            if self.tty_in && self.pending.first() == Some(&0x04) {
-                self.pending.clear();
-                self.eof = true;
-                return Line::Eof;
-            }
             if let Some(i) = self.pending.iter().position(|&b| b == b'\n') {
                 let mut line: Vec<u8> = self.pending.drain(..=i).collect();
                 line.pop();
@@ -67,11 +53,9 @@ impl Io for StdioIo {
             if self.eof {
                 return Line::Eof;
             }
-            let Some(h) = self.stdin else {
-                return Line::Eof;
-            };
+            // (end of input is a read of nothing: on a terminal the library makes it of a `^D`, on a pipe `0x04` is data)
             let mut buf = [0u8; 256];
-            match io::read(h, &mut buf) {
+            match native::read(prog::STDIN, &mut buf) {
                 Ok(0) | Err(_) => {
                     self.eof = true;
                     if self.pending.is_empty() {
@@ -107,22 +91,18 @@ impl Io for StdioIo {
     }
 }
 
-/// Read a file under the root connection (`/etc/basic/<path>`); `None` if it cannot be read.
-fn read_under_home(root: u64, path: &str) -> Option<String> {
-    let mut dir = Fs::new(root); // the connection belongs to the program: never closed here
-    let mut full = String::from("etc/basic/");
+/// Read a file under `/etc/basic`; `None` if it cannot be read.
+fn read_under_home(p: &prog::Prog, path: &str) -> Option<String> {
+    let mut full = String::from("/etc/basic/");
     full.push_str(path);
-    let mut f = dir.open(full.as_bytes(), 0, rights::READ).ok()?;
-    let data = f.read_all();
-    f.close();
-    String::from_utf8(data.ok()?.to_vec()).ok()
+    String::from_utf8(p.read_file(full.as_bytes()).ok()?).ok()
 }
 
 fn golden(p: &prog::Prog, name: &[u8]) -> Result<(), i32> {
-    let Some(root) = p.env.namespace(b"/") else {
+    if p.env.namespace(b"/").is_none() {
         p.complain(b"--golden", "no root namespace")?;
         return Err(1);
-    };
+    }
     let Ok(name) = core::str::from_utf8(name) else {
         p.complain(name, "bad name")?;
         return Err(1);
@@ -130,11 +110,11 @@ fn golden(p: &prog::Prog, name: &[u8]) -> Result<(), i32> {
     let mut script = String::from("golden/");
     script.push_str(name);
     script.push_str(".bas");
-    let Some(source) = read_under_home(root, &script) else {
+    let Some(source) = read_under_home(p, &script) else {
         p.complain(script.as_bytes(), "not found")?;
         return Err(1);
     };
-    match basic_script::transcript(&source, &mut |path| read_under_home(root, path)) {
+    match basic_script::transcript(&source, &mut |path| read_under_home(p, path)) {
         Ok(out) => p.out(out.as_bytes()),
         Err(e) => {
             p.complain(name.as_bytes(), &e)?;
@@ -143,8 +123,9 @@ fn golden(p: &prog::Prog, name: &[u8]) -> Result<(), i32> {
     }
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
@@ -167,12 +148,9 @@ pub fn app_main() -> i32 {
         return 2;
     }
     let mut io = StdioIo {
-        stdin: p.stdin,
-        stdout: p.stdout,
         pending: Vec::new(),
         memory: BTreeMap::new(),
         eof: false,
-        tty_in: p.env.var(b"STDIN") == Some(&b"tty"[..]),
     };
     Interpreter::new().run_session(&mut io);
     0

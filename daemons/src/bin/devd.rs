@@ -308,11 +308,6 @@ impl Service for Devd {
                     sys::handle_close(ep);
                     return self.send(rq, txid, denied, 0, &[]);
                 }
-                // nothing here may be created or truncated, whatever the name
-                if req.flags & (flags::CREATE | flags::TRUNCATE) != 0 && !path.is_empty() {
-                    sys::handle_close(ep);
-                    return self.send(rq, txid, denied, 0, &[]);
-                }
                 let target = if path.is_empty() {
                     Some(node)
                 } else {
@@ -329,10 +324,18 @@ impl Service for Devd {
                         n => n,
                     }
                 };
+                // Nothing is made here. A device that is there is opened as Linux opens one: `CREATE` finds it (`EXCLUSIVE` with it finds it too many), and
+                // `TRUNCATE` has nothing to cut (`> /dev/null`).
+                let creating = req.flags & flags::CREATE != 0 && !path.is_empty();
                 let Some(target) = target else {
                     sys::handle_close(ep);
-                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
+                    let st = if creating { denied } else { status::NOT_FOUND };
+                    return self.send(rq, txid, st, 0, &[]);
                 };
+                if creating && req.flags & flags::EXCLUSIVE != 0 {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::EXISTS, 0, &[]);
+                }
                 let target_is_dir = target == Node::Root;
                 if req.flags & flags::DIRECTORY != 0 && !target_is_dir {
                     sys::handle_close(ep);

@@ -53,8 +53,12 @@ pub fn run_main() -> i32 {
     let entry = crate::sig::enter();
     let env = match rt::startup::read() {
         Ok(e) => e,
+        Err(rt::startup::EnvError::NoMessage) => return rt::startup::EXIT_NO_STARTUP,
         Err(_) => return rt::startup::EXIT_BAD_STARTUP,
     };
+    // (kept for as long as the process, as `argv` is: a Rust program asks it for its services, `crate::native::env`)
+    let env: &'static rt::startup::Env = alloc::boxed::Box::leak(alloc::boxed::Box::new(env));
+    crate::native::keep(env);
     let out = env.handle(Role::Stdout).unwrap_or(0);
     crate::fd::init_std(
         env.handle(Role::Stdin).unwrap_or(0),
