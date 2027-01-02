@@ -168,3 +168,41 @@ instance that ended no longer counts once its wait has answered: checked by them
 - **No `fexecve` or `execveat` exists** in the C library, so there is no descriptor without EXECUTE to run from.
 - **For slice F:** a program of `/bin` costs no exec File of its own (a duplicate of the image lender), so D21's per-instance figure has none. A program the shell
   started from a file someone made in memfsd would be charged a File per start (`EXEC_FILE_COST`) to the shell's account; nothing can make one in `/bin` today.
+
+**Slice F, 2027-01-01: D21 is measured and closed; DL4 stays open for the OD447 amendment.**
+- **D21, measured again** (the item is closed, so the figures are here). QEMU, one hart, 256 MiB, the interactive image (debug build), a scratch
+  script that boots the shell, reads `/proc/meminfo`, starts `ctest spawnmany N 3600` (its children are `busybox sleep`, started by the shell through the
+  launcher from the program's File) and reads it again. Before is `main` at 0af04f9ea (the text of a program started from a File is copied), after is
+  `epic/shared-images` at 161160aa6.
+
+  | per live `busybox sleep` | before (N = 25) | after (N = 25) | after (N = 70) |
+  |---|---|---|---|
+  | free memory taken | 2,793 kB | 1,085 kB | 1,057 kB |
+  | `Committed_AS` added | 2,528 kB | 847 kB | 728 kB |
+
+  - The committed cost fell by 1,681 kB a child. busybox's text and plain read-only data in this build are 339 + 52 = 391 pages (1,564 kB), so all of
+    them are shared; each child still has its RELRO (21 pages) and data and bss (14), the first 64 pages of stack, and heap, page tables and kernel
+    records (the rest of the 728 to 847 kB, not broken down).
+  - **How many fit:** before, `spawn 35 of 100 refused: errno 12` (34 children). After, 70 of 70 started. With 100 asked, both machines were left
+    too full to run `ps` and the script ended on its deadline, so the largest number after is not measured.
+  - D21's figures of 2026-12-16 (1,655 kB a child, 95 children) are not comparable: the image and the build have changed since (every program is
+    PIC, DL2).
+- **D22, measured again** (asked for on 2026-12-20): `scripts/spawn_bench.py`, 100 `xargs` spawns, one hart, interleaved, three runs each twice: `main`
+  at 0af04f9ea 16.8-18.0 s, the epic at 161160aa6 8.2-8.4 s.
+- **Acceptance, checked at 161160aa6:** host `cargo test -p svc --test aload` (19) and `-p fileserver --test text_busy` (5) pass. One boot at four harts of
+  a suite built with `OS_SUITE_ONLY` passed all eleven: the five of OD426, `two_instances_of_a_program_share_their_text`,
+  `a_relro_page_cannot_be_written`, `a_start_from_a_silent_pager_stops_nobody`, `a_program_loaded_from_the_disk_forks`,
+  `a_connection_without_execute_cannot_run_what_it_reads` and `execve_and_posix_spawn_of_a_file_without_x_are_eacces` (the last two stand for
+  `a_file_without_x_cannot_be_spawned`, OD517). S4-SPEC and proto's file docs are written; the `mprotect` refusal is in LIBC-GAPS.
+- **Left, waiting for the owner's review:** the amendment "how a program's image is loaded" (OD447, the sixth in
+  `docs/records/spec-drafts-2026-12-21.md`) is **not** appended to KERNEL-V1-SPEC: the owner asked on 2026-12-31 that spec changes wait. Until then the
+  amendment of 2026-12-17 (third) still says the relocated and writable segments are private children, which is not what is built.
+- **Where that draft and the code differ, to settle before it is appended** (the draft is approved word for word, so a change needs the owner):
+  1. Item 2 says whoever loads a program for another reads it with read requests. The launcher does (`rt::spawn::Load`). The one-shot `spawn_*`
+     calls (`init`, the supervisors, the session) also start programs for others and read with `vmo_read`, from the sealed boot image only, which no
+     client can stall. No mapping is touched by any loader.
+  2. Item 1 matches: RELRO and data are ordinary VMOs of the job, and what ends read-only is mapped from a handle narrowed to READ and MAP.
+  3. Neither the draft nor the text it leaves in place says when text is copied after all: an image in a VMO that is neither sealed (WRITE and
+     SHRINK) nor a File with EXECUTE and no WRITE is copied whole, as is a File whose text cannot all be mapped. The 2026-12-17 (third) sentence
+     "read-only segments are mapped from its file's VMO and charged once" reads as if that were always so.
+  4. Nor does it say that a File's bytes do not change while it runs on the file server's word (`TEXT_BUSY`), not the kernel's (slice D above).
