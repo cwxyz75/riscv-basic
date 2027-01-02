@@ -62,7 +62,8 @@ pub trait Source {
     }
 }
 
-/// An image that is memory nobody can write ([`Source::backing`]).
+/// An image in memory it can be mapped from ([`Source::backing`]): memory nobody can write, ever, or (`held`) a file whose server lets nobody write it while
+/// it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backing {
     /// The VMO handle.
@@ -71,6 +72,9 @@ pub struct Backing {
     pub at: u64,
     /// Whether the handle lets a mapping execute.
     pub exec: bool,
+    /// The bytes stay as they are only while something maps them to execute: a File of the file protocol's exec form (OD426: its server refuses a
+    /// writer while anything holds the file so). A loader maps nothing from one unless it maps the program's text from it.
+    pub held: bool,
 }
 
 impl Source for [u8] {

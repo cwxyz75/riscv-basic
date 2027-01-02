@@ -93,6 +93,31 @@ fn read_to_end(h: u64) -> Vec<u8> {
     out
 }
 
+/// A relocated pointer to this: DL2 puts the pointer in RELRO (`.data.rel.ro`).
+static RELRO_TARGET: u8 = 7;
+static RELRO_WORD: &u8 = &RELRO_TARGET;
+
+/// DL4 `hello relro`: this program tries to make its own RELRO page writable and stores to it. It is meant to be refused the first and to fault at the
+/// second; a protection that is allowed and a store that returns are said.
+fn relro(stdout: u64) -> i32 {
+    // (the optimiser is not to know what is there)
+    let at = core::hint::black_box(core::ptr::addr_of!(RELRO_WORD)) as u64;
+    let me = rt::sys::process_self();
+    // (PF_R | PF_W)
+    let r = rt::sys::process_protect(me.a1 as u64, at & !4095, 4096, 1 | 2);
+    let said: &[u8] = if r.status == rt::abi::status::Status::AccessDenied.code() {
+        b"relro: protect refused\n"
+    } else {
+        b"relro: protect not refused\n"
+    };
+    let _ = io::write_all(stdout, said);
+    // SAFETY: a store the program means to be a fault: the page is read-only, and if it were not, the word is this program's own static, which nothing
+    // reads again.
+    unsafe { core::ptr::write_volatile(at as *mut usize, 0) };
+    let _ = io::write_all(stdout, b"relro: stored\n");
+    0
+}
+
 /// T377 `hello shellpager`: the shell serves a program whose pager stalls without holding up another. This program asks the shell for a program that will, once
 /// told, ask it for another (`peer`), then asks it itself for a program with 4,000 arguments whose strings are in a VMO of **its own pager**, no page supplied;
 /// when the shell has asked the pager (it waits for it with a read request charged to this program, and has no thread), it tells the peer to go. The peer's request is served at once (its answer
@@ -586,6 +611,10 @@ pub fn app_main() -> i32 {
         } else {
             91
         };
+    }
+    // (DL4) `hello relro`: see `relro`
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"relro") {
+        return relro(stdout);
     }
     // (AVR5) `hello aread`: see `aread_request`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"aread") {
