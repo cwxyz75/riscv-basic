@@ -9741,6 +9741,8 @@ fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome
         );
     }
     // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    // (an earlier test's dead job may still wait for its burial, which the root's count follows with no event: let it be done before the two readings)
+    usage_quiet(job, R::Jobs, 20_000)?;
     let (jobs_before, _) = job_use(job, R::Jobs)?;
     let (procs, _) = job_use(job, R::Processes)?;
     ensure!(
@@ -50173,17 +50175,19 @@ fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
     })
 }
 
-/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a thousand times over, and never
-/// TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What is written is
-/// four bytes after the program's last.)
-fn a_program_written_closed_and_run_a_thousand_times_is_never_busy() -> Outcome {
+/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a hundred times over on each file
+/// server, and never TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What
+/// is written is four bytes after the program's last. No round's result hangs on timing: the server takes its ended writers before it reads the count
+/// (`fileserver`'s `reap_writers`), and an instance's count drops before TERMINATED is raised. A round is a program start, tens of milliseconds under QEMU: a
+/// thousand were over a third of a kernel-only boot's 300 s.)
+fn a_program_written_closed_and_run_over_and_over_is_never_busy() -> Outcome {
     on_both_file_servers("fsdbusyk", |dir, run| {
         write_file(dir, b"p", &run.hello)?;
         let end = run.hello.len() as u64;
         let mut x = dir
             .open(b"p", 0, prt::READ | prt::EXECUTE)
             .map_err(|e| msg_e(e, line!()))?;
-        for i in 0..1000u32 {
+        for i in 0..100u32 {
             let mut w = dir
                 .open(b"p", 0, prt::READ | prt::WRITE)
                 .map_err(|e| msg_e(e, line!()))?;
@@ -73158,13 +73162,18 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
     // (a start of the same size first, on the other connection, so that the launcher's heap has grown to what a start needs: what the heap's pages cost is the
     // launcher's own, once, and is not what is measured)
-    {
+    // (its job's handle is **kept** to the end: a job is counted until its record's last use goes, which its processes' teardown may drop after NO_PROCESSES,
+    // with no event, so a job let go here may or may not be counted below. Held, it is counted, whenever that is)
+    let warm_job = {
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
-        let (status, proc) = ask_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs)?;
+        send_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs, 0)?;
+        let (status, got) = launcher_reply_job(rig.ch2, 9, 10_000)?;
         ensure_eq!(status, 0, "the warm-up start");
-        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+        let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
+        hello_took_every_argument(in_w, out_r, proc)?;
         job_settled(rig.programs, R::Processes, 0)?;
-    }
+        pjob
+    };
     let own_before = ledger_of(rig.own)?;
     let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
@@ -73191,8 +73200,8 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     );
     ensure_eq!(
         job_use(rig.programs, R::Jobs)?.0,
-        1,
-        "the program's job is made"
+        2,
+        "the program's job is made, beside the warm-up's"
     );
     let below = ledger_of(rig.programs)?;
     ensure!(
@@ -73220,11 +73229,11 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 2)?;
     job_settled(rig.programs, R::Processes, 0)?;
     job_settled(rig.programs, R::Pages, 0)?;
-    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    usage_settles(rig.programs, R::Jobs, 1, 20_000)?;
     ensure_eq!(
         ledger_of(rig.programs)?,
         below_before,
-        "the program's job is gone and nothing is left below `programs`"
+        "the program's job is gone and nothing is left below `programs` but the warm-up's"
     );
     // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
     let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
@@ -73249,6 +73258,9 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         0,
         "the launcher ended with its clients"
     );
+    // (and the warm-up's job goes when its handle does: its burial is the collector's, with no event)
+    sys::handle_close(warm_job);
+    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
     for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
         sys::handle_close(h);
     }
@@ -80097,7 +80109,8 @@ fn jobs_do_not_leak() -> Outcome {
     }
     job_settled(top, R::Processes, 0)?;
     job_is(top, R::Pages, 0)?;
-    job_is(top, R::Jobs, 0)?;
+    // (a job is counted until its burial, which on another hart may still be under way: no event)
+    usage_settles(top, R::Jobs, 0, 5000)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -86900,7 +86913,7 @@ pub fn app_main() -> i32 {
         ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
         ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
         ("the_file_can_be_written_when_the_last_instance_ends", the_file_can_be_written_when_the_last_instance_ends),
-        ("a_program_written_closed_and_run_a_thousand_times_is_never_busy", a_program_written_closed_and_run_a_thousand_times_is_never_busy),
+        ("a_program_written_closed_and_run_over_and_over_is_never_busy", a_program_written_closed_and_run_over_and_over_is_never_busy),
         (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
@@ -90115,7 +90128,7 @@ pub fn app_main() -> i32 {
         "a_file_open_for_writing_refuses_to_run",
         "a_running_program_can_be_replaced_by_rename",
         "the_file_can_be_written_when_the_last_instance_ends",
-        "a_program_written_closed_and_run_a_thousand_times_is_never_busy",
+        "a_program_written_closed_and_run_over_and_over_is_never_busy",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",
