@@ -47,7 +47,7 @@ const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STB_GNU_UNIQUE: u8 = 10;
 const STT_TLS: u8 = 6;
-pub(crate) const STT_GNU_IFUNC: u8 = 10;
+const STT_GNU_IFUNC: u8 = 10;
 const STV_DEFAULT: u8 = 0;
 const STV_PROTECTED: u8 = 3;
 const SHN_UNDEF: u16 = 0;
@@ -76,19 +76,23 @@ pub enum Place {
     Absolute(u64),
     /// An offset in the module's TLS block.
     Tls(u64),
+    /// An indirect function's resolver, from the module's base: not the function. The loader does not run resolvers.
+    Indirect(u64),
 }
 
 impl Symbol<'_> {
     pub fn place(&self) -> Place {
         if self.kind() == STT_TLS {
             Place::Tls(self.value)
+        } else if self.kind() == STT_GNU_IFUNC {
+            Place::Indirect(self.value)
         } else if self.shndx == SHN_ABS {
             Place::Absolute(self.value)
         } else {
             Place::Module(self.value)
         }
     }
-    pub(crate) fn kind(&self) -> u8 {
+    fn kind(&self) -> u8 {
         self.info & 0xf
     }
     fn bind(&self) -> u8 {

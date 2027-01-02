@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use dynload::LoadOrder;
+use dynload::{LoadOrder, Loaded};
 
 /// A library's name, soname and needed names.
 type Lib<'a> = (&'a [u8], Option<&'a [u8]>, Vec<&'a [u8]>);
@@ -22,7 +22,7 @@ fn load<'a>(
             .find(|l| l.0 == name)
             .expect("asked for a library nobody names");
         seen.push(String::from_utf8_lossy(name).into_owned());
-        assert_eq!(o.loaded(lib.1, &lib.2).unwrap(), None);
+        assert_eq!(o.loaded(lib.1, &lib.2).unwrap(), Loaded::New);
     }
     (seen, o.init_order().unwrap().to_vec())
 }
@@ -131,13 +131,48 @@ fn a_library_under_two_names_is_one_module() {
     ] {
         let mut o = LoadOrder::new(&[exe[0], exe[1], b"g"], &[]).unwrap();
         assert_eq!(o.next(), Some(exe[0]));
-        assert_eq!(o.loaded(so, &[]).unwrap(), None);
+        assert_eq!(o.loaded(so, &[]).unwrap(), Loaded::New);
         assert_eq!(o.next(), Some(exe[1]));
         // the loader drops what it just mapped: it is module 1
-        assert_eq!(o.loaded(so, &[b"h"]).unwrap(), Some(1));
+        assert_eq!(o.loaded(so, &[b"h"]).unwrap(), Loaded::Library(1));
         assert_eq!(o.next(), Some(b"g".as_slice()));
-        assert_eq!(o.loaded(None, &[exe[1]]).unwrap(), None);
+        assert_eq!(o.loaded(None, &[exe[1]]).unwrap(), Loaded::New);
         assert_eq!(o.next(), None);
         assert_eq!(*o.init_order().unwrap(), [1, 2, 0]);
     }
+}
+
+#[test]
+fn another_name_of_a_preloaded_module_is_not_a_second_copy() {
+    let mut o = LoadOrder::new(&[b"x"], &[b"libsys.so"]).unwrap();
+    assert_eq!(
+        o.loaded(Some(b"libsys.so"), &[b"h"]).unwrap(),
+        Loaded::Preloaded
+    );
+    assert_eq!(o.next(), None);
+    assert_eq!(*o.init_order().unwrap(), [0]);
+}
+
+#[test]
+fn a_name_another_library_has_outgrown_does_not_hide_one() {
+    // `x` says it is `y`; `z` says it is `x`: they are two libraries
+    let libs: [Lib; 3] = [
+        (b"x", Some(b"y"), vec![]),
+        (b"z", Some(b"x"), vec![b"dep"]),
+        (b"dep", None, vec![]),
+    ];
+    let (seen, _) = load(&[b"x", b"z"], &[], &libs);
+    assert_eq!(seen, ["x", "z", "dep"]);
+}
+
+#[test]
+fn the_name_asked_for_wins_over_a_soname() {
+    // `a` needs `f2`, which turns out to be `f1`; `q` says it is `f2`: `a` was given `f1`
+    let mut o = LoadOrder::new(&[b"a", b"f1", b"q"], &[]).unwrap();
+    assert_eq!(o.loaded(None, &[b"f2"]).unwrap(), Loaded::New);
+    assert_eq!(o.loaded(Some(b"f1"), &[]).unwrap(), Loaded::New);
+    assert_eq!(o.loaded(Some(b"f2"), &[]).unwrap(), Loaded::New);
+    assert_eq!(o.next(), Some(b"f2".as_slice()));
+    assert_eq!(o.loaded(Some(b"f1"), &[]).unwrap(), Loaded::Library(2));
+    assert_eq!(*o.init_order().unwrap(), [2, 1, 3, 0]);
 }

@@ -39,7 +39,7 @@ mod tls;
 
 pub use image::{headers, Headers, Segment};
 pub use object::{Array, Object, Place, Symbol};
-pub use order::LoadOrder;
+pub use order::{LoadOrder, Loaded};
 pub use reloc::{relocate, resolve, Module, Relative, Words};
 pub use tls::{static_tls, StaticTls, TlsSlot};
 

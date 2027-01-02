@@ -1,6 +1,6 @@
 //! Binding over the modules in search order, and the relocations of one module (`-z now`: all of them at load).
 
-use crate::object::{Object, Place, Symbol, STT_GNU_IFUNC};
+use crate::object::{Object, Place, Symbol};
 use crate::tls::TlsSlot;
 use crate::{xword, Error};
 use kshared::tls::DTPREL_BIAS;
@@ -103,13 +103,11 @@ fn value<'a>(
             let Some((d, s)) = bind(modules, which, index)? else {
                 return Ok(addend); // (an undefined weak symbol is 0)
             };
-            if s.kind() == STT_GNU_IFUNC {
-                return Err(Error::Unsupported("an indirect function"));
-            }
             let value = match s.place() {
                 Place::Module(v) => modules.get(d).ok_or(OUTSIDE)?.base.wrapping_add(v),
                 Place::Absolute(v) => v,
                 Place::Tls(_) => return Err(NOT_DATA),
+                Place::Indirect(_) => return Err(Error::Unsupported("an indirect function")),
             };
             Ok(value.wrapping_add(addend))
         }
@@ -123,7 +121,8 @@ fn value<'a>(
                         Place::Tls(v) => (d, v),
                         _ => return Err(NOT_TLS),
                     },
-                    // (an undefined weak symbol: 0, as for its address; no module and no offset)
+                    // (an undefined weak symbol: every word about it is 0, as glibc leaves them. The address code makes of them is not
+                    // null, so a test of it does not work for a thread-local symbol.)
                     None => return Ok(0),
                 }
             };

@@ -229,4 +229,12 @@ fn a_symbol_says_what_its_value_is_relative_to() {
     let abs = dir.shared("libabs.so", ".globl five\n.set five, 5", &[], None);
     let s = abs.object().lookup(b"five", None).unwrap().unwrap();
     assert_eq!(s.place(), Place::Absolute(5));
+    let ifn = dir.shared(
+        "libifn.so",
+        ".text\n.globl ifn\n.type ifn,@gnu_indirect_function\nifn: ret\n.size ifn, .-ifn",
+        &[],
+        None,
+    );
+    let s = ifn.object().lookup(b"ifn", None).unwrap().unwrap();
+    assert!(matches!(s.place(), Place::Indirect(_)));
 }

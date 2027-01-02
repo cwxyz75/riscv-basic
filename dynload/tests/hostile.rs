@@ -181,9 +181,9 @@ fn a_refused_step_of_the_load_order_changes_nothing() {
         }
         assert_eq!(got, Err(Error::NoMemory));
         assert_eq!(order.next(), Some(a), "allocation {n}");
-        assert_eq!(order.loaded(Some(a), &[b]), Ok(None));
+        assert_eq!(order.loaded(Some(a), &[b]), Ok(dynload::Loaded::New));
         assert_eq!(order.next(), Some(b));
-        assert_eq!(order.loaded(None, &[]), Ok(None));
+        assert_eq!(order.loaded(None, &[]), Ok(dynload::Loaded::New));
         assert_eq!(*order.init_order().unwrap(), [2, 1, 0]);
     }
     panic!("20 allocations and not done");

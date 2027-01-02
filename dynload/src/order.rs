@@ -12,6 +12,17 @@ struct Entry<'a> {
     needed: Option<FVec<&'a [u8]>>,
 }
 
+/// What [`LoadOrder::loaded`] found the library to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loaded {
+    /// A module of the load.
+    New,
+    /// Library `i` again, loaded before under another name: the caller drops what it mapped.
+    Library(usize),
+    /// A preloaded module again: the caller drops what it mapped.
+    Preloaded,
+}
+
 /// A second name of a library already loaded.
 #[derive(Debug)]
 struct Alias<'a> {
@@ -55,13 +66,12 @@ impl<'a> LoadOrder<'a> {
         self.entries.get(self.loaded).map(|e| e.name)
     }
 
-    /// The index of the library that `name` means, if one has been asked for under it or says it is it.
+    /// The index of the library that `name` means (`None`: a preloaded one, or none yet): the one asked for under it, before one whose
+    /// `DT_SONAME` says it is it.
     fn index_of(&self, name: &[u8]) -> Option<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, e)| e.name == name || e.soname == Some(name))
+        let libraries = || self.entries.iter().enumerate().skip(1);
+        libraries()
+            .find(|(_, e)| e.name == name)
             .map(|(i, _)| i)
             .or_else(|| {
                 self.aliases
@@ -69,33 +79,46 @@ impl<'a> LoadOrder<'a> {
                     .find(|a| a.name == name)
                     .map(|a| a.index)
             })
+            .or_else(|| {
+                if self.preloaded.contains(&name) {
+                    return None;
+                }
+                libraries()
+                    .find(|(_, e)| e.soname == Some(name))
+                    .map(|(i, _)| i)
+            })
     }
 
-    /// The library [`LoadOrder::next`] named is loaded: its `DT_SONAME` and `DT_NEEDED`. `Some(i)`: its `DT_SONAME` says it is library `i`, loaded
-    /// before under another name; it is not a module of the load, and the caller drops what it mapped. A refusal changes nothing.
+    /// The library [`LoadOrder::next`] named is loaded: its `DT_SONAME` and `DT_NEEDED`. Anything but [`Loaded::New`]: its `DT_SONAME` says it is
+    /// one that is already there, so it is not a module of the load. A refusal changes nothing.
     pub fn loaded(
         &mut self,
         soname: Option<&'a [u8]>,
         needed: &[&'a [u8]],
-    ) -> Result<Option<usize>, Error<'a>> {
+    ) -> Result<Loaded, Error<'a>> {
         if self.loaded >= self.entries.len() {
             return Err(Error::Malformed("a library nobody asked for"));
         }
-        let same = soname.and_then(|so| {
-            self.entries
+        if let (Some(so), Some(name)) = (soname, self.next()) {
+            if self.preloaded.contains(&so) {
+                self.preloaded.try_push(name)?;
+                self.entries.remove(self.loaded);
+                return Ok(Loaded::Preloaded);
+            }
+            // (a library with a `DT_SONAME` is that, whatever it was asked for as)
+            let same = self
+                .entries
                 .iter()
                 .enumerate()
                 .take(self.loaded)
                 .skip(1)
-                .find(|(_, e)| e.soname == Some(so) || e.name == so)
-                .map(|(i, _)| i)
-        });
-        if let Some(index) = same {
-            if let Some(name) = self.next() {
+                .find(|(_, e)| e.soname.unwrap_or(e.name) == so)
+                .map(|(index, _)| index);
+            if let Some(index) = same {
                 self.aliases.try_push(Alias { name, index })?;
                 self.entries.remove(self.loaded);
+                return Ok(Loaded::Library(index));
             }
-            return Ok(Some(index));
         }
         let mut mine = FVec::new();
         mine.try_extend_from_slice(needed)?;
@@ -117,7 +140,7 @@ impl<'a> LoadOrder<'a> {
             e.needed = Some(mine);
         }
         self.loaded = self.loaded.saturating_add(1);
-        Ok(None)
+        Ok(Loaded::New)
     }
 
     /// The indices (in load order) in the order their init arrays run: a module after everything it needs, the program last. A cycle is broken where
