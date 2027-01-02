@@ -48868,6 +48868,43 @@ fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
 /// What `oshello` prints, linked either way.
 const OSHELLO_WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
 
+/// famlock F3: the loader in `libos.so` reads an image that is a VMO with `vmo_read`, straight into the mapped piece: a dynamic program's start makes no
+/// read request (`vmo_read_async`, kept for a File, which has no `vmo_read`). By the census's entries of the two calls across a run of `dyntest` (the
+/// program, `libos.so` and a library of the loader service), after a first run. Skipped, with a line, on a kernel whose census is off.
+fn a_dynamic_start_from_a_vmo_makes_no_read_request() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::VMO_READ_ASYNC, 0) == u64::MAX {
+        println!("a_dynamic_start_from_a_vmo_makes_no_read_request: skipped, the census is off");
+        return Ok(());
+    }
+    let run = || {
+        dynamic_case(
+            b"bin/dyntest",
+            &[b"/bin/dyntest", b"hello"],
+            0,
+            "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
+        )
+    };
+    run()?;
+    let calls = [
+        nr::VMO_READ_ASYNC,
+        nr::VMO_READ_RESULT,
+        nr::VMO_READ,
+        nr::VMO_WRITE,
+    ];
+    let before = calls.map(|c| census_cell(353, c, 0));
+    run()?;
+    let after = calls.map(|c| census_cell(353, c, 0));
+    let d: [u64; 4] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+    println!(
+        "famlock: a dynamic start: vmo_read_async {}, vmo_read_result {}, vmo_read {}, vmo_write {}",
+        d[0], d[1], d[2], d[3]
+    );
+    ensure_eq!(d[0], 0, "read requests of a start from VMOs");
+    ensure!(d[2] > 0, "the census counted no vmo_read");
+    Ok(())
+}
+
 /// DL6: `oshello` (`apps/`) depends on the `os` crate alone: its entry, arguments and environment, a file written and read back in the working directory, a
 /// socket pair, and a child it starts with `posix_spawn` and waits for, all through the C ABI of the library.
 fn a_program_built_on_os_alone_runs() -> Outcome {
@@ -74514,6 +74551,206 @@ fn two_instances_of_a_program_share_their_text() -> Outcome {
     programs_of_one_file_share_their_text()
 }
 
+/// A program of the boot image started with `words`, its standard output read to the end, and seen to exit 0 (DL10).
+fn boot_program_ran(image: rt::spawn::ImageRef, words: &[&[u8]]) -> Outcome {
+    let (out_mine, out_theirs) = socket()?;
+    let s =
+        Startup::with(words, &[], &[], &[(Role::Descriptors, 0)]).map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(&bytes, &[std_bundle(None, Some(out_theirs), None)?])
+        .map_err(|_| msg_at(line!()))?;
+    let ran = read_to_end(out_mine).and_then(|_| wait_ended(p, 60_000));
+    let code = sys::process_exit_code(p).a1 as i64;
+    if ran.is_err() {
+        sys::process_kill(p, 0);
+    }
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    ran?;
+    ensure_eq!(code, 0, "the program exits 0");
+    Ok(())
+}
+
+static SPAWNERS_IMAGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SPAWNERS_LEFT: AtomicU64 = AtomicU64::new(0);
+static SPAWNERS_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// One of the four threads that spawn at once: `arg` 0 is `echo`, 1 `busybox true`, 50 times.
+extern "C" fn spawner_of_programs(arg: usize) -> ! {
+    let image = rt::spawn::ImageRef {
+        vmo: SPAWNERS_IMAGE[0].load(Ordering::SeqCst),
+        offset: SPAWNERS_IMAGE[1].load(Ordering::SeqCst),
+        len: SPAWNERS_IMAGE[2].load(Ordering::SeqCst),
+    };
+    let words: &[&[u8]] = if arg == 0 {
+        &[b"echo", b"x"]
+    } else {
+        &[b"busybox", b"true"]
+    };
+    for _ in 0..50 {
+        if boot_program_ran(image, words).is_err() {
+            SPAWNERS_FAILED.fetch_add(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    SPAWNERS_LEFT.fetch_sub(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A program `boot_family_takes_per_spawn` measures: its name, its image and the words it is started with.
+type MeasuredProgram = (&'static [u8], rt::spawn::ImageRef, &'static [&'static [u8]]);
+
+/// DL10: what starting and ending a dynamic program of the boot image does to the lock of the boot image's family, which every program comes to:
+/// takes by census path (`debug_stat` 478, 479), takes found held (248), instruction-cache syncs (111), remote TLB fences (481) and, where the counter is exact
+/// (one hart under `-icount`), instructions.
+fn boot_family_takes_per_spawn() -> Outcome {
+    const SPAWNS: u64 = 20;
+    let bi = boot_image_vmo()?;
+    let mut programs: Vec<MeasuredProgram> = Vec::new();
+    let (off, len) = image_entry(bi, b"bin/echo")?;
+    programs.push((
+        b"echo",
+        rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        },
+        &[b"echo", b"x"],
+    ));
+    let (off, len) = image_entry(bi, b"bin/busybox")?;
+    // (a stub of a few hundred bytes where the third-party sources are not fetched, as in CI)
+    if len > 100 * 1024 {
+        programs.push((
+            b"busybox",
+            rt::spawn::ImageRef {
+                vmo: bi,
+                offset: off,
+                len,
+            },
+            &[b"busybox", b"true"],
+        ));
+    } else {
+        println!("famlock: busybox is a stub here: not measured");
+    }
+    let stat = |which: u64, a: u64| {
+        rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                a as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+        .a1 as u64
+    };
+    for (name, image, words) in &programs {
+        let name = core::str::from_utf8(name).unwrap_or("?");
+        for _ in 0..3 {
+            boot_program_ran(*image, words)?;
+        }
+        nap_ticks(20);
+        ensure_eq!(stat(478, bi), 1, "the boot image's family is watched");
+        let before = (
+            stat(480, bi),
+            family_spins_of(bi),
+            sys::debug_stat(111),
+            sys::debug_stat(481),
+            instret(),
+        );
+        for _ in 0..SPAWNS {
+            boot_program_ran(*image, words)?;
+        }
+        // (a hart's own counter: it says something only on one hart, under `-icount`)
+        let instructions = instret().wrapping_sub(before.4);
+        // (the memory worker's drain of what the last child left)
+        nap_ticks(20);
+        let after = (
+            stat(480, bi),
+            family_spins_of(bi),
+            sys::debug_stat(111),
+            sys::debug_stat(481),
+        );
+        println!(
+            "famlock: {name}: per spawn and exit over {SPAWNS}: takes {}, found held {}, icache syncs {}, remote fences {}, instructions {}",
+            (after.0 - before.0) / SPAWNS,
+            (after.1 - before.1) / SPAWNS,
+            (after.2 - before.2) / SPAWNS,
+            (after.3 - before.3) / SPAWNS,
+            instructions / SPAWNS,
+        );
+        let mut sum = 0;
+        for path in 0..512 {
+            let n = stat(479, path);
+            if n != 0 {
+                sum += n;
+                // (past the calls: `census::path` of the kernel)
+                let call = rt::abi::syscall::name(path as usize).unwrap_or_else(|| {
+                    match path.checked_sub(rt::abi::syscall::LIMIT as u64) {
+                        Some(2) => "page_fault_quiet",
+                        Some(3) => "page_fault_full",
+                        Some(6) => "return_tail",
+                        Some(13) => "reclaim_pass",
+                        Some(16) => "object_cleanup",
+                        Some(19) => "teardown_worker",
+                        Some(21) => "first_run",
+                        Some(15) => "thread_end",
+                        Some(18) => "memory_worker",
+                        _ => "another path",
+                    }
+                });
+                println!("famlock: {name}:   path {path} ({call}): {n} takes in {SPAWNS}");
+            }
+        }
+        ensure!(sum > 0, "no take of the boot image's family was counted");
+    }
+    // (four threads at once: how often the lock is found held)
+    for (i, (name, image, _)) in programs.iter().enumerate() {
+        SPAWNERS_IMAGE[0].store(image.vmo, Ordering::SeqCst);
+        SPAWNERS_IMAGE[1].store(image.offset, Ordering::SeqCst);
+        SPAWNERS_IMAGE[2].store(image.len, Ordering::SeqCst);
+        SPAWNERS_FAILED.store(0, Ordering::SeqCst);
+        SPAWNERS_LEFT.store(4, Ordering::SeqCst);
+        let before = (stat(480, bi), family_spins_of(bi));
+        let mut threads = Vec::new();
+        let mut refused = None;
+        for _ in 0..4 {
+            match new_thread(spawner_of_programs, i) {
+                Ok(t) => threads.push(t),
+                // (the threads already made are waited for before the test ends)
+                Err(e) => {
+                    SPAWNERS_LEFT.fetch_sub(1, Ordering::SeqCst);
+                    refused = Some(e);
+                }
+            }
+        }
+        let mut waited = 0;
+        while SPAWNERS_LEFT.load(Ordering::SeqCst) != 0 {
+            ensure!(waited < 12_000, "the spawners did not finish");
+            waited += 1;
+            nap_ticks(10);
+        }
+        for t in threads {
+            wait_signal(t, sig::TERMINATED, 60_000, "a spawner thread ended")?;
+            sys::handle_close(t);
+        }
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        ensure_eq!(SPAWNERS_FAILED.load(Ordering::SeqCst), 0, "a spawn failed");
+        println!(
+            "famlock: {}: 200 spawns by 4 threads: takes {}, found held {}",
+            core::str::from_utf8(name).unwrap_or("?"),
+            stat(480, bi) - before.0,
+            family_spins_of(bi) - before.1,
+        );
+    }
+    Ok(())
+}
+
 /// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
 /// 1,000 bytes and arguments of 2 MiB less 64 KiB by Linux's count, each child saying what it was given (the suite serves the spawn requests and starts
 /// `hello`'s `args` mode, which prints the same line: the strings of such a request travel in a VMO), and the parent is refused with `E2BIG` for a string of
@@ -87494,9 +87731,14 @@ pub fn app_main() -> i32 {
             "n_instances_share_their_images",
             n_instances_share_their_images,
         ),
+        ("boot_family_takes_per_spawn", boot_family_takes_per_spawn),
         (
             "two_instances_of_a_program_share_their_text",
             two_instances_of_a_program_share_their_text,
+        ),
+        (
+            "a_dynamic_start_from_a_vmo_makes_no_read_request",
+            a_dynamic_start_from_a_vmo_makes_no_read_request,
         ),
         (
             "a_fork_bomb_stops_at_the_allowance",

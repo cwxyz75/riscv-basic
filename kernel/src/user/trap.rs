@@ -1114,6 +1114,17 @@ fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
         .map(|h| ksys::vmo_links(&mut crate::vmofam::Session::local(), h.vmo))
         .unwrap_or(u64::MAX),
         250 => crate::vmofam::cell_count(),
+        // 478 to 481 (DL10): 478 watches the family of the caller's VMO handle `a2` (1: it does), 479 its takes on census path `a2`, 480 the takes of the
+        // family of VMO handle `a2` since it was made, 481 the remote TLB fences the kernel has asked the firmware for since boot
+        478 => ipc::vmo_of(objs, p.handles, Handle(a[2]), Rights::NONE)
+            .ok()
+            .map_or(0, |r| u64::from(crate::vmofam::watch_family(r))),
+        479 => crate::vmofam::watched_takes(a[2]),
+        480 => ipc::vmo_of(objs, p.handles, Handle(a[2]), Rights::NONE)
+            .ok()
+            .and_then(crate::vmofam::takes_of)
+            .unwrap_or(u64::MAX),
+        481 => crate::smp::remote_fences(),
         _ => return None,
     })
 }
