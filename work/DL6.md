@@ -75,11 +75,11 @@ refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b, OD454]
 **2027-01-02: the slices** (the plan is `docs/records/dynlink-plan.md`; its section 2 says what of this ticket's text is out of date).
 - **6A, `libos.so` builds and its checks exist: done** (this ticket stays open). `libos/` is a static archive linked by `scripts/build_libos.py` (a
   `cdylib` was not used: rustc writes its own version script for one), with the script made from `libos/symbols.txt`; `scripts/check_libos.py` checks
-  exports and nodes, relative relocations alone, no `PT_TLS`, the ABI note, and the private-page budget of `libos/budget.txt`. Every
+  exports and nodes, every defined C name listed or in `libos/local.txt`, typed exports, relative relocations alone, no `PT_TLS`, the ABI note, and the private-page budget of `libos/budget.txt`. Every
   `scripts/user_cargo.sh build` runs both; `kshared::elf` takes the tags of a shared object that needs nothing. Nothing starts the library yet.
   - The list was seeded from what the library exports today: the public names at `LIBOS_1`, the test hooks at `LIBOS_PRIVATE`, the internal names of the
     `global_asm!` blocks local. Nothing is released, so 6B's audit may still remove and move lines.
-  - Measured: debug 1,776,600 bytes, 344 text pages, 37 private pages; release 1,259,920 bytes, 276 text pages, 19 private pages.
+  - Measured (680 exports): release 1,284,640 bytes, 280 text pages, 19 private pages; debug 38 private pages.
 - **6B, the C surface audited before it is listed** (test hooks, headers against exports, layouts, the depth guard).
 - **6C, one start, the `os` crate and a program built on it**: the exported start (`app_main` in `libos/` only ends the process until then), the levers on
   the private pages, then the budget at the figure measured; `os.h`; `LIBOS-ABI`. The ticket's Fable review of the boundary follows it.

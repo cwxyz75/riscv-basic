@@ -5,6 +5,7 @@
 The link has its own step because a `cdylib` cannot have our version script: rustc writes an anonymous one of its own. The script is made from
 `libos/symbols.txt`, which is therefore the one place an export is declared; everything else is local, and `--gc-sections` drops what no export reaches.
 The library is linked `-Bsymbolic`, so it binds its own symbols and is relocated by relative relocations alone, as any static-PIE."""
+import filecmp
 import os
 import re
 import subprocess
@@ -12,11 +13,6 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = "riscv64gc-unknown-riscv-os"
-# `compiler_builtins` defines these hidden; the programs and shared objects linked against the library take them from it, so they are made visible in
-# the archive before the link (a version script cannot export a hidden symbol).
-MEM = ["memcmp", "memcpy", "memmove", "memset"]
-
-
 def run(args, **kw):
     print("build_libos: " + " ".join(args), file=sys.stderr)
     status = subprocess.run(args, **kw).returncode
@@ -47,6 +43,21 @@ def version_script(symbols):
 
 
 def main(argv):
+    try:
+        build(argv)
+    except BaseException:
+        # (a build, link or check that fails leaves no library behind for a later step to take)
+        if os.path.exists(library(argv)):
+            os.remove(library(argv))
+        raise
+
+
+def library(argv):
+    target_dir = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target", "user")
+    return os.path.join(target_dir, TARGET, "release" if "--release" in argv or "-r" in argv else "debug", "libos.so")
+
+
+def build(argv):
     profile = "release" if "--release" in argv or "-r" in argv else "debug"
     target_dir = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target", "user")
     run([os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "libos", "build", *argv])
@@ -54,15 +65,22 @@ def main(argv):
     work = os.path.join(target_dir, "libos", profile)
     os.makedirs(work, exist_ok=True)
     so = os.path.join(out, "libos.so")
-    # (a link or a check that fails leaves no library behind for a later step to take)
-    if os.path.exists(so):
-        os.remove(so)
     bin = llvm_tools()
     archive = os.path.join(work, "liblibos.a")
-    run([os.path.join(bin, "llvm-objcopy"), *[f"--set-symbol-visibility={s}=default" for s in MEM], os.path.join(out, "liblibos.a"), archive])
+    # the surface, from the archive as compiled: the version script is made from the list, so only this sees a name the list does not have
+    symtabs = os.path.join(work, "symtabs.txt")
+    with open(symtabs, "w") as f:
+        subprocess.run([os.path.join(bin, "llvm-readobj"), "--elf-output-style=GNU", "--symbols", os.path.join(out, "liblibos.a")], check=True, stdout=f)
+    run([sys.executable, os.path.join(ROOT, "scripts", "check_libos.py"), "--surface", symtabs, os.path.join(ROOT, "libos", "symbols.txt"), os.path.join(ROOT, "libos", "local.txt")])
     script = os.path.join(work, "libos.map")
     with open(os.path.join(ROOT, "libos", "symbols.txt")) as f:
         symbols = f.read()
+    # `compiler_builtins` defines weak *hidden* copies of `mem*`, `strlen`, the maths functions and more, and one hidden definition hides the name, the C library's
+    # strong one too (`--no-undefined-version` says nothing of it): every listed name is made visible in the archive before the link
+    visible = os.path.join(work, "visible.txt")
+    with open(visible, "w") as f:
+        f.write("".join(l.split("@")[0].strip() + "\n" for l in symbols.splitlines() if l.strip() and not l.strip().startswith("#")))
+    run([os.path.join(bin, "llvm-objcopy"), f"--set-symbols-visibility={visible}=default", os.path.join(out, "liblibos.a"), archive])
     with open(script, "w") as f:
         f.write(version_script(symbols))
     linked = os.path.join(work, "libos.so")
@@ -78,7 +96,11 @@ def main(argv):
     own = len(re.findall(r"^\s*[0-9a-f]+:\s+ecall\b", code, re.M))
     if own:
         sys.exit(f"build_libos: {own} ecall instruction(s) in libos.so")
-    os.replace(linked, so)
+    # (an unchanged library is left as it is, so that what watches it does not build again)
+    if os.path.exists(so) and filecmp.cmp(linked, so, shallow=False):
+        os.remove(linked)
+    else:
+        os.replace(linked, so)
 
 
 if __name__ == "__main__":

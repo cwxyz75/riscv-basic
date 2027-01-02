@@ -3,13 +3,17 @@
 
   * a static-PIE shared object as every program is (`check_pie.py`: no PT_INTERP, RELRO, `-z now`, no text relocation), named `libos.so`, needing nothing;
   * exporting exactly what `libos/symbols.txt` lists, each at its version node (`name@NODE`): a removed, added or moved export fails, and so does a
-    Rust-ABI (mangled) one;
+    Rust-ABI (mangled) one; every export is a function or an object with a size (a program may take its address);
+  * built from an archive whose C names are all accounted for (`--surface`): the version script is made from the list, so the built library cannot show a
+    name the list lost. Every global name of default visibility that `rt`'s and the C library's objects define is in `libos/symbols.txt` (exported) or in
+    `libos/local.txt` (kept local on purpose);
   * relocated by `R_RISCV_RELATIVE` alone (it binds its own symbols, so the spawner relocates it as any static-PIE);
   * without `PT_TLS`, with the kernel ABI note (`.note.sysabi`, AC1b);
   * inside its budget of private pages: the pages of its writable segments (RELRO, data, bss), which every process that runs it pays (`libos/budget.txt`, a figure for each build profile; a rise needs its line
     changed in the same pull request, with the reason).
 
-Usage: check_libos.py LIBOS_SO SYMBOLS BUDGET PROFILE | --self-test. Prints the file size, the text pages and the private pages."""
+Usage: check_libos.py LIBOS_SO SYMBOLS BUDGET PROFILE | --surface SYMTABS SYMBOLS LOCAL | --self-test. SYMTABS is `llvm-readobj --elf-output-style=GNU
+--symbols` of the archive. Prints the file size, the text pages and the private pages."""
 import os
 import struct
 import sys
@@ -22,6 +26,11 @@ PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_TLS = 1, 2, 4, 7
 PF_X, PF_W = 1, 2
 SHT_DYNSYM, SHT_VERDEF, SHT_VERSYM = 11, 0x6FFFFFFD, 0x6FFFFFFF
 DT_NULL, DT_NEEDED, DT_STRTAB, DT_RELA, DT_RELASZ, DT_SONAME, DT_REL, DT_JMPREL = 0, 1, 5, 7, 8, 14, 17, 23
+# constructors and destructors: nothing runs the library's own, and `kshared::elf` refuses the tags
+DT_RUN = {12: "DT_INIT", 13: "DT_FINI", 25: "DT_INIT_ARRAY", 26: "DT_FINI_ARRAY", 32: "DT_PREINIT_ARRAY"}
+STT_OBJECT, STT_FUNC = 1, 2
+# the members of the archive whose names are the library's surface
+OWN_CRATES = ("oslibc-", "rt-")
 R_RISCV_RELATIVE = 3
 NOTE_OWNER, NOTE_TYPE = b"SYSABI\0", 1
 
@@ -60,30 +69,35 @@ def version_names(data, secs):
 
 
 def dynamic_symbols(data):
-    """(exports, imports): the defined symbols of `.dynsym` that another object could bind to, as (name, node or ""), and the names of the undefined ones."""
+    """(exports, imports, untyped): the defined symbols of `.dynsym` that another object could bind to, as (name, node or ""), the names of the undefined
+    ones, and of the exports that are neither a function nor an object with a size."""
     secs = sections(data)
     names = version_names(data, secs)
     versym = next((off for t, off, _s, _l in secs if t == SHT_VERSYM), None)
-    exports, imports = [], []
+    exports, imports, untyped = [], [], []
     for t, off, size, link in secs:
         if t != SHT_DYNSYM:
             continue
         strings = secs[link][1]
         for i in range(1, size // 24):
-            name_at, info, other, shndx = struct.unpack_from("<IBBH", data, off + i * 24)
+            name_at, info, other, shndx, _value, sym_size = struct.unpack_from("<IBBHQQ", data, off + i * 24)
             name = cstr(data, strings + name_at)
             if shndx == 0:
                 imports.append(name)
             elif info >> 4 != 0 and other & 3 in (0, 3):
-                node = "" if versym is None else names.get(struct.unpack_from("<H", data, versym + i * 2)[0] & 0x7FFF, "")
+                # (a hidden version, the high bit, is no default definition: a new reference does not bind to it, so it is not the listed export)
+                version = 0 if versym is None else struct.unpack_from("<H", data, versym + i * 2)[0]
+                node = "(hidden version)" if version & 0x8000 else names.get(version, "")
                 if not (shndx == 0xFFF1 and name in names.values()):  # (a node's own name, as some linkers define it)
                     exports.append((name, node))
-    return exports, imports
+                    if not (info & 15 == STT_FUNC or (info & 15 == STT_OBJECT and sym_size)):
+                        untyped.append(name)
+    return exports, imports, untyped
 
 
 def listed(text):
     """The `name@NODE` lines of the symbol list."""
-    return [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("#")]
+    return [l for l in (x.strip() for x in text.splitlines()) if l and not l.startswith("#")]
 
 
 def budget_of(text, profile):
@@ -112,6 +126,32 @@ def has_abi_note(data, phs):
                 return True
             at += 12 + (namesz + 3) // 4 * 4 + (descsz + 3) // 4 * 4
     return False
+
+
+def surface_of(symtabs):
+    """The C names the library's own objects define for others: global or weak, of default visibility, not mangled."""
+    names, own = set(), False
+    for line in symtabs.splitlines():
+        if line.startswith("File:"):
+            own = line.split("(", 1)[-1].startswith(OWN_CRATES)
+            continue
+        f = line.split()
+        if own and len(f) == 8 and f[4] in ("GLOBAL", "WEAK") and f[5] in ("DEFAULT", "PROTECTED") and f[6] != "UND":
+            if not f[7].startswith(("_R", "_ZN")):
+                names.add(f[7])
+    return names
+
+
+def surface_problems(symtabs, symbols, local):
+    """Where the archive's C names and the two lists disagree."""
+    built = surface_of(symtabs)
+    if not built:
+        return ["the archive's symbol tables name nothing: they were not read"]
+    exported = {s.split("@")[0] for s in symbols}
+    bad = [f"defined by the library and in neither list (symbols.txt to export it, local.txt to keep it): {n}" for n in sorted(built - exported - set(local))]
+    bad += [f"in both symbols.txt and local.txt: {n}" for n in sorted(exported & set(local))]
+    bad += [f"in local.txt and not defined by the library: {n}" for n in sorted(set(local) - built)]
+    return bad
 
 
 def problems_of(data, symbols, budget):
@@ -143,6 +183,8 @@ def problems_of(data, symbols, budget):
         soname = cstr(data, where[0]) if where else None
     if soname != "libos.so":
         bad.append(f"DT_SONAME is {soname!r}, not 'libos.so'")
+    for tag in sorted(DT_RUN.keys() & val.keys()):
+        bad.append(f"{DT_RUN[tag]}: the library has constructors or destructors, which nothing runs")
     if DT_REL in val or DT_JMPREL in val:
         bad.append("a DT_REL or DT_JMPREL table: symbolic relocations are left to the loader of the library")
     if val.get(DT_RELASZ, 0) and DT_RELA in val:
@@ -153,7 +195,9 @@ def problems_of(data, symbols, budget):
                     bad.append(f"relocation of type {info & 0xFFFFFFFF} against symbol {info >> 32} at {at:#x}: only relative relocations are allowed")
                     break
 
-    exports, imports = dynamic_symbols(data)
+    exports, imports, untyped = dynamic_symbols(data)
+    if untyped:
+        bad.append(f"{len(untyped)} exports are neither a function nor a sized object (give the assembly `.type` and `.size`): {', '.join(sorted(untyped))}")
     if imports:
         bad.append(f"undefined symbols: {', '.join(sorted(imports)[:8])}")
     mangled = sorted(n for n, _ in exports if n.startswith(("_R", "_ZN")))
@@ -173,7 +217,7 @@ def problems_of(data, symbols, budget):
     return bad, private, text
 
 
-def image(exports=(("open", 2), ("__os_hook", 3)), rela=(), data_memsz=PAGE, tls=False, note=True, soname=b"libos.so", imports=()):
+def image(exports=(("open", 2), ("__os_hook", 3)), rela=(), data_memsz=PAGE, tls=False, note=True, soname=b"libos.so", imports=(), info=0x12, init=False):
     """A small library for the self-test: one RX segment (headers, tables), one RW segment (the dynamic section, data)."""
     strings = bytearray(b"\0")
 
@@ -185,7 +229,7 @@ def image(exports=(("open", 2), ("__os_hook", 3)), rela=(), data_memsz=PAGE, tls
     sym = bytearray(24)
     ver = bytearray(2)
     for name, node in exports:
-        sym += struct.pack("<IBBHQQ", s(name.encode()), 0x12, 0, 1, 0, 0)
+        sym += struct.pack("<IBBHQQ", s(name.encode()), info, 0, 1, 0, 0)
         ver += struct.pack("<H", node)
     for name in imports:
         sym += struct.pack("<IBBHQQ", s(name.encode()), 0x10, 0, 0, 0, 0)
@@ -208,6 +252,8 @@ def image(exports=(("open", 2), ("__os_hook", 3)), rela=(), data_memsz=PAGE, tls
     dyn = [(DT_STRTAB, at["str"][0]), (DT_SONAME, so), (check_pie.DT_FLAGS, check_pie.DF_BIND_NOW)]
     if rela:
         dyn += [(DT_RELA, at["rela"][0]), (DT_RELASZ, at["rela"][1])]
+    if init:
+        dyn.append((25, 0x2200))
     dyn.append((DT_NULL, 0))
     for i, e in enumerate(dyn):
         struct.pack_into("<QQ", d, 0x2000 + i * 16, *e)
@@ -263,6 +309,21 @@ def self_test():
     refuses("PT_TLS", tls=True)
     refuses("ABI note", note=False)
     refuses("DT_SONAME", soname=b"other.so")
+    refuses("neither a function", info=0x10)  # (NOTYPE: an assembly label without `.type`)
+    refuses("neither a function", info=0x11)  # (an object with no size)
+    refuses("DT_INIT_ARRAY", init=True)
+    refuses("(hidden version)", exports=(("open", 0x8002), ("__os_hook", 3)))
+    row = "     1: 0000000000000000     0 FUNC    {} {}    3 {}"
+    tables = "\n".join(
+        ["File: a.a(oslibc-1.oslibc.o)", row.format("GLOBAL", "DEFAULT", "open"), row.format("GLOBAL", "DEFAULT", "strlen"), row.format("GLOBAL", "HIDDEN ", "anon"),
+         row.format("GLOBAL", "DEFAULT", "_RNvC2rt4heap"), "File: a.a(compiler_builtins-1.o)", row.format("GLOBAL", "DEFAULT", "__udivti3")]
+    )
+    assert surface_problems(tables, ["open@LIBOS_1"], ["strlen"]) == [], surface_problems(tables, ["open@LIBOS_1"], ["strlen"])
+    for symbols_, local, word in ((["open@LIBOS_1"], [], "neither list"), ([], ["strlen"], "neither list"), (["open@LIBOS_1"], ["open", "strlen"], "in both"),
+                                  (["open@LIBOS_1"], ["strlen", "gone"], "not defined")):
+        assert any(word in m for m in surface_problems(tables, symbols_, local)), (symbols_, local, word)
+    assert surface_problems("", [], []), "nothing read is a failure"
+    assert listed("  # indented\n") == []
     assert listed("# c\n\n a@LIBOS_1 \n") == ["a@LIBOS_1"]
     assert budget_of("# pages\ndebug 12\nrelease 7\n", "release") == 7
     print("check_libos self-test passed")
@@ -271,6 +332,14 @@ def self_test():
 def main(argv):
     if argv == ["--self-test"]:
         self_test()
+        return
+    if len(argv) == 4 and argv[0] == "--surface":
+        texts = [open(p).read() for p in argv[1:]]
+        bad = surface_problems(texts[0], listed(texts[1]), listed(texts[2]))
+        if bad:
+            shown = "\n  ".join(bad[:80])
+            sys.exit(f"check_libos: {len(bad)} problems with the names the library defines\n  {shown}")
+        print(f"check_libos: {len(surface_of(texts[0]))} names defined by the library's own objects, each exported or listed as local")
         return
     if len(argv) != 4:
         sys.exit(__doc__)
