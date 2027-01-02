@@ -2152,13 +2152,15 @@ impl Os {
             read: o.read,
             write: o.write,
             append: o.append,
+            off: o.pos,
             path,
         }))
     }
 
     /// Open `path` for a redirection: where the shell may open it by name, and in a file server's own answer. `/tmp` is the shell's own scratch directory (the parent
-    /// of the programs' private ones) and `/dev` the device server's, not parts of the image; a write anywhere else goes through the connection the programs' are
-    /// made from (OD495: wherever the file system lets it be written, as for a program; the server refuses a read-only place).
+    /// of the programs' private ones) and `/dev` the device server's, not parts of the image. **A file opened for writing is in the programs' account** (the
+    /// connection the programs' are made from), `/tmp` included: a program writes through it, and nothing a program does may take the shell's own room (OD191).
+    /// OD495: wherever the file system lets it be written, as for a program; the server refuses a read-only place.
     fn open_file(&mut self, path: &str, mode: OpenMode) -> Result<OpenFile, HostError> {
         let write = !matches!(mode, OpenMode::Read);
         let append = matches!(mode, OpenMode::Append);
@@ -2175,14 +2177,13 @@ impl Os {
         if device.is_some() {
             fl &= flags::APPEND;
         }
-        let (dir, under) = if let Some(under) = device {
-            (self.dev.as_mut(), under)
-        } else if let Some(under) = rel.strip_prefix(b"tmp/") {
-            (self.tmp.as_mut(), under)
-        } else if write {
-            (self.full_root.as_mut(), &rel[..])
-        } else {
-            (Some(&mut self.root), &rel[..])
+        let scratch = rel.strip_prefix(b"tmp/");
+        let (dir, under) = match (device, scratch) {
+            (Some(under), _) => (self.dev.as_mut(), under),
+            (None, _) if write && self.full_root.is_some() => (self.full_root.as_mut(), &rel[..]),
+            (None, Some(under)) => (self.tmp.as_mut(), under),
+            (None, None) if write => (None, &rel[..]),
+            (None, None) => (Some(&mut self.root), &rel[..]),
         };
         let Some(dir) = dir else {
             return Err(HostError::Denied);
@@ -2212,7 +2213,7 @@ impl Os {
 
     /// The shell's own code reads the open file `id` (a builtin, a shell function or a stream stage with `<`).
     fn file_read(&mut self, id: u32, buf: &mut [u8]) -> Result<usize, HostError> {
-        // (a device may answer for ever: Ctrl-C ends the input)
+        // (a device may answer for ever: a Ctrl-C between two reads ends the input)
         self.poll_ctl();
         if self.interrupt {
             return Ok(0);

@@ -1145,6 +1145,7 @@ fn a_starter_gives_open_files_as_file_records() {
         read: false,
         write: true,
         append: true,
+        off: 0,
         path: b"/tmp/a",
     };
     // `>> a >[2=1]`, and `< /dev/null`: a file with no stream has its connection alone
@@ -1154,6 +1155,7 @@ fn a_starter_gives_open_files_as_file_records() {
         read: true,
         write: false,
         append: false,
+        off: 5,
         path: b"/dev/null",
     };
     let mut w = Writer::new();
@@ -1185,7 +1187,7 @@ fn a_starter_gives_open_files_as_file_records() {
         (
             flags::FILE_READ,
             vec![0],
-            &"file 0 /dev/null".to_string(),
+            &"file 5 /dev/null".to_string(),
             vec![12]
         )
     );

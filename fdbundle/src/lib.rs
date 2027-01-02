@@ -419,6 +419,8 @@ pub struct FileEnd<'a> {
     pub read: bool,
     pub write: bool,
     pub append: bool,
+    /// The offset of a file with no stream (a file with one has the stream's).
+    pub off: u64,
     /// The absolute path it was opened by.
     pub path: &'a [u8],
 }
@@ -714,7 +716,7 @@ impl Writer {
                         flags,
                         &numbers[..n],
                         &Body::File {
-                            off: 0,
+                            off: f.off,
                             path: Some(f.path),
                         },
                         &handles[..if f.stream == 0 { 1 } else { 2 }],

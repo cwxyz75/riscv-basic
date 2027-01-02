@@ -31,10 +31,17 @@ fn a_shell_callee_and_a_stream_stage_redirect() {
         "seq 2 | each @ l do print $l end > /w4",
         "x = take 1 < /w3; print $x",
         "y = take 1 < /dev/null; print (len $y)",
+        "print more >> /w3",
+        "fn three do print one; echo two; print three end",
+        "three > /sh",
     ] {
         assert_eq!(sh.run_line(line), 0, "{line}: {}", sh.host.stderr_text());
     }
-    assert_eq!(sh.host.file_text("/w3").as_deref(), Some("callee\n"));
+    assert_eq!(sh.host.file_text("/w3").as_deref(), Some("callee\nmore\n"));
     assert_eq!(sh.host.file_text("/w4").as_deref(), Some("1\n2\n"));
+    assert_eq!(
+        sh.host.file_text("/sh").as_deref(),
+        Some("one\ntwo\nthree\n")
+    );
     assert_eq!(sh.host.stdout_text(), "[\"callee\"]\n0\n");
 }

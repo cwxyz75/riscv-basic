@@ -1509,7 +1509,7 @@ def sec_redirections(s):
     loop = "i=0; while [ $i -lt 200 ]; do echo {}$i; i=$((i+1)); done"
     run(f"busybox sh -c '{loop.format('a')}' >> ap | busybox sh -c '{loop.format('b')}' >> ap", what="two programs append at once")
     run("busybox wc -l < ap", "400", what=">> lost no line")
-    # what the server refuses is the program's own error (the memory filesystem's pool fills)
+    # what the server refuses is the program's own error: the programs' account (6 MiB) fills, and the shell keeps its room
     expect_re(s, b"busybox yes > big\n", [b"$ busybox yes > big", re.compile(rb"yes: .*(No space left on device|Disk quota exceeded|Out of memory)"), b"[exit 1]"],
               "a refused write is the program's error, and the shell says nothing of the file")
     run("busybox rm big", what="the room back")
@@ -1523,6 +1523,10 @@ def sec_redirections(s):
     run("echo a > /dev/null; busybox echo b > /dev/null; print c > /dev/null", what="> /dev/null for all three")
     run("cat < /dev/null; busybox cat < /dev/null; y = take 1 < /dev/null; print (len $y)", "0", what="< /dev/null for all three")
     run("busybox sh -c 'echo a; echo b >&2; echo c' > g >[2=1]; cat g", "a", "b", "c", what=">[2=1] into a file is one open file")
+    run("print more >> w3; busybox echo more >> w2; print x >> /dev/null; busybox echo x >> /dev/null; cat w3 w2", "callee", "more", "c", "more",
+        what=">> adds, for a shell callee and a program")
+    # one open file shared by shell code and a program: each write goes on where the last one ended
+    run("fn three do print one; busybox echo two; print three end; three > sh; cat sh", "one", "two", "three", what="a function's redirection is one open file")
     # a file that cannot be opened: the command is not started, and the shell says why
     run("busybox mkdir made < nofile", "sh: nofile: not found", "[exit 1]", what="a missing input")
     run("busybox mkdir made > nodir/f", "sh: nodir/f: not found", "[exit 1]", what="a directory that is not there")
