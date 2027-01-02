@@ -1,0 +1,14 @@
+[package]
+name = "dynload"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (DL1): the dynamic loader's pure half: the dynamic section, symbol lookup with versions, relocations, load and init order, static TLS"
+
+[dependencies]
+falloc = { path = "../falloc" }
+kshared = { path = "../kshared" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }
+libsys = { path = "../libsys" }
+abi = { path = "../abi" }
