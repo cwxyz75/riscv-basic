@@ -743,7 +743,6 @@ def run_profiled(cmd, kernel):
             stall.stop()
             print(stall.summary(), file=sys.stderr)
     t.join(timeout=5)
-    errs.join(timeout=5)
     for c in client + tcp_client + http_client:
         c.join(timeout=60)
     total = time.monotonic() - start

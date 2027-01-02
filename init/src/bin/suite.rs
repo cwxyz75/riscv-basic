@@ -49993,8 +49993,9 @@ fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
 
 /// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a hundred times over on each file
 /// server, and never TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What
-/// is written is four bytes after the program's last. A round is a program start, tens of milliseconds under QEMU, and the kernel counts writers and instances in
-/// the close itself (INVARIANTS FC2): a thousand rounds were over a third of a kernel-only boot's 300 s.)
+/// is written is four bytes after the program's last. No round's result hangs on timing: the server takes its ended writers before it reads the count
+/// (`fileserver`'s `reap_writers`), and an instance's count drops before TERMINATED is raised. A round is a program start, tens of milliseconds under QEMU: a
+/// thousand were over a third of a kernel-only boot's 300 s.)
 fn a_program_written_closed_and_run_over_and_over_is_never_busy() -> Outcome {
     on_both_file_servers("fsdbusyk", |dir, run| {
         write_file(dir, b"p", &run.hello)?;
