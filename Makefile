@@ -884,7 +884,7 @@ os-models-shuttle-runs:
 os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test frozen_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --test seal_concurrency --target-dir target/shuttle

@@ -32,7 +32,7 @@ use crate::kmem::{DirectMap, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use kcore::aspace::{AddressSpace, Hold, PagerNeed, VmoRef, VmoTotals, Vmos};
+use kcore::aspace::{AddressSpace, FrozenImage, Hold, PagerNeed, VmoRef, VmoTotals, Vmos};
 use kcore::frame::Pfn;
 use kcore::ipc;
 use kcore::job::{Jobs, JobsAt};
@@ -54,6 +54,9 @@ pub struct FamCell {
     spins: AtomicU64,
     /// Times this family's lock was taken (`debug_stat` 480: the figure a fault or a spawn is judged by, as `spins` depends on the host's load).
     takes: AtomicU64,
+    /// The family's frozen image (DL10, `kcore::aspace::FrozenImage`), null with none. Written under the family's lock (`publish_image`), read with
+    /// **no lock** by a fault that holds the address space of a region with a view of it (`Session::frozen_image`).
+    image: AtomicPtr<FrozenImage>,
     // published by every section with interrupts off, under the family's lock (`Session::end`; a frame operation's own, `frames_moved`)
     frames: AtomicU64,
     charged: AtomicU64,
@@ -114,6 +117,7 @@ impl FamCell {
             store: empty_store(tag),
             spins: AtomicU64::new(0),
             takes: AtomicU64::new(0),
+            image: AtomicPtr::new(core::ptr::null_mut()),
             frames: AtomicU64::new(0),
             charged: AtomicU64::new(0),
             dma: AtomicU64::new(0),
@@ -126,6 +130,15 @@ impl FamCell {
     /// The family's tag.
     fn tag(&self) -> u32 {
         self.hdr.tag()
+    }
+
+    /// What the store's frozen image is now (the caller holds the family's lock): stored only when it changed. The image does not move or change
+    /// while it is there, and it goes only with its root VMO, which every region with a view of it keeps (`kcore::aspace::FrozenImage`).
+    fn publish_image(&self, image: Option<&FrozenImage>) {
+        let now = image.map_or(core::ptr::null_mut(), |i| core::ptr::from_ref(i).cast_mut());
+        if self.image.load(Ordering::Relaxed) != now {
+            self.image.store(now, Ordering::Release);
+        }
     }
 
     /// Take the family's lock, counting a wait.
@@ -843,6 +856,7 @@ impl Session {
             return;
         };
         let t: VmoTotals = vmos.totals();
+        cell.publish_image(vmos.frozen_record());
         cell.live.store(t.live, Ordering::Release);
         self.publish(cell, &t);
         let need = vmos.take_need();
@@ -1316,6 +1330,21 @@ impl MemAccess<DirectMap> for Session {
         self.view()
     }
 
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        let cell = CellPtr(key as usize as *const FamCell);
+        if cell == CellPtr::NONE {
+            return None;
+        }
+        // SAFETY: a region's key names its family's cell, and the caller holds the region's address space: the region's reference on its VMO
+        // keeps the family alive.
+        let cell = unsafe { cell.cell() };
+        // SAFETY: null, or the store's image (`publish_image`), which is not changed and stays while its root VMO does; the caller's region has a
+        // view of it, so holds a reference on that VMO or on a child of it (`kcore::aspace::FrozenImage`). The borrow is the session's, which the
+        // fault ends before it lets the address space go.
+        let image = unsafe { cell.image.load(Ordering::Acquire).as_ref() }?;
+        Some(image.frames())
+    }
+
     /// Interrupts off and the hart's view claimed, no gate: what an open family's section holds. Given back by `drop_tail`, as the rest.
     fn view_alone(&mut self) -> &mut Mm<DirectMap> {
         if self.claimed.is_none() {
@@ -1768,7 +1797,7 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
 }
 
 /// Seal VMO `id`, which the kernel has just made and filled and no handle names yet, against every change for the rest of its life: what a loader
-/// that maps it instead of copying it stands on (DL4).
+/// that maps it instead of copying it stands on (DL4). It becomes its family's frozen image (DL10): a fault on it takes no family lock.
 #[inline(never)]
 pub fn seal_for_good(id: VmoRef) -> Result<(), Status> {
     use abi::vmo_seals::{GROW, SEAL, SHRINK, WRITE};
@@ -1776,7 +1805,13 @@ pub fn seal_for_good(id: VmoRef) -> Result<(), Status> {
     let f = mem.fam(id);
     f.vmos
         .seal(id.id, SEAL | WRITE | SHRINK | GROW)
-        .map_err(|_| Status::BadState)
+        .map_err(|_| Status::BadState)?;
+    // (DL10: the bytes are fixed now, and every program maps them: their faults take no family lock)
+    match f.vmos.freeze_image(f.mm, id.id) {
+        Ok(()) => Ok(()),
+        Err(kcore::aspace::VmoError::NoMemory) => Err(Status::NoMemory),
+        Err(_) => Err(Status::BadState),
+    }
 }
 
 /// Let a reference on VMO `id` go (an object's, when its last handle went; a VMO made for a call that failed after). A frame of its own (KT13).

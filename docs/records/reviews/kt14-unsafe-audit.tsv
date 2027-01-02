@@ -565,3 +565,5 @@ kernel/src/arch/riscv64/cpu.rs	496064e11837	ok	HR1: adds tp and the offset into 
 kernel/src/smp_tests.rs	d69522e8a6cd	ok	a drop that reads no pointer: it counts; unsafe only by the signature retire_raw takes
 kernel/src/vmofam.rs	abb55168f593	ok	DL10 takes_of: the cell is pinned by `lookup` until the `unpin` after the read, and `takes` is an atomic
 kernel/src/vmofam.rs	3ce9c697ae68	ok	DL10 watch_family: the cell is pinned by `lookup` until the `unpin` after its tag is read
+kernel/src/vmofam.rs	5cdaf7dbb51e	ok	DL10 frozen_image: a region's key names its family's cell, and the caller holds the region's address space, whose reference on the VMO keeps the family alive
+kernel/src/vmofam.rs	ef6a1e4f7620	ok	DL10 frozen_image: null or the store's image, published Release under the family's lock; it goes only with its root, which the caller's region keeps
