@@ -123,6 +123,17 @@ fn main() {
         "dynversion",
         "libdyna.so",
         "libdynb.so",
+        // DL7: `dlopen`'s test program and its modules, and Lua and SQLite linked dynamically, each with what it loads
+        "dltest",
+        "libplugdep.so",
+        "libplug.so",
+        "libglob.so",
+        "libmiss.so",
+        "libbigtls.so",
+        "lua-dyn",
+        "lua-hello.so",
+        "sqlite3-dyn",
+        "sqlite-double.so",
     ] {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());
@@ -152,7 +163,14 @@ fn main() {
             && dynamic
                 != matches!(
                     name,
-                    "cdyn" | "oshello-dyn" | "dyntest" | "dynmissing" | "dynversion"
+                    "cdyn"
+                        | "oshello-dyn"
+                        | "dyntest"
+                        | "dynmissing"
+                        | "dynversion"
+                        | "dltest"
+                        | "lua-dyn"
+                        | "sqlite3-dyn"
                 )
         {
             panic!(
@@ -171,8 +189,14 @@ fn main() {
             }
         }
         if !matches!(name, "suite" | "abi_conformance" | "kfuzz" | "initdemo") {
-            let dir = if name.ends_with(".so") { "lib" } else { "bin" };
-            image_files.push((format!("{dir}/{name}").into_bytes(), bytes.clone()));
+            // (a language's modules are in a directory of `lib/`, where it looks for them)
+            let at = match name {
+                "lua-hello.so" => "lib/lua/hello.so".into(),
+                "sqlite-double.so" => "lib/sqlite/double.so".into(),
+                _ if name.ends_with(".so") => format!("lib/{name}"),
+                _ => format!("bin/{name}"),
+            };
+            image_files.push((at.into_bytes(), bytes.clone()));
         }
         std::fs::write(out.join(format!("{name}.elf")), bytes).expect("write the embedded program");
     }

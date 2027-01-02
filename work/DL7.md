@@ -55,3 +55,9 @@ refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147, OD454]
 **2026-12-29 (DL5).** The TLS half of `dlopen` is built: `rt::tls::add_module(image, memsz, align, vaddr)` gives every thread its block and DTV out of one allocation, or changes nothing
 (suite: `a_tls_module_added_later_reaches_every_thread`, `a_tls_module_under_a_refused_allocation_is_not_installed`). DL7 calls it, under its own loader lock, and owns the acceptance test
 DL5 names for `dlopen` itself: `dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing` (`dlerror` says out of memory; the module is absent from `dladdr`).
+
+**2027-01-02 (built: OD525).** `libos/src/dl.rs` and `libc/src/dlfcn.rs` over `dynload`; the contract is LIBOS-ABI "Loading while the program runs". The suite's
+tests are `dlopen_*`, `dlclose_*`, `a_module_with_a_missing_dependency_*`, `lua_requires_a_c_module` and `sqlite_loads_an_extension`, with `libc/tests/c/dyn/dltest.c`
+and its modules. The oracles are **second builds** of the two programs, `bin/lua-dyn` and `bin/sqlite3-dyn` (`scripts/build_dynamic.py`): `bin/lua` and `bin/sqlite3`
+stay static until DL8, which makes these the programs. Closes with the epic's smoke.
+- **For DL8:** when `lua` and `sqlite3` are dynamic, the `-dyn` builds and their names go; `init/build.rs`'s flags and `build_dynamic.py`'s become one list.

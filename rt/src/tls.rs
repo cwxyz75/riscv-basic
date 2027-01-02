@@ -10,7 +10,7 @@
 //! bytes), and lets go of it in `thread_exit`; one made by [`new_thread`] (`pthread_create`, [`spawn`]) has it from the heap, freed by [`free_thread`].
 //!
 //! **The lock** (`THREADS`) covers the list of threads, each thread's chain of chunks and the module table. It is the process's own, taken when a thread
-//! is made or ends and by [`add_module`], never per TLS access. Under it only the heap's lock (a leaf) is taken. It is not taken from a signal handler.
+//! is made or ends and by [`add_modules`], never per TLS access. Under it only the heap's lock (a leaf) is taken. It is not taken from a signal handler.
 //! What is done under it grows with the process's own threads and modules (the caller's own cost), and nothing sleeps under it but for the heap. A
 //! new thread's block is filled outside it; the blocks of added modules are filled under it, by [`add_module`], for a module added while a block was
 //! being made and for a thread that enters at the program's entry after modules were added.
@@ -262,6 +262,19 @@ pub struct Tcb {
     pub(crate) buffers: core::cell::UnsafeCell<crate::fs::BufferSlot>,
     pub posix: Posix,
     pub signal: SignalState,
+    /// `dlerror`'s (DL7).
+    pub dlerror: DlError,
+}
+
+/// The longest text `dlerror` keeps, its NUL counted; a longer one is cut.
+pub const DL_ERROR: usize = 256;
+
+/// The C library's last failure of a `<dlfcn.h>` call of this thread, for `dlerror`. All zero is none.
+#[repr(C)]
+pub struct DlError {
+    pub text: [u8; DL_ERROR],
+    /// Not yet asked for.
+    pub pending: bool,
 }
 
 /// The header of a slot ([`tls::SLOT_HEADER`] bytes).
@@ -902,9 +915,61 @@ unsafe fn list(head: *mut Tcb) -> impl Iterator<Item = *mut Tcb> {
     })
 }
 
-/// Add a module's TLS to the process (what `dlopen` does before the module can be referred to): its initial image, `memsz`, `p_align` and `p_vaddr`. Every
-/// thread gets its block and a DTV that holds it, out of one allocation. Returns the module's id (for `__tls_get_addr`). NO_MEMORY adds nothing to any
-/// thread; INVALID_ARGS for a segment that makes no sense.
+/// The id [`add_module`] or [`add_modules`] gives the next module: what a dynamic loader relocates against before it adds the module. It holds
+/// while nothing else adds one (`dlopen` adds under the loader's lock).
+#[cfg(feature = "heap")]
+pub fn next_module_id() -> usize {
+    THREADS.lock().modules().count() + 1
+}
+
+/// A module's TLS to add ([`add_modules`]): its segment, and its initial image (`module.filesz` bytes), which lives as long as the process.
+#[derive(Clone, Copy)]
+pub struct Added {
+    pub module: Module,
+    pub image: *const u8,
+}
+
+/// Add the TLS of `new` modules to the process (what `dlopen` does before a module can be referred to). Every thread gets their blocks and a DTV
+/// that holds them, out of one allocation. Their ids are the returned one and the next ones (for `__tls_get_addr`). NO_MEMORY adds nothing to any
+/// thread.
+///
+/// # Safety
+/// Each `image` is readable for its module's `filesz` bytes for the life of the process, and is not written any more.
+#[cfg(feature = "heap")]
+pub unsafe fn add_modules(new: &[Added]) -> Result<usize, abi::status::Status> {
+    use abi::status::Status;
+    let mut images = falloc::FVec::new();
+    for a in new {
+        images
+            .try_push(Image {
+                module: a.module,
+                at: a.image,
+            })
+            .map_err(|_| Status::NoMemory)?;
+    }
+    let mut reg = THREADS.lock();
+    let first = reg.modules().count() + 1;
+    if images.is_empty() {
+        return Ok(first);
+    }
+    reg.added
+        .try_reserve(images.len())
+        .map_err(|_| Status::NoMemory)?;
+    let count = first - 1 + images.len();
+    let head = reg.threads;
+    // SAFETY: under the lock; every thread on the list has the `first - 1` modules before these.
+    unsafe {
+        let n = list(head).count();
+        install(&images, count, n, || list(head)).map_err(|_| Status::NoMemory)?;
+    }
+    for &image in images.iter() {
+        reg.added.try_push(image).map_err(|_| Status::NoMemory)?; // (room reserved above)
+    }
+    Ok(first)
+}
+
+/// [`add_modules`] of one module: its initial image, `memsz`, `p_align` and `p_vaddr`. Returns its id. INVALID_ARGS for a segment that makes no
+/// sense.
 #[cfg(feature = "heap")]
 pub fn add_module(
     image: &'static [u8],
@@ -912,24 +977,15 @@ pub fn add_module(
     align: usize,
     vaddr: usize,
 ) -> Result<usize, abi::status::Status> {
-    use abi::status::Status;
     let module = Module::new(vaddr as u64, image.len() as u64, memsz as u64, align as u64)
-        .ok_or(Status::InvalidArgs)?;
-    let mut reg = THREADS.lock();
-    reg.added.try_reserve(1).map_err(|_| Status::NoMemory)?;
-    let count = reg.modules().count() + 1;
-    let head = reg.threads;
-    let one = [Image {
-        module,
-        at: image.as_ptr(),
-    }];
-    // SAFETY: under the lock; every thread on the list has the `count - 1` modules before this one.
+        .ok_or(abi::status::Status::InvalidArgs)?;
+    // SAFETY: the image is `'static` and `filesz` bytes long.
     unsafe {
-        let n = list(head).count();
-        install(&one, count, n, || list(head)).map_err(|_| Status::NoMemory)?;
+        add_modules(&[Added {
+            module,
+            image: image.as_ptr(),
+        }])
     }
-    reg.added.try_push(one[0]).map_err(|_| Status::NoMemory)?; // (room reserved above)
-    Ok(count)
 }
 
 /// The argument of `__tls_get_addr`: the pair a `TLS_DTPMOD64` and a `TLS_DTPREL64` fill.

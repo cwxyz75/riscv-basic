@@ -87,9 +87,29 @@ fn run_init(argc: c_int, argv: *mut *mut c_char) {
     }
 }
 
-/// The fini arrays, each function once: one that calls `exit` goes on with the ones not yet run.
+/// What the program's constructors are given, also those of a module `dlopen` loads later.
+static ARGC: AtomicUsize = AtomicUsize::new(0);
+static ARGV: AtomicPtr<*mut c_char> = AtomicPtr::new(core::ptr::null_mut());
+
+/// # Safety
+/// `f` is the address of a function of an init array.
+pub(crate) unsafe fn run_constructor(f: usize) {
+    // SAFETY: as said.
+    let f: Init = unsafe { core::mem::transmute(f) };
+    // SAFETY: the environment was set up by the start.
+    f(
+        ARGC.load(Ordering::Relaxed) as c_int,
+        ARGV.load(Ordering::Relaxed),
+        unsafe { crate::stdlib::ENVIRON },
+    );
+}
+
+/// The fini arrays, each function once: one that calls `exit` goes on with the ones not yet run. What `dlopen` loaded goes first (it came later).
 pub(crate) fn run_fini() {
     loop {
+        if crate::dlfcn::run_one_fini() {
+            continue;
+        }
         let left = FINI_LEFT.load(Ordering::Acquire);
         let Some(i) = left.checked_sub(1) else {
             return;
@@ -233,6 +253,8 @@ unsafe fn start(main: Main) -> i32 {
     };
     drop(entry);
     // (DL1: the constructors of a dynamic program and its libraries: the library is set up, and they are the program's own code as `main` is)
+    ARGC.store(env.startup.args.len(), Ordering::Relaxed);
+    ARGV.store(argv, Ordering::Relaxed);
     run_init(env.startup.args.len() as c_int, argv);
     // main runs on the main stack the spawner made (8 MiB, grow-down: KLIM4)
     // SAFETY: `argv` is the array above, `environ` the one `env_init` made, and `main` the program's.
