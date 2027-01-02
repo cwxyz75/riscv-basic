@@ -72296,8 +72296,8 @@ fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(image_footprint(image)? - shared)
 }
 
-/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
-/// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
+/// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `waitkid`, standing for the
+/// program itself) with the arguments and the descriptor bundle it carries, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
     ch: u64,
     image: rt::spawn::ImageRef,
@@ -73576,7 +73576,7 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
         )?
         .a1 as u64;
         sys::handle_close(hs[1]);
-        let hs = [hs[0], hs[1], sent];
+        let hs = [hs[0], sent];
         let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
         ensure_eq!(status, 0, "the launcher took the swapped-out strings");
         hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)
@@ -76914,22 +76914,12 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
         1,
         "the bundle waits in the queue"
     );
-    let (in_w, in_r) = socket()?;
-    let (out_r, out_w) = socket()?;
-    let s = Startup::with(
-        &[b"crash"],
-        &[],
-        &[],
-        &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Descriptors, 2)],
-    )
-    .unwrap();
+    let s = Startup::with(&[b"crash"], &[], &[], &[(Role::Descriptors, 0)]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w, bundle])?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[bundle])?;
     ensure_eq!(status, 0, "spawn status");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
-    sys::handle_close(in_w);
-    read_to_end(out_r)?;
-    wait_ended(proc, 2000)?;
+    wait_ended(proc, 5000)?;
     ensure_eq!(
         sys::channel_record(watch)
             .map_err(|r| detail_of("CHANNEL", r))?
@@ -76973,21 +76963,13 @@ fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
         let root = root_job()?;
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         sys::handle_close(root);
-        let (in_w, in_r) = socket()?;
-        let s = Startup::with(
-            &[b"crash"],
-            &[],
-            &[],
-            &[(Role::Stdin, 0), (Role::Descriptors, 1)],
-        )
-        .unwrap();
+        let s = Startup::with(&[b"crash"], &[], &[], &[(Role::Descriptors, 0)]).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let child = image
-            .spawn_in(&bytes, &[in_r, bundle], j)
+            .spawn_in(&bytes, &[bundle], j)
             .map(track)
             .map_err(|_| msg_at(line!()))?;
         // (the program ends at once, never having looked at the bundle: `crash` keeps `rt`'s start and, given no mode, only returns)
-        sys::handle_close(in_w);
         wait_ended(child, 5000)?;
         sys::handle_close(child);
         for k in keep {

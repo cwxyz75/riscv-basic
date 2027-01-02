@@ -195,6 +195,11 @@ fn opens(p: &prog::Prog) -> i32 {
         return 1;
     };
     let mut dir = Fs::new(cwd);
+    // (one open before `ready`: the C library keeps an object it makes at a program's first, and the test counts its job's objects from then on)
+    if let Ok(f) = dir.open(name, 0, want) {
+        sys::handle_close(f.stream);
+        sys::handle_close(f.ch);
+    }
     if let Err(c) = p.out(b"ready\n") {
         return c;
     }
