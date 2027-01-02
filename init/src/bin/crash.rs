@@ -3430,6 +3430,20 @@ fn futex_peer() -> i32 {
                 }
                 (0, (size / 4096) as u32, 0)
             }
+            b'M' => {
+                // (every page of the mapping written, at its last byte, with what is there: a writable translation of each again, which a walk over the VMO's
+                // mappers then has to change. 'A' only reads, and a read leaves a translation that an earlier walk made read-only as it is)
+                let mut p = 4095u64;
+                while p < size {
+                    // SAFETY: inside the mapping, which the command's sender mapped writable.
+                    unsafe {
+                        let at = (base + p) as *mut u8;
+                        core::ptr::write_volatile(at, core::ptr::read_volatile(at));
+                    }
+                    p += 4096;
+                }
+                (0, (size / 4096) as u32, 0)
+            }
             b'F' => {
                 // (one store a turn, the clock read between two: each value stands about as long as the other)
                 let until = rt::sys::clock_get() + u64::from(bb);

@@ -17202,10 +17202,10 @@ fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
 /// runs, and after the walk's end the families' count of linked fence sleepers (`debug_stat` 373) is 0. Two writers' processes (`W1`, `W2`) per run, all
 /// made before twelve mappers of the 32 MiB VMO that touch every page, so the walk visits the writers first and the rest of the walk is long; each writer
 /// stores into the first page once a millisecond at priority 20, above the walker's 5, so its first store after its visit meets the fence whatever the
-/// hart count. When both sleep on the fence (373 is 2), `W1` is killed: once its process has ended, 373 is 1. That is the proof, with no timing in it,
+/// hart count. When both sleep on the fence (373 is 2), `W1` is killed: the next count seen is 1 (the leave is looked for, not the process's end, T387). That is the proof, with no timing in it,
 /// that `W1` left by itself while the walk ran: the walk's end collects every sleeper, `W2` with it, so a 1 there means the end had not come (smoke
 /// 48891454581: the timed form, a sleep of 5 ms and a look at the walker's return, failed at one and two harts). A run in which the walk ended before
-/// both slept, or before `W1`'s process ended, is made again, three times at most, each with writers of its own (made first: a writer made after the
+/// both slept, or before `W1` left, is made again, three times at most, each with writers of its own (made first: a writer made after the
 /// mappers would be visited last). Main runs at 31 for the runs, above the walker's lend (20), so its look each millisecond is not kept off the hart.
 /// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice), and nearly all
 /// of the walk is still ahead at the kill, so the writer leaves first at every hart count.
@@ -17217,8 +17217,6 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
     let (mut seen, mut runs) = (false, 0);
-    // (what each run saw, for the failure's message: a run that ends with no proof says how it ended, and a red CI boot is all there is to read)
-    let mut trail = String::new();
     let run = (|| -> Outcome {
         for _ in 0..2 * RUNS {
             writers.push(Some(start_fpeer(v, 3)?));
@@ -17243,6 +17241,15 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 0,
                 "fence sleepers linked before the run"
             );
+            // (each run needs the long walk: the last run's walk left every mapper's translations read-only, so they are written again. With them left so,
+            // the walk of a later run was over in a few ms, less than the writers need to fall asleep or the killed one to leave: T387)
+            for m in &mappers {
+                ensure_eq!(
+                    m.call(b'M', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                    PAGES,
+                    "a mapper writes every page"
+                );
+            }
             // (each writer stores into its own word of the first page, its stop word the next one, which nobody sets, once a millisecond at 20)
             for (i, w) in writers[2 * r..2 * r + 2].iter().enumerate() {
                 let at = 64 * i as u32;
@@ -17269,9 +17276,16 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 // W1 is killed while both sleep on the fence: it leaves the list by itself and its process ends; W2 is still linked unless the walk ended
                 if let Some(w1) = writers[2 * r].take() {
                     sys::process_kill(w1.proc, 0);
+                    // (the look is at the leave itself, not after the process's end: the teardown that follows the leave takes as long as the rest of the
+                    // walk or longer, 7 to 18 ms at four harts in the release kernel, T387)
+                    let mut left = sys::debug_stat(373);
+                    while left >= 2 && sys::clock_get() < deadline {
+                        inv_sleep(1);
+                        left = sys::debug_stat(373);
+                    }
+                    linked_after = left as u64;
                     let ended = wait_ended(w1.proc, 10_000);
                     let linked = sys::debug_stat(373);
-                    linked_after = linked as u64;
                     w1.end();
                     outcome = ended.and_then(|()| {
                         ensure!(
@@ -17280,20 +17294,19 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                         );
                         Ok(())
                     });
-                    seen = linked == 1;
+                    seen = left == 1;
                 }
             }
             let walk_done_after_kill = FW_DONE.load(Ordering::SeqCst) != 0;
             while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
                 inv_sleep(1);
             }
-            let _ = core::fmt::Write::write_fmt(
-                &mut trail,
-                format_args!(
-                    " [run {runs}: both asleep {asleep}, walk done at that look {walk_done_at_look}, linked after the kill {}, walk done after the kill {walk_done_after_kill}, {} ms]",
-                    if linked_after == u64::MAX { -1 } else { linked_after as i64 },
-                    sys::clock_get().saturating_sub(sent_at)
-                ),
+            // (printed, not kept for the failure's message: a `Detail` holds 200 bytes, which cut the record off in its first run, T387)
+            println!(
+                "killed fence sleeper, run {runs}: both asleep {asleep}, walk done at that look {walk_done_at_look}, linked at the first change after the kill {}, walk done after the kill {walk_done_after_kill}, the SNAPSHOT {} ms long, {} ms",
+                if linked_after == u64::MAX { -1 } else { linked_after as i64 },
+                FW_DONE.load(Ordering::SeqCst).saturating_sub(FW_BEGAN.load(Ordering::SeqCst)),
+                sys::clock_get().saturating_sub(sent_at)
             );
             fw_end(walker);
             for w in writers[2 * r..2 * r + 2].iter_mut() {
@@ -17323,7 +17336,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
         }
         ensure!(
             seen,
-            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence:{trail}"
+            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence (each run's record is printed above)"
         );
         println!(
             "killed fence sleeper: left the family's list in run {runs}, the other writer still asleep on the fence"
