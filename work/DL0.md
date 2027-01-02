@@ -90,3 +90,5 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 **2026-12-20 (OD433).** The epic runs after `signals` (`docs/records/epic-sequence-2026-12-20.md`). DL4 gains the rule that a running program's file is not written.
 
 **2027-01-02.** DL8 and DL9 are a second epic, `dynamic` (`work/DL8.md`). This umbrella still needs them: it closes only with them.
+
+**2027-01-02 (the `dynamic` epic lands).** DL8 and DL9 are closed. This umbrella now waits only for DL6, which waits for the owner.
