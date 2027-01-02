@@ -26,8 +26,8 @@ it does not know about". It is what makes `libos.so` the program-facing boundary
 2. **The sharing measurement.**
    - `N_instances_share_their_images`: 20 instances of one program and of a program using `libos.so`.
    - By the charges, as in DL4 (each start has a File of its own, so koids differ): the job's charge for instances 2-20 is their private pages only, and the charge of the owners of the program's and `libos.so`'s file VMOs does not rise after the first.
-   - Record the numbers in the PR, alongside D21's original measurement.
-3. **Close.** `work.py done` for D21, DL0-DL9, in the epic's closing commit. FZ1's `blocked_by` loses DL0.
+   - Record the numbers in the PR, alongside D21's original measurement (1,655 kB a child, 95 children on 256 MiB, 2026-12-16; and work/DL4.md, slice F).
+3. **Close.** `work.py done` for DL0-DL9 (D21 was closed by DL4, 2027-01-01), in the epic's closing commit. FZ1's `blocked_by` loses DL0.
 
 ## Acceptance
 

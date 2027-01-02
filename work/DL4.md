@@ -159,7 +159,8 @@ instance that ended no longer counts once its wait has answered: checked by them
 **Slice E is written.**
 - **The one other starter of a file is the shell** (`sh.rs`: ish's commands, and `posix_spawn`, `execve` and `vfork` through its spawn service): it opens `bin/<name>` with
   EXECUTE and no WRITE and gives the launcher the exec File. `init`, the session, the supervisors and `initdemo` start entries of the sealed boot image, which is
-  no File and is mapped already. No caller of a one-shot `spawn_*` holds a File.
+  no File and is mapped already. No caller of a one-shot `spawn_*` holds a File. (**Wrong for the session and `initdemo`**, which copied the entry into memory
+  first and shared nothing: see slice F.)
 - **`rt::spawn::Load` refuses a File without EXECUTE** (ACCESS_DENIED), whoever made the File (a client's own over its pager's VMO too), so a connection without it cannot run what it can read. Bytes copied into a holder's own
   VMO still run: the launcher cannot tell them from any other memory.
 - **`plan()` asks for the x bit of a path only** (the script and interpreters that are paths). The bare-name and `/bin/name` branch does not: `/bin` is the boot
@@ -180,8 +181,8 @@ instance that ended no longer counts once its wait has answered: checked by them
   | free memory taken | 2,793 kB | 1,085 kB | 1,057 kB |
   | `Committed_AS` added | 2,528 kB | 847 kB | 728 kB |
 
-  - The committed cost fell by 1,681 kB a child. busybox's text and plain read-only data in this build are 339 + 52 = 391 pages (1,564 kB), so all of
-    them are shared; each child still has its RELRO (21 pages) and data and bss (14), the first 64 pages of stack, and heap, page tables and kernel
+  - The committed cost fell by 1,681 kB a child. busybox's text and plain read-only data in this build are 339 + 52 = 391 pages (1,564 kB): the fall
+    covers all of them (the other 117 kB is not explained). The per-child figures are averages that include what `ctest` and the shell took once. Each child still has its RELRO (21 pages) and data and bss (14), the first 64 pages of stack, and heap, page tables and kernel
     records (the rest of the 728 to 847 kB, not broken down).
   - **How many fit:** before, `spawn 35 of 100 refused: errno 12` (34 children). After, 70 of 70 started. With 100 asked, both machines were left
     too full to run `ps` and the script ended on its deadline, so the largest number after is not measured.
@@ -189,6 +190,16 @@ instance that ended no longer counts once its wait has answered: checked by them
     PIC, DL2).
 - **D22, measured again** (asked for on 2026-12-20): `scripts/spawn_bench.py`, 100 `xargs` spawns, one hart, interleaved, three runs each twice: `main`
   at 0af04f9ea 16.8-18.0 s, the epic at 161160aa6 8.2-8.4 s.
+- **Built now: what the session manager starts.** `daemons/src/session.rs` started its services (memfsd, the launcher, devd, procd, consoled, devmgr,
+  registryd, the shell and the rest) and `authd` from a copy of the boot image in its heap, and a program loaded from bytes in memory is copied whole.
+  They are now started from the image's VMO (`ImageRef`, with `spawn_gated_exact` for the shell; `spawn_in_gated` of a slice is gone). Suite
+  `a_sessions_services_share_their_text`: before, a session held 2,992 pages from the boot image and 3,129 from an unsealed copy of it (577 shareable in the
+  shell, memfsd and launcher alone); after, the difference is at least those 577. One boot at four harts saw it fail, one saw it pass with
+  `a_login_refused_for_memory_leaves_sessiond_running`. **Left as it is:** `initdemo`'s own three starts of `launcher`, `memfsd` and `consoled` from
+  heap bytes (the `repl` build's test aid, not in the boot image).
+- **Item 1, one part replaced:** the x bit of a boot-image file is not a flag of `proto::bootimg`'s entries set by `kernel/build.rs`. memfsd derives the
+  mode from the path (`/bin` is 0755, the rest 0644). The bit is information (OD517), and the image has no `lib/` file today; whoever adds one (DL7)
+  decides what mode it shows.
 - **Acceptance, checked at 161160aa6:** host `cargo test -p svc --test aload` (19) and `-p fileserver --test text_busy` (5) pass. One boot at four harts of
   a suite built with `OS_SUITE_ONLY` passed all eleven: the five of OD426, `two_instances_of_a_program_share_their_text`,
   `a_relro_page_cannot_be_written`, `a_start_from_a_silent_pager_stops_nobody`, `a_program_loaded_from_the_disk_forks`,
@@ -200,9 +211,12 @@ instance that ended no longer counts once its wait has answered: checked by them
 - **Where that draft and the code differ, to settle before it is appended** (the draft is approved word for word, so a change needs the owner):
   1. Item 2 says whoever loads a program for another reads it with read requests. The launcher does (`rt::spawn::Load`). The one-shot `spawn_*`
      calls (`init`, the supervisors, the session) also start programs for others and read with `vmo_read`, from the sealed boot image only, which no
-     client can stall. No mapping is touched by any loader.
-  2. Item 1 matches: RELRO and data are ordinary VMOs of the job, and what ends read-only is mapped from a handle narrowed to READ and MAP.
+     client can stall. No loader touches a mapping of the program's file (it does map the new RELRO and data VMOs to relocate them).
+  2. Item 1 matches for RELRO, data and plain read-only data: ordinary VMOs of the job, and what ends read-only is mapped from a handle narrowed to
+     READ and MAP. Text that had to be copied is mapped from the full handle, so its ceiling keeps write; the draft does not cover that case.
   3. Neither the draft nor the text it leaves in place says when text is copied after all: an image in a VMO that is neither sealed (WRITE and
      SHRINK) nor a File with EXECUTE and no WRITE is copied whole, as is a File whose text cannot all be mapped. The 2026-12-17 (third) sentence
-     "read-only segments are mapped from its file's VMO and charged once" reads as if that were always so.
+     "read-only segments are mapped from its file's VMO and charged once" reads as if that were always so. Also copied: a load from bytes in memory, a
+     handle without MAP or DUPLICATE, a segment not wholly inside the file on whole pages (`shared_at`: `memsz` over `filesz`, an image not page aligned
+     in its VMO), and text through a handle without EXECUTE. Neither does it say that `Load` refuses a File without EXECUTE (ACCESS_DENIED).
   4. Nor does it say that a File's bytes do not change while it runs on the file server's word (`TEXT_BUSY`), not the kernel's (slice D above).
