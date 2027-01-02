@@ -141,5 +141,5 @@ An `OPEN_NODE` open (`chmod`) is given no data handle, so that it is no writer.
   Files, start real ones in them, and check that an instance that has exited (the wait has answered) no longer counts. A starter must open the program
   without WRITE: a connection with WRITE is itself a writer, and its exec form is refused.
 - **For the owner, S4-SPEC is behind the code** (the spec is not touched): its sixth amendment of 2026-12-20, item 1, refuses an `Open` with WRITE of a running file. An `OPEN` with
-  `OPEN_NODE` is not refused (without `TRUNCATE`), so that `chmod` of a running program works; such a connection is given no data handle. A dated amendment needs permission.
+  `OPEN_NODE` is not refused (without `TRUNCATE`), so that `chmod` of a running program works; such a connection is given no data handle. Done: the second amendment of 2027-01-01, approved by the owner.
 - **The kernel counts a region mapped through a File by its ceiling**, so that `process_protect` cannot add a writer or an executor after the server has looked (Q-EXEC-PIN: who may pin).
