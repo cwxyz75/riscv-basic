@@ -83,8 +83,9 @@ lint-target:
 	scripts/user_cargo.sh -C libos clippy --no-deps -p libos -p rtcore -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
 	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
-	# (DL8: the daemons that are dynamic, which need the `system` feature)
-	scripts/user_cargo.sh -C daemons clippy --no-deps -p rt -p daemons --lib $$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import check_pie; print(*("--bin " + n for n in check_pie.SYSTEM_PROGRAMS))') --features system -- -D warnings
+	scripts/user_cargo.sh -C sysinit clippy --no-deps -p sysinit -- -D warnings
+	# (DL8: the system set's tools, and `rt` as the system set builds it)
+	scripts/user_cargo.sh -C systools clippy --no-deps -p systools -p rt -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings

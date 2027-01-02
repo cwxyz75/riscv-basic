@@ -454,7 +454,6 @@ dependencies = [
  "falloc",
  "fdbundle",
  "fsfmt",
- "ish",
  "kcore",
  "kfuzz-gen",
  "kshared",
@@ -1204,6 +1203,32 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sysinit"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "falloc",
+ "proto",
+ "rt",
+]
+
+[[package]]
+name = "systools"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "falloc",
+ "fdbundle",
+ "ish",
+ "os",
+ "profile",
+ "proto",
+ "rt",
+ "shell-core",
+ "svc",
 ]
 
 [[package]]

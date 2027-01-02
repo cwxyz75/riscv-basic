@@ -1683,7 +1683,7 @@ def no_retry_self_test():
 # SGN11: the shell waits for events. No nap, no sleep and no wait capped by the clock is in it: the one deadline it makes is the user's own (`wait --timeout`,
 # `saturating_add(ms)`); the `sleep` builtin is ish's (`ish/src`), not the shell program's.
 SHELL_WAITS = re.compile(r"\b(nap|sleep|sleep_ms|nanosleep)\s*\(|clock_(get|ns)\(\)\s*(\+|\.(saturating|checked|wrapping)_add\((?!ms\)))|\b(port_wait|object_wait)\([^;]*,\s*[0-9]*[1-9][0-9_]*\s*\)")
-SHELL_SOURCE = "init/src/bin/sh.rs"
+SHELL_SOURCE = "systools/src/bin/sh.rs"
 
 
 def shell_waits(text):

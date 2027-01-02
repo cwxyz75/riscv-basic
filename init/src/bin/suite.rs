@@ -53599,8 +53599,8 @@ impl BlkRig {
 
     /// The same for the disk at `slot` of bus 0.
     fn spawn_at(&self, slot: u64) -> Result<BlkDriver, Detail> {
+        // (DL8: `blkd` is dynamic, and is started from the image's VMO: its loader is given the program as a view of it, which bytes have none of)
         let (off, len) = image_entry(self.bi, b"bin/blkd")?;
-        let image = rt::spawn::read_bytes(self.bi, off, len).ok_or_else(|| msg_at(line!()))?;
         let conn = devmgr_connect(self.mgr_ch, 1)?;
         let dj = match job(self.job, u64::MAX, u64::MAX, u64::MAX) {
             Ok(j) => j,
@@ -53670,7 +53670,7 @@ impl BlkRig {
             let (mine, theirs) = channel()?;
             hs.push(theirs);
             // (exactly these handles: a driver gets no debug resource; spawn consumes them whatever happens)
-            match rt::spawn::spawn_in_exact(&image, &bytes, &hs, dj) {
+            match rt::spawn::spawn_from_vmo_exact(self.bi, off, len, &bytes, &hs, dj) {
                 Ok(p) => Ok((p, mine)),
                 Err(e) => {
                     sys::handle_close(mine);
@@ -62251,13 +62251,16 @@ fn a_sessions_services_share_their_text() -> Outcome {
     for name in [&b"bin/sh"[..], b"bin/memfsd", b"bin/launcher"] {
         let (off, len) = image_entry(bi, name)?;
         let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read a service"))?;
-        let parsed = kshared::elf::parse(&bytes).map_err(|_| msg_at(line!()))?;
-        shared += parsed
-            .segments
-            .iter()
-            .filter(|s| !s.perms.write && s.memsz == s.filesz)
-            .map(|s| s.pages().1 - s.pages().0)
-            .sum::<u64>();
+        // (the program headers by hand: the services are dynamic programs, which the spawner's parser refuses, and the loader's is not the suite's)
+        let (phoff, phnum) = (le(&bytes, 32, 8) as usize, le(&bytes, 56, 2) as usize);
+        for ph in bytes[phoff..].as_chunks::<56>().0.iter().take(phnum) {
+            let (flags, va) = (le(ph, 4, 4), le(ph, 16, 8));
+            let (filesz, memsz) = (le(ph, 32, 8), le(ph, 40, 8));
+            // (PT_LOAD, not writable, all of it in the file)
+            if le(ph, 0, 4) == 1 && flags & 2 == 0 && memsz == filesz {
+                shared += (va + memsz).div_ceil(4096) - va / 4096;
+            }
+        }
     }
     ensure!(
         shared > 100,
@@ -90534,6 +90537,10 @@ pub fn app_main() -> i32 {
         (
             "net_static_config_and_ping_the_gateway",
             net_tests::net_static_config_and_ping_the_gateway,
+        ),
+        (
+            "net_ping_and_netinfo_run_as_programs",
+            net_tests::net_ping_and_netinfo_run_as_programs,
         ),
         (
             "net_driver_attaches_and_exchanges_a_frame",

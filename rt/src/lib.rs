@@ -53,6 +53,13 @@ pub mod startup;
 pub mod svc;
 #[cfg(feature = "system")]
 mod system;
+/// What a program of the system set has of the heap's test hooks: its own allocator refuses (`system.rs`).
+#[cfg(all(feature = "system", feature = "fault-alloc-refuse-every"))]
+pub mod heap {
+    pub fn fault_refuse(on: bool) {
+        super::system::FAULT_REFUSE.store(on, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 #[cfg(not(feature = "system"))]
 pub mod tls;
 /// A backtrace by frame pointers.
@@ -125,6 +132,9 @@ macro_rules! system_surface {
             /// Move the startup message the loader read into `env`, an `rt::startup::Env` of `size` bytes: 0; 1 if there is none to take; -1 for a
             /// `size` that is not the library's.
             fn __libos_sys_startup(env: *mut u8, size: usize) -> i32;
+            /// The handle of the startup message's namespace entry `prefix` (0: none), asked before the C library's start, which the message is left for. A
+            /// program of the system set that starts as a C program (`ping`, `netinfo`) has its services from it.
+            fn __libos_sys_namespace(prefix: *const u8, len: usize) -> u64;
             /// Where the system library is mapped (`rt::library::base`).
             fn __libos_sys_libsys_base() -> usize;
             /// A program's end on a panic (`rt::die`), with the modules the loader named in its `##TRACE`.

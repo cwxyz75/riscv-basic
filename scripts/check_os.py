@@ -21,6 +21,7 @@ HEADER = os.path.join(ROOT, "libc", "include", "os.h")
 START = "__libos_start_main"
 REFERENCE = os.path.join(ROOT, "docs", "reference", "LIBOS-ABI.md")
 LIST_HEADING = "## The programs of `init/`"
+TOOLS_HEADING = "## The tools of the system set"
 # what no program written on `os` may reach
 FORBIDDEN = ("rt", "proto", "svc", "oslibc", "libsys")
 # (a dependency the walk cannot follow: refused)
@@ -283,26 +284,26 @@ def closure_problems(manifests, sources):
     return bad
 
 
-def list_problems(reference, programs):
-    """The programs of `init/src/bin/` (`programs`, their names) against the table of the reference document."""
-    if LIST_HEADING not in reference:
-        return [f"{LIST_HEADING!r} is not in docs/reference/LIBOS-ABI.md"]
-    section = reference.split(LIST_HEADING, 1)[1].split("\n## ", 1)[0]
+def list_problems(reference, programs, heading=LIST_HEADING, package="init"):
+    """The programs of `package/src/bin/` (`programs`, their names) against the table of the reference document under `heading`."""
+    if heading not in reference:
+        return [f"{heading!r} is not in docs/reference/LIBOS-ABI.md"]
+    section = reference.split(heading, 1)[1].split("\n## ", 1)[0]
     listed = {}
     for m in re.finditer(r"^\|\s*`(\w+)`\s*\|\s*([^|]*?)\s*\|\s*$", section, re.M):
         listed[m.group(1)] = m.group(2)
-    bad = [f"init/src/bin/{p}.rs: not in the list of LIBOS-ABI.md (a program that is not listed is written on `os`, under apps/)" for p in sorted(set(programs) - set(listed))]
-    bad += [f"LIBOS-ABI.md lists {p}, which is not in init/src/bin/" for p in sorted(set(listed) - set(programs))]
+    bad = [f"{package}/src/bin/{p}.rs: not in the list of LIBOS-ABI.md (a program that is not listed is written on `os`, under apps/)" for p in sorted(set(programs) - set(listed))]
+    bad += [f"LIBOS-ABI.md lists {p}, which is not in {package}/src/bin/" for p in sorted(set(listed) - set(programs))]
     bad += [f"LIBOS-ABI.md gives no reason for {p}" for p, why in sorted(listed.items()) if not why]
     return bad
 
 
-def init_programs():
-    at = os.path.join(ROOT, "init", "src", "bin")
+def programs_of(package):
+    at = os.path.join(ROOT, package, "src", "bin")
     names = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(at, "*.rs"))}
     names |= {os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(at, "*", "main.rs"))}
     # (and what the manifest declares itself)
-    manifest = open(os.path.join(ROOT, "init", "Cargo.toml")).read()
+    manifest = open(os.path.join(ROOT, package, "Cargo.toml")).read()
     names |= set(re.findall(r'^\[\[bin\]\][^\[]*?^name\s*=\s*"([^"]+)"', manifest, re.M))
     return sorted(names)
 
@@ -393,7 +394,9 @@ def main(argv):
     if not os.path.isfile(HEADER) or open(HEADER).read() != header(sources):
         bad.append("libc/include/os.h is not what the library's definitions give: scripts/check_os.py --write")
     bad += closure_problems(*tree())
-    bad += list_problems(open(REFERENCE).read(), init_programs())
+    bad += list_problems(open(REFERENCE).read(), programs_of("init"))
+    # (DL8 8E: a tool of the system set may speak a protocol, so it is listed with its reason too)
+    bad += list_problems(open(REFERENCE).read(), programs_of("systools"), TOOLS_HEADING, "systools")
     os_sources = [open(p).read() for p in sorted(glob.glob(os.path.join(ROOT, "os", "src", "*.rs")))]
     headers = [open(p).read() for p in glob.glob(os.path.join(ROOT, "libc", "include", "**", "*.h"), recursive=True)]
     bad += constant_problems(os_sources, headers)

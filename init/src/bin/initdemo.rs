@@ -13,7 +13,7 @@ use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
-#[path = "../../../daemons/src/init_stack.rs"]
+#[path = "../../../sysinit/src/init_stack.rs"]
 mod init_stack;
 #[path = "../../../daemons/src/session.rs"]
 mod session;
