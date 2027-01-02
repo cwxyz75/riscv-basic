@@ -44974,7 +44974,6 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"launcher".to_vec(),
             b"ls".to_vec(),
             b"lua".to_vec(),
-            b"lua-dyn".to_vec(),
             b"memd".to_vec(),
             b"memfsd".to_vec(),
             b"netd".to_vec(),
@@ -44994,7 +44993,6 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"sh".to_vec(),
             b"spin".to_vec(),
             b"sqlite3".to_vec(),
-            b"sqlite3-dyn".to_vec(),
             b"udpecho".to_vec(),
             b"unixd".to_vec(),
             b"volmgr".to_vec(),
@@ -46682,7 +46680,7 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
 }
 
 /// IOL7 (OD410): `memfsd`'s ceilings are tmpfs's, half of the machine's RAM (a boot sets no test setting). On the default 256 MiB machine `/tmp` may hold 128 MiB and
-/// 34,816 nodes (it was 8 MiB, 4 MiB a file and 8192 nodes): a 32 MiB file is written and read back, and 20,000 empty files are made and removed.
+/// 32,768 nodes (it was 8 MiB, 4 MiB a file and 8192 nodes): a 32 MiB file is written and read back, and 20,000 empty files are made and removed.
 fn memfsd_tmp_is_sized_from_the_ram_of_the_machine() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd_env(None, &[])?;
     let mut tmp = root
