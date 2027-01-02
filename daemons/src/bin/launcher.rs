@@ -821,7 +821,9 @@ pub fn app_main() -> i32 {
     }
     // (DL1: the boot image's `libos.so` is what a dynamic program is started as; a launcher given no image starts static programs alone)
     if let Some(image) = env.handle(Role::BootImage) {
-        spawn::set_interpreter(image);
+        if !spawn::set_interpreter(image) {
+            sys::debug_write(b"launcher: no lib/libos.so: dynamic programs are refused\n");
+        }
     }
     // (a second client, when the starter gave one: each connection has one start at a time, and a start waiting on one's pager stalls that connection alone)
     if let Some(second) = env.handle(Role::ServiceLaunchSecond) {

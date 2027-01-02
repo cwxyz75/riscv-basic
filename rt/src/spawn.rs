@@ -83,6 +83,15 @@ static INTERPRETER_LEN: AtomicU64 = AtomicU64::new(0);
 /// handle is taken, and kept for as long as the process runs). Without it a dynamic program is refused (`BadElf`). `false`, with the handle closed: the
 /// image has no such entry, or an interpreter is held already.
 pub fn set_interpreter(image: u64) -> bool {
+    // (TRANSFER was for getting the handle here: it is not kept)
+    let kept = rights_of(image).map(|r| r & view_rights() & !Rights::TRANSFER.0);
+    let image = match kept.map(|keep| sys::handle_replace(image, keep)) {
+        Ok(r) if r.status == 0 => r.a1 as u64,
+        _ => {
+            sys::handle_close(image);
+            return false;
+        }
+    };
     let found = boot_entry(image, INTERPRETER_ENTRY);
     let set = found.is_some_and(|e| {
         let first = INTERPRETER_VMO.load(Ordering::Acquire) == 0;
@@ -138,7 +147,9 @@ fn view_rights() -> u32 {
 }
 
 /// The program's handle for its interpreter (`Role::ProgramImage`): the handle itself narrowed, if the program is at its start; else a read-only child
-/// of the extent, charged to `job` (a VMO's only: nothing gives a part of a File but a private copy of it, and a File's program starts at its start).
+/// of the extent, its content size the program's length, charged to `job` (a VMO's only: nothing gives a part of a File but a private copy of it, and a
+/// File's program starts at its start). A program at offset 0 is taken to be all that its handle names: what follows it there is given with it (it is the
+/// asker's own handle, so nothing is widened beyond what the asker chose).
 fn program_view(program: Origin, job: u64) -> Result<u64, i32> {
     let keep = view_rights();
     if program.offset == 0 {
@@ -149,14 +160,10 @@ fn program_view(program: Origin, job: u64) -> Result<u64, i32> {
             Ok(d.a1 as u64)
         };
     }
-    let bytes = program
-        .len
-        .checked_next_multiple_of(4096)
-        .ok_or(abi::status::Status::InvalidArgs.code())?;
     let c = sys::vmo_create_child(
         program.vmo,
         program.offset,
-        bytes,
+        program.len,
         job,
         abi::child_flags::PRIVATE,
     );
