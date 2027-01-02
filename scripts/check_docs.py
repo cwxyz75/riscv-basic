@@ -1851,51 +1851,92 @@ def may_wait_self_test():
 
 # Dev-profile optimisation: the OS track is built optimised in the dev profile (root Cargo.toml), crate by crate, and a crate that is added
 # without its `[profile.dev.package.<name>]` entry is built at opt-level 0 with nothing to say so; every program that links it is larger and
-# slower. So each workspace member is either under home/ (opt-level 0 is that track's choice), in this list of crates that only host tools and
-# host tests link, or has an entry that sets opt-level 2.
+# slower. So each crate of this repository either has an entry that sets opt-level 2, or is one of those under home/ (opt-level 0 is that
+# track's choice) or in this list (only host tools and host tests link them) AND no OS crate links it, directly or through others.
+# Third-party crates are not covered: a new one linked into a program needs its entry by hand.
 OPT_LEVEL_HOST_ONLY = {"doofs-tools", "failalloc", "netsim"}
 
 
-def opt_level_problems(root_toml, manifests):
-    """`manifests`: member directory -> the text of its Cargo.toml."""
-    entries = {}
-    for m in re.finditer(r"^\[profile\.dev\.package\.\"?([\w-]+)\"?\]\n((?:(?!\[).*\n?)*)", root_toml, re.M):
-        entries[m.group(1)] = re.search(r"^opt-level\s*=\s*[23]\s*$", m.group(2), re.M) is not None
-    out = []
-    for member, text in sorted(manifests.items()):
-        name = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text, re.M | re.S)
-        if not name:
-            out.append(f"{member}/Cargo.toml: no package name found")
-        elif not (member.startswith("home/") or name.group(1) in OPT_LEVEL_HOST_ONLY or entries.get(name.group(1))):
-            out.append(f"Cargo.toml: the OS crate {name.group(1)!r} ({member}/) needs `[profile.dev.package.{name.group(1)}]` with `opt-level = 2` "
-                       "(and `debug = 0` if only programs link it); a crate only host code links goes in OPT_LEVEL_HOST_ONLY (scripts/check_docs.py)")
+def linked_deps(manifest):
+    """The package names a manifest links: `[dependencies]` and `[target.*.dependencies]`, not the dev or build ones."""
+    out, section = set(), ""
+    for line in manifest.splitlines():
+        header = re.match(r"\s*\[([^\[\]]+)\]\s*(?:#.*)?$", line)
+        if header:
+            section = header.group(1)
+            table = re.fullmatch(r"(?:target\..+\.)?dependencies\.([\w-]+)", section)
+            if table:
+                out.add(table.group(1))
+        elif re.fullmatch(r"(?:target\..+\.)?dependencies", section):
+            dep = re.match(r"([\w-]+)\s*[=.]", line)
+            if dep:
+                renamed = re.search(r'\bpackage\s*=\s*"([^"]+)"', line)
+                out.add(renamed.group(1) if renamed else dep.group(1))
     return out
 
 
-def workspace_members(root_toml):
-    block = re.search(r"^members\s*=\s*\[(.*?)\]", root_toml, re.M | re.S)
-    return re.findall(r'"([^"]+)"', block.group(1)) if block else []
+def opt_level_problems(root_toml, manifests):
+    """`manifests`: crate directory -> the text of its Cargo.toml."""
+    entries = {}
+    for m in re.finditer(r"^\[profile\.dev\.package\.\"?([\w-]+)\"?\][ \t]*(?:#.*)?\n((?:(?!\[).*\n?)*)", root_toml, re.M):
+        entries[m.group(1)] = re.search(r"^opt-level\s*=\s*[23][ \t]*(?:#.*)?$", m.group(2), re.M) is not None
+    out, crates = [], {}
+    for where, text in sorted(manifests.items()):
+        name = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text, re.M | re.S)
+        if name:
+            crates[name.group(1)] = (where, linked_deps(text))
+        elif re.search(r"^\[package\]", text, re.M):
+            out.append(f"{where}/Cargo.toml: no package name found")
+    exempt = {n for n, (where, _) in crates.items() if where.startswith("home/") or n in OPT_LEVEL_HOST_ONLY}
+    needed = set(crates) - exempt
+    todo = list(needed)
+    while todo:
+        for dep in crates[todo.pop()][1]:
+            if dep in crates and dep not in needed:
+                needed.add(dep)
+                todo.append(dep)
+    for name in sorted(needed):
+        if not entries.get(name):
+            out.append(f"Cargo.toml: the crate {name!r} ({crates[name][0]}/) is the OS track's or linked by it and needs `[profile.dev.package.{name}]` with "
+                       "`opt-level = 2` (and `debug = 0` if only programs link it); a crate only host code links goes in OPT_LEVEL_HOST_ONLY (scripts/check_docs.py)")
+    return out
+
+
+def repository_manifests():
+    """Every tracked (or staged) Cargo.toml: a path dependency is a workspace member whether or not `members` lists it."""
+    import subprocess
+    names = subprocess.run(["git", "ls-files", "Cargo.toml", "*/Cargo.toml"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+    return {os.path.dirname(n): read(n) for n in names if os.path.dirname(n)}
 
 
 def check_opt_levels():
-    root_toml = read("Cargo.toml")
-    members = workspace_members(root_toml)
-    if not members:
-        return ["Cargo.toml: no workspace members found (scripts/check_docs.py, check_opt_levels)"]
-    return opt_level_problems(root_toml, {m: read(f"{m}/Cargo.toml") for m in members})
+    manifests = repository_manifests()
+    if not manifests:
+        return ["no Cargo.toml found (scripts/check_docs.py, check_opt_levels)"]
+    return opt_level_problems(read("Cargo.toml"), manifests)
 
 
 def opt_level_self_test():
-    crate = lambda n: f'[package]\nname = "{n}"\nversion = "0.1.0"\n'
+    crate = lambda n, deps="": f'[package]\nname = "{n}"\nversion = "0.1.0"\n{deps}'
     entry = lambda n, lvl=2: f"[profile.dev.package.{n}]\ndebug = 0\nopt-level = {lvl}\n"
     assert not opt_level_problems(entry("a") + entry("oslibc"), {"a": crate("a"), "libc": crate("oslibc")}), "entries by package name pass"
+    assert not opt_level_problems("[profile.dev.package.a] # x\nopt-level = 2 # x\n", {"a": crate("a")}), "trailing comments pass"
     assert not opt_level_problems("", {"home/logo": crate("logo"), "netsim": crate("netsim")}), "home and host-only crates need none"
+    assert not opt_level_problems(entry("a"), {"a": crate("a", '[dev-dependencies]\nnetsim = { path = "../netsim" }\n'),
+                                               "netsim": crate("netsim")}), "a dev-dependency is not linked"
+    uses = lambda dep: f'[dependencies]\n{dep} = {{ path = "../{dep}" }}\n'
     planted = [
         ("no entry", "", {"a": crate("a")}),
         ("an entry for the directory, not the package", entry("libc"), {"libc": crate("oslibc")}),
         ("an entry at opt-level 0", entry("a", 0), {"a": crate("a")}),
         ("an entry without opt-level, before one that has it", "[profile.dev.package.a]\ndebug = 0\n" + entry("b"), {"a": crate("a")}),
         ("only a release entry", "[profile.release.package.a]\nopt-level = 2\n", {"a": crate("a")}),
+        ("a home crate an OS crate links", entry("a"), {"a": crate("a", uses("basic")), "home/basic": crate("basic")}),
+        ("a home crate linked through another", entry("a") + entry("basic"),
+         {"a": crate("a", uses("basic")), "home/basic": crate("basic", uses("console")), "home/console": crate("console")}),
+        ("a host-only crate an OS crate links", entry("a"), {"a": crate("a", "[target.'cfg(unix)'.dependencies.netsim]\npath = \"../netsim\"\n"),
+                                                             "netsim": crate("netsim")}),
+        ("a renamed dependency", entry("a"), {"a": crate("a", '[dependencies]\nx = { package = "netsim", path = "../netsim" }\n'), "netsim": crate("netsim")}),
     ]
     for what, root_toml, manifests in planted:
         assert opt_level_problems(root_toml, manifests), f"{what} is refused"

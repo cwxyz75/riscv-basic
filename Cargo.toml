@@ -117,6 +117,34 @@ opt-level = 2
 [profile.dev.package.scopeguard]
 debug = 0
 opt-level = 2
+# What the hash crates above are built from.
+[profile.dev.package.block-buffer]
+debug = 0
+opt-level = 2
+[profile.dev.package.cipher]
+debug = 0
+opt-level = 2
+[profile.dev.package.crypto-common]
+debug = 0
+opt-level = 2
+[profile.dev.package.digest]
+debug = 0
+opt-level = 2
+[profile.dev.package.generic-array]
+debug = 0
+opt-level = 2
+[profile.dev.package.inout]
+debug = 0
+opt-level = 2
+[profile.dev.package.subtle]
+debug = 0
+opt-level = 2
+[profile.dev.package.typenum]
+debug = 0
+opt-level = 2
+[profile.dev.package.cfg-if]
+debug = 0
+opt-level = 2
 
 # The OS track is optimised even in the dev profile: its boot tests are the slowest checks in
 # the repo, and debug assertions and overflow checks (which do not depend on opt-level) stay on.
@@ -149,7 +177,7 @@ opt-level = 2
 [profile.dev.package.shell-core]
 opt-level = 2
 # The rest of the OS track's crates (a missing entry is opt-level 0; scripts/check_docs.py refuses one).
-# Those the kernel also links keep their debug info.
+# Of these, the ones the kernel also links keep their debug info.
 [profile.dev.package.clockmodel]
 opt-level = 2
 [profile.dev.package.dhcp]
