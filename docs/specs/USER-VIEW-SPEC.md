@@ -711,3 +711,15 @@ It changes item 6 of the amendment of 2026-12-20 and adds to Q12.
 It adds to "Delivery is in user space" in item 1 of the amendment of 2026-12-20 (third), after "and changes the handler made to its `ucontext` count.":
 
 > A signal that finds its thread inside a C library call is delivered by that thread, at the call's end or in its wait, and its context is then of a point inside the library, as on Linux for a signal that interrupts a system call. Every change the handler makes to it counts. A handler that changes the `pc` of a context taken in a wait leaves that call for good, as `siglongjmp` does; resuming that context later ends the process with a named line.
+
+## Amendment 2027-01-02: the program boundary made precise (DL1, DL6, DL8) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the sentences proposed in the plans of the `dynlink` and `dynamic` work to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+It adds to the amendment of 2026-12-17.
+
+1. **`LIBOS_SYSTEM` and `LIBOS_PRIVATE` are no interface:** their names may change or go in any release. A name of `LIBOS_1` that a stored program binds is released.
+2. **The system set** includes the tools `ping` and `netinfo`, which speak the network service's protocol and are version-locked with it.
+3. **A load that fails** ends the process before any code of the program or its libraries runs, with exit status -3004, which `wait` shows as 127. The debug output names the module and the reason; for any reason but lack of memory the program's standard error does too.
+4. **Binding.** There are no copy relocations. No definition in a program or a library replaces the library's own calls to itself.
+5. **Errors.** The POSIX and C calls report as their standards say, mostly -1 and `errno`. The `os_*` calls that can fail answer a status, 0 or negative.
