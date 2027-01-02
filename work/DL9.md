@@ -40,3 +40,7 @@ DL9 is in the epic **`dynamic`** with DL8; DL0 (the `dynlink` umbrella) still ne
 protocol-change test) needs 8D (`work/DL8.md`).
 
 **9A built (OD534).** The test is `a_stored_program_survives_a_changed_file_protocol`.
+
+**2027-01-02 (9B on the combined branch).** `n_instances_share_their_images` failed at 256M and at 272M alike: the file server's job held 426 pages after the
+first `dyntest` and 490 from the second on, one chunk of its heap (`memfsd` is dynamic since DL8 8E). The test now allows that chunk once, between the first
+and the second start, and holds the other eighteen to `OWNER_NOISE_PAGES` of the second.

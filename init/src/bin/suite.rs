@@ -44974,7 +44974,6 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"launcher".to_vec(),
             b"ls".to_vec(),
             b"lua".to_vec(),
-            b"lua-dyn".to_vec(),
             b"memd".to_vec(),
             b"memfsd".to_vec(),
             b"netd".to_vec(),
@@ -44994,7 +44993,6 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"sh".to_vec(),
             b"spin".to_vec(),
             b"sqlite3".to_vec(),
-            b"sqlite3-dyn".to_vec(),
             b"udpecho".to_vec(),
             b"unixd".to_vec(),
             b"volmgr".to_vec(),
@@ -46681,8 +46679,8 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
     Ok(())
 }
 
-/// IOL7 (OD410): `memfsd`'s ceilings are tmpfs's, half of the machine's RAM (a boot sets no test setting). On the default 272 MiB machine `/tmp` may hold 136 MiB and
-/// 34,816 nodes (it was 8 MiB, 4 MiB a file and 8192 nodes): a 32 MiB file is written and read back, and 20,000 empty files are made and removed.
+/// IOL7 (OD410): `memfsd`'s ceilings are tmpfs's, half of the machine's RAM (a boot sets no test setting). On the default 256 MiB machine `/tmp` may hold 128 MiB and
+/// 32,768 nodes (it was 8 MiB, 4 MiB a file and 8192 nodes): a 32 MiB file is written and read back, and 20,000 empty files are made and removed.
 fn memfsd_tmp_is_sized_from_the_ram_of_the_machine() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd_env(None, &[])?;
     let mut tmp = root
@@ -74118,6 +74116,10 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
 /// paid by it, is 38.
 const OWNER_NOISE_PAGES: u64 = 8;
 
+/// The file server is a program with a heap of its own, which grows by a chunk (`heapcore::CHUNK_PAGES`) where its records of a second instance no longer
+/// fit what it has: allowed once, between the first start and the second, and never again (a copy paid a start would show from the second on).
+const SERVER_HEAP_CHUNK_PAGES: u64 = 64;
+
 /// The instances of each program that [`n_instances_share_their_images`] has alive at once.
 const SHARERS: usize = 20;
 
@@ -74358,7 +74360,8 @@ fn n_instances_share_their_images() -> Outcome {
             "a start takes of the machine what its job is charged: {beside:?} beside it"
         );
         ensure!(
-            seen.owner[SHARERS - 1] <= seen.owner[0] + OWNER_NOISE_PAGES,
+            seen.owner[1] <= seen.owner[0] + SERVER_HEAP_CHUNK_PAGES + OWNER_NOISE_PAGES
+                && seen.owner[SHARERS - 1] <= seen.owner[1] + OWNER_NOISE_PAGES,
             "the owner of the program's file is charged no more after the first: {:?}",
             seen.owner
         );
@@ -83395,7 +83398,7 @@ fn thread_spawn_error_cases() -> Outcome {
 /// its arrays are written before. The kill of the child, with some 2000 suspended threads, is also the regression test of the kill's cost
 /// (each dying thread woke every sibling: quadratic, minutes at four harts).
 fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
-    const MOST: usize = 4600; // (more threads than the system-wide backstop allows at 272 MiB: the loops end on a refusal or a goal)
+    const MOST: usize = 4200; // (more threads than the system-wide backstop allows at 256 MiB: the loops end on a refusal or a goal)
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
@@ -86823,7 +86826,7 @@ fn scale_call_with_objects_elsewhere(n: u64) -> Result<Figures, Detail> {
 }
 
 /// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
-/// backstop - 64) processes (208 at 272 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
+/// backstop - 64) processes (192 at 256 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
 /// of a second VMO mapped. Then the calls, each checked for its answer and its effect: the mapping calls on the first and the last process, a clone of the
 /// shared region (SHARE and SNAPSHOT: the walk over N mappers), a started process that gets another thread, a SNAPSHOT child of the shared VMO (a later write
 /// is not seen by it), a write to the PRIVATE parent (every child reads it), a pager's supply and writeback over N mappers, and a shared PI futex whose owner
@@ -87371,7 +87374,7 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
-    // (the process backstop is RAM / 1 MiB: 272 at the suite's 272 MiB; `os-ktest-big` has 4096)
+    // (the process backstop is RAM / 1 MiB: 256 at the suite's 256 MiB; `os-ktest-big` has 4096)
     scaling_row(
         "process_children",
         (16, 192),
