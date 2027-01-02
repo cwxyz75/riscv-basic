@@ -2,6 +2,8 @@
 # Cargo for user space (DL2, OD423): `scripts/user_cargo.sh build [--release]`, `scripts/user_cargo.sh clippy -p init -- -D warnings`,
 # `scripts/user_cargo.sh -C daemons clippy -p daemons -- -D warnings`.
 #
+# `build` also runs `scripts/build_dynamic.py` (DL1), which links and checks the dynamic programs.
+#
 # `libos/` (DL6) is the third package: `build` runs `scripts/build_libos.py`, which links `libos.so` from its static archive and checks it.
 #
 # User space is two packages (FA2): `init/` (the tools, the tests and the ports) and `daemons/` (the 20 daemons, whose dependency closure
@@ -30,6 +32,8 @@ if [ "$cmd" = build ] && [ "$dir" = init ]; then
     # (DL6: `libos.so` first, with its own link step and check; `-C libos build` is only its archive)
     python3 "$root/scripts/build_libos.py" "$@"
     (cd "$root/init" && cargo build --locked "$@")
+    # (DL1: the dynamically linked programs, which are linked against the `libos.so` just built, and checked)
+    python3 "$root/scripts/build_dynamic.py" "$@"
     dir=daemons
 fi
 cd "$root/$dir"

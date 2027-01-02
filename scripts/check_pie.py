@@ -8,7 +8,8 @@
 **A dynamic program** (DL1: it has a `PT_INTERP`) names `libos.so`, needs it, needs a `LIBOS_*` version of it and no other, and is held to the rules above. No
 file anywhere has a copy relocation.
 
-Usage: check_pie.py DIR [--stats] | --self-test. `--stats` prints, for each program, the size of the packed table and what the same relocations take as RELA."""
+Usage: check_pie.py DIR [--stats | --fixtures] | --self-test. `--fixtures` reports each dynamic fixture's interpreter, needed list and version needs, and
+fails unless all are there as `FIXTURES` says. `--stats` prints, for each program, the size of the packed table and what the same relocations take as RELA."""
 import os
 import struct
 import sys
@@ -20,6 +21,8 @@ DT_NULL, DT_RELA, DT_RELASZ, DT_TEXTREL, DT_FLAGS = 0, 7, 8, 22, 30
 DT_RELRSZ, DT_RELR = 35, 36
 DT_NEEDED, DT_PLTRELSZ, DT_STRTAB, DT_STRSZ, DT_JMPREL = 1, 2, 5, 10, 23
 DT_VERNEED, DT_VERNEEDNUM = 0x6FFFFFFE, 0x6FFFFFFF
+DT_INIT, DT_FINI, DT_SONAME, DT_REL, DT_INIT_ARRAY, DT_FINI_ARRAY, DT_GNU_HASH = 12, 13, 14, 17, 25, 26, 0x6FFFFEF5
+PT_TLS = 7
 R_RISCV_COPY = 4
 # the one interpreter there is (DL1): a bare name, asked of the starter's own source
 INTERPRETER = b"libos.so\0"
@@ -130,37 +133,46 @@ def problems_of(data):
     return bad, (relr_n, rela_n, len(words))
 
 
-def dynamic_problems(data, phs, tags, needed):
-    """What a dynamic program needs besides (DL1): `libos.so` among its DT_NEEDED, and a `LIBOS_*` version of it, which is its ABI check (it carries no kernel
-    ABI note), and no version of the library that is not one."""
+def string_at(data, phs, tags, off):
+    """The string at `off` of the dynamic string table, or empty."""
+    where = file_offset(phs, tags.get(DT_STRTAB, 0), tags.get(DT_STRSZ, 0))
+    if where is None or off >= tags.get(DT_STRSZ, 0):
+        return b""
+    start = where[0] + off
+    return data[start : data.index(0, start)]
 
-    def string(off):
-        where = file_offset(phs, tags.get(DT_STRTAB, 0), tags.get(DT_STRSZ, 0))
-        if where is None or off >= tags.get(DT_STRSZ, 0):
-            return b""
-        start = where[0] + off
-        return data[start : data.index(0, start)]
 
-    names = [string(n) for n in needed]
-    if b"libos.so" not in names:
-        return [f"a dynamic program that needs libos.so does not name it in DT_NEEDED ({names})"]
+def version_needs(data, phs, tags):
+    """The versions needed of `libos.so`, or None when the table is not where the file has bytes."""
     versions = []
     at = tags.get(DT_VERNEED)
     for _ in range(tags.get(DT_VERNEEDNUM, 0)):
         where = None if at is None else file_offset(phs, at, 16)
         if where is None:
-            return ["the version needs are outside the file bytes of every segment"]
+            return None
         _, count, file, aux, nxt = struct.unpack_from("<HHIII", data, where[0])
         vat = at + aux
         for _ in range(count):
             w = file_offset(phs, vat, 16)
             if w is None:
-                return ["the version needs are outside the file bytes of every segment"]
+                return None
             _, _, _, name, vnext = struct.unpack_from("<IHHII", data, w[0])
-            if string(file) == b"libos.so":
-                versions.append(string(name))
+            if string_at(data, phs, tags, file) == b"libos.so":
+                versions.append(string_at(data, phs, tags, name))
             vat += vnext
         at += nxt
+    return versions
+
+
+def dynamic_problems(data, phs, tags, needed):
+    """What a dynamic program needs besides (DL1): `libos.so` among its DT_NEEDED, and a `LIBOS_*` version of it, which is its ABI check (it carries no kernel
+    ABI note), and no version of the library that is not one."""
+    names = [string_at(data, phs, tags, n) for n in needed]
+    if b"libos.so" not in names:
+        return [f"a dynamic program that needs libos.so does not name it in DT_NEEDED ({names})"]
+    versions = version_needs(data, phs, tags)
+    if versions is None:
+        return ["the version needs are outside the file bytes of every segment"]
     if not versions or any(not v.startswith(b"LIBOS_") for v in versions):
         return [f"the version needs of libos.so are {versions}, want LIBOS_* only and at least one"]
     return []
@@ -181,6 +193,79 @@ def problems(d, stats=False):
         if stats:
             print(f"{name}: {count} relocations, packed table {relr} bytes, RELA table {rela} bytes (as RELA they would take {24 * count})")
     return n, bad
+
+
+class Fixture:
+    def __init__(self, needed, program=False, init=True, fini=True, tls=False):
+        self.needed, self.program, self.init, self.fini, self.tls = needed, program, init, fini, tls
+
+
+# The dynamic modules the build makes (`scripts/build_dynamic.py`), with the DT_NEEDED of each in order: the diamond of DL1's fixtures, which the loader's
+# tests run. Each has constructors or destructors, and `cdyn` and `libdyna.so` have thread-locals.
+FIXTURES = {
+    "libdyna.so": Fixture([b"libos.so"], tls=True),
+    "libdynb.so": Fixture([b"libdyna.so", b"libos.so"]),
+    "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True),
+}
+
+
+def fixture_problems_of(name, data, want):
+    """(problems, a line saying what the module is) of one fixture. `problems_of`'s rules, and: what the loader takes (`dynload` refuses DT_INIT, DT_FINI
+    and DT_REL, and needs a GNU hash table), and what the fixture is there to exercise."""
+    if parse(data) is None:
+        return ["not an ELF file"], ""
+    _etype, phs = parse(data)
+    bad = problems_of(data)[0]
+    tags, needed = {}, []
+    for p in phs:
+        if p[0] == PT_DYNAMIC:
+            for tag, val in struct.iter_unpack("<QQ", data[p[2] : p[2] + p[4]]):
+                if tag == DT_NULL:
+                    break
+                if tag == DT_NEEDED:
+                    needed.append(val)
+                tags[tag] = val
+    string = lambda off: string_at(data, phs, tags, off)
+    interp = [data[p[2] : p[2] + p[4]] for p in phs if p[0] == PT_INTERP]
+    needed = [string(n) for n in needed]
+    versions = version_needs(data, phs, tags)
+    if interp != ([INTERPRETER] if want.program else []):
+        bad.append(f"its interpreter is {interp}")
+    if needed != want.needed:
+        bad.append(f"DT_NEEDED is {needed}, want {want.needed}")
+    if versions != [b"LIBOS_1"]:
+        bad.append(f"the version needs of libos.so are {versions}, want [b'LIBOS_1']")
+    soname = string(tags[DT_SONAME]) if DT_SONAME in tags else None
+    if not want.program and soname != name.encode():
+        bad.append(f"DT_SONAME is {soname}")
+    for tag, what in ((DT_INIT, "DT_INIT"), (DT_FINI, "DT_FINI"), (DT_REL, "DT_REL")):
+        if tag in tags:
+            bad.append(f"{what}, which the loader refuses")
+    if DT_GNU_HASH not in tags:
+        bad.append("no DT_GNU_HASH (link with --hash-style=gnu)")
+    for has, tag, what in ((want.init, DT_INIT_ARRAY, "DT_INIT_ARRAY"), (want.fini, DT_FINI_ARRAY, "DT_FINI_ARRAY")):
+        if has and tag not in tags:
+            bad.append(f"no {what}")
+    if want.tls and not any(p[0] == PT_TLS for p in phs):
+        bad.append("no PT_TLS")
+    text = lambda names: ", ".join(n.rstrip(b"\0").decode(errors="replace") for n in names) or "none"
+    return bad, f"{name}: interpreter {text(interp)}; needs {text(needed)}; libos.so versions {text(versions or [])}"
+
+
+def fixture_problems(d, report=False, fixtures=FIXTURES):
+    """The problems of the dynamic fixtures in directory `d`, which must all be there."""
+    bad = []
+    for name, want in fixtures.items():
+        p = os.path.join(d, name)
+        if not os.path.isfile(p):
+            bad.append(f"{name}: not built")
+            continue
+        with open(p, "rb") as f:
+            found, line = fixture_problems_of(name, f.read(), want)
+        bad += [f"{name}: {m}" for m in found]
+        if report and line:
+            print(line)
+    return bad
 
 
 def self_test():
@@ -257,6 +342,13 @@ def self_test():
     assert any("copy relocation" in m for m in dyn(copy=True))
     assert any("-z text" in m for m in dyn(plt_text=True)), dyn(plt_text=True)
 
+    # a fixture is held to what it is: the synthetic program has none of the loader's tables, and none is there in an empty directory
+    module, line = fixture_problems_of("cdyn", dynamic(), Fixture([b"liba.so", b"libos.so"], program=True, tls=True))
+    assert "interpreter libos.so" in line and "needs libos.so" in line and "LIBOS_1" in line, line
+    for what in ("DT_NEEDED", "DT_GNU_HASH", "DT_INIT_ARRAY", "DT_FINI_ARRAY", "PT_TLS"):
+        assert any(what in m for m in module), (what, module)
+    assert any("not built" in m for m in fixture_problems(os.path.dirname(os.path.abspath(__file__)))), "no fixture is a script"
+
     ok = lambda **kw: problems_of(image(**kw))[0]
     assert ok() == [], ok()
     assert any("not a static-PIE" in m for m in ok(etype=2))
@@ -271,6 +363,12 @@ def self_test():
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
+        sys.exit(0)
+    if "--fixtures" in sys.argv:
+        bad = fixture_problems(sys.argv[1], report=True)
+        if bad:
+            sys.exit("\n".join(bad))
+        print(f"check_pie: the {len(FIXTURES)} dynamic fixtures are as the loader's tests need them")
         sys.exit(0)
     n, bad = problems(sys.argv[1], "--stats" in sys.argv)
     if n == 0:
