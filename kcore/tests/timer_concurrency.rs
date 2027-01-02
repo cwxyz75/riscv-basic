@@ -19,7 +19,7 @@
 
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, KObj, Kobjs, Quota};
+use kcore::ipc::{self, KObj, Quota};
 use kcore::object::ObjId;
 use kcore::sync::{AtomicBool, AtomicU64, Ordering};
 use kcore::timer::{Env, Queues, Spec, BATCH};

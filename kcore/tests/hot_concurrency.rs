@@ -247,7 +247,7 @@ fn pair_worker(
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut own = Answer::new();
-    own.fit(&shared).unwrap();
+    own.fit().unwrap();
     let run = |ans: &mut Answer, table: &mut HandleTable, jobs: &mut Jobs| {
         let mut view = View::new(&shared, &timers, ans);
         hot::channel_write(&mut view, table, w, b"hi".to_vec(), &[], jobs).unwrap();
@@ -300,7 +300,7 @@ fn pairs_model(v: Pairs) {
     cells.forget_setup();
     let shared = reg.shared().clone();
     let common = Arc::new(Mutex::new(Answer::new()));
-    common.lock().unwrap().fit(&shared).unwrap();
+    common.lock().unwrap().fit().unwrap();
     let mut ts = Vec::new();
     let mut slots = Vec::new();
     for (i, (t, a, b, ids)) in ends.into_iter().enumerate() {
@@ -386,8 +386,7 @@ fn wake(w: &World, ids: &[u64]) {
 
 /// The wakes of a hot call's answer: the threads it names, and those on its chain (`Answer::drain_wakes`).
 fn act(w: &World, ans: &mut Answer) {
-    let mut ids: Vec<u64> = ans.threads().iter().copied().collect();
-    ans.drain_wakes(w.shared.recs(), &mut |t| ids.push(t));
+    let ids = ans.take_wakes(w.shared.recs());
     wake(w, &ids);
 }
 
@@ -401,7 +400,7 @@ fn waiter(w: Arc<World>) {
     let timers = TimerSet::new();
     loop {
         let mut ans = Answer::new();
-        ans.fit(&w.shared).unwrap();
+        ans.fit().unwrap();
         // prepare, then look and register in one take of the reader end's lock (PK1 per object)
         if w.v != Race::PrepareAfterTheRegistration {
             w.park.prepare();
@@ -411,7 +410,11 @@ fn waiter(w: Arc<World>) {
             hot::wait_register(&mut view, &w.rtable, w.r, w.rec, ObsKind::Mask(MASK)).unwrap()
         };
         if w.v == Race::PrepareAfterTheRegistration {
-            thread::yield_now();
+            // (the control's window, opened and not left to the scheduler: a changer has finished, nearly always having made its wake, before the word is prepared. Left to the random search this
+            // came about in no schedule of 5,000 once the wakes moved to the answer's chain, and the schedules known to show it had moved too)
+            while registered && w.done.load(Ordering::SeqCst) == 0 {
+                thread::yield_now();
+            }
             w.park.prepare();
         }
         if !registered {
@@ -452,7 +455,7 @@ fn waiter(w: Arc<World>) {
 fn writer(w: Arc<World>, mut jobs: Jobs) {
     let timers = TimerSet::new();
     let mut ans = Answer::new();
-    ans.fit(&w.shared).unwrap();
+    ans.fit().unwrap();
     {
         // (the writer's table, `HT`, and no registry lock)
         let mut t = w.wtable.lock().unwrap();
@@ -478,11 +481,10 @@ fn closer(w: Arc<World>) {
         let mut reg = w.reg.lock().unwrap();
         let mut t = w.wtable.lock().unwrap();
         t.close(&mut reg.cx(), w.w).unwrap();
-        reg.cx().take_notify()
+        reg.cx().take_wakes()
     };
-    let ids: Vec<u64> = n.threads.iter().copied().collect();
+    let ids: Vec<u64> = n.to_vec();
     wake(&w, &ids);
-    w.reg.lock().unwrap().cx().recycle_notify(n);
     finished(&w);
 }
 
@@ -595,7 +597,7 @@ fn hot_run<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>, &mut Jo
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     f(&mut view, &mut jobs)
 }
@@ -608,7 +610,7 @@ fn hot_run_with<R>(
 ) -> R {
     let timers = TimerSet::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     f(&mut view, &mut jobs)
 }
@@ -617,8 +619,7 @@ fn hot_run_with<R>(
 fn full_run<R>(reg: &Mutex<kcore::ipc::KOwned>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
     let mut g = reg.lock().unwrap();
     let out = f(&mut g.cx());
-    let n = g.cx().take_notify();
-    g.cx().recycle_notify(n);
+    g.cx().take_wakes();
     out
 }
 
@@ -784,8 +785,7 @@ fn rearm_model(from: Rearm) {
             );
             channel_read(&mut g.cx(), &mut btable, r, 64, 0).unwrap();
         }
-        let n = g.cx().take_notify();
-        g.cx().recycle_notify(n);
+        g.cx().take_wakes();
     }
     let reg2 = reg.clone();
     let (btable, _) = both(
@@ -842,8 +842,7 @@ fn unbind_model() {
         let got =
             port_poll_many_in(&mut g.cx(), &qtable, qport, &mut Jobs::new(), 4, true).unwrap();
         assert_eq!(got.len(), 2, "the two packets taken");
-        let n = g.cx().take_notify();
-        g.cx().recycle_notify(n);
+        g.cx().take_wakes();
     }
     let reg2 = reg.clone();
     let (btable, _) = both(
@@ -974,7 +973,7 @@ fn reply_race_model(interrupt: bool) {
         let timers = TimerSet::new();
         let mut jobs = jobs_r;
         let mut ans = Answer::new();
-        ans.fit(&s1).unwrap();
+        ans.fit().unwrap();
         let r = {
             let mut v = View::new(&s1, &timers, &mut ans);
             hot::channel_reply(
@@ -988,7 +987,7 @@ fn reply_race_model(interrupt: bool) {
                 &mut |_, _| {},
             )
         };
-        let woke = ans.threads().contains(&CALLER_TID);
+        let woke = ans.take_wakes(s1.recs()).contains(&CALLER_TID);
         (r, woke, wtable)
     });
     // (the timeout's own take is an interrupt of the call: it was read, so it is parked, or it finds the reply staged and leaves it to the take, or the call
@@ -1244,51 +1243,9 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     shuttle::check_random(f, 3000);
 }
 
-/// The schedules of shuttle's random scheduler (the "failing seed" a run that caught the fault printed, replayed with
-/// `check_random_with_seed(.., seed, 1)`) on which `race_model`'s planted faults are caught, so their controls are caught on every run, not on most
-/// (LGS3's ledger moved the race model's schedules: a random search of 3,000 then missed `PrepareAfterTheRegistration` about one run in four).
-/// (KLIM1 made the writer's `Jobs` cost scheduling points and moved them again: the controls were not caught at all, then in about 24 runs of 25; KLIM15's first writes by the full path before the threads moved them once more, and four seeds were added; the writer's
-/// `Jobs` is made before the threads start, and the seeds are taken anew. The streams epic's kcore changes moved them again: none of the old ones caught either control on `main` or the epic any more, and the controls were caught by the random search
-/// behind them alone, in about 4 runs of 5 (`epic/streams` at 9c61c1d0, 40 runs: 32; `main`, 40 runs: 38); the seeds are taken anew, and each catches one of the two controls, at least four of them each.) Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
-/// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
-const RACE_SEEDS: &[u64] = &[
-    30616509701426554,
-    990912456243239003,
-    2015291656512916799,
-    3116587835075172852,
-    3869061850868593253,
-    5547869795691629131,
-    5674148627952932857,
-    5958200792903552503,
-    6463736750564253639,
-    14844176894180485814,
-    15738802476156547618,
-    16864422615662225592,
-];
-
-/// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).
-fn explore_known(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
-    #[cfg(shuttle)]
-    {
-        let f = Arc::new(f);
-        for &seed in seeds {
-            let f = f.clone();
-            shuttle::check_random_with_seed(move || f(), seed, 1);
-        }
-        explore(move || f());
-    }
-    #[cfg(loom)]
-    {
-        let _ = seeds;
-        explore(f);
-    }
-}
-
-/// The variant is caught for the reason claimed: the panic's message has `why` in it. `seeds`: known schedules to try first ([`explore_known`]).
-fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str, seeds: &'static [u64]) -> bool {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        explore_known(f, seeds)
-    })) {
+/// The variant is caught for the reason claimed: the panic's message has `why` in it.
+fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || explore(f))) {
         Ok(()) => false,
         Err(payload) => {
             let msg = payload
@@ -1308,29 +1265,24 @@ fn two_pairs_on_two_harts_never_contend() {
 
 #[test]
 fn a_shared_answer_is_caught() {
-    assert!(is_caught(
-        || pairs_model(Pairs::SharedAnswer),
-        "contend",
-        &[]
-    ));
+    assert!(is_caught(|| pairs_model(Pairs::SharedAnswer), "contend"));
 }
 
 #[test]
 fn a_registry_wide_lock_is_caught() {
-    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend", &[]));
+    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend"));
 }
 
 #[test]
 fn a_write_races_a_peer_close_with_no_lost_wake() {
-    explore_known(|| race_model(Race::Right), RACE_SEEDS);
+    explore(|| race_model(Race::Right));
 }
 
 #[test]
 fn preparing_after_the_registration_is_caught() {
     assert!(is_caught(
         || race_model(Race::PrepareAfterTheRegistration),
-        "PK1",
-        RACE_SEEDS
+        "PK1"
     ));
 }
 
@@ -1338,8 +1290,7 @@ fn preparing_after_the_registration_is_caught() {
 fn waking_from_the_lists_after_the_section_is_caught() {
     assert!(is_caught(
         || race_model(Race::WakeFromTheListsAfterTheSection),
-        "PK1",
-        RACE_SEEDS
+        "PK1"
     ));
 }
 
@@ -1380,8 +1331,7 @@ fn put_back_model() {
         let d = btable.duplicate(&mut g.cx(), r, Rights::SAME).unwrap();
         let e = btable.remove_for_transfer(&mut *g, d).unwrap();
         let r2 = rtable.insert(&mut *g, e.obj, e.rights).unwrap();
-        let n = g.cx().take_notify();
-        g.cx().recycle_notify(n);
+        g.cx().take_wakes();
         r2
     };
     let shared2 = shared.clone();
@@ -1395,7 +1345,7 @@ fn put_back_model() {
             }
             let timers = TimerSet::new();
             let mut ans = Answer::new();
-            ans.fit(&shared2).unwrap();
+            ans.fit().unwrap();
             let mut round = hot::PollRound::EMPTY;
             let mut cx = Cx {
                 shared: &shared2,
@@ -1416,7 +1366,7 @@ fn put_back_model() {
                     // (the end drained: its oldest message read on the hot path, then the copy fails)
                     let timers = TimerSet::new();
                     let mut ans = Answer::new();
-                    ans.fit(cx.shared).unwrap();
+                    ans.fit().unwrap();
                     let mut rv = View::new(cx.shared, &timers, &mut ans);
                     hot::channel_read(
                         &mut rv,
@@ -1618,6 +1568,7 @@ const REARM_DISARMED_SEEDS: &[u64] = &[
 const PUTBACK_SEEDS: &[u64] = &[];
 const ORDER_SEEDS: &[u64] = &[];
 /// The fixed PCT search's schedules (a few times what seed 0 needed to show `fault-putback-told-apart` when it was chosen).
+#[cfg(shuttle)]
 const PCT_ITERATIONS: usize = 200;
 const UNBIND_SEEDS: &[u64] = &[
     13650129468185897891,

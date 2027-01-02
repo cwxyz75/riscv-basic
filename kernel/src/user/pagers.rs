@@ -12,7 +12,9 @@
 //! (its body on its way to its destruction, which ends every node) waits for its result first.
 
 use super::*;
+use kcore::fbox::FBox;
 use kcore::object::{ObjId, Registry};
+use kcore::observe::Section;
 use kcore::pager::{PagerIndex, WaitNode};
 use klock::waitlist::{req_at, WaitIndex};
 
@@ -90,10 +92,6 @@ impl ksys::pager::Env for KernelEnv {
 
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         kernel_write(end, msg)
-    }
-
-    fn close_kernel_end(&mut self, h: Handle) {
-        close_kernel_end(h);
     }
 
     fn wake(&mut self, tids: &[Tid]) {
@@ -182,13 +180,13 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
-    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it goes on the answer's chain and is made by `drain_wakes` below)
+    // (the wakes go on the answer's chain and are made by `deliver_wakes` below. The answer is given no room: nothing here removes a handle or takes a
+    // reply, and its caller may hold a section (HR2))
     let Ok(mut ans) = crate::heap::nofail(|| {
         kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).map_err(|_| Status::NoMemory)
     }) else {
         return;
     };
-    let _ = ans.fit(shared);
     // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
     // teardown worker) has them on, red epic gate 51705648662)
     // (the wakes in the same section: an answer with wakes on its chain owns them, so nothing may preempt it between the match and the delivery)
@@ -206,8 +204,7 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
 fn deliver_wakes(shared: &kcore::object::Shared<ipc::KObj>, ans: &mut kcore::observe::Answer) {
     if !ans.is_empty() {
         crate::heap::nofail(|| {
-            ans.threads().slices().for_each(super::wake::wake_ids);
-            ans.drain_wakes(shared.recs(), &mut |t| super::wake::wake_ids(&[t]));
+            crate::thread::wake_chain(ans, shared.recs());
         });
         ans.clear();
     }
@@ -260,8 +257,8 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         return Err(Status::BadState);
     };
     // (AVR1: the request's staging is the kernel's own, from the class-N reserve (KT9): a refusal of the write is for a full queue or a closed peer only, so a
-    // request is never left unsent for want of 40 bytes of heap, with no tick to try it again. The answer's room for wakes is best effort: a wake past it
-    // goes on the answer's chain and is made by `drain_wakes` below, none is lost)
+    // request is never left unsent for want of 40 bytes of heap, with no tick to try it again. The wakes go on the answer's chain and are made by
+    // `deliver_wakes` below; the answer is given no room, as `with_answer`'s)
     let (data, mut ans) = crate::heap::nofail(|| -> Result<_, Status> {
         let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         data.try_reserve_exact(msg.len())
@@ -271,7 +268,6 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
             .map_err(|_| Status::NoMemory)?;
         Ok((data, ans))
     })?;
-    let _ = ans.fit(shared);
     // (interrupts off for the section and its wakes, as `with_answer`)
     let r = irq::off(|| {
         let r = {
@@ -288,32 +284,36 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
     })
 }
 
-/// Close the kernel's handle `h` in its own table (`HT` of the last instance, then the end's `OBJ`), in a kernel context of its own (its wakes and the
-/// destructions it begins paid at its end). Tried again until the context's section can be had: a handle of the kernel's must not leak.
+/// Close the kernel's handle `h` in its own table (`HT` of the last instance, then the end's `OBJ`), **on the section of the payment that destroys the pager**
+/// (`sec`, whatever its size): no section is taken and nothing is allocated, so the close is never refused and never left for later (HR2). It needs no room in
+/// the section: the wakes it makes (the waiters on the user end) are chained through their wait records, the kernel makes no wait and no binding through its
+/// own handle (so no removed-handle note), and what the end's destruction frees waits on the dying list, which the payment's loop takes next (a chain of
+/// pagers, each held by a message queued at the one before, is turns of that loop and no recursion). One interrupts-off section from the close to its wakes,
+/// so none waits over a preemption point (HR1).
 #[inline(never)]
-fn close_kernel_end(h: Handle) {
-    let mut tries = 0u32;
-    let mut cx = loop {
-        match super::call::CallCx::kernel() {
-            Ok(cx) => break cx,
-            Err(_) if tries < 256 => {
-                tries = tries.saturating_add(1);
-                super::collector::kick();
-                // (a close on a page fault's path (a pager's death found there): a switch point, X7)
-                super::calls::slice_point();
-            }
-            // (until memory comes back, which programs decide; the call that destroyed the pager may still hold its section: D42)
-            Err(_) => thread::sleep_keeping_section(|| thread::sleep_ns(1_000_000)),
-        }
-    };
-    // (no preemption point between the close and the delivery of its wakes, on a kernel thread either: `Answer::drain_wakes`)
+fn close_kernel_end(sec: &mut FBox<Section>, h: Handle) {
+    let Some(reg) = registry() else { return };
     irq::off(|| {
+        // (while a cleanup runs, the payment's list is the thread's: it is the section's again for the close, which may add to it)
+        sec.put_dying(thread::dying_get());
+        thread::dying_put(kcore::dying::Dying::new());
         {
-            let mut objs = cx.objs();
-            let mut t = ktable().lock();
-            let _ = t.close(&mut objs, h);
+            let mut objs = ipc::Kobjs::new(reg, sec);
+            {
+                let mut t = ktable().lock();
+                // (nothing is paid here: what the end held, the messages queued at it and all they carry, is the payment loop's, a slice at a time)
+                if let Ok(entry) = t.close_entry(&mut objs, h) {
+                    objs.release_later(entry.obj);
+                }
+            }
+            // (the wakes alone: what else the payment has in its answer is its own `settle`'s)
+            debug_assert!(
+                objs.answer().gone().is_empty(),
+                "the kernel's handle has no note"
+            );
+            super::call::wake_threads(reg, objs.answer());
         }
-        super::call::call_end(cx);
+        thread::dying_put(sec.take_dying());
     });
 }
 
@@ -716,16 +716,17 @@ pub(super) fn swap_answer(
     r
 }
 
-/// The last handle to a pager went (`wake::destroyed`'s arm, M45): `ksys::pager::pager_destroyed` with no `OBJ0`. A frame of its own (KT13: the body is
-/// large).
+/// The last handle to a pager went (`wake::destroyed`'s arm, M45): `ksys::pager::pager_destroyed` with no `OBJ0`, then the close of the kernel's end of its
+/// channel on `sec`, the payment's section. A frame of its own (KT13: the body is large).
 #[inline(never)]
-pub(super) fn pager_destroyed(mut o: ipc::KObj) {
+pub(super) fn pager_destroyed(mut o: ipc::KObj, sec: &mut FBox<Section>) {
     // (by reference from here: a copy of the pager's body is one more in this frame, which the deepest destructions are under, KT13)
     let ipc::KObj::Pager(p) = &mut o else { return };
     if let Some(mut env) = KernelEnv::new() {
         let mut mem = crate::vmofam::Session::local();
-        ksys::pager::pager_destroyed(&mut env, &mut mem, p);
+        let end = ksys::pager::pager_destroyed(&mut env, &mut mem, p);
         mem.end();
+        close_kernel_end(sec, end);
     }
 }
 

@@ -1616,21 +1616,22 @@ pub fn socket_write(
 
 /// `socket_read(h, max)`: the end's pages that cover up to `max` bytes taken out of its queue (one take of the end's lock, the pair settled), given to `copy` (the
 /// caller's copy to user memory, with no lock held), then the pages read are given back and credited and the rest put back at the front (one take, the pair
-/// settled). How many bytes. A failed copy takes nothing (the pages go back). The errors are `ipc::socket_read_in`'s.
+/// settled). How many bytes. A failed copy takes nothing (the pages go back). The errors are `ipc::socket_read_in`'s. `copy` is given the view too: the take may
+/// have collected a wake, which the caller makes before its copy takes a preemption point.
 pub fn socket_read(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
     max: usize,
     jobs: &mut dyn JobsAt,
-    mut copy: impl FnMut(&ReadClaim) -> Result<(), Status>,
+    mut copy: impl FnMut(&mut View<'_, KObj>, &ReadClaim) -> Result<(), Status>,
 ) -> Result<usize, HotError> {
     let mut claim = socket_claim_in(v, table, h, max)?;
     let n = claim.n();
     if n == 0 {
         return Ok(0);
     }
-    if let Err(e) = copy(&claim) {
+    if let Err(e) = copy(v, &claim) {
         socket_abort_in(v, &mut claim);
         return Err(e.into());
     }
@@ -2897,11 +2898,8 @@ pub fn port_create(
     if room.port.is_none() || !room.has(1) {
         return Err(HotError::Full(Full::Refused));
     }
-    if !v.shared().obs_counters().port_made() {
-        return Err(HotError::Full(Full::Refused));
-    }
     let mut port = room.port.take();
-    let r = create_one(
+    create_one(
         v,
         table,
         room,
@@ -2912,11 +2910,7 @@ pub fn port_create(
             Rights::PORT,
         ),
         |v, id| open_port(v, id, payer.job(), &mut port),
-    );
-    if r.is_err() {
-        v.shared().obs_counters().port_gone();
-    }
-    r
+    )
 }
 
 /// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),

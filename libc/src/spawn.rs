@@ -1451,7 +1451,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
             // (one of the signals may be for this process: it is taken before `kill` returns)
             if pid <= 0 {
                 crate::reactor::drain();
-                crate::sig::deliver();
+                crate::sig::deliver_as_left();
             }
             0
         }
@@ -1728,6 +1728,7 @@ unsafe fn exec_start(
         crate::ptimer::alarm_take()
     };
     passing.alarm = alarm;
+    crate::testhooks::exec_hold();
     let started = start(&name, &args, &env, passing, Unsent(0));
     if let (Err(_), Some((deadline, period))) = (&started, alarm) {
         crate::ptimer::alarm_inherit(deadline, period);
@@ -1843,6 +1844,7 @@ unsafe fn exec_in_place(
         Ok(w) => w,
         Err(e) => return failed(e),
     };
+    crate::testhooks::exec_hold();
     let h = match start(&name, &args, &env, passing, conn) {
         Ok((h, _)) => h,
         Err(e) => return failed(e),
@@ -2327,7 +2329,7 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
         }
         // (a pending signal is delivered as the call returns, as on Linux: the `SIGCHLD` of a child reported here does not
         // wait to interrupt a later call)
-        crate::sig::deliver();
+        crate::sig::deliver_as_left();
         found
     };
     match wait_for(Ask {
@@ -2434,7 +2436,7 @@ pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: 
                 (info.add(20) as *mut u32).write(crate::compat::getuid());
                 (info.add(24) as *mut i32).write(status);
             }
-            crate::sig::deliver();
+            crate::sig::deliver_as_left();
             0
         }
         Ok(None) if nonblocking => {
@@ -2578,7 +2580,7 @@ pub unsafe extern "C" fn wait4(
     options: c_int,
     ru: *mut c_void,
 ) -> c_int {
-    let _entry = crate::sig::enter();
+    // (no entry of its own, here and in `wait3` and `wait`: `waitpid`'s end is the call's)
     let r = waitpid(pid, status, options);
     if r > 0 && !ru.is_null() {
         core::ptr::write_bytes(ru as *mut u8, 0, RUSAGE_BYTES);
@@ -2588,14 +2590,11 @@ pub unsafe extern "C" fn wait4(
 
 #[no_mangle]
 pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, ru: *mut c_void) -> c_int {
-    let _entry = crate::sig::enter();
     wait4(-1, status, options, ru)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
-    let _point = crate::cancel::point();
-    let _entry = crate::sig::enter();
     waitpid(-1, status, 0)
 }
 
@@ -2697,7 +2696,18 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
 #[no_mangle]
 pub unsafe extern "C" fn pclose(f: *mut c_void) -> c_int {
     let _entry = crate::sig::enter();
-    let pid = (*(f as *mut crate::file::File)).popen_pid;
+    let pid = {
+        let file = f as *mut crate::file::File;
+        let mut rec = crate::file::Hold::new();
+        let pid = match rec.take(file) {
+            Ok(_held) => (*file).popen_pid,
+            Err(e) => {
+                errno::set(e);
+                return -1;
+            }
+        };
+        pid
+    };
     if pid == 0 {
         errno::set(22);
         return -1;

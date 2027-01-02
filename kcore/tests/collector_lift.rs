@@ -27,7 +27,7 @@ const LIFTED: usize = 20;
 const CALLER_PRIO: usize = 12;
 
 fn model() {
-    let mut owned = kcore::ipc::KOwned::new();
+    let owned = kcore::ipc::KOwned::new();
     let shared = owned.reg.shared().clone();
     // (what the collector's lock covers: the pass state and the boost; the world's owner)
     let state = Arc::new(Mutex::new((owned, Boost::new())));

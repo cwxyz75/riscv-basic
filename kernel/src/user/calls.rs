@@ -206,16 +206,23 @@ impl KernelMachine {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.reg, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = ipc::thread_object_tid(&s.reg, obj).filter(|t| {
-            s.procs
-                .get(&pid)
-                .is_some_and(|p| p.lock().live_tids.contains(t))
+        let tid = ipc::thread_object_tid(&s.reg, obj);
+        if tid.is_some() && !self.room(1) {
+            return;
+        }
+        // (the figure is read in the hold of `PROC` that finds the thread live: its final one is stored in the hold that takes it out, so no later read
+        // is lower, HR2)
+        let tid = tid.filter(|t| {
+            s.procs.get(&pid).is_some_and(|p| {
+                let g = p.lock();
+                let live = g.live_tids.contains(t);
+                if live {
+                    self.cpu.try_push((*t, thread::cpu_ns(*t))).reserved();
+                }
+                live
+            })
         });
         if let Some(t) = tid {
-            if !self.room(1) {
-                return;
-            }
-            self.cpu.try_push((t, thread::cpu_ns(t))).reserved();
             (self.sched, self.sched_live) =
                 sched_of(s, t).map_or_else(Default::default, |r| ((t, r), true));
         }
@@ -529,7 +536,7 @@ fn map_info_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
         return bad(e);
     }
     while !mem_section(false, |m| ksys::map_info_count(m, &mut call)) {
-        irq::window(); // (the switch point: nothing is held)
+        cx.window(); // (the switch point: nothing is held)
     }
     match call_section(cx, (false, Sp::One(me)), |c| {
         ksys::map_info_finish(c, &call)
@@ -903,6 +910,9 @@ fn switch_point() {
         crate::percpu::this().held.with(|h| h.is_empty()),
         "a switch point on a fault's path with a lock held"
     );
+    // (HR2: asked whether or not a switch is wanted just now)
+    #[cfg(debug_assertions)]
+    thread::assert_holds_one("a switch point on a fault's path");
     thread::preempt_point();
 }
 
@@ -1120,7 +1130,7 @@ pub(super) fn vmo_create_large_call(cx: &mut super::call::CallCx, a: [u64; 6]) -
             return give_back(e);
         }
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
-        irq::window();
+        cx.window();
     }
     // (no `HT` held for the section: the object is made as `ksys::iodomain::make_object` makes one, which takes the caller's `HT` for the insert alone)
     let r = call_section(cx, (false, Sp::None), |c| {
@@ -1173,11 +1183,11 @@ fn process_map_rounds(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Re
                 // because another thread changed the call's VMO, region or handles between the plan and the call: the plan and the check before the final section take no
                 // stranger look (`clone_shape`), so this call's own work cannot make the next round differ, and each repeat is that thread's progress, as every round here)
                 match mem_table_run(cx, n, a) {
-                    (_, true) => irq::window(),
+                    (_, true) => cx.window(),
                     (r, false) => return r,
                 }
             }
-            Attempt::Again => irq::window(),
+            Attempt::Again => cx.window(),
         }
     }
 }
@@ -1243,7 +1253,7 @@ fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> 
         match step {
             Ok(true) => {}
             Ok(false) => {
-                irq::window(); // (the switch point between two batches)
+                cx.window(); // (the switch point between two batches)
                 continue;
             }
             Err(e) => break Err(e),
@@ -1349,7 +1359,7 @@ impl ksys::MapOps<Reply> for KMap<'_> {
         }
     }
     fn window(&mut self) {
-        irq::window();
+        self.cx.window();
     }
 }
 
@@ -1374,7 +1384,7 @@ pub(super) fn map_build(
         if call_section(cx, (false, Sp::One(tpid)), |c| ksys::tables_step(c, plan))? {
             return Ok(());
         }
-        irq::window();
+        cx.window();
     }
 }
 
@@ -1428,7 +1438,7 @@ pub(super) fn map_undo(cx: &mut super::call::CallCx, plan: &mut ksys::TablePlan)
         }) {
             return;
         }
-        irq::window();
+        cx.window();
     }
 }
 
@@ -1487,7 +1497,7 @@ fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     super::spaceop::OPS_PAUSE.point();
     let mut r = part(cx, false);
     while r == Ok(false) {
-        irq::window();
+        cx.window();
         r = part(cx, false);
     }
     // (NR5: the unmap's steps are over, done or stopped by a kill or by the target's end; its operation ends here, on every path, so that what it holds off wakes
@@ -1495,7 +1505,7 @@ fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     super::spaceop::ended(call.tpid, call.token);
     // (the end runs on every path: what the unmap did not finish is given back, and a target that is gone has nothing to give: T297)
     while part(cx, true) == Ok(false) {
-        irq::window();
+        cx.window();
     }
     match r {
         Ok(_) => Ok((None, None)),
@@ -1535,7 +1545,7 @@ fn process_protect_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> 
     };
     let mut r = part(cx, &mut call, false);
     while r == Ok(false) {
-        irq::window();
+        cx.window();
         r = part(cx, &mut call, false);
     }
     // (what was changed before a refusal still reaches every instruction fetch: M9)
@@ -2234,7 +2244,7 @@ pub(super) fn pager_grant_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Rep
     }
     let mut done = value;
     while done < a[3] {
-        irq::window();
+        cx.window();
         let mut next = a;
         next[2] = a[2].saturating_add(done);
         next[3] = a[3].saturating_sub(done);

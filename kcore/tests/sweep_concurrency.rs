@@ -23,7 +23,7 @@
 use abi::Handle;
 use kcore::dying::Dying;
 use kcore::handle::HandleTable;
-use kcore::ipc::{channel_create, channel_write_from, event_create, hot, Kobjs};
+use kcore::ipc::{channel_create, channel_write_from, event_create, hot};
 use kcore::job::Jobs;
 use kcore::object::{Cx, ObjId, Reach, Shared, SweepStep};
 use kcore::observe::{Answer, View};
@@ -39,7 +39,7 @@ fn read_one(shared: &Shared<kcore::ipc::KObj>, table: &mut HandleTable, ch: Hand
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     let got = hot::channel_read(
         &mut view,
@@ -123,7 +123,7 @@ fn model() {
             };
             let mut dying = Dying::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut cx = Cx {
                 reach: &reach,
                 dying: &mut dying,
@@ -181,7 +181,7 @@ fn model() {
             let timers = TimerSet::new();
             let mut jobs = Jobs::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut view = View::new(&shared, &timers, &mut ans);
             hot::channel_write(
                 &mut view,
@@ -256,7 +256,7 @@ fn model() {
     writer.join().unwrap();
     // (the event the maker wrote into `mb`'s queue is read out into the table, where the check below finds it alive: whatever the sweep did, it kept it)
     let _ev = read_one(&shared, &mut mtable.lock().unwrap(), mb);
-    let mut reg = reg.lock().unwrap();
+    let reg = reg.lock().unwrap();
     for t in [&setup, &rtable, &wtable, &mtable] {
         for o in t.lock().unwrap().objects() {
             assert!(

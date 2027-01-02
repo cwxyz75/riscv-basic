@@ -23,6 +23,7 @@
 //! An append (`O_APPEND`) asks the server for the file's size and writes there.
 
 pub(crate) mod locks;
+pub(crate) mod step;
 
 use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;
@@ -518,13 +519,18 @@ static FDS: Mutex<Tables> = Mutex::new(Tables {
 });
 
 /// One try to write `bytes` to standard error, that waits for nothing: no lock that is held is waited for, and a full stream takes what it
-/// takes. A file is not written. For the signal thread's watchdog, when the library's own state may be broken (SGN3).
-pub(crate) fn try_stderr(bytes: &[u8]) {
+/// takes. A file is not written. For the signal thread's watchdog, when the library's own state may be broken (SGN3). False: no stream
+/// was tried.
+pub(crate) fn try_stderr(bytes: &[u8]) -> bool {
     let Some(table) = FDS.try_lock() else {
-        return;
+        return false;
     };
-    if let Some(Entry::Stream(s)) = table.get(2) {
-        rt::sys::socket_write(s.h, bytes.as_ptr(), bytes.len());
+    match table.get(2) {
+        Some(Entry::Stream(s)) => {
+            rt::sys::socket_write(s.h, bytes.as_ptr(), bytes.len());
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1384,7 +1390,7 @@ pub extern "C" fn __os_fd_read_probe(f: Option<extern "C" fn()>) {
     );
 }
 
-fn read_probe() {
+pub(super) fn read_probe() {
     let p = READ_PROBE.load(Ordering::Relaxed);
     if !p.is_null() {
         // SAFETY: only `__os_fd_read_probe` stores here, and only a `extern "C" fn()`.
@@ -1433,7 +1439,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             // would leave a held description open for good (a pipe whose end never closes).
             let (gate, pair) = (s.flags.gate(), s.pair);
             drop(s);
-            read_stream(fd, h, buf as *mut u8, n, gate, pair)
+            read_stream(fd, h, buf as *mut u8, n, gate, pair, false)
         }
         Entry::Socket(s) => {
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
@@ -3335,6 +3341,8 @@ unsafe fn read_stream(
     n: usize,
     gate: crate::descflags::Gate,
     pair: bool,
+    // (a stream's step: its `prepare` has just looked at who may read, outside any held region)
+    looked: bool,
 ) -> isize {
     if !is_tty(fd) {
         // (nothing to look at: straight into the caller's buffer, so that a pipe read allocates nothing)
@@ -3366,7 +3374,11 @@ unsafe fn read_stream(
         rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED | rt::abi::signals::WRITE_CLOSED;
     loop {
         // (SGN11: from the background the read is SIGTTIN, or EIO; it is looked at again after every wait, and before the take)
-        let wake = match crate::jobctl::check(h, false) {
+        let wake = match if looked {
+            Ok(0)
+        } else {
+            crate::jobctl::check(h, false)
+        } {
             Ok(w) => w,
             Err(e) => {
                 errno::set(e);

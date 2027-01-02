@@ -100,6 +100,8 @@ pub fn ipi_interrupt() -> u32 {
         while crate::timer::now_ns() < until {
             core::hint::spin_loop();
         }
+        // (the planned end, not the time now: a host that stops the hart inside this handler must not lengthen what the hold claims)
+        LATE_PLANT_ENDED_NS.store(until, Ordering::SeqCst);
     }
     if reasons & percpu::IPI_RESCHED != 0 {
         me.resched_ipis.fetch_add(1, Ordering::SeqCst);
@@ -107,6 +109,13 @@ pub fn ipi_interrupt() -> u32 {
     me.ipis.fetch_add(1, Ordering::SeqCst);
     reasons
 }
+
+/// When (`now_ns`) the last planted hold was due to end (0: none has run): a check's control asks it (`debug_stat` 454), so that it
+/// counts only a wake that the hold itself kept from its thread.
+pub static LATE_PLANT_ENDED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// How many spinners have said they reached their spin (`debug_stat` 455; only ever counts up).
+pub static SPINNERS_READY: AtomicU64 = AtomicU64::new(0);
 
 /// How long `IPI_LATE_PLANT` holds its handler (6 ms unless a test says otherwise).
 pub static LATE_PLANT_NS: AtomicU64 = AtomicU64::new(LATE_PLANT_DEFAULT_NS);

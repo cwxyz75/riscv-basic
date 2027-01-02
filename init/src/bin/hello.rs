@@ -505,6 +505,23 @@ fn shell_pager_gone(spawn: u64, stdout: u64) -> i32 {
     0
 }
 
+/// `hello trace`: a panic three calls deep, whose `##TRACE` line must name all three (`scripts/os_boot_test.py`).
+#[inline(never)]
+fn trace_one(n: usize) -> i32 {
+    trace_two(n) + core::hint::black_box(1)
+}
+
+#[inline(never)]
+fn trace_two(n: usize) -> i32 {
+    trace_three(n) + core::hint::black_box(2)
+}
+
+#[inline(never)]
+fn trace_three(n: usize) -> i32 {
+    assert!(core::hint::black_box(n) == 0, "a panic three calls deep");
+    0
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -512,6 +529,9 @@ pub fn app_main() -> i32 {
         Err(EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"trace") {
+        return trace_one(env.startup.args.len());
+    }
     PROCESS.store(env.handle(Role::Process).unwrap_or(0), Ordering::Relaxed);
     let (Some(stdin), Some(stdout)) = (env.handle(Role::Stdin), env.handle(Role::Stdout)) else {
         return 3;

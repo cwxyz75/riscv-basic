@@ -38,7 +38,7 @@ help:
 # CI's two halves stay inside a job's budget (TESTING.md, "Budgets"): `kcore` and the crates whose tests build it (`host`), and every other crate
 # (`build (release)`). A crate of `test` goes in exactly one of the two lists (`scripts/check_job_coverage.py`).
 COMPILE_PKGS_KCORE := -p kcore -p ksys -p klock -p unixshim
-COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+COMPILE_PKGS_REST := -p abi -p cfmt -p clockmodel -p data -p ish -p kfuzz-gen -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 compile-tests: compile-tests-kcore compile-tests-rest
 
@@ -49,7 +49,7 @@ compile-tests-rest:
 	cargo test --no-run $(COMPILE_PKGS_REST)
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
 	cargo test -p falloc --release --test insert_reserved
 	python3 home/scripts/verify_demo_images.py
@@ -65,7 +65,7 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p stdiocore -p unixshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p pidtable -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p sigwords -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
@@ -636,8 +636,12 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-shuttle
 
-# The second part of the ledger's job (from `fault-ledger-no-recheck` on), a CI job of its own (`models (ledger, 2)`): the one job took 527 of its 600 s on the sockets epic's gate, run 52423673952 (TESTING.md, Budgets).
+# The second part of the ledger's job (from the `fault-ledger-hint-unchecked` controls on: OD515's, against the model and against the stale-hint
+# test under loom and shuttle; then `fault-ledger-no-recheck` on), a CI job of its own (`models (ledger, 2)`): the one job took 527 of its 600 s on the sockets epic's gate, run 52423673952 (TESTING.md, Budgets).
 os-models-ledger-2:
+	@scripts/neg_control.sh 'fault-ledger-hint-unchecked was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-hint-unchecked --test ledger_model --target-dir target/neg-ledger
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-hint-unchecked was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-hint-unchecked --test ledger_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-hint-unchecked was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-hint-unchecked --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-no-recheck was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-no-recheck --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-clear-unversioned was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-clear-unversioned --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-charge-no-remark was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-charge-no-remark --test ledger_concurrency --target-dir target/neg-shuttle
@@ -801,6 +805,8 @@ os-models-host-controls-2:
 
 # The first part of the shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool and process table and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:
+	# T52 (OD508): a stream's lock against the walk of exit and fflush(NULL); the test also fails unless the model catches each fault it plants
+	RUSTFLAGS="--cfg shuttle" cargo test -p stdiocore --release --test walk_shuttle --target-dir target/shuttle
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@scripts/neg_control.sh 'fault-iommu-msi-basic was not caught by iodomain_vectors_model' cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --test epoch_concurrency --target-dir target/shuttle
@@ -1157,7 +1163,7 @@ os-ktest-window-neg: os-user
 # WN4, WN2, WN3: the suite's heap-refusal tests (`port_wait_many`'s delivery; a thread's first wait; a call kept at its park; the waits) alone, on a `fault-alloc`
 # kernel at two and four harts, and the negative controls: WN3's (`fault-wait-on-hart-section`: a wait on the hart's section must fail), WN5's (`fault-nothing-entry-refuses`: a call that makes nothing refused at entry must fail) and WN6's (`fault-wake-waits-for-room`: a woken `channel_call` that waits for memory must fail) (the suite built for those tests; the last line puts the ordinary user programs back where this `make` goes on to other targets).
 HEAP_REFUSAL_ELF := target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
-HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_call_never_waits_for_memory_after_its_reply_came,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call,a_supervisor_loop_survives_a_refusing_heap,a_signal_is_delivered_with_the_heap_refusing,a_caught_fault_with_the_signal_thread_refused_ends_the_process,an_interrupted_call_is_restarted_with_the_heap_refusing,a_call_that_waited_for_a_page_is_refused_only_with_nothing_done
+HEAP_REFUSAL_TESTS := fetch_the_program_image,port_wait_takes_packets_with_the_heap_refusing,a_threads_first_wait_admits_nothing,a_kept_call_is_kept_with_the_heap_refusing,a_wait_is_never_refused_for_memory,a_call_never_waits_for_memory_after_its_reply_came,a_woken_wait_makes_no_allocation,a_hart_keeps_its_spare_while_a_thread_sleeps,calls_that_make_nothing_are_never_refused,a_stopped_thread_can_be_resumed_with_the_heap_refusing,a_binding_ends_with_a_handle_sent_by_reply_wait,a_binding_ends_with_a_handle_sent_by_channel_call,a_supervisor_loop_survives_a_refusing_heap,a_signal_is_delivered_with_the_heap_refusing,a_caught_fault_with_the_signal_thread_refused_ends_the_process,an_interrupted_call_is_restarted_with_the_heap_refusing,a_call_that_waited_for_a_page_is_refused_only_with_nothing_done,a_pager_close_needs_no_memory,a_call_that_reaps_at_its_send_takes_no_second_section,a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section,a_spawn_round_makes_its_wakes_before_its_preemption_point
 # (no `os-user` first: the narrowed build below builds all of user space. The ordinary programs are put back only when more targets were
 # asked for in this `make`, which builds `os-user` once: alone, the next `make` that wants them builds them, the variable having changed.)
 # (a hang ends by the harness's stall report well inside the CI job's limit: these few tests are never silent for long)
@@ -1496,6 +1502,11 @@ os-release-smoke: os-release
 	python3 scripts/release_smoke_test.py $(OS_RELEASE_ELF)
 	@if S4_TIMEOUT=15 python3 scripts/release_smoke_test.py $(OS_RELEASE_ELF) --break-expectation >/dev/null 2>&1; then echo "the release smoke test passed a broken expectation"; exit 1; fi
 
+# The serial session scripts the epic gate runs (ci.yml, `kernel (shell test, part 3)`), each with its control; `os-serial-test` is all of them.
+os-session-scripts: os-repl-image
+	python3 scripts/uv5_sessions_test.py $(OS_REPL_ELF)
+	@if S4_TIMEOUT=15 python3 scripts/uv5_sessions_test.py $(OS_REPL_ELF) --break-expectation >/dev/null 2>&1; then echo "the sessions test passed a broken expectation"; exit 1; fi
+
 os-serial-test: suite-sources os-interactive
 	python3 scripts/s4a_serial_test.py $(OS_REPL_ELF)
 	python3 scripts/s4d_console_test.py $(OS_REPL_ELF)
@@ -1644,7 +1655,7 @@ feature: $(FEATURE_TARGETS)
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and
 # the model checkers, then the boots: the suite on the default machine at four harts, the kernel-only boots, the instruction counts, the home computer's boot,
 # the release smoke.
-SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-fence-hview os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-aread os-models-aread-host os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-loom-observers-controls os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-heap-refusal os-ktest-shuffle os-count os-release-smoke os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-count-2 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4
+SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-loom-waits-2 os-models-fence-hview os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-aread os-models-aread-host os-models-pager-swap os-models-pager-swap-2 os-models-port-waits os-models-objects-ttab os-models-objects-holds os-models-objects-holds-2 os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-loom-observers-controls os-models-objects-slots os-models-objects-slots-2 os-models-objects-ptab os-models-objects-ptab-2 os-models-objects-inflight os-models-objects-sweep os-models-ledger os-models-ledger-2 os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-heap-refusal os-ktest-shuffle os-count os-release-smoke os-ktest-release-content-2 os-ktest-release-content-3 os-ktest-release-content-4 os-ktest-shuffle-2 os-ktest-shuffle-3 os-ktest-shuffle-4 os-count-2 os-ktest-release-2 os-ktest-release-3 os-ktest-release-4 os-session-scripts
 smoke: suite-sources $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the

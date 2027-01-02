@@ -521,17 +521,14 @@ fn run(seed: u64, cov: &mut Cov) {
         // --- the bindings made through the handles a section removed end (the kernel's commit does it), then the answer
         let gone = nw.reg.cx().take_gone();
         end_bindings_made_through(&mut nw.reg.cx(), &mut njobs, &gone);
-        let note = nw.reg.cx().take_notify();
-        let woken_new: BTreeSet<u64> = note.threads.iter().copied().collect();
+        let note = nw.reg.cx().take_wakes();
+        let woken_new: BTreeSet<u64> = note.iter().copied().collect();
         assert_eq!(
-            note.threads.len(),
+            note.len(),
             woken_new.len(),
             "{}",
             ctx("a thread named twice in one answer")
         );
-        let ports_named: BTreeSet<ObjId> = note.ports.iter().copied().collect();
-        nw.reg.cx().recycle_notify(note);
-        assert_eq!(nw.reg.cx().obs_lost(), 0, "{}", ctx("a wake found no room"));
 
         // --- the comparison
         for t in &woken_new {
@@ -662,15 +659,6 @@ fn run(seed: u64, cov: &mut Cov) {
                     cov.port_lists_nonempty += 1;
                 }
                 let now = port_ready_list(&nw.reg.reg, id);
-                if lists.get(&id).map_or(!now.is_empty(), |l| *l != now) {
-                    assert!(
-                        ports_named.contains(&id),
-                        "{}",
-                        ctx(&format!(
-                            "{op:?}: the list of {id:?} changed and the answer does not name it"
-                        ))
-                    );
-                }
                 lists.insert(id, now);
                 let listed: BTreeSet<u64> = port_ready_list(&nw.reg.reg, id)
                     .into_iter()
@@ -1170,8 +1158,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             }
             r.assert_bits(*id, *bits);
         }
-        let note = w.reg.cx().take_notify();
-        w.reg.cx().recycle_notify(note);
+        w.reg.cx().take_wakes();
         // (a binding whose object is gone is pruned by the port's next call: it is not in the reference either)
         let dead_keys: Vec<u64> = r
             .by_key
@@ -1208,8 +1195,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 Some((k, rep))
             };
             assert_eq!(got, want, "{}", ctx("the poll"));
-            let note = w.reg.cx().take_notify();
-            w.reg.cx().recycle_notify(note);
+            w.reg.cx().take_wakes();
         }
         // the list: an EDGE binding is listed exactly while the reference has a bit pending for it, in the reference's order
         let listed: Vec<u64> = port_ready_list(&w.reg.reg, pobj)
@@ -1298,11 +1284,10 @@ fn drain(w: &World, ans: &mut Answer) -> Vec<u64> {
 }
 
 #[test]
-fn a_wake_past_the_room_is_chained_and_delivered_once() {
+fn a_wake_is_chained_and_delivered_once() {
     let (mut w, h, _) = chain_world(3);
-    let mut ans = Answer::with_room(0, 0).unwrap();
+    let mut ans = Answer::new();
     chain_fire(&mut w, h, &mut ans);
-    assert!(ans.threads().is_empty(), "there is no room in the vector");
     assert!(!ans.is_empty(), "a chain is something to act on");
     assert_eq!(drain(&w, &mut ans), vec![1, 2, 3], "in arrival order");
     assert!(ans.is_empty(), "the chain is empty afterwards");
@@ -1323,8 +1308,8 @@ fn a_wake_past_the_room_is_chained_and_delivered_once() {
 #[test]
 fn a_record_matched_twice_before_delivery_is_woken() {
     let (mut w, h, obj) = chain_world(1);
-    let mut first = Answer::with_room(0, 0).unwrap();
-    let mut second = Answer::with_room(0, 0).unwrap();
+    let mut first = Answer::new();
+    let mut second = Answer::new();
     chain_fire(&mut w, h, &mut first);
     // (it registers again, the bit cleared, and another section matches it before the first delivers)
     let mut v = View::new(w.reg.reg.shared(), &w.reg.reg.timers, &mut second);
@@ -1343,19 +1328,19 @@ fn a_record_matched_twice_before_delivery_is_woken() {
 fn a_retired_record_on_a_chain_wakes_nobody_it_should_not() {
     // retired and not handed out again: nobody
     let (mut w, h, _) = chain_world(2);
-    let mut ans = Answer::with_room(0, 0).unwrap();
+    let mut ans = Answer::new();
     chain_fire(&mut w, h, &mut ans);
     w.reg.cx().obs_retire(1);
     assert_eq!(drain(&w, &mut ans), vec![2], "never a freed id");
 
     // retired and handed to a new thread, which is matched while the record is still chained: the new thread, once
     let (mut w, h, obj) = chain_world(2);
-    let mut ans = Answer::with_room(0, 0).unwrap();
+    let mut ans = Answer::new();
     chain_fire(&mut w, h, &mut ans);
     let rec = w.reg.reg.obs_rec_of(1).unwrap();
     w.reg.cx().obs_retire(1);
     assert_eq!(w.reg.cx().obs_admit(9).unwrap(), rec, "the record again");
-    let mut other = Answer::with_room(0, 0).unwrap();
+    let mut other = Answer::new();
     let mut v = View::new(w.reg.reg.shared(), &w.reg.reg.timers, &mut other);
     kcore::ipc::hot::object_signal(&mut v, &w.tables[0], h, 1 << 24, 0).unwrap();
     chain_wait(&mut w, h, obj, 9);
@@ -1374,7 +1359,6 @@ fn a_threads_own_section_has_its_rooms_and_keeps_them() {
     for _ in 0..2 {
         let a = s.answer();
         assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
-        assert_eq!((a.threads().capacity(), a.ports().capacity()), (0, 0));
         s.clear_call();
     }
 }
@@ -1390,9 +1374,41 @@ fn a_threads_own_section_keeps_its_rooms_asleep_and_chains_every_wake() {
     let a = s.answer();
     assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
     chain_fire(&mut w, h, a);
-    assert_eq!((a.threads().capacity(), a.ports().capacity()), (0, 0));
     assert_eq!(drain(&w, a), vec![1, 2]);
     s.clear_call();
     let a = s.answer();
     assert!(a.gone().capacity() >= OWN_NOTES && a.release().capacity() >= OWN_NOTES);
+}
+
+/// HR2: the close of a channel end needs no room in the section it runs on. Closed on a thread's own section (room for `OWN_NOTES` notes and no thread id),
+/// with far more threads waiting on the peer than that: every one is on the answer's chain, and the close leaves no note and no reference behind. This is
+/// what lets a destroyed pager's kernel end be closed on the payment's section, whatever section that is.
+#[test]
+fn a_close_on_a_threads_own_section_wakes_more_waiters_than_it_has_room_for() {
+    use kcore::observe::{Section, OWN_NOTES};
+    // (the host registry has 64 wait records)
+    const WAITERS: u64 = 60;
+    let mut w = World::new(true);
+    let (a, b) = channel_create(&mut w.reg.cx(), &mut w.tables[0]).unwrap();
+    let obj = w.tables[0].get(a).unwrap().obj;
+    let via = Via {
+        table: w.tables[0].id(),
+        handle: a.0,
+    };
+    for t in 1..=WAITERS {
+        w.reg.cx().obs_admit(t).unwrap();
+        assert!(w
+            .reg
+            .cx()
+            .obs_register(t, obj, ObsKind::Mask(signals::PEER_CLOSED), via)
+            .unwrap());
+    }
+    let mut own = Section::new_own().expect("memory");
+    w.tables[0]
+        .close(&mut Kobjs::new(&w.reg.reg, &mut own), b)
+        .unwrap();
+    assert!(WAITERS > OWN_NOTES as u64);
+    assert!(own.answer().gone().is_empty() && own.answer().release().is_empty());
+    assert_eq!(own.answer().gone_short(), 0);
+    assert_eq!(drain(&w, own.answer()), (1..=WAITERS).collect::<Vec<_>>());
 }

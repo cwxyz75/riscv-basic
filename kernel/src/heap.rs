@@ -1020,6 +1020,58 @@ pub mod faultalloc {
         NO_SECTION.load(Relaxed) == crate::thread::current().saturating_add(1)
     }
 
+    /// `debug_stat` 456 (HR2), `nth` above 0: a pending reap of a dead peer is left by every call until the calling thread's `nth` meeting of it while it
+    /// holds a full section, which makes it and disarms. 0 disarms. Whether a reap has been made since the arming. So that a test can have the reaps
+    /// met where a thread must not take a second section.
+    pub fn set_reap(nth: u64) -> bool {
+        REAP_NTH.store(nth, Relaxed);
+        let by = if nth == 0 {
+            0
+        } else {
+            crate::thread::current().saturating_add(1)
+        };
+        REAP_BY.swap(by, Relaxed) == 0
+    }
+
+    /// Is this pending reap to be left (`set_reap`)?
+    pub fn reap_left() -> bool {
+        let by = REAP_BY.load(Relaxed);
+        if by == 0 {
+            return false;
+        }
+        if by != crate::thread::current().saturating_add(1) || !crate::thread::holds_full_section()
+        {
+            return true;
+        }
+        if REAP_NTH.fetch_sub(1, Relaxed) > 1 {
+            return true;
+        }
+        REAP_BY.store(0, Relaxed);
+        false
+    }
+    static REAP_BY: AtomicU64 = AtomicU64::new(0);
+    static REAP_NTH: AtomicU64 = AtomicU64::new(0);
+
+    /// `debug_stat` 453 (HR1): 0 disarms [`take_spawn_stale`]; a handle arms it for the calling thread.
+    pub fn test_knob(value: u64) {
+        SPAWN_STALE_BY.store(crate::thread::current().saturating_add(1), Relaxed);
+        SPAWN_STALE.store(value, Relaxed);
+    }
+
+    /// The handle a stale round closes, or 0, and the thread that armed it (HR1).
+    static SPAWN_STALE: AtomicU64 = AtomicU64::new(0);
+    static SPAWN_STALE_BY: AtomicU64 = AtomicU64::new(0);
+
+    /// The calling thread's next `thread_spawn` with no large stack closes the handle it armed through its own section, as the undo of a refused spawn
+    /// closes the handle it made, and makes another round (`debug_stat` 453): the two-hart race it stands for (a waiter on the new handle before the
+    /// undo) cannot be steered.
+    pub fn take_spawn_stale() -> u64 {
+        if SPAWN_STALE_BY.load(Relaxed) != crate::thread::current().saturating_add(1) {
+            return 0;
+        }
+        SPAWN_STALE.swap(0, Relaxed)
+    }
+
     /// Sections made since boot because a hart had no spare (`debug_stat` 445, WN3).
     pub static SECTIONS_MADE: AtomicU64 = AtomicU64::new(0);
 

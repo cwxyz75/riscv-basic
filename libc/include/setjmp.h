@@ -1,8 +1,8 @@
 #ifndef _OS_SETJMP_H
 #define _OS_SETJMP_H
-/* ra, sp, s0-s11, fs0-fs11; the frame's parked calls and library depth; whether the mask was saved, and the mask. One layout for both types, as on Linux:
+/* ra, sp, s0-s11, fs0-fs11; the frame's signal words (parked calls, library depth and the rest); whether the mask was saved, and the mask. One layout for both types, as on Linux:
  * longjmp puts back a mask that sigsetjmp saved. */
-typedef unsigned long jmp_buf[30];
+typedef unsigned long jmp_buf[35];
 typedef jmp_buf sigjmp_buf;
 int setjmp(jmp_buf env) __attribute__((returns_twice));
 int _setjmp(jmp_buf env) __attribute__((returns_twice));

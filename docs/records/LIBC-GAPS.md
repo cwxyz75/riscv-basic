@@ -179,3 +179,78 @@ Found and not changed. A program of the system's own (`/bin/ls`, not BusyBox's a
 `/dev/null` ends 1: only a C library program takes a descriptor. `pthread_setschedparam` and `sched_get_priority_min` are not built (SCHED-SMP-SPEC 5.9 maps the
 first to `thread_set_sched`); of the four cases that call them,
 three have no passing Linux verdict and the fourth (`rdlock/2-3`) passes there only by reader preference.
+
+## 2026-12-31: thread scheduling (SCHED-SMP-SPEC 5.9)
+
+Built: `pthread_setschedparam`, `pthread_getschedparam`, `pthread_setschedprio`, `pthread_attr_{set,get}{inheritsched,schedpolicy,schedparam,scope}`,
+`sched_setscheduler`, `sched_getscheduler`, `sched_setparam`, `sched_getparam`, `sched_get_priority_min`, `sched_get_priority_max`, `sched_rr_get_interval`, and a
+`fork` child runs as its parent's thread did. `SCHED_FIFO` and `SCHED_RR` priority 1 to 32 are base priority 32 to 63; `SCHED_OTHER` is the normal band. A
+priority above the job's maximum is `EPERM`. What is reported is the base priority, not a lent one.
+
+Differences from Linux, and what is not built. `SCHED_RR` does not rotate in the real-time band (the kernel stores the bit: T268, T107). Waiters of a plain
+mutex, a condition variable, a semaphore and a read-write lock are not granted by priority (`pthread_rwlock_rdlock/2-3` and `pthread_rwlock_unlock/3-1` fail for
+it). `exec` and `posix_spawn` start a program at its job's ordinary priority, not its caller's. A `sched_*` call naming another process, or a thread id, is
+`EPERM` or `ESRCH`: a process holds no handle to another's thread. The priorities are 1 to 32, not Linux's 1 to 99. There is no `SCHED_BATCH`, `SCHED_IDLE`,
+`SCHED_RESET_ON_FORK`, `nice`, `setpriority`, `posix_spawnattr_setschedparam` or priority-ceiling mutex.
+
+Also (found in review): a thread that leaves a real-time policy for `SCHED_OTHER` is at the normal band's default (10), not where it was before;
+`sched_rr_get_interval` answers 10 ms for `SCHED_RR`, which does not rotate; in a `vfork` child the calls that set scheduling succeed and do nothing
+(the child runs in its parent's thread, and `exec` carries no scheduling). From a program's first attempt at a real-time policy its signal thread, watchdog and timers' notifier run at the top of the normal band (31), in a job whose maximum is 31 or more. A real-time thread that computes for ever does not stop a signal, but delays it: on the one hart it has, the signal thread runs in the normal band's share (NM1, at least 20 ms of each 100 ms window; a job's default budget is the whole window), so a signal waits up to some 80 ms, at worst about 160 ms, where on Linux it is at once; with a smaller budget the thread is demoted to 31 when it is spent and takes 10 ms turns with the library's threads. That is for the library's threads: the handler runs on the thread the signal goes to, and an ordinary thread (10) under real-time threads demoted to 31 waits as long as they compute. **A library lock has no priority inheritance** (signal table, timers' notifier, heap, thread start): a thread below 31 preempted in one, and then starved so by the program's real-time threads, holds off signal delivery and timers' functions for as long (work item T425). A `SIGEV_THREAD` function runs at the priority of the thread that made the timer, or its attributes' (glibc: the priority of the thread that made the process's first such timer). A priority the job no longer allows, or attributes that ask for one above it, lose the expiry's notification with no error.
+
+Correction to the record above that `sem_wait` never returns `EINTR`: it does, after any handler, `SA_RESTART` or not (USER-VIEW-SPEC; Linux restarts it).
+
+## Signal handlers left for good (handler-levels, OD513, OD514)
+
+A handler's entry and each `jmp_buf` hold the thread's signal words whole, and a return, a changed `pc` or a `siglongjmp` puts them back. The entries
+are in the thread's block. What is left:
+
+* **A jump the library cannot see out of a handler** (the program's own assembly, `__builtin_longjmp`): the handler's words stand until the next push
+  (a library call, or a signal) made where its entry is seen to be dead: above its frame on the same stack, off the alternate stack, or in its
+  place. Until then an asynchronous cancellation waits and a kept call's slot stays taken. A handler over the program's own code has no entry and
+  leaves nothing. `siglongjmp` is always seen: use it.
+* **A stream held by a call that such a jump left** stays the thread's until the thread ends: its other calls go on using it, other threads wait for
+  it, and `exit` and `fflush(NULL)` from another thread wait for it if it has output buffered. `siglongjmp` and a changed `pc` give it back at once.
+* **Stacks of the program's own making** (user-level threads): nothing on one is inferred dead. An entry taken inside a library function that is no
+  wait (a fault in `memcpy`) is never inferred dead on any stack. A stream's entry there goes when its very place is used again; eight left at eight places fill the thread's table, and a later call's stream is then not entered, so not even a seen exit lets it go before the thread ends. Stacks carved out of a thread's first stack (a local array) are not told from it. A stack given by
+  `pthread_attr_setstack` is its thread's own, by the bounds given: what else lies in that mapping is not.
+* **Eight** handlers with something of the library's under them, or eight waits, at once on a thread: at that no handler is run on it (the signal
+  stays pending; a fault ends the process with `SIGSEGV`). A thread that jumps unseen out of handlers over library calls from 8 places on program-made stacks gets no more handlers. With 8 streams held at once a further take is not recorded, and a `siglongjmp` out of
+  its call does not give that stream back.
+* **User-level threads switched from a handler** are followed only last-in, first-out. A handler's return, or its changed `pc`, lets go of no
+  stream taken since that handler was delivered, whoever took it. A `siglongjmp` reads the innermost handler the words name, which after a switch the
+  library did not see may be another thread's: it can then let go of a stream of that thread's suspended call (kept: releasing by position
+  instead would keep the stream of a coroutine that jumps out of its own stream call until its thread ends). The same can follow a changed `pc`
+  once a return out of order has cut the other thread's handler entry: a later changed `pc` out of a wait goes back past its stream. A handler that loads another thread's
+  context taken under it leaves the calls of those between, as the contract says. A context taken in a wait and resumed after it was left ends the
+  process with the named line. At most 8 can be preempted inside a library wait.
+* **A step inside a library function**: a handler that moves the `pc` of a context taken inside a library function ahead by at most 16 bytes, `sp`
+  unchanged, stays in the function. A larger or backward move leaves it.
+* A call left by a jump the library does not see, which had lifted the mark of an input wait around it (a handler's stream call over that wait),
+  leaves the mark lifted: `exit` and `fflush(NULL)` then wait for that input, as after a `siglongjmp` out of such a call.
+* The case #1697 left open, a `siglongjmp` out of a handler that interrupted a stream call, back into a handler over an input wait on that stream: narrowed, not closed. The jump is seen, so the call's hold is released and the wait's mark is put back if the call left nothing buffered. With output left buffered the mark stays lifted, so that no walk passes over it: `exit` and `fflush(NULL)` from another thread wait for the input, and the output is written as that wait ends. (`stdiolock` drives the case with nothing buffered; the other half is read from the code, `leave_holds` and `pop`.)
+* A handler that loads (`setcontext`, or by writing its own context) the context of a handler taken in the program's own code (which leaves no entry), past library calls that other handlers made in between, is followed out of the call it interrupted only. The streams the others hold stay the thread's until it ends. What else they counted (a parked place, that the thread is in a call, a clock watched) goes at the next look that finds their entries dead by position; on a stack of the program's own making it stays, and with four parked places so taken the thread runs no more handlers. `main` does not follow it either (a frame's return there puts back the mask and the registers alone), so nothing that worked is lost.
+
+## The main thread's end and a program's own stack (T52)
+
+* `pthread_exit` from the main thread ends that thread alone; the last of the program's threads to end calls `exit(0)`. The
+  library's own threads are not counted; a `SIGEV_THREAD` notification that is running is a thread of the program's, an armed
+  timer with none running is not, so it does not keep the process alive (glibc's helper thread does).
+* A thread on a stack given with `pthread_attr_setstack` has no guard below it, and the signal frames of its handlers go on it.
+  `pthread_create` with a `SIGEV_THREAD` attribute takes its stack size only.
+* The default stack stays 256 KiB (owner).
+* After the main thread has ended, `fork` from the thread that is left is refused (`ENOSYS`), as from any thread but the first.
+
+## `fork` from a signal handler (fork-frames)
+
+* A server call whose request the server had read when the signal came is the parent's: in the child it ends with `EINTR`, also
+  under `SA_RESTART` (Linux restarts it), and sends nothing. So does one whose request was still queued: it may carry the end of a
+  reply channel that the parent's wait has too.
+* A wait with a reply channel of its own (`flock` and `F_SETLKW`) is asked again by the child under `SA_RESTART`, and ends with
+  `EINTR` there without it. A handler that forks while the library's cancel of such a wait, or the request for it, is under way
+  leaves the child `EINTR`.
+* Waits that sent nothing (a pipe, a mutex, a sleep) go on in both as on Linux.
+* The handler, in the child, is shown the `ucontext` as the signal made it: a `pc` or a register that says an address of the
+  system library says the parent's, and is moved as the handler returns. An integer of the program's that lay in the parent's
+  library pages as the signal came is moved too.
+* In a `fork` child made from a nested handler, loading the context of a handler further down, taken inside the system library, before that
+  handler has returned, goes to the parent's address for the library and ends in `SIGSEGV`: only the returning frame's registers are moved.

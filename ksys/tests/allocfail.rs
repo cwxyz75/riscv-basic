@@ -373,8 +373,7 @@ fn armed_cleanup(w: &mut World) {
             _ => {}
         }
     }
-    let n = w.objs.cx().take_notify();
-    w.objs.cx().recycle_notify(n);
+    w.objs.cx().drop_wakes();
     // (KLIM1: the collector's unlink of the jobs that died: their slots leave their parents' lists and the parents' uses go)
     w.jobs.unlink_pending(usize::MAX);
 }
@@ -619,8 +618,7 @@ impl PW {
                 break;
             }
         }
-        let n = self.objs.cx().take_notify();
-        self.objs.cx().recycle_notify(n);
+        self.objs.cx().drop_wakes();
     }
 }
 
@@ -994,8 +992,7 @@ impl UW {
         }
         // (a thread's own section has no spare answer: its wakes go on its chain)
         if !self.us.sec.own_of_thread() {
-            let n = self.us.objs().take_notify();
-            self.us.objs().recycle_notify(n);
+            self.us.objs().drop_wakes();
         }
     }
     /// A channel end in process 1 (both ends its own).
@@ -1737,11 +1734,12 @@ fn uscenarios() -> Vec<UScenario> {
                         let mut body = PAGER_BODY.with(|b| b.borrow_mut().take()).unwrap();
                         let end = body.end;
                         let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
-                        ksys::pager::pager_destroyed(
+                        let closed = ksys::pager::pager_destroyed(
                             &mut env,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             &mut body,
                         );
+                        env.close_end(closed);
                         PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
                         if w.us.shared.ktable.get(end).is_ok() {
                             return Err(abi::status::Status::BadState);
@@ -2014,11 +2012,12 @@ fn pager_setup(w: &mut UW) {
 fn pager_teardown(w: &mut UW) {
     let mut body = pager_close(w);
     let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
-    ksys::pager::pager_destroyed(
+    let closed = ksys::pager::pager_destroyed(
         &mut env,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut body,
     );
+    env.close_end(closed);
     PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
     pager_waits_end(w);
 }
@@ -3122,7 +3121,7 @@ fn call_woken(w: &mut UW, call: &ksys::Call) -> ksys::Reply {
             return r;
         }
         w.us.sec.answer().clear_refused();
-        if w.us.sec.fit_call(w.us.shared.reg.shared()).is_ok() {
+        if w.us.sec.fit_call().is_ok() {
             continue;
         }
         let objs = &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
@@ -3227,7 +3226,7 @@ fn call_with_the_nth_failing(n: usize, persist: bool) -> (bool, Called) {
     let made = disarm();
     failalloc::set_persist(false);
     assert!(read(&mut w).is_err(), "n={n}: never a second request");
-    w.us.sec.fit_call(w.us.shared.reg.shared()).unwrap();
+    w.us.sec.fit_call().unwrap();
     let out = match r {
         Ok(r) => {
             assert_eq!(r, (Some(4), Some(2)), "n={n}");

@@ -12,7 +12,7 @@ use kcore::object::ObjId;
 use kcore::timer::{CpuSource, CpuSubject, Popped, Spec, Subject, Timer, TimerSet, BATCH};
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Src(AtomicU64);
 
@@ -81,9 +81,8 @@ fn model(rearms: &'static [u64], end: bool) {
             t.set_cpu(&qs, id(), spec(100), plan);
             assert!(ts.cpu_sync_snapshot(id(), None, t.cpu_wait(), Some(&plan)));
         }
-        let rearmed = Arc::new(AtomicBool::new(false));
         let setter = {
-            let (ts, qs, body, rearmed) = (ts.clone(), qs.clone(), body.clone(), rearmed.clone());
+            let (ts, qs, body) = (ts.clone(), qs.clone(), body.clone());
             thread::spawn(move || {
                 for &d in rearms {
                     thread::yield_now();
@@ -95,14 +94,16 @@ fn model(rearms: &'static [u64], end: bool) {
                         let ts = ts.clone();
                         (
                             (),
-                            Box::new(move || drop(ts.cpu_sync_snapshot(id(), was, w, Some(&plan)))),
+                            Box::new(move || {
+                                let _ = ts.cpu_sync_snapshot(id(), was, w, Some(&plan));
+                            }),
                         )
                     });
                 }
             })
         };
         let expirer = {
-            let (ts, body, src, rearmed) = (ts.clone(), body.clone(), src, rearmed.clone());
+            let (ts, body) = (ts.clone(), body.clone());
             thread::spawn(move || {
                 let mut hit = CpuHits::NONE;
                 hit.add(Subject::Thread(1));
@@ -119,7 +120,9 @@ fn model(rearms: &'static [u64], end: bool) {
                             let (ts, obj) = (ts.clone(), p.obj);
                             (
                                 (),
-                                Box::new(move || drop(ts.cpu_sync_snapshot(obj, was, w, None))),
+                                Box::new(move || {
+                                    let _ = ts.cpu_sync_snapshot(obj, was, w, None);
+                                }),
                             )
                         });
                     }

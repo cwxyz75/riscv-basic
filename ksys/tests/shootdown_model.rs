@@ -664,8 +664,7 @@ impl World {
                 let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
             }
         }
-        let n = self.objs.cx().take_notify();
-        self.objs.cx().recycle_notify(n);
+        self.objs.cx().take_wakes();
     }
 }
 

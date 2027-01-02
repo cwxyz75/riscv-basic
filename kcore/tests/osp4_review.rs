@@ -168,9 +168,8 @@ fn a_registration_whose_predicate_already_holds_is_not_made() {
         Ok(true)
     );
     object_signal(&mut reg, &t, ev, 0, 1 << 25).unwrap();
-    let n = reg.take_notify();
-    assert_eq!(n.threads.try_to_vec().unwrap(), vec![1]);
-    reg.recycle_notify(n);
+    let n = reg.take_wakes();
+    assert_eq!(n, vec![1]);
     let _ = Rights::NONE;
 }
 

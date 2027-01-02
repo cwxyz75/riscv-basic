@@ -320,6 +320,8 @@ def sec_basics(s):
     step(b"busybox chmod 600 /run/a.sock\n", [b"$ busybox chmod 600 /run/a.sock"], "chmod reaches a socket node")
     step(b"ls -l /run\n", [b"$ ls -l /run", b"srw------- 0 a.sock"], "and ls -l shows the new mode")
     step(b"busybox find /run -type f\n", [b"$ busybox find /run -type f"], "and it is no regular file")
+    # (`%-d` is a flag of glibc's, which the C library's `strftime` reads: the day of the month with no padding)
+    expect_re(s, b"busybox date '+%-d'\n", [b"$ busybox date '+%-d'", re.compile(rb"[1-9]|[12][0-9]|3[01]")], "date +%-d prints the day unpadded")
     # the node outlived the program that made it, as on Unix, and every other job of the session uses the session's /run
     step(b"ls /run\n", [b"$ ls /run", b"a.sock"], "a job of the default namespace uses the session's /run: the node is still there when its owner is gone")
     # a program started with a new scope has a /run of its own (today a `confine` block is the sandboxing command): it cannot see the session's, and what it binds goes with it
@@ -1353,6 +1355,122 @@ def sec_env_proc(s):
     step(cmd + b"\n", [b"$ " + cmd, b"262144"], "a program is started with 131,072 arguments of 262,143 bytes (their strings in a VMO) and prints them all")
 
 
+def sec_cwd(s):
+    """T18 (OD495): a program may write where it can see. Its working directory is writable unless the place is read-only or its starter's is,
+    inside `confine` as outside; `ish`'s own `>` follows the same rule. (Self-contained: it works in `/tmp/t18` and removes it.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() for w in want], what)
+
+    def rights(dot):
+        entries = [("/", "r"), (".", dot), ("/dev", "rw"), ("/tmp", "rw"), ("/run", "rw"), ("/proc", "r"), ("/svc", "r")]
+        return "[" + ",".join(f'{{"path":"{p}","rights":"{r}"}}' for p, r in entries) + "]"
+
+    # (what is made is a directory: `touch` cannot make a file here, the C library having no `utimensat`)
+    refused = lambda name: (f"mkdir: can't create directory '{name}': Permission denied", "[exit 1]")
+
+    run("cd /tmp", what="cd to the shell's /tmp")
+    run("busybox mkdir t18 t18/sub", what="a program makes directories in its working directory")
+    run("cd t18", what="cd into the new directory")
+    run("ns", rights("rw"), what="ns: the working directory is writable where it may be written")
+    # a BusyBox script: its own `>`, programs it starts, a `fork` child and an `exec`ed program, before and after `cd`
+    run("busybox sh -c 'echo a > f1; cp f1 f2; cd sub; echo b > f3; cp f3 f4'", what="a BusyBox script writes, and so do its programs, after cd too")
+    run("cat f2 sub/f4", "a", "b", what="what they wrote is there")
+    run("busybox sh -c '(echo c > forked); cp forked forked2; exec cp forked execd'", what="a fork child and an exec'ed program write")
+    run("cat forked2 execd", "c", "c", what="and what they wrote is there")
+    # an ish script: its own `>` and `>>`, and a program it starts, before and after `cd`
+    run("echo hi > g1", what="ish's own > in the working directory")
+    run("busybox mkdir g2", what="a program ish starts writes there")
+    run("if true do cd sub; echo ho > g3; echo hum >> g3; busybox mkdir g4; cd .. end", what="and in a subdirectory, after cd")
+    run("cat g1 sub/g3", "hi", "ho", "hum", what="what ish wrote is there")
+    run("busybox ls -1d g2 sub/g4", "g2", "sub/g4", what="and what its programs made")
+    step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: 0", b"clone: ok", b"clone all: -3",
+                      b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"], "a native program writes in its working directory")
+    # inside `confine` the working directory is as writable as outside it; a grant that names it (as `.` or in full) is the program's `.` too,
+    # with the rights it names, and what an outer block names stays
+    run('confine { "/home": "r" } do busybox mkdir c1 end', what="inside confine the working directory is writable")
+    run('confine { ".": "rw" } do busybox mkdir c2 end', what="a grant of `.` with rw")
+    run('confine { "/tmp/t18": "rw" } do busybox mkdir c3 end', what="a grant of the working directory by its full path, rw")
+    run('confine { ".": "r" } do busybox cat f1 end', "a", what="a grant of `.` read-only: the program starts and reads")
+    run('confine { ".": "r" } do busybox mkdir n1 end', *refused("n1"), what="... and may not write")
+    run('confine { "/tmp/t18": "r" } do busybox cat f1 /tmp/t18/f1 end', "a", "a", what="a grant by full path: the program has it under both names")
+    run('confine { "/tmp/t18": "r" } do busybox mkdir n2 end', *refused("n2"), what="... and neither may be written: `.`")
+    run('confine { "/tmp/t18": "r" } do busybox mkdir /tmp/t18/n3 end', *refused("/tmp/t18/n3"), what="... nor by its path")
+    # no more than the starter has: the directory itself can be written, the program's starter may not
+    run('confine { ".": "r" } do busybox env busybox env busybox mkdir n4 end', *refused("n4"), what="a program's program gets no more than its starter")
+    run('confine { ".": "r" } do busybox sh -c "cd sub; sh -c \'mkdir n5\'" end', *refused("n5"), what="... after cd either")
+    run('confine { ".": "r" } do confine { "/tmp/t18/sub": "r" } do busybox mkdir n6 end end', *refused("n6"), what="an inner block does not lift it")
+    run('confine { ".": "r" } do confine { ".": "rw" } do ls end end', "sh: confine: permission denied", what="nor may an inner block widen it")
+    run('confine { ".": "r" } do confine { "/tmp/t18": "rw" } do ls end end', "sh: confine: permission denied", what="... nor by its full path")
+    run('confine { ".": "r" } do confine { "/tmp/t18/sub": "rw" } do ls end end', "sh: confine: permission denied", what="... nor a directory below it")
+    run('confine { ".": "r" } do busybox sh -c "(echo x > n7a); exec mkdir n8a" end', "sh: can't create n7a: Permission denied",
+        *refused("n8a"), what="nor a fork child, nor an exec'ed program")
+    run('confine { ".": "r" } do cd sub; busybox mkdir n9 end', *refused("n9"), what="`.` is the working directory the program starts in")
+    run("cd /tmp/t18", what="back from sub")
+    run("cd /tmp", what="cd to /tmp")
+    run('confine { "/tmp": "rw" } do cd t18; busybox mkdir n10 end', what="a grant naming /tmp as the working directory still holds after cd")
+    run("cd /tmp/t18", what="back from /tmp")
+    run('confine { "sub": "r" } do ls end', "sh: confine: sub: a grant is an absolute path or `.`", what="another relative grant is refused, and says why")
+    # what is made is charged to the program's account: one at its limit is refused (the programs of the session share 6 MiB)
+    run("busybox sh -c 'dd if=/dev/zero of=big bs=512k count=16 2>&1 | grep -c writing'", "1", what="a program at its account's limit cannot make more")
+    run("busybox sh -c 'n=$(wc -c < big); rm big; test $n -ge 1048576 -a $n -le 6291456 && echo held'", "held", what="... and what it made is no more than the limit")
+    # the shell's own actions obey the block as the programs do (T426): not reached reads as not found, read-only refuses a write
+    # (by relative names: a program's own `/tmp` is private)
+    run("cd /tmp; busybox mkdir t18o t18o/sub; cd t18", what="a place no block here is entered in")
+    run("busybox ln -s sub l18", what="and a link: the shell follows none, in a block or out")
+    run('confine { ".": "r" } do echo x > f9 end', "sh: f9: permission denied", what="ish's own > obeys the block")
+    run('confine { ".": "r" } do echo x >> f1 end', "sh: f1: permission denied", what="and >>")
+    run('confine { ".": "r" } do write-file f9 x end', "sh: f9: permission denied", what="and write-file")
+    run('confine { ".": "r" } do echo (trim (read-file f1)) end', "a", what="it reads what the block reaches")
+    run('confine { ".": "r" } do echo (read-file /etc/trusted) end', "sh: /etc/trusted: not found", what="and nothing else")
+    run('confine { ".": "r" } do cat < /etc/trusted end', "sh: /etc/trusted: not found", what="nor by <")
+    run('confine { ".": "r" } do import /etc/trusted end', "sh: import /etc/trusted: not found", what="nor by import")
+    run('confine { ".": "r" } do echo /etc/* end', "sh: no match for /etc/*", what="nor by a glob")
+    run('confine { ".": "r" } do cd /etc; cd ..; cd l18; echo (pwd) end', "cd: /etc: not found", "cd: ..: not found", "cd: l18: not found", "/tmp/t18", what="cd goes only where the block reaches, `..` and links included")
+    run('confine { "/tmp/t18o": "r" } do cd /tmp/t18o/sub; busybox mkdir n end', *refused("n"), what="below a read-only grant a program's `.` is read-only too")
+    run('confine { "/home": "r" } do cd /home; echo x > f end; echo (pwd)', "sh: f: permission denied", what="after cd the grant's rights hold")
+    run("echo (pwd)", "/tmp/t18", what="and the cd ends with the block")
+    run('confine { "/home": "r" } do busybox echo kept > kept; cd /home end; cat kept', "kept", what="a redirection is where it was made, not where the block left")
+    run('confine { ".": "r" } do echo narrowed end > out18; cat out18', "narrowed", what="what was opened before the block stays usable")
+    run('confine { "/tmp/t18o": "r" } do cd /tmp/t18o; busybox echo x end > out18; echo (trim (read-file out18))', "x", what="a redirection opened before the block is not moved by a cd inside it")
+    run("echo /tmp/t18o/out*", "sh: no match for /tmp/t18o/out*", what="... so nothing was written where the block may only read")
+    run('confine { ".": "r" } do defer do echo x > f9 end end', "sh: f9: permission denied", what="a defer runs within the block")
+    run('confine { ".": "r" } do spawn write-file f9 x end', "sh: f9: permission denied", what="so does a job's shell command")
+    run('f = confine { ".": "r" } do ok (@ do echo x > f9 end) end; call $f', "sh: a function was made in a `confine` block that has ended", what="a function does not leave its block")
+    run("write-file /tmp/t18o/lib.ish 'x = 1'; a = import /tmp/t18o/lib.ish; confine { \".\": \"r\" } do import /tmp/t18o/lib.ish end", "sh: import /tmp/t18o/lib.ish: not found", what="nor is a file imported outside to be had inside")
+    run("busybox ls f9", "ls: f9: No such file or directory", "[exit 1]", what="none of them wrote")
+    run("cd /home", what="away from /tmp")
+    run('confine { "/home": "r" } do echo x > /tmp/t18/f9 end', "sh: /tmp/t18/f9: not found", what="the session's /tmp is not a block's unless it names it")
+    run('confine { "/home": "r" } do confine { "/tmp/t18": "r" } do ls end end', "sh: confine: permission denied", what="and an inner block cannot name it through the programs' own /tmp")
+    run("cd /tmp/t18", what="back")
+    run("busybox rm -r l18 kept out18; cd /tmp; busybox rm -r t18o; cd t18", what="removed")
+    # the root is read-only and `/tmp` below it is not
+    run("cd /", what="cd to the root")
+    run("busybox mkdir n0", *refused("n0"), what="nothing is made at the root")
+    run("busybox mkdir tmp/t18-root", what="and what lies under it in /tmp is written")
+    run("busybox rm -r tmp/t18-root", what="and removed")
+    run('confine { "/mnt/store": "r" } do confine { "/mnt/store": "rw" } do ls end end', "sh: confine: permission denied", what="nor a volume an outer block granted read-only")
+    run('confine { "/mnt": "r" } do confine { "/mnt/store": "r" } do ls end end', "sh: confine: permission denied", what="nor a volume through `/mnt`, which holds none")
+    run('confine { "/": "r" } do confine { "/mnt/store": "r" } do ls end end', "sh: confine: permission denied", what="... nor through `/`")
+    run('confine { "/mnt/store": "rw" } do confine { "/mnt/store": "r" } do echo narrowed end end', "narrowed", what="and a volume may still be narrowed")
+    # `/home` is part of the boot image: refused to all
+    run("cd /home", what="cd to /home")
+    run("ns", rights("r"), what="ns: a read-only place is mounted read-only")
+    run("busybox mkdir n7", *refused("n7"), what="a program may not write in /home")
+    run("busybox sh -c 'echo x > n8'", "sh: can't create n8: Permission denied", "[exit 1]", what="nor a BusyBox script")
+    run("echo x > n9", "sh: n9: permission denied", what="nor ish's own >")
+    run('confine { ".": "rw" } do ls end', "sh: confine: permission denied", what="confine cannot grant what may not be written")
+    # `/run` is writable too, and `ish`'s own `>` follows the rule there
+    run("echo run > /run/t18", what="ish's own > under /run")
+    run("cat /run/t18", "run", what="... wrote it")
+    run("cd /run", what="cd to /run")
+    run("busybox rm t18", what="a program removes it from its working directory")
+    run("cd /tmp", what="back to /tmp")
+    run("busybox rm -r t18", what="the directory is removed")
+    run("cd /home", what="back home")
+
+
 def sec_session(s):
     step = s.step
     step_re = lambda send, want, what: expect_re(s, send, want, what)
@@ -1509,7 +1627,7 @@ NEEDS.update({
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
-    [sec_files_paths, sec_pshared],
+    [sec_files_paths, sec_pshared, sec_cwd],
     [sec_job_pipeline],
 ]
 

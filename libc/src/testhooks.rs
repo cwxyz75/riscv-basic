@@ -2,7 +2,7 @@
 //! calls, so that a signal lands exactly between a server's read of a request and its answer. Not an interface of the library.
 
 use core::ffi::c_int;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use proto::net as pn;
 use rt::abi::signals as sg;
@@ -69,11 +69,136 @@ pub unsafe extern "C" fn __os_leave_gap(entered: *mut c_int, ms: c_int, sig: c_i
     crate::sig::leave_gap(entered, ms as u64, sig);
 }
 
+/// The thread, and the point of a delivery, that is to take a breakpoint there (0: no thread).
+static TRAP_OF: AtomicUsize = AtomicUsize::new(0);
+static TRAP_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread's next pass of point `at` of a delivery (`trap_gap`'s callers) executes `ebreak`: its `SIGTRAP` handler is a
+/// second signal at exactly that point. The handler that returns skips the four bytes.
+#[no_mangle]
+pub extern "C" fn __os_trap_gap(at: c_int) {
+    TRAP_AT.store(at as usize, Ordering::SeqCst);
+    TRAP_OF.store(
+        core::ptr::from_ref(crate::sig::me()) as usize,
+        Ordering::SeqCst,
+    );
+}
+
+#[inline]
+pub(crate) fn trap_gap(at: usize) {
+    if TRAP_OF.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let me = core::ptr::from_ref(crate::sig::me()) as usize;
+    if TRAP_AT.load(Ordering::SeqCst) == at
+        && TRAP_OF
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        // SAFETY: a breakpoint, whose handler goes on after it or elsewhere.
+        unsafe { core::arch::asm!(".option push", ".option norvc", "ebreak", ".option pop") };
+    }
+}
+
+static EXEC_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static EXEC_GO: AtomicUsize = AtomicUsize::new(0);
+
+/// The next `exec` of the process sets `*entered` and waits for `*go` before it starts the program (and after the process server, where there is
+/// one, has stopped writing to this image), for 10 s at most.
+///
+/// # Safety
+/// Both stay valid until that `exec` has gone on.
+#[no_mangle]
+pub unsafe extern "C" fn __os_exec_hold(entered: *mut c_int, go: *const c_int) {
+    EXEC_GO.store(go as usize, Ordering::SeqCst);
+    EXEC_ENTERED.store(entered as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn exec_hold() {
+    let entered = EXEC_ENTERED.swap(0, Ordering::SeqCst) as *mut c_int;
+    if entered.is_null() {
+        return;
+    }
+    let go = EXEC_GO.load(Ordering::SeqCst) as *const c_int;
+    // SAFETY: the hook's caller keeps both valid.
+    unsafe { entered.write_volatile(1) };
+    let until = sys::clock_get() + 10_000;
+    let never = core::sync::atomic::AtomicU32::new(0);
+    // SAFETY: as above.
+    while unsafe { go.read_volatile() } == 0 {
+        if sys::clock_get() >= until {
+            // (said, so that a test whose hold lapsed does not pass)
+            // SAFETY: as above.
+            unsafe { entered.write_volatile(2) };
+            return;
+        }
+        // (a test's hold: the word is another thread's plain store, looked at each millisecond)
+        sys::futex_wait(never.as_ptr(), 0, sys::clock_get() + 1);
+    }
+}
+
+/// The calling thread's effective priority, a lent one included.
+#[no_mangle]
+pub extern "C" fn __os_test_sched_effective() -> c_int {
+    ((sys::thread_sched(0).a1 >> 16) & 0xff) as c_int
+}
+
+/// The lowest base priority of the signal thread and the watchdog (0: not running).
+#[no_mangle]
+pub extern "C" fn __os_test_service_prio() -> c_int {
+    crate::sigthread::service_prio()
+}
+
 /// `debug_stat` `which` with `arg` for the calling thread (WN8: a `fault-alloc` kernel's controls, the program having the debug resource its parent
 /// passed on). 0 where the kernel has no such selector.
 #[no_mangle]
 pub extern "C" fn __os_test_debug_stat(which: u64, arg: u64) -> u64 {
     sys::debug_stat2(which, arg)
+}
+
+/// Whether `pc` is in the system library this process has mapped.
+#[no_mangle]
+pub extern "C" fn __os_test_in_library(pc: usize) -> c_int {
+    let (lo, hi) = rt::library::text();
+    c_int::from((lo..hi).contains(&pc))
+}
+
+/// Where the system library's code is.
+#[no_mangle]
+pub extern "C" fn __os_test_library() -> u64 {
+    rt::library::text().0 as u64
+}
+
+/// Spin in the program's own code with `value` in a register until `*go` is not 0, as a stub does with a library address for a few
+/// instructions before it calls: what the register says afterwards.
+///
+/// # Safety
+/// `go` points at a word that another writes.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_hold(value: u64, go: *const c_int) -> u64 {
+    let after: u64;
+    // SAFETY: reads `*go` alone.
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "lw {t}, 0({go})",
+            "beqz {t}, 1b",
+            "# {a}",
+            go = in(reg) go,
+            t = out(reg) _,
+            a = inout(reg) value => after,
+        );
+    }
+    after
+}
+
+/// The places the calling thread has taken for kept calls.
+#[no_mangle]
+pub extern "C" fn __os_test_parked() -> c_int {
+    rt::tls::current().map_or(0, |t| {
+        // SAFETY: the calling thread's own block.
+        unsafe { (*t.as_ptr()).signal.nparked.load(Ordering::Relaxed) as c_int }
+    })
 }
 
 /// The calling thread's library depth: 0 in the program's own code.
@@ -265,4 +390,131 @@ pub(crate) fn linger_now() {
     // SAFETY: the hook's caller keeps it writable.
     unsafe { (LINGER_ENTERED.load(Ordering::SeqCst) as *mut c_int).write_volatile(1) };
     drop(held);
+}
+
+/// The return addresses of a walk (`rt::trace`) from the record at `s0`, of code whose `ra` was that (0: none held), into `out`. How many.
+///
+/// # Safety
+/// `out` has room for `max` words.
+#[no_mangle]
+pub unsafe extern "C" fn __os_test_walk(
+    ra: usize,
+    s0: usize,
+    out: *mut usize,
+    max: c_int,
+) -> c_int {
+    let mut n = 0;
+    rt::trace::walk_from(ra, s0, &mut |a| {
+        if n < max {
+            // SAFETY: the caller's.
+            unsafe { *out.add(n as usize) = a };
+            n += 1;
+        }
+    });
+    n
+}
+
+static WALK_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static WALK_GO: AtomicUsize = AtomicUsize::new(0);
+static WALK_QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// The next walk (`exit`, `fflush(NULL)`) that finds a stream busy sets `*entered` and waits for `*go`, before it queues or (`queued`)
+/// after it has and before it sleeps, for 10 s at most. It spins: a sleep would take the interrupt a holder sends.
+///
+/// # Safety
+/// Both stay valid until then.
+#[no_mangle]
+pub unsafe extern "C" fn __os_walk_hold(entered: *mut c_int, go: *const c_int, queued: c_int) {
+    WALK_QUEUED.store(queued as usize, Ordering::SeqCst);
+    WALK_GO.store(go as usize, Ordering::SeqCst);
+    WALK_ENTERED.store(entered as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn at_walk_queue(queued: bool) {
+    if WALK_QUEUED.load(Ordering::SeqCst) != usize::from(queued) {
+        return;
+    }
+    let entered = WALK_ENTERED.swap(0, Ordering::SeqCst) as *mut c_int;
+    if entered.is_null() {
+        return;
+    }
+    let go = WALK_GO.load(Ordering::SeqCst) as *const c_int;
+    // SAFETY: the hook's caller keeps both valid.
+    unsafe { entered.write_volatile(1) };
+    let until = sys::clock_get() + 10_000;
+    // SAFETY: as above.
+    while unsafe { go.read_volatile() } == 0 && sys::clock_get() < until {
+        core::hint::spin_loop();
+    }
+}
+
+static DRAIN_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The next walk that was woken gets `sig` for its thread, with an interrupt, just before it takes the pending interrupt off.
+#[no_mangle]
+pub extern "C" fn __os_drain_signal(sig: c_int) {
+    DRAIN_SIGNAL.store(sig as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn at_drain() {
+    let sig = DRAIN_SIGNAL.swap(0, Ordering::SeqCst) as c_int;
+    if sig != 0 {
+        interrupt_self(sig);
+    }
+}
+
+fn interrupt_self(sig: c_int) {
+    let me = crate::sig::me();
+    crate::sig::send_quiet(me, sig);
+    me.poke.swap(1, Ordering::SeqCst);
+    sys::thread_interrupt(me.handle.load(Ordering::SeqCst));
+}
+
+/// Whether an interrupt is pending for the calling thread (it is taken).
+#[no_mangle]
+pub extern "C" fn __os_take_interrupt() -> c_int {
+    let never = core::sync::atomic::AtomicU32::new(0);
+    let r = sys::futex_wait(never.as_ptr(), 0, 1);
+    c_int::from(r.status() == Some(rt::abi::status::Status::Interrupted))
+}
+
+/// How the calling thread's handlers reached it: how many run on frames the signal thread pushed (times 256) and how many the thread runs
+/// itself, in a wait or on its way out of the library.
+#[no_mangle]
+pub extern "C" fn __os_handler_path() -> c_int {
+    let (pushed, own) = crate::words::paths();
+    (pushed * 256 + own) as c_int
+}
+
+/// The calling thread has left its handlers: the count of those on the signal thread's frames starts again.
+#[no_mangle]
+pub extern "C" fn __os_handler_path_reset() {
+    crate::sig::me()
+        .framed
+        .store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+static HAND_OVER_OF: AtomicUsize = AtomicUsize::new(0);
+static HAND_OVER_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread's next hand-over of a priority-inheritance lock that has a sleeper finds `sig` sent to the thread and goes on as
+/// after a kernel call that answered INTERRUPTED (which takes sixteen lost swaps of the word to happen for real).
+#[no_mangle]
+pub extern "C" fn __os_hand_over_signal(sig: c_int) {
+    HAND_OVER_SIGNAL.store(sig as usize, Ordering::SeqCst);
+    HAND_OVER_OF.store(crate::sig::me() as *const _ as usize, Ordering::SeqCst);
+}
+
+pub(crate) fn at_hand_over() -> bool {
+    let mine = crate::sig::me() as *const _ as usize;
+    let hit = HAND_OVER_OF
+        .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if hit {
+        crate::sig::send_quiet(
+            crate::sig::me(),
+            HAND_OVER_SIGNAL.load(Ordering::SeqCst) as c_int,
+        );
+    }
+    hit
 }

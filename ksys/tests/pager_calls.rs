@@ -133,6 +133,11 @@ impl W {
                 Handle(pager),
             )
             .unwrap();
+        self.bury()
+    }
+
+    /// What the kernel does with the objects a destruction left: each destroyed pager's body goes to `pager_destroyed`.
+    fn bury(&mut self) -> Vec<(u64, Handle)> {
         let mut bodies = Vec::new();
         for obj in self.us.objs().take_cleanups() {
             if let ipc::KObj::Pager(b) = obj {
@@ -142,11 +147,12 @@ impl W {
         let mut out = Vec::new();
         for mut b in bodies {
             out.push((b.id, b.end));
-            pager_destroyed(
+            let end = pager_destroyed(
                 &mut self.env,
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 &mut b,
             );
+            self.env.close_end(end);
         }
         out
     }
@@ -1262,7 +1268,8 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let _ = mem.fam(need.vmo).vmos.still_needed(need);
     mem.jobs();
-    pager_destroyed(&mut w.env, &mut mem, &mut body);
+    let closed = pager_destroyed(&mut w.env, &mut mem, &mut body);
+    w.env.close_end(closed);
     drop(mem);
     assert_eq!(w.woken(), vec![10]);
     assert!(
@@ -1290,9 +1297,6 @@ impl Env for CountEnv<'_> {
     }
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         self.inner.write(end, msg)
-    }
-    fn close_kernel_end(&mut self, h: Handle) {
-        self.inner.close_kernel_end(h)
     }
     fn wake(&mut self, tids: &[u64]) {
         self.inner.wake(tids)
@@ -1382,9 +1386,6 @@ impl Env for AliveAtWake<'_> {
     }
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
         self.inner.write(end, msg)
-    }
-    fn close_kernel_end(&mut self, h: Handle) {
-        self.inner.close_kernel_end(h)
     }
     fn wake(&mut self, tids: &[u64]) {
         if self.seen.is_none() {

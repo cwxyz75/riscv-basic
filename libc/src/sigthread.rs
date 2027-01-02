@@ -26,7 +26,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rt::abi::arch::fault;
 use rt::abi::signals as sg;
@@ -139,6 +139,44 @@ unsafe fn frame_of<'a>(area: *mut Area) -> &'a mut [u8] {
 
 pub(crate) fn running() -> bool {
     PORT.load(Ordering::Acquire) != 0
+}
+
+/// A thread of the program has had a real-time policy.
+static REALTIME: AtomicBool = AtomicBool::new(false);
+/// The handle of the timers' notifier (0: none).
+static NOTE_THREAD: AtomicU64 = AtomicU64::new(0);
+/// The highest level of the normal band.
+const NORMAL_TOP: u8 = 31;
+
+// Once a program uses a real-time policy, the signal thread, the watchdog and the timers' notifier run at the top of the normal band, and are
+// never real-time themselves. The kernel's throttle gives that band its share of a hart however busy the real-time band is, and a real-time
+// thread demoted for its job's budget takes turns with its equals there, so they are never starved. A real-time level of their own would have
+// to stay above every program thread through concurrent raises and the job's limit, and one below a FIFO thread never runs.
+
+/// A thread of the program is about to be given a real-time priority (`sched.rs`): the library's threads move first, for that thread may preempt
+/// this one the moment it is raised. Every raise moves them all: a move that was refused, or undone by the job's maximum going down, is so made
+/// again, and two raisers move them to the same place.
+pub(crate) fn before_realtime() {
+    REALTIME.store(true, Ordering::SeqCst);
+    for h in [&THREAD, &WATCH, &NOTE_THREAD] {
+        to_normal(h.load(Ordering::SeqCst));
+    }
+}
+
+/// A service thread (its handle stored), which has its maker's priority: with real time in use, it goes to the top of the normal band.
+fn to_normal(h: u64) {
+    if h != 0 && REALTIME.load(Ordering::SeqCst) {
+        sys::thread_set_sched(h, NORMAL_TOP, 0);
+    }
+}
+
+/// The lowest base priority of the signal thread and the watchdog (0: they are not running): for a test.
+pub(crate) fn service_prio() -> c_int {
+    let base = |h: &AtomicU64| match h.load(Ordering::SeqCst) {
+        0 => 0,
+        h => (sys::thread_sched(h).a1 & 0xff) as c_int,
+    };
+    base(&THREAD).min(base(&WATCH))
 }
 
 /// Start the thread if there is none, and with `faults` the exception channel if there is none: a fault signal is caught from now on. A `vfork` child
@@ -288,7 +326,8 @@ fn start() -> Result<(), c_int> {
     MEM_LEN.store(len, Ordering::Relaxed);
     SCRATCH.store(top, Ordering::Relaxed);
     BLOCK.store(t as usize, Ordering::Relaxed);
-    THREAD.store(thread, Ordering::Relaxed);
+    THREAD.store(thread, Ordering::SeqCst);
+    to_normal(thread);
     TID.store(tid, Ordering::Relaxed);
     PORT.store(port, Ordering::Release);
     sys::thread_resume(thread);
@@ -311,6 +350,8 @@ pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(
     if crate::spawn::in_vfork_child() {
         return Err(EAGAIN);
     }
+    // (a `SIGEV_THREAD` thread may name the first thread, by the process's PID)
+    crate::sigsend::first_thread();
     let _one = START.lock();
     if NOTE_BLOCK.load(Ordering::Acquire) != 0 {
         return Ok(());
@@ -346,8 +387,9 @@ pub(crate) fn need_notifier(entry: extern "C" fn(usize, usize) -> !) -> Result<(
     };
     NOTE_MEM.store(mem, Ordering::Relaxed);
     NOTE_BLOCK.store(t as usize, Ordering::Release);
+    NOTE_THREAD.store(thread, Ordering::SeqCst);
+    to_normal(thread);
     sys::thread_resume(thread);
-    sys::handle_close(thread);
     Ok(())
 }
 
@@ -379,7 +421,8 @@ fn watcher() -> Result<(), c_int> {
         return fail();
     };
     WATCH_BLOCK.store(t as usize, Ordering::Relaxed);
-    WATCH.store(w, Ordering::Relaxed);
+    WATCH.store(w, Ordering::SeqCst);
+    to_normal(w);
     WATCH_PORT.store(port, Ordering::Release);
     sys::thread_resume(w);
     // (the areas made before the port: an area made from here on binds itself)
@@ -482,6 +525,15 @@ fn area_of(t: &SignalState) -> *mut Area {
         sys::handle_close(dup.a1 as u64);
         core::ptr::null_mut()
     })
+}
+
+/// Whether the calling thread can send a handler's frame back through the signal thread: the thread runs (started now if need be) and the
+/// caller has its save area.
+pub(crate) fn can_return() -> bool {
+    need(false).is_ok() && {
+        let _table = crate::sig::table();
+        !area_of(crate::sig::me()).is_null()
+    }
 }
 
 /// The bits of an area's generation that its stop binding's key carries, above the address.
@@ -821,10 +873,13 @@ fn deliver(t: &SignalState) {
         drop(table);
         return resume();
     }
-    if crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
-        && t.depth.load(Ordering::SeqCst) == 0
-        && t.calling.load(Ordering::SeqCst) == 0
-    {
+    let due = crate::cancel::async_due(t.cancel.load(Ordering::SeqCst))
+        && t.depth.load(Ordering::SeqCst) == 0;
+    // (a cancellation that waits for calls which may be those of a handler that a jump nobody saw has left)
+    if t.depth.load(Ordering::SeqCst) == 0 {
+        crate::words::prune(t, g[1], u64::MAX, t.in_call.load(Ordering::SeqCst) == 0);
+    }
+    if due && t.calling.load(Ordering::SeqCst) == 0 {
         t.cancel.fetch_or(crate::cancel::DISABLED, Ordering::SeqCst);
         // (it never returns: what lies below its `sp` is left alone, and no more)
         g[1] = (g[1] - 1024) & !15;
@@ -866,7 +921,7 @@ fn deliver(t: &SignalState) {
 }
 
 /// The `siginfo` of a taken instance: at offset 16 the sender's `si_pid` (`si_uid` 0), at 24 `si_value` (`SIGCHLD`'s `si_status`).
-fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
+pub(crate) fn info_of(sig: c_int, got: &crate::sig::Instance) -> sigframe::Info {
     sigframe::Info {
         signo: sig,
         errno: 0,
@@ -1248,18 +1303,21 @@ fn push(
         stack_sp: ss,
         stack_flags: if size == 0 { SS_DISABLE } else { 0 },
         stack_size: size,
-        sigmask: old,
+        // (in a wait under a mask of its own, the context says the mask the wait puts back)
+        sigmask: if target.under_at.load(Ordering::Relaxed) != 0 {
+            target.under_mask.load(Ordering::Relaxed)
+        } else {
+            old
+        },
     };
-    let trailer = sigframe::Trailer {
-        depth: target.depth.load(Ordering::Relaxed),
-        ran: target.ran.load(Ordering::Relaxed) | mark,
-        effect: target.effect.load(Ordering::Relaxed),
-    };
-    // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
-    let frame = unsafe { frame_of(area) };
-    if !sigframe::write(frame, base, info, &context, g, f, v, vlenb(), &trailer) {
-        return None;
-    }
+    let regs = make_frame(
+        area,
+        target,
+        (info, &context),
+        (g, f, v),
+        base,
+        (ready.handler, mark, old),
+    )?;
     if table.flags[sig as usize] & crate::sig::SA_RESETHAND != 0 {
         crate::sig::reset_by_delivery(target, sig);
     }
@@ -1267,11 +1325,50 @@ fn push(
     crate::sig::recount_for(target);
     // (what the handler's mask newly blocks and was pending for the process goes to another thread)
     crate::sigsend::reroute(table, blocked & !old);
-    target.depth.store(0, Ordering::Relaxed);
-    target.effect.store(0, Ordering::Relaxed);
-    target.frames.fetch_add(1, Ordering::Relaxed);
     // (a wait that a handler runs in ends, run by a frame or by the thread itself: `poll.rs`)
     target.handled.fetch_add(1, Ordering::Relaxed);
+    Some(regs)
+}
+
+/// Write the frame at `base` of `target`'s stack into its area over the state `g`, `f`, `v`, with its record, and return the
+/// registers that run the stub with `handler`; `old` is the mask the thread has had.
+fn make_frame(
+    area: *mut Area,
+    target: &SignalState,
+    (info, context): (&sigframe::Info, &sigframe::Context),
+    (g, f, v): (&sigframe::General, &sigframe::Float, &[u8]),
+    base: u64,
+    (handler, mark, old): (usize, u32, u64),
+) -> Option<sigframe::General> {
+    // (the handler has not started until `arrive` says so)
+    let outermost = target.in_call.load(Ordering::SeqCst) == 0;
+    crate::words::prune(target, g[1], base, outermost);
+    let mut now = crate::words::read(target);
+    if !crate::words::pushed(target, &mut now, base, (g[31], g[1]), (mark, old)) {
+        return None;
+    }
+    let trailer = [0; sigframe::TRAILER_WORDS];
+    // SAFETY: the area is live, and the target is stopped: nothing else reads the frame.
+    let frame = unsafe { frame_of(area) };
+    let bytes = sigframe::frame_size(vlenb()) as u64;
+    if !sigframe::write(
+        frame,
+        base,
+        info,
+        context,
+        g,
+        f,
+        v,
+        vlenb(),
+        crate::forkframes::here(),
+        &trailer,
+    ) {
+        return None;
+    }
+    crate::words::write(target, &now);
+    // (counted from here: the stub's copy onto the stack may wait for its pager for ever)
+    target.framed.fetch_add(1, Ordering::Relaxed);
+    target.running.fetch_add(1, Ordering::Relaxed);
     // SAFETY: as above.
     let busy = unsafe {
         (*area).busy.store(1, Ordering::Release);
@@ -1279,11 +1376,14 @@ fn push(
     };
     let mut regs = *g;
     regs[1] = base; // sp
-    regs[9] = sig as u64; // a0: the signal
+    regs[9] = info.signo as u64; // a0: the signal
     regs[10] = bytes; // a1: the frame's bytes
     regs[11] = frame.as_ptr() as u64; // a2: where they are
-    regs[12] = ready.handler as u64; // a3
+    regs[12] = handler as u64; // a3
     regs[13] = busy as u64; // a4
+                            // (a walk of the handler's frames goes on into the interrupted code's: `rt::trace`)
+    rt::trace::SIGNAL_REGS.store(sigframe::UC + sigframe::UC_REGS, Ordering::Relaxed);
+    rt::trace::SIGNAL_RETURN.store(__os_sigreturn as *const () as usize, Ordering::Relaxed);
     regs[31] = __os_sigstub as *const () as u64; // pc
     Some(regs)
 }
@@ -1354,11 +1454,13 @@ fn stopped(area: *mut Area) {
     target
         .mask
         .store(context.sigmask & blockable, Ordering::SeqCst);
+    // (the restorer, or the thread as it left a handler for another `pc`, has worked the words out: `words.rs`)
+    let Some(words) = crate::words::of_direct(&trailer) else {
+        die(SIGSEGV);
+    };
+    crate::words::write(target, &words);
+    // (counted with the words put back: what its calls still have masked)
     crate::sig::recount_for(target);
-    target.frames.fetch_sub(1, Ordering::Relaxed);
-    target.depth.store(trailer.depth, Ordering::Relaxed);
-    target.ran.store(trailer.ran, Ordering::Relaxed);
-    target.effect.store(trailer.effect, Ordering::Relaxed);
     // (checked as `sigaltstack` checks it; a bad one is ignored, as on Linux)
     crate::sig::set_alternate(
         target,
@@ -1459,6 +1561,7 @@ pub(crate) fn drop_area(_table: &mut crate::sig::Held<'_>, t: &SignalState) {
 
 extern "C" {
     fn __os_sigstub();
+    fn __os_sigreturn();
 }
 
 // The stub: `a0` the signal, `a1` the frame's bytes, `a2` the frame, `a3` the handler, `a4` the area's busy word, `sp` the frame's place. It copies
@@ -1480,7 +1583,8 @@ core::arch::global_asm!(
     // (what was sent while the frame was on its way: the area is free for it now)
     "  mv s1, a0",
     "  mv s2, a3",
-    "  call {flush}",
+    "  mv a0, sp",
+    "  call {arrive}",
     "  mv a0, s1",
     "  mv a3, s2",
     "  mv a1, sp",
@@ -1493,8 +1597,19 @@ core::arch::global_asm!(
     "  call {restore}",
     "  unimp",
     restore = sym restore,
-    flush = sym crate::sig::flush,
+    arrive = sym arrive,
 );
+
+/// A frame's handler is about to run: deliver what was sent while the frame was on its way. A signal found now is one of the code the
+/// frame interrupted: its entry says the handler has not started (`words.rs`).
+extern "C" fn arrive(frame: *const u8) {
+    crate::testhooks::trap_gap(1);
+    crate::sig::flush();
+    crate::words::started(frame as u64);
+    // (a stop that found the depth raised for that write has left what it brought pending)
+    crate::sig::flush();
+    crate::testhooks::trap_gap(2);
+}
 
 /// The handler returned: give the frame back to the area, ask the signal thread for the state, and sleep until it has taken the thread away. No heap
 /// and, where the thread held a library lock when it faulted, no lock: it may have faulted anywhere.
@@ -1507,14 +1622,50 @@ extern "C" fn restore(frame: *const u8) -> ! {
     let a = unsafe { &*area };
     // (inside the library from here: no stop delivers into the restorer. The state put back has the depth of the interrupted code)
     crate::sig::me().depth.fetch_add(1, Ordering::SeqCst);
+    // (in a `fork` child, a frame its parent's thread was given in the library)
+    // SAFETY: the frame is on this thread's stack, whole, and its handler has returned.
+    if let Some(moved) = unsafe { crate::forkframes::frame(frame.cast_mut()) } {
+        // (and the entries, which a return compares the context with)
+        crate::words::relocate(moved);
+    }
     // SAFETY: the frame is on this thread's stack, whole, where the stub put it (`uc_sigmask` as the handler left it).
-    let mask = unsafe {
+    let mut mask = unsafe {
         frame
             .add(sigframe::UC + sigframe::UC_SIGMASK)
             .cast::<u64>()
             .read_unaligned()
-    };
+    } & !((1u64 << (crate::sig::SIGKILL - 1)) | (1u64 << (crate::sig::SIGSTOP - 1)));
+    // SAFETY: as above, the whole frame.
+    let whole = unsafe { core::slice::from_raw_parts(frame, sigframe::frame_size(vlenb())) };
+    // (what the words are to be, worked out here: the calls that the context leaves are marked, and their locks let go. A frame
+    // that says them already is a changed `pc`'s that the thread made itself)
+    let mut words = None;
+    if let Some((trailer, pc, sp)) = sigframe::left_at(whole, vlenb()) {
+        if crate::words::of_direct(&trailer).is_none() {
+            let me = crate::sig::me();
+            me.framed.fetch_sub(1, Ordering::Relaxed);
+            me.running.fetch_sub(1, Ordering::Relaxed);
+            let (now, upto) = match crate::words::returns(frame as u64, pc, sp, mask) {
+                Some((now, then, same, upto)) => {
+                    if !same {
+                        // (a wait for a child that a jump leaves behind)
+                        crate::spawn::abandon_waits();
+                    }
+                    // (the thread goes on in a wait under a mask of its own with that wait's mask: what the context says is put
+                    // back as the wait ends)
+                    mask = then;
+                    (now, upto)
+                }
+                None => (crate::words::plain_now(me, crate::words::read(me)), 0),
+            };
+            crate::file::leave_holds(now.under.holds, upto);
+            // (what the server is told is counted with what the calls still have masked)
+            me.masked_was.store(now.under.masked, Ordering::SeqCst);
+            words = Some(crate::words::direct(&now));
+        }
+    }
     crate::sig::frame_returns(mask);
+    crate::testhooks::trap_gap(5);
     a.busy.store(1, Ordering::Release);
     // SAFETY: the frame is on this thread's stack, where the stub put it (a handler that moved it gets the fault, with the area busy); the area holds
     // as many bytes.
@@ -1524,6 +1675,14 @@ extern "C" fn restore(frame: *const u8) -> ! {
             area.cast::<u8>().add(HEADER),
             sigframe::frame_size(vlenb()),
         );
+        if let Some(words) = words {
+            let copy = core::slice::from_raw_parts_mut(
+                area.cast::<u8>().add(HEADER),
+                sigframe::frame_size(vlenb()),
+            );
+            sigframe::set_trailer(copy, vlenb(), &words);
+            copy[sigframe::UC + sigframe::UC_SIGMASK..][..8].copy_from_slice(&mask.to_le_bytes());
+        }
     }
     a.wait.store(WAITING, Ordering::Release);
     // (`object_signal` makes nothing: a handler's return is never refused for memory, WN8)
@@ -1543,6 +1702,7 @@ pub(crate) fn fork_child_close() {
     for h in [
         &THREAD,
         &WATCH,
+        &NOTE_THREAD,
         &CHANNEL,
         &RETIRED,
         &PORT,
@@ -1554,6 +1714,8 @@ pub(crate) fn fork_child_close() {
             sys::handle_close(h);
         }
     }
+    // (the child's own threads say whether it uses real time)
+    REALTIME.store(false, Ordering::SeqCst);
     let mut at = AREAS.load(Ordering::Acquire) as *mut Area;
     while !at.is_null() {
         // SAFETY: the areas are copies of the parent's, mapped here.
@@ -1649,7 +1811,7 @@ pub(crate) fn fork_child(caught_fault: bool, caught_any: bool) -> bool {
             unsafe { rt::tls::free_lost_thread(t) };
         }
     }
-    let live = me.frames.load(Ordering::Relaxed) != 0;
+    let live = me.running.load(Ordering::Relaxed) != 0;
     // (the test's refusals start here, at the first handle the child makes for signals)
     let mode = CHILD_REFUSED.load(Ordering::SeqCst);
     if mode & 8 != 0 {
@@ -1714,14 +1876,28 @@ pub extern "C" fn __os_sig_areas() -> c_int {
     n
 }
 
-/// The signal frames live on the stacks of the thread `t`.
+/// Whether a handler's record is on the chain of the thread `t` (its block alone is read: its stack may be a pager's that never
+/// answers).
 ///
 /// # Safety
-/// `t` is a live thread's `pthread_t`.
+/// `t` is a thread that has not ended.
 #[no_mangle]
 pub unsafe extern "C" fn __os_thread_frames(t: usize) -> c_int {
     // SAFETY: the caller's.
-    unsafe { (*(t as *const Tcb)).signal.frames.load(Ordering::Acquire) as c_int }
+    let signal = unsafe { &(*(t as *const Tcb)).signal };
+    // (a handler left by a jump that nobody saw, or for another's context, stays counted: this says "maybe" after it)
+    c_int::from(signal.running.load(Ordering::Acquire) != 0)
+}
+
+/// Whether the thread `t` has a handler's entry: something of the library's is recorded as lying under a handler.
+///
+/// # Safety
+/// `t` is a thread that has not been joined.
+#[no_mangle]
+pub unsafe extern "C" fn __os_thread_records(t: usize) -> c_int {
+    // SAFETY: the caller's.
+    let signal = unsafe { &(*(t as *const Tcb)).signal };
+    c_int::from(crate::words::recorded(signal))
 }
 
 /// Memory whose pager never answers: any touch of it waits for ever.

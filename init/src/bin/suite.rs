@@ -2104,6 +2104,8 @@ fn fill_threads(root: u64, limit: u64) -> Outcome {
         made += 1;
     };
     let used = job_use(root, R::Threads)?.0;
+    // (the stall report of a system this large allocates a bounded amount: it stopped the kernel before it did)
+    sweep_stat(476, 0);
     ok(sys::process_kill(p, 5), "kill the child")?;
     wait_ended(p, 20_000)?;
     sys::handle_close(m);
@@ -7365,6 +7367,227 @@ fn calls_that_make_nothing_are_never_refused() -> Outcome {
     if sweep_stat(203, 0) != 0 {
         println!("suite: calls that make nothing ran with the heap refusing");
     }
+    Ok(())
+}
+
+/// A user signal the test's second thread is let go by.
+const SPAWN_WAKE_BIT: u32 = 1 << 24;
+static SPAWN_WAKE_WAITING: AtomicU64 = AtomicU64::new(0);
+static SPAWN_WAKE_ANSWER: AtomicU64 = AtomicU64::new(0);
+
+/// Waits on the handle it was given until that handle is closed.
+extern "C" fn spawn_wake_waiter(handle: usize) -> ! {
+    SPAWN_WAKE_WAITING.store(1, Ordering::SeqCst);
+    let r = sys::object_wait(handle as u64, SPAWN_WAKE_BIT, sys::clock_get() + 10_000);
+    SPAWN_WAKE_ANSWER.store(
+        st(r).map_or(0, |s| s.code() as i64 as u64),
+        Ordering::SeqCst,
+    );
+    sys::thread_exit(0)
+}
+
+/// HR1 (INVARIANTS C3b): a spawn's round that closes a handle somebody waits through, and finds its tables stale, makes the wake before the preemption
+/// point between its rounds. (`debug_stat` 453 with the handle makes the round: the race that does it unaided, a waiter on the new thread's handle before a refused
+/// spawn closes it, needs two harts in one window.) A debug kernel stops at a preemption point with a wake owed.
+fn a_spawn_round_makes_its_wakes_before_its_preemption_point() -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        println!("suite: skipped, no stale spawn round without a fault-alloc kernel");
+        return Ok(());
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            sweep_stat(453, 0);
+        }
+    }
+    let _release = Release;
+    let ev = event()?;
+    let dup = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
+    SPAWN_WAKE_WAITING.store(0, Ordering::SeqCst);
+    SPAWN_WAKE_ANSWER.store(0, Ordering::SeqCst);
+    let spawn = |entry: extern "C" fn(usize) -> !, arg: u64| -> Result<u64, Detail> {
+        let rec = rt::SpawnArgs {
+            entry: entry as *const () as usize as u64,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: own_stack()?,
+            arg,
+            ..rt::SpawnArgs::default()
+        };
+        Ok(ok(sys::thread_spawn(me()?, &rec), "thread_spawn")?.a1 as u64)
+    };
+    let waiter = spawn(spawn_wake_waiter, dup)?;
+    let until = sys::clock_get() + 5_000;
+    while SPAWN_WAKE_WAITING.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    nap_ticks(5); // it blocks
+    sweep_stat(453, dup);
+    let second = spawn(spawn_wake_waiter, ev)?;
+    let w = sys::object_wait(waiter, sig::TERMINATED, sys::clock_get() + 20_000);
+    ensure_eq!(w.status, 0, "the waiter was woken and ended");
+    ensure_eq!(
+        SPAWN_WAKE_ANSWER.load(Ordering::SeqCst),
+        S::BadHandle.code() as i64 as u64,
+        "its wait ended by the close of its handle"
+    );
+    ok(sys::object_signal(ev, 0, SPAWN_WAKE_BIT), "signal")?;
+    let w = sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 20_000);
+    ensure_eq!(w.status, 0, "the spawn after the stale round was made");
+    sys::handle_close(waiter);
+    sys::handle_close(second);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+static HR2_WOKEN: AtomicU32 = AtomicU32::new(0);
+/// Threads that wait on the user end in [`a_pager_close_needs_no_memory`]: many more than the four notes of a thread's own section.
+const HR2_WAITERS: u32 = 40;
+
+/// Waits for the close of the pager's channel, and counts itself if it was told.
+extern "C" fn hr2_channel_waiter(chan: usize) -> ! {
+    let r = sys::object_wait(chan as u64, sig::PEER_CLOSED, sys::clock_get() + 20_000);
+    if r.status == 0 {
+        HR2_WOKEN.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2 (acceptance): the close of a destroyed pager's channel needs no memory. With every section and every class-R allocation refused to the closing thread,
+/// `handle_close` of the last handle to a pager has closed the kernel's end **when it returns**, however many wait on the other end; a thread waiting for a page
+/// is answered PEER_CLOSED, a process faulting on one ends, and the job that paid for the pager has its kernel bytes back. (On a `fault-alloc` kernel the
+/// refusals are made; on the others the same is checked with memory to be had.)
+fn a_pager_close_needs_no_memory() -> Outcome {
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let before = job_use(j, R::KernelBytes)?.0;
+    let r = ok(sys::pager_create_in(j), "pager_create_in")?;
+    let (pager, chan) = (r.a1 as u64, r.a2 as u64);
+    ensure!(
+        job_use(j, R::KernelBytes)?.0 > before,
+        "the pager is paid for"
+    );
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    ok(
+        sys::pager_grant(pager, v, 0, PG_PAGES * 4096),
+        "grant the whole range",
+    )?;
+    // a process that faults on a page, and a thread that waits for one in a call
+    let (reader, m) = pager_reader(v)?;
+    pager_request(chan)?;
+    PGF_VMO.store(v, Ordering::SeqCst);
+    for c in [&PGF_OK, &PGF_PEER, &PGF_OTHER, &HR2_WOKEN] {
+        c.store(0, Ordering::SeqCst);
+    }
+    let page_waiter = new_thread(pgf_waiter, 1)?;
+    pager_request(chan)?;
+    let mut waiters = Vec::new();
+    for _ in 0..HR2_WAITERS {
+        waiters.push(new_thread(hr2_channel_waiter, chan as usize)?);
+    }
+    nap_ticks(10); // they block
+                   // (messages nobody reads at the kernel's end, a handle in each: they go with the end, on the same payment)
+    for _ in 0..4 {
+        let held = event()?;
+        ensure_eq!(
+            st(sys::channel_write(chan, b"q".as_ptr(), 1, &held, 1)),
+            Some(S::Ok),
+            "a message queued at the kernel's end"
+        );
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            sweep_stat(447, 0);
+            sweep_stat(201, 0);
+            sweep_stat(444, 0);
+        }
+    }
+    {
+        let _release = Release;
+        // (444: the call takes the full path, where 447 finds it no section: it runs, and pays, on the thread's own, which has room for four notes)
+        sweep_stat(444, 1);
+        sweep_stat(447, 1);
+        sweep_stat(208, 1);
+        sys::handle_close(pager);
+    }
+    let w = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
+    ensure_eq!(
+        w.status,
+        0,
+        "the kernel's end is closed when the call returns"
+    );
+    ensure_eq!(sweep_stat(448, 0), 0, "no note found no room");
+    for t in waiters.into_iter().chain([page_waiter]) {
+        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        ensure_eq!(w.status, 0, "a waiter ended");
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        HR2_WOKEN.load(Ordering::SeqCst),
+        HR2_WAITERS,
+        "every waiter on the channel was told of the close"
+    );
+    ensure_eq!(
+        PGF_PEER.load(Ordering::SeqCst),
+        1,
+        "the wait for a page is answered PEER_CLOSED"
+    );
+    wait_ended(reader, 1000)?;
+    ensure_eq!(
+        sys::process_exit_code(reader).a1 as i64,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "the process that faulted ended with a PAGER fault"
+    );
+    for h in [v, chan, m, reader] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        before,
+        "the job's kernel bytes are back"
+    );
+    sys::handle_close(j);
+    Ok(())
+}
+
+/// Pagers in the chain of [`a_chain_of_pagers_is_destroyed_by_one_call`]: far more than a kernel stack would take if each destruction ran inside the one before.
+const HR2_CHAIN: usize = 400;
+
+/// HR2: a pager whose last handle is in a message queued at another pager's kernel end goes with that end, and so on down a chain. One `handle_close` destroys
+/// every pager of it (the kernel's payment is a loop over its list of destructions, a slice and a preemption point for each), and every channel is closed
+/// when it returns.
+fn a_chain_of_pagers_is_destroyed_by_one_call() -> Outcome {
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let mut pagers = Vec::new();
+    for _ in 0..HR2_CHAIN {
+        let r = ok(sys::pager_create_in(j), "pager_create_in")?;
+        pagers.push((r.a1 as u64, r.a2 as u64));
+    }
+    // (from the far end: each pager's only handle goes into the queue of the one before)
+    for i in (1..HR2_CHAIN).rev() {
+        let h = pagers[i].0;
+        ensure_eq!(
+            st(sys::channel_write(pagers[i - 1].1, b"p".as_ptr(), 1, &h, 1)),
+            Some(S::Ok),
+            "queue the next pager"
+        );
+    }
+    let last = pagers[HR2_CHAIN - 1].1;
+    let w = sys::object_wait(last, sig::PEER_CLOSED, sys::clock_get());
+    ensure_eq!(w.status(), Some(S::TimedOut), "the far pager lives");
+    let start = sys::clock_ns();
+    sys::handle_close(pagers[0].0);
+    let ns = sys::clock_ns() - start;
+    for &(_, chan) in &pagers {
+        let w = sys::object_wait(chan, sig::PEER_CLOSED, sys::clock_get());
+        ensure_eq!(w.status, 0, "every channel of the chain is closed");
+        sys::handle_close(chan);
+    }
+    println!("suite: a chain of {HR2_CHAIN} pagers destroyed by one close in {ns} ns");
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -14214,6 +14437,44 @@ fn launch_image_with(
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    start_child(arg, job, before_start, &|proc| {
+        rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(map_failed)
+    })
+}
+
+fn map_failed(e: rt::spawn::SpawnError) -> Detail {
+    let mut d = Detail::new();
+    let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
+    d
+}
+
+/// What a launch gives: the process and our end of its bootstrap channel.
+type Launched = Result<(u64, u64), Detail>;
+
+/// A launcher of the `crash` program from the sealed boot-image VMO, for the tests that start many of it: every child maps the one copy of the text
+/// and read-only data (DL4), where a start from `IMAGE`, the suite's own unsealed copy, copies them into each child's job. Returns `launch_image_in`
+/// with `(arg, job)`.
+fn boot_crash() -> Result<impl Fn(u64, u64) -> Launched, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/crash")?;
+    let source = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
+    let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the image"))?;
+    let parsed =
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    Ok(move |arg, job| {
+        start_child(arg, job, &|_| Ok(()), &|proc| {
+            rt::spawn::map_image_src(proc, &parsed, &source, job).map_err(map_failed)
+        })
+    })
+}
+
+/// Make a process in `job` (0: our own), have `map` load its program (returning the entry point and stack top) and start it with `arg`.
+fn start_child(
+    arg: u64,
+    job: u64,
+    before_start: &dyn Fn(u64) -> Result<(), Detail>,
+    map: &dyn Fn(u64) -> Result<(u64, u64), Detail>,
+) -> Result<(u64, u64), Detail> {
     let proc = if job == 0 {
         proc_create()?
     } else {
@@ -14222,11 +14483,7 @@ fn launch_image_with(
     // (a launch that fails after the process is made closes it, so that the never-started process is torn down and its job is not left holding
     // it: T308, a job's NO_PROCESSES)
     let started = (|| {
-        let (entry, stack_top) = rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
-            d
-        })?;
+        let (entry, stack_top) = map(proc)?;
         before_start(proc)?;
         let (mine, theirs) = channel()?;
         if let Err(d) = ok(
@@ -17715,7 +17972,7 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
-/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (256) at a
+/// The teardown of a process that never started, which its kill leaves to the teardown worker (OLF3), closes its handles `TEARDOWN_HANDLES` (32) at a
 /// time, a preemption point between two (T206, KW1): `debug_stat` 379 counts them.
 fn process_kill_takes_windows_in_slices() -> Outcome {
     const HANDLES: u64 = 4096;
@@ -17739,9 +17996,39 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
     ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
     wait_ended(p, 3000)?;
     let got = sys::debug_stat(379).wrapping_sub(before);
-    at_least_between_slices("process_kill (teardown)", got, HANDLES, 256)?;
+    at_least_between_slices("process_kill (teardown)", got, HANDLES, 32)?;
     sys::handle_close(p);
     sys::handle_close(e);
+    Ok(())
+}
+
+/// T284: a process's handle table of 100,000 handles has tens of directory blocks, retired after the teardown's last payment. They go back before the
+/// process is declared over: no other hart can empty the tearing hart's epoch bag, which may reach no safe point again for as long as it runs one
+/// compute-bound thread. `debug_stat` 460: what the last teardown's drain left in the bag it drained, counted by the drain itself (without a drain there is no
+/// figure; a drain that reclaims nothing leaves one item per block). The process killed here never ran, so the teardown worker, pinned to one hart, ends it.
+fn a_dead_processs_handle_blocks_leave_the_bag_before_terminated() -> Outcome {
+    const HANDLES: usize = 100_000;
+    let (of, dups) = handles_of_a_few_objects(HANDLES)?;
+    let p = proc_create()?;
+    let src = me()?;
+    let r = sys::process_clone_handles(src, p);
+    for d in dups {
+        sys::handle_close(d);
+    }
+    sys::handle_close(src);
+    for h in of {
+        sys::handle_close(h);
+    }
+    ok(r, "copy the table into the new process")?;
+    ensure_eq!(
+        st(sys::process_kill(p, 1)),
+        Some(S::Ok),
+        "kill the unstarted process"
+    );
+    wait_ended(p, 30_000)?;
+    let left = sys::debug_stat(460);
+    ensure!(left <= 8, "{left} items left in the bag at TERMINATED");
+    sys::handle_close(p);
     Ok(())
 }
 
@@ -24039,6 +24326,22 @@ fn a_failed_exec_changes_nothing() -> Outcome {
     exec_case("failed")
 }
 
+/// SGN9: a child that ends while its parent is in an `exec` that fails is reported once, to a sleeping `waitpid` and as one `SIGCHLD`.
+fn a_child_that_ends_during_a_failed_exec_is_reported_once() -> Outcome {
+    exec_case("ending")
+}
+
+/// And with no process server.
+fn a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/exec.expected");
+    let mut want = Vec::new();
+    for line in WANT.lines().filter(|l| l.starts_with("ending:")) {
+        want.extend_from_slice(line.as_bytes());
+        want.push(b'\n');
+    }
+    exec_run("ending-bare", &want)
+}
+
 fn a_vfork_child_that_execs_leaves_its_parent_running() -> Outcome {
     exec_case("vfork")
 }
@@ -25398,6 +25701,73 @@ fn ends_with(job: &[Registered], code: i64) -> Outcome {
 fn alive(job: &[Registered]) -> bool {
     job.iter()
         .all(|p| sys::object_wait(p.process, sig::TERMINATED, 0).status != 0)
+}
+
+/// USER-VIEW-SPEC job control (and Linux): the terminal's signals go to every process of the foreground group, one whose parent has ended among
+/// them, and to none of a group behind it.
+fn the_terminals_signals_reach_a_process_whose_parent_has_ended() -> Outcome {
+    let t = Terminal::start()?;
+    let mut said = Vec::new();
+    let mut orphan = |name: &[u8]| -> Result<(u32, u32), Detail> {
+        let leader = t.program(&[b"orphan", name])?;
+        wait_signal(leader.process, sig::TERMINATED, 5000, "the leader ended")?;
+        let mut want = name.to_vec();
+        want.extend_from_slice(b" orphan ");
+        t.hears(&mut said, &want)?;
+        t.hears(&mut said, b"ready\r\n")?;
+        let at = said
+            .windows(want.len())
+            .position(|w| w == want)
+            .unwrap_or(0)
+            + want.len();
+        let pid = said[at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+        said.clear();
+        Ok((leader.pid, pid))
+    };
+    let (_, behind) = orphan(b"behind")?;
+    let (group, front) = orphan(b"front")?;
+    // (the hang-up signals the session's leader too: it ignores it, or nothing is left to ask about the orphans with)
+    rt::pid::sets(t.leader.conn, 0, 1 << (22 - 1) | 1, 0).map_err(|e| pid_err(e, line!()))?;
+    let there = |pid| rt::pid::signal(t.leader.conn, pid, 0).is_ok();
+    ensure!(there(behind) && there(front), "both orphans run");
+    rt::pid::tcsetpgrp(t.leader.conn, group, false).map_err(|e| pid_err(e, line!()))?;
+    let mut said = Vec::new();
+    t.type_byte(0x03)?;
+    t.hears(&mut said, b"front orphan got INT")?;
+    let m = proto::console::term::encode(7002, proto::console::term::OP_HANGUP).unwrap();
+    ensure_eq!(
+        st(sys::channel_write(
+            t.term,
+            m.as_ptr(),
+            m.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the hang-up"
+    );
+    let until = sys::clock_get() + 5000;
+    while there(front) && sys::clock_get() < until {
+        nap(20)?;
+    }
+    ensure!(
+        !there(front),
+        "the hang-up ended the orphan in the foreground"
+    );
+    nap(200)?;
+    ensure!(there(behind), "and not the one behind");
+    ensure!(
+        !said.windows(6).any(|w| w == b"behind"),
+        "which heard nothing"
+    );
+    rt::pid::signal(t.leader.conn, behind, 9).map_err(|e| pid_err(e, line!()))?;
+    for h in [t.serial, t.ctl, t.term] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }
 
 /// SGN10: the console server holds no process handle and needs none. Whatever handle a message brings it is closed, the retired foreground-set
@@ -32406,9 +32776,11 @@ fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guard = KillOnDrop(j);
     let mut kids = Vec::new();
+    // (from the sealed boot image, which is one copy of the text for the 200: from `IMAGE` each had its own, and this was the fullest moment of its boot)
+    let crash = boot_crash()?;
     for _ in 0..KIDS {
         // (crash mode 16: the only thread blocks in a wait for ever)
-        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
+        let (p, m) = crash(16, j)?;
         sys::handle_close(m);
         kids.push(p);
     }
@@ -35261,9 +35633,11 @@ fn a_thread_hog_cannot_exhaust_the_kernel() -> Outcome {
 fn hog_children() -> Outcome {
     let mut ps = [0u64; 40];
     let mut n = 0;
+    // (from the sealed boot image: the limit tested is on threads, not on the memory forty copies of the text would take)
+    let crash = boot_crash()?;
     while n < ps.len() {
         // once the system-wide thread limit is reached a start is refused with NO_MEMORY
-        match launch(21) {
+        match crash(21, 0) {
             Ok((h, _m)) => ps[n] = h,
             Err(_) => break,
         }
@@ -36179,6 +36553,14 @@ fn closing_handles_early_and_kill_on_close() -> Outcome {
     let r = sys::object_wait(mine, sig::PEER_CLOSED, sys::clock_get() + 1000);
     ensure_eq!(r.status, 0, "the child is gone");
     for &t in &ts[4..] {
+        // (the channel closes early in the teardown, and the last thread is TERMINATED with the process, after it: HR2. The process's handle is gone, so
+        // the thread's own end is what there is to wait for)
+        wait_signal(
+            t,
+            sig::TERMINATED,
+            1000,
+            "a thread of the killed child ended",
+        )?;
         thread_ended_with(t, -2000)?;
     }
     Ok(())
@@ -39066,8 +39448,26 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     )?;
     let r = sys::port_wait(p, 0);
     ensure_eq!(r.status, 0, "both bindings are ready");
-    // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again
-    ok(sys::handle_close(ev), "close the first handle")?;
+    // the first handle goes: its binding goes with it, and only the duplicate's key (2) is ever reported again. (HR2: this close is finished on the
+    // full path, over a section of its own; see `with_the_harts_buffers_taken`)
+    let ev = core::cell::Cell::new(ev);
+    with_the_harts_buffers_taken(
+        &mut || ok(sys::handle_close(ev.get()), "close the first handle").map(drop),
+        &mut || {
+            ev.set(
+                ok(
+                    sys::handle_duplicate(dup, Rights::SAME.0),
+                    "duplicate again",
+                )?
+                .a1 as u64,
+            );
+            ok(
+                sys::port_bind(p, ev.get(), 1 << 24, 1),
+                "bind through the new handle",
+            )?;
+            Ok(())
+        },
+    )?;
     for _ in 0..4 {
         let r = sys::port_wait(p, 0);
         ensure!(
@@ -39080,6 +39480,109 @@ fn a_binding_ends_with_the_handle_it_was_made_through() -> Outcome {
     ok(sys::handle_close(dup), "close the duplicate")?;
     let r = sys::port_wait(p, sys::clock_get() + 20);
     ensure_eq!(st(r), Some(S::TimedOut), "no binding is left");
+    a_call_goes_on_after_its_send_was_finished_in_full(p)
+}
+
+/// HR2: `send` is a hot call that its own end hands to the full path, over a section of its own. That end may switch, and another thread then takes
+/// the buffers this hart kept for the call's answer: `debug_stat` 461 takes them every time, once for an armed thread (debug kernels: else it does
+/// nothing and `send` runs once). A call that fell back before it was sent hot (memory pressure, a moved attention word, a pending interrupt:
+/// `debug_stat` 339 moved) does not get there: `again` sets the same state up afresh and it is sent once more, a few times at most.
+fn with_the_harts_buffers_taken(
+    send: &mut dyn FnMut() -> Result<(), Detail>,
+    again: &mut dyn FnMut() -> Result<(), Detail>,
+) -> Result<(), Detail> {
+    for _ in 0..8 {
+        let lost = sys::debug_stat(461);
+        let fell = sys::debug_stat(339);
+        let armed = sys::debug_stat2(461, 1);
+        let sent = send();
+        sys::debug_stat2(461, 2);
+        sent?;
+        if sys::debug_stat(461) == lost + armed {
+            return Ok(());
+        }
+        ensure!(
+            sys::debug_stat(339) != fell,
+            "the call ran hot and was not finished on the full path"
+        );
+        again()?;
+    }
+    ensure!(false, "no close or call stayed on the hot path in 8 tries");
+    Ok(())
+}
+
+/// The server of [`a_call_goes_on_after_its_send_was_finished_in_full`], on the channel end in [`ACT_B`]: each request's handle is closed and the
+/// request answered with the event in [`INTR_H`] duplicated.
+extern "C" fn takes_one_handle_answers_one(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let event = INTR_H.load(Ordering::SeqCst);
+    let mut request = [0u8; 8];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut got = [0u64; 1];
+        let read = sys::channel_read(b, request.as_mut_ptr(), 8, got.as_mut_ptr(), 1);
+        if read.status != 0 {
+            break;
+        }
+        sys::handle_close(got[0]);
+        let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
+        sys::channel_reply(b, read.a3 as u64, request.as_ptr(), read.a1, h.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2: a `channel_call` that moves a handle a binding was made through is finished on the full path as it sends, and the call goes on: it waits for
+/// its reply, which carries a handle, and ends its record, over buffers its hart no longer had (`port`: any port of the caller's).
+fn a_call_goes_on_after_its_send_was_finished_in_full(port: u64) -> Outcome {
+    let (a, b) = channel()?;
+    let answer = event()?;
+    ACT_B.store(b, Ordering::SeqCst);
+    INTR_H.store(answer, Ordering::SeqCst);
+    let t = new_thread(takes_one_handle_answers_one, 0)?;
+    let moved = core::cell::Cell::new(0u64);
+    let bind = || -> Result<(), Detail> {
+        let e = event()?;
+        ok(
+            sys::port_bind(port, e, 1 << 26, 3),
+            "bind the handle to send",
+        )?;
+        moved.set(e);
+        Ok(())
+    };
+    bind()?;
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    with_the_harts_buffers_taken(
+        &mut || {
+            let req = 7u32.to_le_bytes();
+            let h = [moved.get()];
+            let args = CallArgs {
+                req_bytes: req.as_ptr() as u64,
+                req_handles: h.as_ptr() as u64,
+                req_nbytes: 4,
+                req_nhandles: 1,
+                rep_bytes: reply.as_mut_ptr() as u64,
+                rep_handles: got.as_mut_ptr() as u64,
+                rep_max_bytes: 8,
+                rep_max_handles: 1,
+                deadline: sys::clock_get() + 5000,
+            };
+            let r = sys::channel_call(a, &args);
+            ensure_eq!(st(r), Some(S::Ok), "the call is answered");
+            ensure_eq!((r.a1, reply[..4] == req), (4, true), "the reply's bytes");
+            ok(sys::handle_close(got[0]), "the reply's handle arrived")?;
+            Ok(())
+        },
+        &mut || bind(),
+    )?;
+    ok(sys::handle_close(a), "close the caller's end")?;
+    ok(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000),
+        "the server ends",
+    )?;
+    sys::handle_close(t);
+    sys::handle_close(b);
+    sys::handle_close(answer);
     Ok(())
 }
 
@@ -46312,6 +46815,200 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
     Ok(())
 }
 
+/// The byte of `ctest stdiojump`'s files at `i`.
+fn jump_at(i: usize) -> u8 {
+    (i * 7 + i / 251) as u8
+}
+
+/// T52: a stream call left by `siglongjmp` while it waits at a file server's pager, part of it moved: what was written is not written again,
+/// and what was read into the stream's buffer is not lost (`ctest stdiojump`). The suite is the server: it gives the first page, and the second
+/// only once the program says it has jumped.
+fn a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once() -> Outcome {
+    for reading in [false, true] {
+        let (_p, _root, bi) = start_memfsd()?;
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        let src = ok(sys::vmo_create_flags(1, 0, 0), "vmo_create")?.a1 as u64;
+        let (v, way, fdnum) = if reading {
+            let v = ok(
+                sys::pager_create_vmo(pager, 0x2727, 2 * 4096, 0),
+                "pager_create_vmo",
+            )?
+            .a1 as u64;
+            (v, fdbundle::flags::FILE_READ, 3u32)
+        } else {
+            let v = ok(
+                sys::vmo_create_flags(16, 0, rt::abi::vmo_flags::RESIZABLE),
+                "vmo_create",
+            )?
+            .a1 as u64;
+            ok(sys::vmo_set_content_size(v, 0), "the content size")?;
+            ok(sys::pager_attach_grants(pager, v, 0x2727), "attach")?;
+            (v, fdbundle::flags::FILE_WRITE, 2u32)
+        };
+        // (the source of the pages the pager supplies to a reader)
+        let supply = |page: usize| -> Result<(), Detail> {
+            let mut b = [0u8; 4096];
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = jump_at(page * 4096 + i);
+            }
+            ok(sys::vmo_write(src, 0, b.as_ptr(), 4096), "the source")?;
+            ok(
+                sys::pager_supply(pager, v, (page * 4096) as u64, 4096, src, 0),
+                "supply",
+            )?;
+            Ok(())
+        };
+        if reading {
+            supply(0)?;
+        }
+        let f = ok(
+            sys::file_create(v, u64::from(Rights::SAME.0), 0),
+            "file_create",
+        )?
+        .a1 as u64;
+        let sflags = if reading {
+            rt::abi::stream::READ
+        } else {
+            rt::abi::stream::WRITE
+        };
+        let client = ok(sys::stream_create(f, sflags, 0, 0), "stream_create")?.a1 as u64;
+        sys::handle_close(f);
+        let dummy = ok(sys::channel_create(), "channel_create")?;
+        let (out_mine, out_theirs) = socket()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let mut w = fdbundle::Writer::new();
+        w.description(
+            0,
+            &[1],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[out_theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        w.description(
+            way,
+            &[fdnum],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[dummy.a1 as u64, client],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let bundle = bundle_channel(w)?;
+        let what: &[u8] = if reading { b"read" } else { b"write" };
+        let s = Startup::with(
+            &[b"ctest", b"stdiojump", what],
+            &[],
+            &[],
+            &[(Role::Descriptors, 0)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn(&bytes, &[bundle])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        // (a writer's first page is asked for by the write before the stream's)
+        if !reading {
+            ensure!(
+                sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000).status == 0,
+                "the first request"
+            );
+            let (_, o, _, _) = pager_request(ch)?;
+            ensure_eq!(o, 0, "for the first page");
+            ok(sys::pager_grant(pager, v, 0, 4096), "the first page")?;
+            // (the flush: the second page given, the third refused, so that its first call ends short with 192 bytes moved, as
+            // `ctest bigwrite2`'s does; the call after it waits for an answer)
+            for part in 0..2 {
+                ensure!(
+                    sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000).status == 0,
+                    "the flush's request"
+                );
+                let (_, o, l, _) = pager_request(ch)?;
+                if part == 0 {
+                    ok(sys::pager_grant(pager, v, 4096, 4096), "the second page")?;
+                } else {
+                    ensure_eq!(o, 8192, "then the third");
+                    ok(
+                        sys::pager_fail_grant(pager, v, o, l, S::Quota as i32),
+                        "refused",
+                    )?;
+                }
+            }
+        }
+        // (the second page is owed until the program has jumped out of its wait for it)
+        let mut jumped = [0u8; 1];
+        ensure!(
+            sys::object_wait(out_mine, sig::READABLE, sys::clock_get() + 10_000).status == 0,
+            "the program says it jumped"
+        );
+        ensure_eq!(
+            rt::io::read(out_mine, &mut jumped).ok(),
+            Some(1),
+            "one byte"
+        );
+        ensure_eq!(jumped[0], b'j', "the jump");
+        if reading {
+            supply(1)?;
+        } else {
+            ok(sys::pager_grant(pager, v, 8192, 4096), "the third page")?;
+        }
+        wait_ended(child, 30_000)?;
+        let code = sys::process_exit_code(child).a1 as i64;
+        sys::handle_close(child);
+        ensure_eq!(code, 0, "ctest stdiojump");
+        if !reading {
+            let rd = ok(
+                sys::stream_create(v, rt::abi::stream::READ, 0, 0),
+                "a reader",
+            )?
+            .a1 as u64;
+            let end = ok(
+                sys::stream_seek(rd, rt::abi::stream::SEEK_END, 0),
+                "its end",
+            )?
+            .a1;
+            ensure_eq!(end, 9000, "each byte of the file written once");
+            ok(
+                sys::stream_seek(rd, rt::abi::stream::SEEK_SET, 0),
+                "its start",
+            )?;
+            let mut got = vec![0u8; 9000];
+            let mut n = 0;
+            while n < got.len() {
+                let r = rt::rpc::stream_xfer(
+                    rd,
+                    false,
+                    got[n..].as_mut_ptr(),
+                    got.len() - n,
+                    rt::abi::stream::AT_SEEK,
+                );
+                ensure!(r.status == 0 && r.a1 != 0, "the file is read back");
+                n += r.a1;
+            }
+            ensure!(
+                got.iter().enumerate().all(|(i, &b)| b
+                    == if (4000..8000).contains(&i) {
+                        0
+                    } else {
+                        jump_at(i)
+                    }),
+                "every byte in its place"
+            );
+            sys::handle_close(rd);
+        }
+        for h in [out_mine, v, src, pager, ch] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
 /// STR9: a write to a file of `/tmp` is one system call at any offset (a stream's write: the VMO is the file, and a write past what the file was allowed to hold asks the
 /// server's pager inside the same call, so the caller sees no second call and no message), whatever the gap before it; a file read back with the same calls has the bytes, the
 /// connection's `READ`, `WRITE` and `APPEND` are refused (a server that gave a stream refuses them), and the length memfsd answers is the one the writes made.
@@ -50296,7 +50993,31 @@ fn collector_phases(before: u64) -> Outcome {
         rounds >= 1 && after <= before + 48,
         "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
     );
-    // B: no room, garbage in it. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+    // B: no room, garbage in it
+    short_of_room_with_garbage(before)?;
+    // C: live objects fill the cap
+    let mut held = Closing(Vec::new());
+    while let Ok(e) = event() {
+        held.0.push(e);
+    }
+    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
+    let r = sys::channel_create();
+    ensure!(
+        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
+        "a creation at a cap full of live objects answered {}",
+        r.status
+    );
+    ensure!(
+        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
+        "a refusal took {} passes",
+        sys::debug_stat(324) - e0
+    );
+    Ok(())
+}
+
+/// Fill the object cap (`before` + 600) with cycles of channels and make a creation that is short of room: it lends a slice of the collector's pass and is
+/// served. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+fn short_of_room_with_garbage(before: u64) -> Outcome {
     let mut attempts = 0;
     let (live, c321, c323, c324, made) = loop {
         attempts += 1;
@@ -50355,24 +51076,114 @@ fn collector_phases(before: u64) -> Outcome {
         "the garbage {made} rounds made was not freed ({} live from {live})",
         sys::debug_stat(325)
     );
-    // C: live objects fill the cap
-    let mut held = Closing(Vec::new());
-    while let Ok(e) = event() {
-        held.0.push(e);
-    }
-    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
-    let r = sys::channel_create();
+    Ok(())
+}
+
+/// HR2 (OD516): a creation that is short of room lends a slice of the collector's work and pays what the slice destroyed **on its own section**. A thread
+/// is charged for one: a debug kernel stops at a take of a second.
+fn a_creation_short_of_room_takes_no_second_section() -> Outcome {
+    settle_collector()?;
+    let old_cap = sys::debug_stat2(327, 0);
+    let before = sys::debug_stat(325);
     ensure!(
-        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
-        "a creation at a cap full of live objects answered {}",
-        r.status
+        sys::debug_stat2(327, before + 600) == old_cap,
+        "the object cap was not lowered"
     );
+    // (323: the slices the creations ran. The collector's thread may do a round's work first: several rounds)
+    let slices = sys::debug_stat(323);
+    let mut r = Ok(());
+    for _ in 0..8 {
+        r = short_of_room_with_garbage(before);
+        if r.is_err() {
+            break;
+        }
+    }
+    sys::debug_stat2(327, old_cap);
+    r?;
     ensure!(
-        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
-        "a refusal took {} passes",
-        sys::debug_stat(324) - e0
+        sys::debug_stat(323) > slices,
+        "no creation ran a slice of the pass itself"
     );
     Ok(())
+}
+
+static HR2_SERVED: AtomicU32 = AtomicU32::new(0);
+
+/// Answers one request on the channel end `arg` with an event, after the caller has gone to sleep.
+extern "C" fn hr2_reply_server(arg: usize) -> ! {
+    let ch = arg as u64;
+    let mut buf = [0u8; 8];
+    if sys::object_wait(ch, sig::READABLE, u64::MAX).status == 0 {
+        let request = sys::channel_read(ch, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        nap_ticks(8);
+        if let Ok(e) = event() {
+            if sys::channel_reply(ch, request.a3 as u64, b"yes!".as_ptr(), 4, &e, 1).status == 0 {
+                HR2_SERVED.store(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// HR2 (OD516): a `channel_call` pays, on the section it holds, what the reap of a dead peer leaves (a job's exception channel whose user end closed,
+/// with a VMO's handle queued at its kernel end, which the reap releases). `nth` 1: the reap is met where the request has been sent, on the section of the send.
+/// `nth` 2: it is left there and met where the reply, which carries a handle, moves the call from its thread's own section to a full one. A thread is
+/// charged for one section: a debug kernel stops at a take of a second. (`debug_stat` 456 leaves the reap to that place, `fault-alloc` kernels; 444 sends
+/// the call by the full path.)
+fn call_meets_a_reap(nth: u64) -> Outcome {
+    if sweep_stat(203, 0) == 0 {
+        println!("suite: skipped, no reap left to a call without a fault-alloc kernel");
+        return Ok(());
+    }
+    let j = ok(sys::job_create(root_job()?, &OPEN_LIMITS), "job_create")?.a1 as u64;
+    let (client, server) = channel()?;
+    HR2_SERVED.store(0, Ordering::SeqCst);
+    let t = new_thread(hr2_reply_server, server as usize)?;
+    let exc = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+    // (a VMO's only handle: its release leaves the reaping thread something to pay, as an event's does not)
+    let held = vmo(1)?;
+    ensure_eq!(
+        st(sys::channel_write(exc, b"q".as_ptr(), 1, &held, 1)),
+        Some(S::Ok),
+        "a handle queued at the kernel's end"
+    );
+    let full_path = sys::debug_stat2(444, 1) == 0;
+    let armed = sys::debug_stat2(456, nth);
+    sys::handle_close(exc);
+    let mut reply = [0u8; 8];
+    let mut got = [0u64; 1];
+    let args = CallArgs {
+        req_bytes: b"ping".as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: 8,
+        rep_max_handles: 1,
+        deadline: sys::clock_get() + 5_000_000_000,
+    };
+    let r = sys::channel_call(client, &args);
+    let made = sys::debug_stat2(456, 0);
+    sys::debug_stat2(444, 0);
+    ensure_eq!(st(r), Some(S::Ok), "the call");
+    wait_signal(t, sig::TERMINATED, SLOW_MS, "the server ended")?;
+    ensure_eq!(HR2_SERVED.load(Ordering::SeqCst), 1, "the reply was sent");
+    if full_path && armed != u64::MAX {
+        ensure_eq!(made, 1, "the call met the reap while it held a section");
+    }
+    for h in [t, got[0], client, server, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+fn a_call_that_reaps_at_its_send_takes_no_second_section() -> Outcome {
+    call_meets_a_reap(1)
+}
+
+fn a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section() -> Outcome {
+    call_meets_a_reap(2)
 }
 
 /// Wait (bounded) for the collector to have no pass running or asked for and for the dying lists to owe nothing: the leak oracle of ORG1 (`debug_stat` 326, the
@@ -67004,6 +67815,29 @@ const RT_BOUND_US: u64 = 4_000;
 /// The negative control's own bound (an equal-priority probe must be later than this): its windows are covered only by a pause later
 /// than it, as the kernel twin's (`the_latency_test_can_fail`).
 const RT_CONTROL_BOUND_US: u64 = 6_000;
+/// The most windows the probe looks at when it is looking for one thing to happen (the two negative controls).
+const RT_CONTROL_WINDOWS: u32 = 200;
+/// The planted control's probe (T284): it judges windows until this many kept ones were made late by the kernel's hold, as many as
+/// the check's bound needs (the second worst), no further apart than the check's own window of kept samples.
+const RT_PLANTED_WANTED: u32 = 2;
+const RT_SAMPLES: u32 = 30;
+static RT_PLANTED: AtomicU32 = AtomicU32::new(0);
+/// What the planted probe found: the kept windows the hold made late, and the windows judged.
+static RT_HELD_LATE: AtomicU32 = AtomicU32::new(0);
+static RT_KEPT: AtomicU32 = AtomicU32::new(0);
+
+/// When the kernel's last planted hold ended (`debug_stat` 454, the `clock_ns` clock; 0: none).
+fn plant_ended_ns() -> u64 {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [rt::debug::handle() as usize, 454, 0, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
+    }
+}
 
 /// The pause detector (T284, `debug_stat` 216): whether a pause of the host covered the window since `since_ns` (the `clock_ns` clock) for
 /// a test whose bound is `bound_us` (two harts took a timer interrupt more than that late inside it), as (hart, microseconds late) of the
@@ -67103,15 +67937,26 @@ extern "C" fn rt_probe(_: usize) -> ! {
     // by a slice: a covered window is no evidence either way and three in a row only that the host was busy, so the control keeps
     // looking, for at most 200 windows, and stops at the first kept window past its bound, as the kernel twin does)
     let control = RT_PROBE_PRIO.load(Ordering::SeqCst) != 40;
+    // (T284: the planted control asks only whether the detector keeps a window that the kernel's hold made late. A covered window
+    // is no evidence either way, as for the control above; and only a hold that the kernel says ended more than the bound after
+    // the deadline counts, so no lateness of the host's own can satisfy it)
+    let planted = RT_PLANTED.load(Ordering::SeqCst) != 0;
+    let mut held_late = 0;
+    let mut last_held_at = 0; // the kept window, counted from 1, that the hold last made late
     let mut windows = 0;
-    while kept < 30 {
+    while if planted {
+        held_late < RT_PLANTED_WANTED && windows < RT_CONTROL_WINDOWS
+    } else {
+        kept < RT_SAMPLES
+    } {
         windows += 1;
         let start = sys::clock_ns();
         let target = sys::clock_get() + 3; // milliseconds: the wait's own unit
         sys::object_wait(gate, 1 << 24, target);
         // (the same clock before and after, in nanoseconds: the time counter has another origin, the firmware's start)
-        let late = sys::clock_ns().saturating_sub(target * 1_000_000);
-        let late = late / 1000; // microseconds
+        let end = sys::clock_ns();
+        let target_ns = target * 1_000_000;
+        let late = end.saturating_sub(target_ns) / 1000; // microseconds
         let bound = if control {
             RT_CONTROL_BOUND_US
         } else {
@@ -67123,7 +67968,8 @@ extern "C" fn rt_probe(_: usize) -> ! {
             if worst_pause & ((1 << 48) - 1) < us {
                 worst_pause = (h << 48) | us;
             }
-            if in_a_row >= 3 && !(control && windows < 200) {
+            // (the planted control never gives up: the loop's own limit ends it, and its message says what it saw)
+            if in_a_row >= 3 && !planted && !(control && windows < RT_CONTROL_WINDOWS) {
                 RT_GAVE_UP.store((h << 48) | us, Ordering::SeqCst);
                 break;
             }
@@ -67132,6 +67978,19 @@ extern "C" fn rt_probe(_: usize) -> ! {
         }
         in_a_row = 0;
         kept += 1;
+        if planted {
+            // (the probe is pinned to the held hart: a hold that ended this long after the deadline kept the wake from it)
+            let ended = plant_ended_ns();
+            if ended >= target_ns + bound * 1000 && ended <= end && late > bound {
+                // (two that the check itself would have seen: both among 30 kept samples)
+                held_late = if last_held_at != 0 && kept - last_held_at < RT_SAMPLES {
+                    RT_PLANTED_WANTED
+                } else {
+                    1
+                };
+                last_held_at = kept;
+            }
+        }
         if late > bound && !control {
             // (what the record of late interrupts does not show: the harts' time without their timers inside this window, stops
             // shorter than the bound included)
@@ -67150,6 +68009,8 @@ extern "C" fn rt_probe(_: usize) -> ! {
             break;
         }
     }
+    RT_HELD_LATE.store(held_late, Ordering::SeqCst);
+    RT_KEPT.store(kept, Ordering::SeqCst);
     RT_RETAKEN.store(retaken, Ordering::SeqCst);
     RT_WORST_PAUSE.store(worst_pause, Ordering::SeqCst);
     RT_SECOND_LATE_US.store(second, Ordering::SeqCst);
@@ -67177,6 +68038,7 @@ fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let harts = job_use(root_job()?, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
+    RT_PLANTED.store(u32::from(plant), Ordering::SeqCst);
     RT_WORST_LATE_US.store(u64::MAX, Ordering::SeqCst);
     RT_GAVE_UP.store(0, Ordering::SeqCst);
     // (T284: every hart keeps a timer deadline near while the probe measures, so a pause of the host makes one late wherever it lands;
@@ -67213,7 +68075,7 @@ fn worst_lateness_us(prio: u32, plant: bool) -> Result<(u64, u64), Detail> {
     let gave_up = RT_GAVE_UP.load(Ordering::SeqCst);
     ensure!(
         gave_up == 0,
-        "host pause: three windows in a row were covered by a pause (the last: a timer interrupt {} us late on hart {}), so the probe could not measure the scheduler",
+        "not judged: host pause: three windows in a row were covered by a pause (the last: a timer interrupt {} us late on hart {}), so the probe could not measure the scheduler",
         gave_up & ((1 << 48) - 1),
         gave_up >> 48
     );
@@ -67244,31 +68106,35 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
 }
 
 /// The control of the pause detector's side of the check above: the kernel holding the probe's hart, again and again, fails the bound
-/// with no window excused. A try that a real pause of the host touched is made again, at most five times.
+/// in windows that the detector keeps. It judges windows one by one (a covered one is no evidence either way) until two kept windows,
+/// no more than 30 kept ones apart, were made late by the hold itself (OD509).
 fn the_real_time_latency_check_fails_when_the_kernel_is_late() -> Outcome {
     // (with one hart the detector counts that hart alone as a pause, and there is no other to send the hold from; a kernel that
     // plants nothing has no control)
     if job_use(root_job()?, R::Processors)?.0 < 2 || plant_delay(0, 0) == 0 {
         return Ok(());
     }
-    let mut last = (0, 0);
-    let mut gave_up = 0;
-    for _ in 0..5 {
-        match worst_lateness_us(40, true) {
-            Ok((_, second)) => {
-                let retaken = RT_RETAKEN.load(Ordering::SeqCst);
-                if second > RT_BOUND_US && retaken == 0 {
-                    return Ok(());
-                }
-                last = (second, retaken);
-            }
-            Err(_) => gave_up += 1,
-        }
-    }
-    let (second, retaken) = last;
-    Err(detail(&alloc::format!(
-        "a hart held 10 ms in every 14 by the kernel never failed the latency bound with no window excused (last: second worst {second} us, {retaken} windows taken again; {gave_up} tries ended early)"
-    )))
+    let (_, second) = worst_lateness_us(40, true)?;
+    let held = RT_HELD_LATE.load(Ordering::SeqCst);
+    // (said on a pass too: a detector that came to excuse more would show in the windows judged)
+    println!(
+        "planted control: {} windows kept, {} taken again",
+        RT_KEPT.load(Ordering::SeqCst),
+        RT_RETAKEN.load(Ordering::SeqCst)
+    );
+    ensure!(
+        held >= RT_PLANTED_WANTED && second > RT_BOUND_US,
+        "{}a hart held 10 ms in every 14 by the kernel did not fail the latency bound: {held} of the {RT_PLANTED_WANTED} windows wanted were made late by the hold and kept, of {} kept (second worst {second} us){}",
+        // (too few windows for the check itself to have said anything: not a verdict on the kernel or the detector)
+        if RT_KEPT.load(Ordering::SeqCst) < RT_SAMPLES {
+            "not judged: "
+        } else {
+            ""
+        },
+        RT_KEPT.load(Ordering::SeqCst),
+        rt_pauses_said()
+    );
+    Ok(())
 }
 
 // --- Timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) ---------------------------------------------------------
@@ -69860,6 +70726,109 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     Ok(())
 }
 
+/// HR2 (INVARIANTS J15): a thread's charge is back when a waiter on its TERMINATED wakes. A program at its job's thread limit makes a thread, waits for
+/// it and makes the next, 2,000 times, and none is refused.
+fn a_thread_joined_at_its_jobs_limit_can_be_made_again() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, 2, u64::MAX)?;
+    let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 177, j)?;
+    wait_ended(p, SLOW_MS)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "the round a create was refused in, after a join"
+    );
+    job_settled(j, R::Threads, 0)?;
+    for h in [p, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// HR2 (INVARIANTS J15): the threads that have given their charge back and not ended are at most one a hart, however many end at once (a debug kernel
+/// also stops if one is switched out; `debug_stat` 457 is the most there have been).
+fn threads_that_end_together_are_uncharged_one_a_hart_at_most() -> Outcome {
+    const N: usize = 64;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    let gate = event()?;
+    let mut ts = Vec::new();
+    for _ in 0..N {
+        ts.push(new_thread(worker_wait_event, gate as usize)?);
+    }
+    ok(sys::object_signal(gate, 0, 1 << 24), "open the gate")?;
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "a thread ended")?;
+        sys::handle_close(t);
+    }
+    sys::handle_close(gate);
+    let peak = sys::debug_stat(457);
+    if peak == 0 {
+        println!("suite: skipped, no count of uncharged threads in a release kernel");
+        return Ok(());
+    }
+    ensure!(peak <= harts, "more uncharged threads at once than harts");
+    Ok(())
+}
+
+/// HR2 (OF2, the subject-gone rule): a thread is gone for its CPU clock from before its end pays and tears down, though it is TERMINATED only after: a
+/// timer set on it meanwhile fires in the call, not never.
+fn a_cpu_timer_set_on_an_ending_thread_fires() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    let (p, mine) = launch(178)?;
+    wait_signal(mine, sig::READABLE, SLOW_MS, "the child's thread handle")?;
+    let mut word = [0u8; 1];
+    let mut th = [0u64; 1];
+    let read = sys::channel_read(mine, word.as_mut_ptr(), 1, th.as_mut_ptr(), 1);
+    ensure_eq!(read.status, 0, "read the child's handle");
+    // (the child's end of this channel closes in the teardown's first slice)
+    wait_signal(mine, sig::PEER_CLOSED, SLOW_MS, "the teardown has begun")?;
+    let far = thread_cpu(th[0])? + 3_600_000_000_000;
+    let t = cpu_timer(CLOCK_THREAD_CPU, th[0], far)?;
+    wait_signal(
+        t,
+        sig::SIGNALED,
+        20_000,
+        "a timer on an ending thread's CPU clock fired",
+    )?;
+    wait_ended(p, SLOW_MS)?;
+    for h in [t, th[0], p, mine] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// HR2 (SYSCALLS.md `object_get_info`, THREAD): a thread's CPU time, read over and over while it ends, never goes down: the figure read of a live thread
+/// is never above the final one.
+fn a_threads_cpu_time_never_steps_back_as_it_ends() -> Outcome {
+    for round in 0..300 {
+        let t = new_thread(cpu_clock_ends_at_once, 0)?;
+        let mut last = 0;
+        loop {
+            let now = thread_cpu(t)?;
+            ensure!(
+                now >= last,
+                "round {round}: the CPU time went from {last} to {now}"
+            );
+            last = now;
+            if ex1_signals(t) & sig::TERMINATED != 0 {
+                break;
+            }
+        }
+        let end = thread_cpu(t)?;
+        ensure!(
+            end >= last,
+            "round {round}: the final CPU time {end} is below {last}"
+        );
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
+extern "C" fn cpu_clock_ends_at_once(_: usize) -> ! {
+    sys::thread_exit(0)
+}
+
 fn job_limits_stop_a_thread_bomb() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, 2, u64::MAX)?;
@@ -70206,6 +71175,22 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     Ok(pages)
 }
 
+/// `image_footprint` less what a program started from the boot image shares (DL4: the whole pages of its segments with no write).
+fn image_own_pages(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
+    let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
+        .ok_or_else(|| detail("read the image"))?;
+    let parsed =
+        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    let mut shared = 0;
+    for seg in &parsed.segments {
+        if !seg.perms.write && seg.memsz == seg.filesz {
+            let (first, end) = seg.pages();
+            shared += end - first;
+        }
+    }
+    Ok(image_footprint(image)? - shared)
+}
+
 /// The shell's part of the spawn protocol, as much as `ctest children` needs: every request starts `image` (for `ctest children`, `spin`, standing for the
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
@@ -70397,6 +71382,13 @@ fn serve_spawns(
             ensure_eq!(st, 0, "the spawn reply");
         }
         served += 1;
+        if served == 200 {
+            // (DL4: how close 200 live children come to the machine's commit)
+            println!(
+                "children: {served} started, commit room {} pages",
+                sys::machine().map_or(0, |m| m.commit_room)
+            );
+        }
     }
 }
 
@@ -70443,6 +71435,121 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "out of objects: 1\na wait on two that must hear signals too is refused: 1\na read of one needs no object for its signals, and the alarm ends it: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be started is refused, and is no child: 1\nit starts once its descriptors fit, and is waited for: 1\n",
         1,
     )
+}
+
+/// DL4 (first piece): a program started from the boot image is one copy of its text and plain read-only data for every process that runs it, by what
+/// each start charges its job; a start from memory anyone can write is a copy, and shares nothing; and nothing can make the shared pages writable, or the
+/// read-only data executable.
+fn two_instances_of_a_program_share_their_text() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let boot = rt::spawn::VmoSource::new(bi, off, len).ok_or_else(|| detail("the image"))?;
+    // (the same bytes where this process could write them: an ordinary VMO)
+    let writable = vmo(len.div_ceil(4096))?;
+    let bytes = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the image"))?;
+    for (i, piece) in bytes.chunks(32 * 1024).enumerate() {
+        let w = sys::vmo_write(writable, i as u64 * 32 * 1024, piece.as_ptr(), piece.len());
+        ensure_eq!(w.status, 0, "the copy of the image");
+    }
+    let copy = rt::spawn::VmoSource::new(writable, 0, len).ok_or_else(|| detail("the copy"))?;
+    let parsed =
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+    let shared: u64 = parsed
+        .segments
+        .iter()
+        .filter(|s| !s.perms.write && s.memsz == s.filesz)
+        .map(|s| s.pages().1 - s.pages().0)
+        .sum();
+    ensure!(shared > 100, "ctest has text to share: {shared} pages");
+    let root = root_job()?;
+    let mut charged = [0u64; 4];
+    for (i, source) in [&boot, &boot, &copy, &copy].into_iter().enumerate() {
+        if i == 3 {
+            // (sealed against writes alone it could still be shrunk and grown: a copy still)
+            ok(
+                sys::vmo_seal(writable, rt::abi::vmo_seals::WRITE),
+                "seal the copy against writes",
+            )?;
+        }
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let proc = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
+        rt::spawn::map_image_src(proc, &parsed, source, j)
+            .map_err(|e| detail(&format!("load {i}: {e:?}")))?;
+        charged[i] = job_use(j, R::Pages)?.0;
+        let (mut at, mut mapped) = (0u64, 0u64);
+        loop {
+            let mut rec = [0u64; 8];
+            let r = ok(sys::process_map_info(proc, at, &mut rec), "map_info")?;
+            if rec[1] == 0 {
+                break;
+            }
+            let (base, bytes, perms, ceiling) = (rec[0], rec[1], rec[2], rec[3]);
+            // (what has no write and never can; the RELRO segment keeps write in its ceiling and is a copy of the process's own)
+            if i < 2 && perms & 2 == 0 && perms != 0 && ceiling & 2 == 0 {
+                mapped += bytes / 4096;
+                ensure!(
+                    perms & 4 != 0 || ceiling & 4 == 0,
+                    "read-only data at {base:#x} cannot be raised to execute"
+                );
+                ensure_eq!(
+                    st(sys::process_protect(proc, base, bytes, PF_R | PF_W)),
+                    Some(S::AccessDenied),
+                    "a shared page is not made writable"
+                );
+            }
+            at = r.a1 as u64;
+            if at == 0 {
+                break;
+            }
+        }
+        if i < 2 {
+            ensure_eq!(mapped, shared, "the pages with no write in their ceiling");
+        }
+        sys::process_kill(proc, 0);
+        sys::handle_close(proc);
+        sys::handle_close(j);
+    }
+    println!(
+        "share: a load charges {} pages from the boot image, {} and then a copy; {shared} pages are shared",
+        charged[0], charged[2]
+    );
+    // (the page tables differ by where each load's base fell, a page or two)
+    for (i, &own) in charged[..2].iter().enumerate() {
+        let saved = charged[2].saturating_sub(own);
+        ensure!(
+            saved + 4 >= shared && saved <= shared + 4,
+            "load {i} charged {own} pages against the copy's {}: {shared} are shared",
+            charged[2]
+        );
+    }
+    ensure!(
+        charged[3] + 4 >= charged[2],
+        "a VMO sealed against writes alone is copied: charged {} against {}",
+        charged[3],
+        charged[2]
+    );
+    sys::handle_close(writable);
+    // (LN1: a fault on committed memory through a mapping with no write, which looks at its window with no family's lock, does not enter the ledger's
+    // gate; of 16 untouched windows one at least is not spoilt by another thread's fault)
+    let me = me()?;
+    let v = vmo(16 * 16)?;
+    ok(sys::vmo_commit(v, 0, 16 * 16 * 4096), "commit")?;
+    let at = map_anywhere(me, v, 16 * 16 * 4096, PF_R, "read only")?;
+    let quiet = (0..16u64)
+        .filter(|w| {
+            let takes = sys::debug_stat(264);
+            // SAFETY: inside the mapping just made, readable.
+            unsafe { core::ptr::read_volatile((at + w * 16 * 4096) as *const u8) };
+            sys::debug_stat(264) == takes
+        })
+        .count();
+    ensure!(
+        quiet > 0,
+        "every read-only fault on committed memory entered the ledger's gate"
+    );
+    let _ = sys::process_unmap(me, at);
+    sys::handle_close(v);
+    Ok(())
 }
 
 /// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
@@ -72159,7 +73266,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         len,
     };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
+    let j = job(root, u64::MAX, u64::MAX, image_own_pages(image)? + 2048)?;
     let s = Startup::with(&[b"ctest", b"trim"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
@@ -72222,6 +73329,7 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
             b"exit",
             b"killed",
             b"identity",
+            b"forkwait",
         ],
     )
 }
@@ -72315,6 +73423,11 @@ fn sigrestart_case(case: &[u8]) -> Outcome {
     }
     ensure_eq!(code, 0, "ctest sigrestart");
     Ok(())
+}
+
+/// A handler that forks over a call the server has read: the parent takes the reply, the child is `EINTR`.
+fn a_fork_over_a_kept_call_leaves_it_to_the_parent() -> Outcome {
+    sigrestart_case(b"forkkept")
 }
 
 /// SGN2 (OD454): `MakeRoom` interrupted before and after the server read it, with and without `SA_RESTART`: the handler runs while the server has
@@ -72422,6 +73535,62 @@ fn sigasync_case(case: &[u8], want: &str) -> Outcome {
     Ok(())
 }
 
+/// The `ucontext` of a handler that its own thread runs (`libc/tests/c/sigctx.c`; `sigctx.expected` is what Linux prints too): with no
+/// process server and with one. A wait's code that a handler sent elsewhere and that comes back ends the process. A second signal at
+/// each point of a delivery leaves the thread one that can be signalled and cancelled.
+fn a_handler_is_given_the_interrupted_calls_context() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/sigctx.expected");
+    for (case, want) in [
+        (&b"run"[..], WANT),
+        (b"server", WANT),
+        (
+            b"comeback",
+            // (the line the library says on the standard error comes with what was printed)
+            "switched out of a wait, and a signal reached a loop\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back to a wait switched out of: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a wait: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a wait: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a condition wait: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a server call: ended -11\n\
+             libc: code that a signal handler sent elsewhere came back to the old pc: the process ends\n\
+             came back into a server call: ended -11\n",
+        ),
+        (
+            b"away",
+            "out of a server call: left 5 times 1, a signal reached a loop 1\n\
+             out of a server call: cancelled at once 1\nout of a server call: ended 0\n\
+             out of a condition wait: left 5 times 1, a signal reached a loop 1\n\
+             out of a condition wait: cancelled at once 1\n\
+             out of a condition wait: ended 0\n\
+             out of a semaphore wait: left 5 times 1, a signal reached a loop 1\n\
+             out of a semaphore wait: cancelled at once 1\n\
+             out of a semaphore wait: ended 0\n\
+             out of a condition wait, another signal first: left 5 times 1, a signal reached a loop 1\n\
+             out of a condition wait, another signal first: cancelled at once 1\n\
+             out of a condition wait, another signal first: ended 0\n\
+             out of a server call, another signal first: left 5 times 1, a signal reached a loop 1\n\
+             out of a server call, another signal first: cancelled at once 1\n\
+             out of a server call, another signal first: ended 0\n",
+        ),
+        // (a second signal at each point of a delivery over each kind of wait, forced by a breakpoint; a nested handler that loads the
+        // context under it)
+        (b"gaps", include_str!("../../../libc/tests/c/sigctx_gaps.expected")),
+    ] {
+        let (code, out) = ctest_case_out(&[b"ctest", b"sigctx", case], u64::MAX, None, true, true)?;
+        if code != 0 || out != want.as_bytes() {
+            print_lines(&out);
+        }
+        ensure_eq!(code, 0, "ctest sigctx");
+        ensure!(out == want.as_bytes(), "the transcript");
+    }
+    Ok(())
+}
+
 /// SGN8: one case of `libc/tests/c/sigrt.c`, which prints exactly `want`.
 fn sigrt_case(case: &[u8], want: &str) -> Outcome {
     let (code, out) = ctest_case_out(&[b"ctest", b"sigrt", case], u64::MAX, None, true, true)?;
@@ -72512,6 +73681,20 @@ fn a_c_programs_asynchronous_signals_are_as_the_hosts() -> Outcome {
     sigasync_case(
         b"run",
         include_str!("../../../libc/tests/c/sigasync.expected"),
+    )?;
+    // (with a process server, for its `fork`)
+    children_run(
+        &[b"ctest", b"sigasync", b"fflush", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/sigfflush.expected"),
+        0,
+    )?;
+    // (T52: one stream used by several threads)
+    children_run(
+        &[b"ctest", b"stdiolock", b"run", b"registered"],
+        u64::MAX,
+        include_str!("../../../libc/tests/c/stdiolock.expected"),
+        0,
     )?;
     // (no host oracle: a handler that uses its thread's stream is not async-signal-safe there; here it runs between two calls, never inside)
     ensure_eq!(
@@ -72760,7 +73943,9 @@ fn ctest_case_bundle(
     }
     // (who is at the other end of a socket is the process server's to say: SGN7)
     let pids = match (args.get(1), args.get(2)) {
+        (Some(&b"exec"), Some(&b"ending-bare")) => None,
         (Some(&b"scm") | Some(&b"exec") | Some(&b"sigrt"), _)
+        | (Some(&b"sigctx"), Some(&b"server"))
         | (_, Some(&b"abandoned") | Some(&b"lostspawn") | Some(&b"deaf")) => Some(PidRig::start()?),
         _ => None,
     };
@@ -76162,7 +77347,7 @@ fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome 
 /// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
 /// memory is given back the fork works.
 fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
-    // (the child's copy of the image is charged whole, its code included, so the room beyond the program's own pages grows with the image)
+    // (the child's copy is charged whole, so the room beyond the program's own pages grows with them; text and read-only data are shared and charged to neither)
     let bi = boot_image_vmo()?;
     let (offset, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -76170,7 +77355,7 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
         offset,
         len,
     };
-    let pages = image_footprint(image)?;
+    let pages = image_own_pages(image)?;
     let code = ctest_fork_case(b"limit", pages + 1024)?;
     ensure_eq!(
         code,
@@ -76210,6 +77395,15 @@ fn a_failed_spawn_ends_the_program_the_process_server_holds() -> Outcome {
 
 /// `ctest pts GROUP` in a job with no limits: what it printed.
 fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
+    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
+    argv.extend_from_slice(group);
+    let (code, got) = run_ctest_printed(&argv, None)?;
+    ensure_eq!(code, 0, "ctest pts exits 0");
+    Ok(got)
+}
+
+/// `ctest` with `argv` in a job with no limits, but for `max_prio` when one is given: its exit code and what it printed.
+fn run_ctest_printed(argv: &[&[u8]], max_prio: Option<u8>) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -76219,6 +77413,18 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    if let Some(max) = max_prio {
+        ok(
+            sys::job_set_sched(j, max, 0, 1024),
+            "the job's highest priority",
+        )?;
+    }
+    // (the group of `ctest pts`, or what `ctest` was asked to run)
+    let group = match argv {
+        [_, b"pts", rest @ ..] => rest,
+        [_, rest @ ..] => rest,
+        [] => argv,
+    };
     let (out_mine, out_theirs) = socket()?;
     let (_fsd, mut fsroot, _bi) = start_memfsd()?;
     let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
@@ -76229,10 +77435,8 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let mut argv: Vec<&[u8]> = vec![b"ctest", b"pts"];
-    argv.extend_from_slice(group);
     let s = Startup::with(
-        &argv,
+        argv,
         &[],
         &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
         &[(Role::Stdout, 0)],
@@ -76240,7 +77444,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     .unwrap();
     // (the signal cases signal the children they fork: by a process server of the test's own, SGN7)
     let pids = match group.first() {
-        Some(&b"signals") => Some(PidRig::start()?),
+        Some(&b"signals") | Some(&b"sched") => Some(PidRig::start()?),
         _ => None,
     };
     let mut reservation = match &pids {
@@ -76252,7 +77456,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
         Some(r) => {
             give.push(r.take_conn());
             Startup::with(
-                &argv,
+                argv,
                 &[],
                 &[(b"/", 1), (b".", 2), (b"/tmp", 3)],
                 &[(Role::Stdout, 0), (Role::Process, 4)],
@@ -76274,7 +77478,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     let mut buf = [0u8; 4096];
     // (the groups that run cases side by side say as each starts and ends: said on the console as it comes, so that a case that hangs the
     // run is named by the log; the cases' own output stays out of it)
-    let named = group.first() == Some(&b"signals".as_slice());
+    let named = matches!(group.first(), Some(&b"signals") | Some(&b"sched"));
     let mut said = 0;
     loop {
         match rt::io::read(out_mine, &mut buf) {
@@ -76300,8 +77504,7 @@ fn run_pts(group: &[&[u8]]) -> Result<Vec<u8>, Detail> {
     sys::handle_close(root);
     // (without a compiler or the fetched sources `ctest pts` exits 99, which is no pass)
     ensure!(code != 99, "{}", pts_stub());
-    ensure_eq!(code, 0, "ctest pts exits 0");
-    Ok(got)
+    Ok((code, got))
 }
 
 /// Why `ctest pts` exited 99: which of the two things it is built from the build did not have.
@@ -76338,6 +77541,91 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         want.lines().count(),
         "the transcript has the host's number of lines"
     );
+    Ok(())
+}
+
+/// SCHED-SMP-SPEC 5.9: the Open POSIX Test Suite's scheduling cases (`pts.sched.list`), each in a forked child, in a job that may set any priority:
+/// every one passes, by its own verdict.
+fn open_posix_scheduling_cases_pass() -> Outcome {
+    let got = run_pts(&[b"sched"])?;
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    let (mut passed, mut failed) = (0, false);
+    for line in got.lines() {
+        let verdict = line.contains(": exit ") || line.contains(": ended ");
+        failed |= verdict && !line.ends_with(": exit 0");
+        passed += usize::from(verdict);
+    }
+    if failed || passed != SCHED_CASES {
+        for line in got.lines() {
+            println!("{line}");
+        }
+    }
+    ensure!(!failed, "every case passes");
+    ensure_eq!(passed, SCHED_CASES, "every case ran");
+    Ok(())
+}
+
+/// How many cases `pts.sched.list` has, less those `pts.sched.skipped` names.
+const SCHED_CASES: usize = 69;
+
+/// SCHED-SMP-SPEC 5.9: the C library's scheduling calls (`ctest sched`, `libc/tests/c/sched.c`), in a job that may set any priority and in one capped
+/// at 20 as a program the launcher starts is, where a real-time policy is EPERM.
+fn scheduling_calls_obey_the_jobs_priority_limit() -> Outcome {
+    let mut good = true;
+    // (the capped edges are the kernel's word on which levels the policy's priorities are)
+    for (mode, max) in [
+        (b"full".as_slice(), None),
+        (b"capped", Some(20)),
+        (b"cap31", Some(31)),
+        (b"cap32", Some(32)),
+        (b"cap40", Some(40)),
+    ] {
+        let (_, got) = run_ctest_printed(&[b"ctest", b"sched", mode], max)?;
+        let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+        if !got.ends_with("\nsched: 0 failures\n") {
+            good = false;
+            for line in got.lines() {
+                println!("{line}");
+            }
+        }
+    }
+    ensure!(good, "no check fails");
+    Ok(())
+}
+
+/// Frame pointers (`libc/tests/c/trace.c`): a walk from a handler's context, raised and interrupting a loop, names the callers; a chain that
+/// leads nowhere ends the walk.
+fn a_walk_of_frame_records_names_the_callers() -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"trace"], u64::MAX, None, true, true)?;
+    if code != 0 || !out.ends_with(b"\ntrace: 0 failures\n") {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "ctest trace");
+    Ok(())
+}
+
+/// A panic three calls deep in a user program: its exit code here, and its `##TRACE` line, which `scripts/os_boot_test.py` names and checks (and
+/// without which it fails the boot).
+fn a_panic_prints_a_backtrace() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image =
+        rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
+    let startup = Startup::with(&[b"hello", b"trace"], &[], &[], &[])
+        .unwrap()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = rt::spawn::spawn_in(&image, &startup, &[], j).map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 30_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit code"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -76477,7 +77765,7 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
     // 192 pages (the crash image is about 73 pages since it reads its startup message, AC1: 128 no longer held the image and its stack), and
-    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for the child's
+    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 82 KiB since HR2) and room for the child's
     // objects beyond them
     let j = job_kb(root, u64::MAX, u64::MAX, 192, 192 * 1024)?;
     let before = sys::debug_stat(109);
@@ -76513,8 +77801,10 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     );
     ensure!(used <= limit + 4096, "and not past it ({used} of {limit})");
     let held = before.wrapping_sub(sys::debug_stat(109)) as i64;
+    // (less the sections of its threads, HR2: charged, and held only while a thread is preempted in a call)
+    let sections = job_use(j, R::Threads)?.0 * kcore::job::THREAD_SECTION_BYTES;
     ensure!(
-        held <= used as i64 + SLACK,
+        held <= (used - sections.min(used)) as i64 + SLACK,
         "the child holds {held} heap bytes for {used} charged: more than {SLACK} uncharged"
     );
     sys::process_kill(p, 1);
@@ -76734,7 +78024,10 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
             "{what}: the child ended on its own (exit code {})",
             sys::process_exit_code(p).a1 as i64
         );
-        let paid = kb - frames * 4096;
+        // (less the sections of its threads, HR2: charged when a thread is made and held only while it is preempted in a call; counted against the heap they
+        // would hide a record that pays too little. `kcore/tests/section_size.rs` holds their size against their own heap)
+        let sections = job_use(j, R::Threads)?.0 * kcore::job::THREAD_SECTION_BYTES;
+        let paid = kb - frames * 4096 - sections as i64;
         if mode == 108 {
             base = (held, paid);
             room = (last.1, last.0);
@@ -79311,20 +80604,17 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
         ..spawn_rec(spawn_wait_event)
     };
     let mut ts: Vec<u64> = Vec::new();
-    loop {
+    // (what is wrong is judged once the threads made are ended: one failure stays one)
+    let mut refused = None;
+    while ts.len() <= 512 {
         let r = sys::thread_spawn(me, &big);
         if r.status != 0 {
-            ensure_eq!(st(r), Some(S::NoMemory), "a full arena is NO_MEMORY");
+            refused = st(r);
             break;
         }
         ts.push(r.a1 as u64);
-        ensure!(ts.len() <= 512, "more stacks than the arena can hold");
     }
-    ensure!(
-        !ts.is_empty() && ts.len() < 100,
-        "{} 64 MiB stacks fit the machine's commit limit",
-        ts.len()
-    );
+    let made = ts.len();
     ensure_eq!(
         st(sys::object_signal(ev, 0, 1 << 24)),
         Some(S::Ok),
@@ -79335,6 +80625,11 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
         ensure_eq!(w.status, 0, "a thread ended");
         sys::handle_close(t);
     }
+    ensure_eq!(refused, Some(S::NoMemory), "a full arena is NO_MEMORY");
+    ensure!(
+        made != 0 && made < 100,
+        "{made} 64 MiB stacks fit the machine's commit limit"
+    );
     ensure_eq!(st(sys::object_signal(ev, 1 << 24, 0)), Some(S::Ok), "clear");
     let r = ok(
         sys::thread_spawn(me, &big),
@@ -79505,14 +80800,14 @@ fn two_thousand_threads_live() -> Outcome {
     };
     let started = sys::clock_get();
     let mut ts: Vec<u64> = Vec::new();
+    // (a refused spawn ends the loop, not the test: what was started is ended first, so that one failure stays one)
+    let mut refused = 0;
     for _ in 0..2000 {
         let r = sys::thread_spawn(me, &rec);
-        ensure!(
-            r.status == 0,
-            "thread_spawn: status {} after {} threads",
-            r.status,
-            ts.len()
-        );
+        if r.status != 0 {
+            refused = r.status;
+            break;
+        }
         ts.push(r.a1 as u64);
         if ts.len().is_multiple_of(250) {
             progress(
@@ -79545,6 +80840,11 @@ fn two_thousand_threads_live() -> Outcome {
         sys::handle_close(t);
     }
     sys::handle_close(ev);
+    ensure!(
+        refused == 0,
+        "thread_spawn: status {refused} after {} threads",
+        ts.len()
+    );
     Ok(())
 }
 
@@ -80951,7 +82251,16 @@ fn instruction_counts_report() -> Outcome {
 /// What the C library's `getc_unlocked` and `putc_unlocked` cost a byte that the buffer has or has room for: `ctest stdiocost` measures itself
 /// (libc/tests/c/stdiocost.c) and exits with the figure.
 fn count_c_stdio() -> Outcome {
-    for (name, what) in [("c_stdio_getc", &b"getc"[..]), ("c_stdio_putc", b"putc")] {
+    for (name, what) in [
+        ("c_stdio_getc", &b"getc"[..]),
+        ("c_stdio_putc", b"putc"),
+        ("c_stdio_getc_locking", b"lgetc"),
+        ("c_stdio_putc_locking", b"lputc"),
+        ("c_stdio_fputs", b"fputs"),
+        ("c_stdio_getc_threaded", b"lgetc+t"),
+        ("c_stdio_putc_threaded", b"lputc+t"),
+        ("c_stdio_fputs_threaded", b"fputs+t"),
+    ] {
         let per = c_stdio_exit(what)?;
         ensure!(per > 0, "ctest stdiocost failed: exit {per}");
         count_line(name, per as u64, 1);
@@ -83023,6 +84332,10 @@ pub fn app_main() -> i32 {
             a_c_program_waits_for_200_children_by_events,
         ),
         (
+            "two_instances_of_a_program_share_their_text",
+            two_instances_of_a_program_share_their_text,
+        ),
+        (
             "a_fork_bomb_stops_at_the_allowance",
             a_fork_bomb_stops_at_the_allowance,
         ),
@@ -83716,6 +85029,18 @@ pub fn app_main() -> i32 {
             a_binding_ends_with_a_handle_sent_by_channel_call,
         ),
         (
+            "a_pager_close_needs_no_memory",
+            a_pager_close_needs_no_memory,
+        ),
+        (
+            "a_chain_of_pagers_is_destroyed_by_one_call",
+            a_chain_of_pagers_is_destroyed_by_one_call,
+        ),
+        (
+            "a_spawn_round_makes_its_wakes_before_its_preemption_point",
+            a_spawn_round_makes_its_wakes_before_its_preemption_point,
+        ),
+        (
             "a_stopped_thread_can_be_resumed_with_the_heap_refusing",
             a_stopped_thread_can_be_resumed_with_the_heap_refusing,
         ),
@@ -84008,6 +85333,10 @@ pub fn app_main() -> i32 {
             a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part,
         ),
         (
+            "a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once",
+            a_stream_jumped_out_of_at_a_pager_writes_and_reads_each_byte_once,
+        ),
+        (
             "a_write_to_tmp_is_one_system_call_at_any_offset",
             a_write_to_tmp_is_one_system_call_at_any_offset,
         ),
@@ -84185,6 +85514,34 @@ pub fn app_main() -> i32 {
         ("stack_grows_lazily", stack_grows_lazily),
         ("syscall_layer_bounds", syscall_layer_bounds),
         ("cycles_do_not_grow_memory", cycles_do_not_grow_memory),
+        (
+            "a_creation_short_of_room_takes_no_second_section",
+            a_creation_short_of_room_takes_no_second_section,
+        ),
+        (
+            "a_call_that_reaps_at_its_send_takes_no_second_section",
+            a_call_that_reaps_at_its_send_takes_no_second_section,
+        ),
+        (
+            "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
+            a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section,
+        ),
+        (
+            "a_thread_joined_at_its_jobs_limit_can_be_made_again",
+            a_thread_joined_at_its_jobs_limit_can_be_made_again,
+        ),
+        (
+            "threads_that_end_together_are_uncharged_one_a_hart_at_most",
+            threads_that_end_together_are_uncharged_one_a_hart_at_most,
+        ),
+        (
+            "a_cpu_timer_set_on_an_ending_thread_fires",
+            a_cpu_timer_set_on_an_ending_thread_fires,
+        ),
+        (
+            "a_threads_cpu_time_never_steps_back_as_it_ends",
+            a_threads_cpu_time_never_steps_back_as_it_ends,
+        ),
         (
             "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
             a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
@@ -84373,6 +85730,10 @@ pub fn app_main() -> i32 {
         (
             "process_kill_takes_windows_in_slices",
             process_kill_takes_windows_in_slices,
+        ),
+        (
+            "a_dead_processs_handle_blocks_leave_the_bag_before_terminated",
+            a_dead_processs_handle_blocks_leave_the_bag_before_terminated,
         ),
         (
             "process_clone_handles_takes_windows_in_slices",
@@ -84823,16 +86184,28 @@ pub fn app_main() -> i32 {
         ("a_fault_in_one_thread_leaves_the_others_running", a_fault_in_one_thread_leaves_the_others_running),
         ("fork_works_with_a_signal_thread", fork_works_with_a_signal_thread),
         ("a_fork_inside_a_handler_returns_in_both", a_fork_inside_a_handler_returns_in_both),
+        ("a_fork_over_a_kept_call_leaves_it_to_the_parent", a_fork_over_a_kept_call_leaves_it_to_the_parent),
         ("a_second_signal_during_the_return_is_handled", a_second_signal_during_the_return_is_handled),
         ("a_program_that_catches_nothing_has_no_signal_thread", a_program_that_catches_nothing_has_no_signal_thread),
         ("a_fault_in_the_signal_thread_ends_the_process", a_fault_in_the_signal_thread_ends_the_process),
         ("a_c_programs_fault_handlers_are_as_the_hosts", a_c_programs_fault_handlers_are_as_the_hosts),
         ("open_posix_timer_and_clock_cases_pass", open_posix_timer_and_clock_cases_pass),
+        (
+            "scheduling_calls_obey_the_jobs_priority_limit",
+            scheduling_calls_obey_the_jobs_priority_limit,
+        ),
+        ("open_posix_scheduling_cases_pass", open_posix_scheduling_cases_pass),
+        ("a_walk_of_frame_records_names_the_callers", a_walk_of_frame_records_names_the_callers),
+        ("a_panic_prints_a_backtrace", a_panic_prints_a_backtrace),
         ("alarm_stops_a_loop", alarm_stops_a_loop),
         ("a_step_of_the_clock_wakes_an_absolute_sleeper_on_time", a_step_of_the_clock_wakes_an_absolute_sleeper_on_time),
         ("the_wall_clock_costs_no_system_call", the_wall_clock_costs_no_system_call),
         ("date_prints_the_hosts_day", date_prints_the_hosts_day),
         ("a_spinning_thread_runs_a_handler", a_spinning_thread_runs_a_handler),
+        (
+            "a_handler_is_given_the_interrupted_calls_context",
+            a_handler_is_given_the_interrupted_calls_context,
+        ),
         ("two_threads_signalling_a_third_lose_nothing", two_threads_signalling_a_third_lose_nothing),
         ("a_signal_between_the_check_and_the_sleep_is_not_lost", a_signal_between_the_check_and_the_sleep_is_not_lost),
         ("a_sleeping_read_and_a_contended_mutex_take_no_sleep_list", a_sleeping_read_and_a_contended_mutex_take_no_sleep_list),
@@ -85057,6 +86430,14 @@ pub fn app_main() -> i32 {
             a_failed_exec_changes_nothing,
         ),
         (
+            "a_child_that_ends_during_a_failed_exec_is_reported_once",
+            a_child_that_ends_during_a_failed_exec_is_reported_once,
+        ),
+        (
+            "a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server",
+            a_child_that_ends_during_a_failed_exec_is_reported_once_with_no_process_server,
+        ),
+        (
             "a_vfork_child_that_execs_leaves_its_parent_running",
             a_vfork_child_that_execs_leaves_its_parent_running,
         ),
@@ -85176,6 +86557,10 @@ pub fn app_main() -> i32 {
         (
             "consoled_holds_no_process_handle",
             consoled_holds_no_process_handle,
+        ),
+        (
+            "the_terminals_signals_reach_a_process_whose_parent_has_ended",
+            the_terminals_signals_reach_a_process_whose_parent_has_ended,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -86970,7 +88355,9 @@ pub fn app_main() -> i32 {
     // them swap tests that need no machine before them), and the two tests that need the fetched sources (`two_sqlite_writers_keep_the_database_whole` 19 to 22 s on the runner,
     // `open_posix_fork_cases_match_the_host`). The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`, a lock-census test,
     // a fresh-machine test, or a user of the hello, conformance and fuzzer images.
-    const SHARD_G: [&str; 56] = [
+    const SHARD_G: [&str; 58] = [
+        "scheduling_calls_obey_the_jobs_priority_limit",
+        "open_posix_scheduling_cases_pass",
         "two_sqlite_writers_keep_the_database_whole",
         "open_posix_fork_cases_match_the_host",
         "what_a_holder_does_to_a_socket_after_fork_is_seen_by_the_other",
@@ -87071,7 +88458,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 348] = [
+    const SHARD_J: [&str; 356] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -87221,6 +88608,13 @@ pub fn app_main() -> i32 {
         "memfsd_holds_each_client_account_to_a_file_bytes_quota",
         "memfsd_exits_when_every_client_is_gone",
         "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
+        "a_creation_short_of_room_takes_no_second_section",
+        "a_call_that_reaps_at_its_send_takes_no_second_section",
+        "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section",
+        "a_thread_joined_at_its_jobs_limit_can_be_made_again",
+        "threads_that_end_together_are_uncharged_one_a_hart_at_most",
+        "a_cpu_timer_set_on_an_ending_thread_fires",
+        "a_threads_cpu_time_never_steps_back_as_it_ends",
         "job_syscalls_check_handles_rights_and_arguments",
         "object_get_info_topics",
         "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
@@ -87238,6 +88632,7 @@ pub fn app_main() -> i32 {
         "process_unmap_takes_windows_in_slices",
         "handle_close_takes_windows_in_slices",
         "process_kill_takes_windows_in_slices",
+        "a_dead_processs_handle_blocks_leave_the_bag_before_terminated",
         "process_resume_takes_windows_in_slices",
         "job_set_sched_takes_windows_in_slices",
         "job_set_sched_caps_the_subtree_and_no_other_thread",
@@ -87443,7 +88838,8 @@ pub fn app_main() -> i32 {
     ];
     // Shard `m` (15) is the tests of what was shard `f` that run after its longest, all but the first 16 s of them (the sockets epic's gate, 2026-12-28: smoke f ran 587 of its 600 s).
     // The list is in `scripts/os_boot_test.py` too.
-    const SHARD_M: [&str; 98] = [
+    const SHARD_M: [&str; 100] = [
+        "a_handler_is_given_the_interrupted_calls_context",
         "a_spinning_thread_runs_a_handler",
         "two_threads_signalling_a_third_lose_nothing",
         "a_signal_between_the_check_and_the_sleep_is_not_lost",
@@ -87534,6 +88930,7 @@ pub fn app_main() -> i32 {
         "a_fault_in_one_thread_leaves_the_others_running",
         "fork_works_with_a_signal_thread",
         "a_fork_inside_a_handler_returns_in_both",
+        "a_fork_over_a_kept_call_leaves_it_to_the_parent",
         "a_second_signal_during_the_return_is_handled",
         "a_program_that_catches_nothing_has_no_signal_thread",
         "a_fault_in_the_signal_thread_ends_the_process",
@@ -88668,14 +90065,17 @@ fn init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them() -> Outcom
     // (the teardown drains the table in slot order, 256 handles a slice, and pays the dying list after each: the pager's death meets a waiting request only if a request's slot is a
     // slice or more above the pager's. Free slots come off a stack, so the order is not the creation order: make requests until it holds, and fail if it never does)
     let slot = |h: u64| h & 0xff_ffff;
-    // (the layout is made, not hoped for: events are made and kept until one lies a slice above the pager (the free stack left by the tests before this one may hold any
-    // number of low slots, which they pop first), then closed lowest first, so the highest slot is on top of the stack and the first request takes it)
+    // (the layout is made, not hoped for: handles are made and kept until one lies a slice above the pager (the free stack left by the tests before this one may hold any
+    // number of low slots, which they pop first), then closed lowest first, so the highest slot is on top of the stack and the first request takes it. The handles are
+    // duplicates of one event and not events: how many it takes depends on the pager's slot, which the tests before this one decide (after the 100,000 handles of
+    // `a_dead_processs_handle_blocks_leave_the_bag_before_terminated` it is near 100,000), and that many events are past the object cap: `event_create` NO_MEMORY)
+    let one = event()?;
     let mut fill = Vec::new();
     // (a high slot comes within slot(pager) + 257 pops at the latest: every slot popped is a different one)
     while !fill.iter().any(|&e| slot(e) >= slot(pager) + 256)
         && (fill.len() as u64) <= slot(pager) + 257
     {
-        fill.push(event()?);
+        fill.push(ok(sys::handle_duplicate(one, Rights::SAME.0), "a duplicate")?.a1 as u64);
     }
     fill.sort_by_key(|&e| slot(e));
     for e in fill {

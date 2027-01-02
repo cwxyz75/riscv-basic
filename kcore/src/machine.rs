@@ -44,6 +44,9 @@ pub struct Machine {
     grant: AtomicU64,
     /// The RAM pages the kernel manages (KLIM9): written once at boot beside the commit limit, read with no lock; 0 until then.
     ram_pages: AtomicU64,
+    /// The most `charged` has stood at, seen at the counter's moves (a charge from a hart's stock moves nothing, and the stock was counted when it
+    /// was taken): what the boot's report takes its lowest commit room from.
+    most_charged: AtomicU64,
 }
 
 impl Machine {
@@ -67,6 +70,7 @@ impl Machine {
             stack: AtomicU64::new(0),
             grant: AtomicU64::new(0),
             ram_pages: AtomicU64::new(0),
+            most_charged: AtomicU64::new(0),
         }
     }
 
@@ -141,6 +145,14 @@ impl Machine {
     /// The room the commit has (exact when nothing runs at the same time; `UNLIMITED` with no limit).
     pub fn commit_room(&self) -> u64 {
         self.commit.room()
+    }
+
+    /// The least commit room there has been (the stock the harts held then counted as used); `UNLIMITED` with no limit. The limit is today's.
+    pub fn lowest_room(&self) -> u64 {
+        match self.commit.limit() {
+            crate::job::UNLIMITED => crate::job::UNLIMITED,
+            l => l.saturating_sub(self.most_charged.load(Ordering::Relaxed)),
+        }
     }
 
     /// Charge `n` pages to the commit (a job's pages): `NoCommit` with nothing changed when the machine would pass its limit.
@@ -452,6 +464,11 @@ impl Machine {
     /// Note the input in the pressure cell (see the module comment): a reading that meets a move is left to the mover while the move is under
     /// way, and made again here if it has ended.
     pub fn note(&self) {
+        // (read first: the line is written only on a new high-water mark)
+        let charged = self.commit.charged();
+        if charged > self.most_charged.load(Ordering::Relaxed) {
+            self.most_charged.fetch_max(charged, Ordering::Relaxed);
+        }
         let Some(cell) = self.pressure else { return };
         let mut stored = None;
         loop {

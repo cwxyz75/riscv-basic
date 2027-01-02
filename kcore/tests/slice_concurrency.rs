@@ -77,7 +77,7 @@ fn model() {
             };
             let mut dying = Dying::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut cx = Cx {
                 reach: &reach,
                 dying: &mut dying,
@@ -137,7 +137,7 @@ fn model() {
             let mut take = |k: usize| {
                 for _ in 0..k {
                     let mut ans = Answer::new();
-                    ans.fit(&shared).unwrap();
+                    ans.fit().unwrap();
                     let mut view = View::new(&shared, &timers, &mut ans);
                     let _ = hot::channel_read(
                         &mut view,
@@ -179,7 +179,7 @@ fn model() {
             let timers = TimerSet::new();
             let mut jobs = Jobs::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut view = View::new(&shared, &timers, &mut ans);
             hot::channel_write(
                 &mut view,
@@ -198,7 +198,7 @@ fn model() {
     collector.join().unwrap();
     reader.join().unwrap();
     writer.join().unwrap();
-    let mut reg = reg.lock().unwrap();
+    let reg = reg.lock().unwrap();
     for t in [&setup, &rtable, &wtable] {
         for o in t.lock().unwrap().objects() {
             assert!(

@@ -1205,6 +1205,12 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         442 => thread::wait_state(),
         // (441, the suite: the threads asleep on the object the handle `a[2]` names, `u64::MAX` for a handle that names none; the proof that a thread is asleep on THIS object)
         441 => ipc::debug_waiters_on(objs, &handles, Handle(a[2])).unwrap_or(u64::MAX),
+        // (the suite: the stall report now, as a hang would print it, so that a test can make one of a system with many threads)
+        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+        476 => {
+            crate::stalldiag::report_now();
+            0
+        }
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
         375 => {
@@ -1264,6 +1270,12 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
+        // (HR2) 457: the most threads there have been at once with their charge given back and not ended (debug builds; else 0)
+        457 => Some(crate::thread::uncharged_peak()),
+        // (HR2) 461: `a2` = 1 has the calling thread's next `finish_full` find its hart's spare buffers gone once it has paid (1 if armed, 0 in a
+        // build with no debug assertions), `a2` = 2 disarms; `a2` = 0: how many times that has happened
+        461 => Some(super::hot::lose_hart_bufs(a[2])),
+        460 => Some(super::lifecycle::LEFT_AT_END.load(Ordering::Relaxed)),
         // (STR14) 413: the hold nodes of the donation graph made and not retired (a file's append hold, a stream's seek hold: one each, made with the record and retired after it)
         413 => Some(crate::thread::hold_nodes_live() as u64),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
@@ -1441,6 +1453,7 @@ fn pause_stat(a: [u64; 6]) -> u64 {
                 crate::smp::send_ipi(h, crate::percpu::IPI_LATE_PLANT);
                 1
             }
+            454 => crate::smp::LATE_PLANT_ENDED_NS.load(Ordering::SeqCst),
             _ => {
                 crate::pause::STAMPER.store(
                     crate::percpu::this().cur_pid.load(Ordering::SeqCst),
@@ -1473,6 +1486,11 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         let at = crate::iommu::vector_route(objs, p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
+    // 455 (T284): a test's spinner says it has reached its spin; counts up and answers 0.
+    if a[1] == 455 {
+        crate::smp::SPINNERS_READY.fetch_add(1, Ordering::SeqCst);
+        return 0;
+    }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
     // the host covered the window from `a2` (nanoseconds on the clock `clock_ns` reads) to now for a test whose bound is `a3`
     // microseconds (two harts took a timer interrupt more than `a3` late inside it, `kcore::pause::covering`, or one hart was shown not to
@@ -1482,8 +1500,9 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     // debug resource is the trusted suite's, HD4): for the next `a2` milliseconds (at most 60 s, so a test that dies with it on does
     // not leave it on for long; 0 stops it) every hart keeps a timer deadline at most 1 ms ahead.
     // 451 and 452 (T284, the same kernels): 451 stamps the calling thread's hart for the witness (OD469), or with `a2` 1 takes the
-    // hart's stamp back (a stamping thread that ends), and answers the hart plus one; 452 holds hart `a2` for `a3` nanoseconds (at most 20 ms) with interrupts off, the planted delay of the check's control.
-    if matches!(a[1], 216 | 217 | 218 | 451 | 452) {
+    // hart's stamp back (a stamping thread that ends), and answers the hart plus one; 452 holds hart `a2` for `a3` nanoseconds (at most 20 ms) with interrupts off, the planted delay of the check's control;
+    // 454 answers when (`clock_ns`) the last such hold was due to end.
+    if matches!(a[1], 216 | 217 | 218 | 451 | 452 | 454) {
         return pause_stat(a);
     }
     // 219 (T226, OD160; test kernels and the release-suite kernel, like 216 to 218; a release kernel answers 0 and does nothing): the next
@@ -1599,6 +1618,16 @@ fn fault_alloc_stat(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         450 => {
             crate::heap::faultalloc::arm_at_parked_wait();
             return Some(0);
+        }
+        // (HR1) 453: `a2` is a handle for the calling thread's next spawn's stale round, or 0 (`faultalloc::test_knob`)
+        453 => {
+            crate::heap::faultalloc::test_knob(a[2]);
+            return Some(0);
+        }
+        // (HR2) 456: `a2` = n leaves a pending reap to the calling thread's nth meeting of it with a section held; 0 disarms, 1 if it was made
+        // (`faultalloc::set_reap`)
+        456 => {
+            return Some(u64::from(crate::heap::faultalloc::set_reap(a[2])));
         }
         // (WN6) 449: every class-R allocation is refused from the calling thread's next `channel_call` wake on
         449 => {
@@ -2649,8 +2678,8 @@ pub(super) fn no_need_left(n: usize, frame: &crate::trap::TrapFrame) {
 /// A system call from user mode: the arguments, then the call's own path (each group a frame of its own, so that the largest of them, not
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
 pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: bool) {
-    let began = crate::latency::syscall_begin();
     let n = frame.arg(17) as usize;
+    let began = crate::latency::syscall_begin(n);
     // (KSC4: the record of this process's table, not of every table: a table that grew elsewhere costs this call nothing. A `futex_wait` may have begun on the
     // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing. A hot
     // call that slept and fell back (`after_quiet_sleep`: an `object_wait` or a `port_wait_many` ended by an interrupt or a mark, say) leaves `cur_as` the same way,
@@ -3242,9 +3271,8 @@ fn room_restart(
     if !core::mem::take(&mut cx.room.wait) {
         return false;
     }
-    super::collector::help();
-    // (what the slice destroyed: the pages of a VMO, a peer's waiters)
-    notify();
+    // (what the slice destroyed, the pages of a VMO and a peer's waiters, is paid on the call's own section, HR2)
+    cx.help_collector();
     // (KW1: a preemption point between two rounds; a thread that was killed meanwhile does not make the call again)
     crate::irq::window();
     super::lifecycle::killed_now().is_none()
@@ -3545,7 +3573,7 @@ pub(super) fn dispatch_free(
         if let Some(r) = finish_read_free(cx, d, lent) {
             break r;
         }
-        crate::irq::window();
+        cx.window();
     }
 }
 

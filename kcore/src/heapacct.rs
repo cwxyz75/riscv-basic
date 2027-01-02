@@ -282,6 +282,7 @@ impl AtomicHeapAccount {
     /// Change the headroom word by `f` (`None` leaves it as it is); what `f` returned.
     fn update<R>(&self, mut f: impl FnMut(u64, u64) -> Option<(u64, u64, R)>) -> Option<R> {
         use crate::sync::Ordering;
+        #[cfg_attr(feature = "fault-heapacct-load-store", allow(unused_mut))]
         let mut w = self.word();
         loop {
             let (o, p) = split(w);

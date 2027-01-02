@@ -19,7 +19,7 @@ use abi::rights::ProcessRights;
 use abi::user::STACK_TOP;
 use core::cell::Cell;
 use falloc::FVec;
-use kshared::elf::{self, Source};
+use kshared::elf::{self, Backing, Source};
 
 /// Why a spawn failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +70,17 @@ pub trait Env {
     ) -> i32;
     /// `process_map` of `vmo` at `addr`, `len` bytes, with `flags` (`PF_*`, and `abi::map_flags` bits).
     fn map(&mut self, proc: u64, vmo: u64, addr: u64, len: u64, flags: u64) -> i32;
+    /// Map `len` bytes of the image's own memory from `offset` of it into `proc` at `addr`, read-only or (`exec`) read and execute, with nothing that
+    /// could ever make the mapping writable.
+    fn map_image(
+        &mut self,
+        proc: u64,
+        image: Backing,
+        offset: u64,
+        addr: u64,
+        len: u64,
+        exec: bool,
+    ) -> i32;
     fn channel_create(&mut self) -> Result<(u64, u64), i32>;
     fn channel_write(&mut self, ch: u64, bytes: &[u8], handles: &[u64]) -> i32;
     fn process_start(&mut self, proc: u64, entry: u64, stack_top: u64, arg: u64) -> i32;
@@ -345,8 +356,28 @@ fn copy_segment<E: Env, S: Source + ?Sized>(
     Ok(())
 }
 
+/// DL4: where in `image`'s memory the pages of `seg` are, if they can be mapped from it as they are and so be one copy for every process that runs
+/// the program; `None`: the segment is copied. Only text and plain read-only data: nothing writable (RELRO and data are), nothing relocated, nothing
+/// the loader would have to zero. `len` is the image's length: the mapping is whole pages, and every byte of them must be this image's (what follows the
+/// segment in its last page is then the file's own next bytes, never another file's).
+pub fn shared_at(parsed: &elf::Image, seg: &elf::Segment, image: Backing, len: u64) -> Option<u64> {
+    if seg.perms.write || parsed.relocs_in(seg) || seg.memsz != seg.filesz || seg.filesz == 0 {
+        return None;
+    }
+    if (seg.perms.exec && !image.exec) || !image.at.is_multiple_of(4096) {
+        return None;
+    }
+    let end = seg.offset.checked_add(seg.filesz)?;
+    if end.checked_next_multiple_of(4096)? > len {
+        return None;
+    }
+    // (the parser checked that `vaddr` and `offset` agree within a page)
+    image.at.checked_add(seg.offset - seg.offset % 4096)
+}
+
 /// Map `parsed` (the ELF in `image`) and a stack into `proc`, which has not started, charged to `job`; returns the entry point and the initial stack pointer to start
-/// it with. Each segment's file bytes are copied from the source to the segment's VMO through one buffer of 32 KiB (KLIM4), so nothing the size of the image is held.
+/// it with. A segment [`shared_at`] answers for is mapped from the image's own memory (DL4); each other one's file bytes are copied from the source to the segment's
+/// VMO through one buffer of 32 KiB (KLIM4), so nothing the size of the image is held.
 pub fn map_sync<E: Env, S: Source + ?Sized>(
     env: &mut E,
     proc: u64,
@@ -359,7 +390,18 @@ pub fn map_sync<E: Env, S: Source + ?Sized>(
     if piece.try_reserve_exact(COPY_PIECE).is_err() || piece.try_resize(COPY_PIECE, 0).is_err() {
         return Err(sys_err(abi::status::Status::NoMemory.code()));
     }
+    let backing = image.backing();
     for seg in &parsed.segments {
+        let shared = backing.and_then(|b| Some((b, shared_at(parsed, seg, b, image.len())?)));
+        if let Some((b, offset)) = shared {
+            let (first, end) = seg.pages();
+            let addr = (first + at.base / 4096) * 4096;
+            let m = env.map_image(proc, b, offset, addr, (end - first) * 4096, seg.perms.exec);
+            if m != 0 {
+                return Err(sys_err(m));
+            }
+            continue;
+        }
         let (vmo, pages, lead) = make_segment(env, seg, &at, job)?;
         if let Err(e) = copy_segment(env, image, seg, (vmo, lead), &mut piece) {
             env.close(vmo);

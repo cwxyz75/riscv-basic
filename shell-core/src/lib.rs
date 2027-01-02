@@ -147,6 +147,58 @@ pub fn resolve(cwd: &[u8], arg: &[u8]) -> Result<FVec<u8>, NoMemory> {
     Ok(out)
 }
 
+/// How a `confine` grant's path is kept (OD495): an absolute path in its canonical form; `.` for a relative spelling of the working directory
+/// `cwd`; `None` for any other relative path, which names nothing a program's namespace can hold.
+pub fn grant_path(path: &[u8], cwd: &[u8]) -> Result<Option<FVec<u8>>, NoMemory> {
+    if path.first() == Some(&b'/') {
+        return resolve(b"/", path).map(Some);
+    }
+    if path.is_empty() || resolve(cwd, path)?[..] != *cwd {
+        return Ok(None);
+    }
+    FVec::try_from_slice(b".").map(Some)
+}
+
+/// Is the grant kept as `path` ([`grant_path`]) one that names the working directory `cwd`: `.`, or its full path?
+pub fn names_cwd(path: &[u8], cwd: &[u8]) -> bool {
+    path == b"." || path == cwd
+}
+
+/// What one `confine` block lets the shell do by name at `path` (absolute, resolved): `None`, it does not reach it; `Some(w)`, it
+/// reaches it and may write there if `w`. The block reaches what its `grants` name (`.` is `entry`, the working directory it was
+/// entered in), `entry` itself, `/dev` and `/proc`; the most specific of these speaks, and of two that name one place the
+/// narrower. A volume (`/mnt/<name>`) is reached only by a grant of a volume. **Goes when per-job namespaces exist
+/// (`work/S10-MANIFEST.md`).**
+pub fn block_reach<'a>(
+    entry: &[u8],
+    grants: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    path: &[u8],
+) -> Option<bool> {
+    let volume = path.starts_with(b"/mnt/");
+    let mut best: Option<(usize, bool)> = None;
+    let mut see = |at: &[u8], write: bool| {
+        let under = at == b"/"
+            || path
+                .strip_prefix(at)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"));
+        if !under || (volume && !at.starts_with(b"/mnt/")) {
+            return;
+        }
+        best = Some(match best {
+            Some((len, w)) if len > at.len() => (len, w),
+            Some((len, w)) if len == at.len() => (len, w && write),
+            _ => (at.len(), write),
+        });
+    };
+    for (at, rights) in grants {
+        see(if at == b"." { entry } else { at }, rights.contains(&b'w'));
+    }
+    see(entry, true);
+    see(b"/dev", true);
+    see(b"/proc", false);
+    best.map(|(_, w)| w)
+}
+
 /// A command name the shell will look up in `/bin`: non-empty, no `/`.
 pub fn valid_command_name(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'/')
@@ -565,5 +617,77 @@ mod tests {
         // never more rights than the asker has, and nothing the asker lacks
         assert!(!may_pass_on(Some(&a), b"/mnt/ro", b"vol-r", true));
         assert!(!may_pass_on(Some(&a), b"/mnt/other", b"vol-x", false));
+    }
+
+    #[test]
+    fn a_grant_path_is_kept_canonical_and_the_working_directory_is_dot() {
+        let kept = |p: &str| {
+            grant_path(p.as_bytes(), b"/tmp/w")
+                .unwrap()
+                .map(|v| v.to_vec())
+        };
+        for dot in [".", "./", "../w", "sub/.."] {
+            assert_eq!(kept(dot), Some(b".".to_vec()), "{dot}");
+        }
+        assert_eq!(kept("/tmp/w/"), Some(b"/tmp/w".to_vec()));
+        assert_eq!(kept("/tmp/x/../w"), Some(b"/tmp/w".to_vec()));
+        for other in ["", "sub", "..", "tmp/w"] {
+            assert_eq!(kept(other), None, "{other:?}");
+        }
+        assert_eq!(
+            grant_path(b".", b"/").unwrap().map(|v| v.to_vec()),
+            Some(b".".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_block_reaches_what_it_names_and_the_directory_it_was_entered_in() {
+        let at = |entry: &str, g: &[(&str, &str)], path: &str| {
+            block_reach(
+                entry.as_bytes(),
+                g.iter().map(|(p, r)| (p.as_bytes(), r.as_bytes())),
+                path.as_bytes(),
+            )
+        };
+        // the directory it was entered in, and below; not above or beside it
+        assert_eq!(at("/tmp/w", &[], "/tmp/w"), Some(true));
+        assert_eq!(at("/tmp/w", &[], "/tmp/w/x"), Some(true));
+        for gone in [
+            "/tmp",
+            "/tmp/wx",
+            "/tmp/other",
+            "/run",
+            "/run/s",
+            "/etc/trusted",
+            "/",
+        ] {
+            assert_eq!(at("/tmp/w", &[], gone), None, "{gone}");
+        }
+        // a grant that names it narrows it, as `.` or in full
+        assert_eq!(at("/tmp/w", &[(".", "r")], "/tmp/w/x"), Some(false));
+        assert_eq!(at("/tmp/w", &[("/tmp/w", "r")], "/tmp/w"), Some(false));
+        assert_eq!(
+            at("/tmp/w", &[(".", "rw"), ("/tmp/w", "r")], "/tmp/w"),
+            Some(false)
+        );
+        // a grant elsewhere is what it says; the most specific speaks
+        let g = [("/tmp", "r"), ("/tmp/o/in", "rw")];
+        assert_eq!(at("/home", &g, "/tmp/o"), Some(false));
+        assert_eq!(at("/home", &g, "/tmp/o/in/f"), Some(true));
+        assert_eq!(
+            at("/tmp/w/sub", &[("/tmp/w", "r")], "/tmp/w/f"),
+            Some(false)
+        );
+        assert_eq!(
+            at("/tmp/w/sub", &[("/tmp/w", "r")], "/tmp/w/sub/f"),
+            Some(true)
+        );
+        assert_eq!(at("/home", &[], "/dev/null"), Some(true));
+        assert_eq!(at("/home", &[], "/proc/self"), Some(false));
+        // a volume is reached only by a grant of a volume
+        for (entry, grant) in [("/", "/"), ("/mnt", "/mnt")] {
+            assert_eq!(at(entry, &[(grant, "rw")], "/mnt/store"), None, "{grant}");
+        }
+        assert_eq!(at("/", &[("/mnt/store", "r")], "/mnt/store/f"), Some(false));
     }
 }

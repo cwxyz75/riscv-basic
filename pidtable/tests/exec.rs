@@ -668,6 +668,19 @@ fn a_signal_whose_ack_was_refused_stays_with_the_image_that_took_it() {
 }
 
 #[test]
+fn a_child_that_ends_during_a_failed_exec_is_told_to_the_old_image_once() {
+    let (mut t, parent, c) = parent_and_one();
+    t.exec_prepare(parent).unwrap();
+    t.exit(c, 7, &mut |_, _| {});
+    assert_eq!(written_to(&mut t, parent), []);
+    t.exec_abort(parent);
+    assert_eq!(written_to(&mut t, parent).len(), 1);
+    assert_eq!(written_to(&mut t, parent), []);
+    assert!(t.reap(parent, c, &mut |_, _| {}));
+    assert!(!t.reap(parent, c, &mut |_, _| {}));
+}
+
+#[test]
 fn a_child_not_yet_reaped_is_listed_to_the_next_image_and_once_reaped_to_none() {
     let (mut t, parent, c) = parent_and_one();
     t.exit(c, 7, &mut |_, _| {});

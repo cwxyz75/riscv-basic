@@ -808,6 +808,8 @@ int edquot_test(void);
 #define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int bigwrite_test(void);
 int bigwrite2_test(void);
+int stdiojump_test(int reading);
+#define RUN_STDIOJUMP(argc, argv) ((argc) > 2 && strcmp((argv)[1], "stdiojump") == 0)
 #define RUN_BIGWRITE2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "bigwrite2") == 0)
 #define RUN_BIGWRITE(argc, argv) ((argc) > 1 && strcmp((argv)[1], "bigwrite") == 0)
 int memlimit_test(void);
@@ -836,11 +838,15 @@ int limits_test(int argc, char **argv);
 #define RUN_LIMITS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "limits") == 0)
 int tls_test(int argc, char **argv);
 #define RUN_TLS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "tls") == 0)
+int stdiolock_run(void);
+#define RUN_STDIOLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "stdiolock") == 0)
 int stdiocost_test(const char *what);
 #define RUN_STDIOCOST(argc, argv) ((argc) > 2 && strcmp((argv)[1], "stdiocost") == 0)
 int eintr_test(int argc, char **argv);
 int sigrt_test(const char *what, const char *path);
 #define RUN_SIGRT(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigrt") == 0)
+int sigctx_test(const char *what);
+#define RUN_SIGCTX(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigctx") == 0)
 int sigasync_test(const char *what);
 #define RUN_SIGASYNC(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sigasync") == 0)
 int timers_test(int argc, char **argv);
@@ -854,6 +860,10 @@ int sigrestart_test(const char *which, const char *dir);
 #define RUN_EINTR(argc, argv) ((argc) > 1 && strcmp((argv)[1], "eintr") == 0)
 int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
+int trace_test(void);
+#define RUN_TRACE(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trace") == 0)
+int sched_test(int argc, char **argv);
+#define RUN_SCHED(argc, argv) ((argc) > 2 && strcmp((argv)[1], "sched") == 0)
 int files_test(const char *dir);
 #define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
 int locks_test(const char *which, const char *dir);
@@ -925,6 +935,8 @@ static int edquot_test(void) { return 0; }
 #define RUN_EDQUOT(argc, argv) 0
 static int bigwrite_test(void) { return 0; }
 static int bigwrite2_test(void) { return 0; }
+static int stdiojump_test(int reading) { (void)reading; return 99; }
+#define RUN_STDIOJUMP(argc, argv) 0
 #define RUN_BIGWRITE2(argc, argv) 0
 #define RUN_BIGWRITE(argc, argv) 0
 static int memlimit_test(void) { return 0; }
@@ -956,7 +968,11 @@ static int sigrestart_test(const char *which, const char *dir) { (void)which; (v
 static int eintr_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 static int faults_test(const char *which, const char *arg) { (void)which; (void)arg; return 0; }
 #define RUN_FAULTS(argc, argv) 0
+static int sigctx_test(const char *what) { (void)what; return 0; }
+#define RUN_SIGCTX(argc, argv) 0
 static int sigasync_test(const char *what) { (void)what; return 0; }
+static int stdiolock_run(void) { return 0; }
+#define RUN_STDIOLOCK(argc, argv) 0
 static int sigrt_test(const char *what, const char *path) { (void)what; (void)path; return 0; }
 #define RUN_SIGRT(argc, argv) 0
 #define RUN_SIGASYNC(argc, argv) 0
@@ -967,6 +983,10 @@ static int cancel_test(void) { return 0; }
 #define RUN_EINTR(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
+static int sched_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_SCHED(argc, argv) 0
+static int trace_test(void) { return 0; }
+#define RUN_TRACE(argc, argv) 0
 static int tls_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_TLS(argc, argv) 0
 static int stdiocost_test(const char *what) { (void)what; return 0; }
@@ -1082,6 +1102,7 @@ int main(int argc, char **argv) {
     if (RUN_EDQUOT(argc, argv)) return edquot_test();
     if (RUN_BIGWRITE(argc, argv)) return bigwrite_test();
     if (RUN_BIGWRITE2(argc, argv)) return bigwrite2_test();
+    if (RUN_STDIOJUMP(argc, argv)) return stdiojump_test(!strcmp(argv[2], "read"));
     if (RUN_STDSTREAMS(argc, argv)) return stdstreams_test();
     if (RUN_TTYEOF(argc, argv)) return ttyeof_test(argv[2]);
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
@@ -1098,14 +1119,18 @@ int main(int argc, char **argv) {
     if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_TLS(argc, argv)) return tls_test(argc, argv);
     if (RUN_STDIOCOST(argc, argv)) return stdiocost_test(argv[2]);
+    if (RUN_STDIOLOCK(argc, argv)) return stdiolock_run();
     if (RUN_FAULTS(argc, argv)) return faults_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_SIGRESTART(argc, argv)) return sigrestart_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_EINTR(argc, argv)) return eintr_test(argc, argv);
+    if (RUN_SIGCTX(argc, argv)) return sigctx_test(argv[2]);
     if (RUN_SIGASYNC(argc, argv)) return sigasync_test(argv[2]);
     if (RUN_SIGRT(argc, argv)) return sigrt_test(argv[2], "/bin/ctest");
     if (RUN_CANCEL(argc, argv)) return cancel_test();
     if (RUN_TIMERS(argc, argv)) return timers_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
+    if (RUN_SCHED(argc, argv)) return sched_test(argc, argv);
+    if (RUN_TRACE(argc, argv)) return trace_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
     if (RUN_LOCKS(argc, argv)) return locks_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);

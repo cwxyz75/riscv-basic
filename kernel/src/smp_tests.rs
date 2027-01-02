@@ -5,7 +5,7 @@ use crate::percpu;
 use crate::{smp, thread};
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kcore::sched2::MS;
 
 type Test = (&'static str, fn() -> Result<(), String>);
@@ -292,6 +292,165 @@ fn hart_window_report(a: &[[u64; 6]], b: &[[u64; 6]], elapsed_ns: u64) -> String
         let _ = write!(out, "{}, {})", y[4], y[5]);
     }
     out
+}
+
+static PIN_HELD: AtomicBool = AtomicBool::new(false);
+/// When the drain test's sleeper is due (0: it is not asleep yet), and whether it has run since.
+static SLEEPER_DUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SLEEPER_RAN: AtomicBool = AtomicBool::new(false);
+/// In every try the sleeper ran before the drainer had its interrupts off; or no interrupt was pending half a second after it was due: nothing was tested.
+static DRAIN_LATE: AtomicBool = AtomicBool::new(false);
+static DRAIN_NO_TICK: AtomicBool = AtomicBool::new(false);
+const DRAIN_TRIES: usize = 20;
+static DRAIN_OWED: AtomicBool = AtomicBool::new(false);
+static DRAIN_SWITCHED: AtomicBool = AtomicBool::new(false);
+static DRAIN_DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// Several of a drain's parts.
+const DRAIN_ITEMS: usize = 8 * klock::kdomain::SAFE_POINT_ITEMS;
+static RETIRED_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn count_a_drop(_: usize) {
+    RETIRED_DROPPED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// A read section held for 50 ms.
+fn pin_holder(_: usize) {
+    let was = crate::irq::save_and_disable();
+    {
+        let _section = klock::kdomain::pin();
+        PIN_HELD.store(true, Ordering::SeqCst);
+        let until = thread::now_ns() + 50 * MS;
+        while thread::now_ns() < until {
+            core::hint::spin_loop();
+        }
+    }
+    crate::irq::restore(was);
+}
+
+fn retirer(n: usize) {
+    for _ in 0..n {
+        klock::kdomain::retire_raw(1, count_a_drop);
+    }
+}
+
+/// T284: a hart that goes offline empties its epoch bag first, also when another hart is inside a read section and nothing is due yet: no other hart can
+/// empty it afterwards. Fails if the draining hart goes on once a reclaim gives back nothing.
+fn a_hart_going_offline_waits_for_its_bag() -> Result<(), String> {
+    const ITEMS: usize = 8;
+    if smp::started() < 3 {
+        return Ok(());
+    }
+    PIN_HELD.store(false, Ordering::SeqCst);
+    RETIRED_DROPPED.store(0, Ordering::SeqCst);
+    let holder = thread::spawn_on("pin_holder", 20, pin_holder, 0, 1);
+    while !PIN_HELD.load(Ordering::SeqCst) {
+        core::hint::spin_loop();
+    }
+    thread::join(thread::spawn_on("retirer", 20, retirer, ITEMS, 2));
+    let off = thread::hart_set_online(2, false);
+    let dropped = RETIRED_DROPPED.load(Ordering::SeqCst);
+    thread::join(holder);
+    off.map_err(|e| format!("hart 2 would not go offline: {e:?}"))?;
+    thread::hart_set_online(2, true).map_err(|e| format!("hart 2 would not come back: {e:?}"))?;
+    if dropped != ITEMS {
+        return Err(format!(
+            "hart 2 went offline with {} of {ITEMS} retired blocks in its bag",
+            ITEMS - dropped
+        ));
+    }
+    Ok(())
+}
+
+/// The sleeper of [`a_switch_asked_for_during_a_drain_is_made_before_it_returns`]: above the drainer on the same hart, so its wake is a switch.
+fn drain_sleeper(_: usize) {
+    let due = thread::now_ns() + 5 * MS;
+    SLEEPER_DUE.store(due, Ordering::SeqCst);
+    while thread::now_ns() < due {
+        thread::sleep_ns(due.saturating_sub(thread::now_ns()));
+    }
+    SLEEPER_RAN.store(true, Ordering::SeqCst);
+}
+
+/// With the sleeper asleep: retire a bag of several parts, sit with interrupts off until the sleeper is due and the timer's interrupt is pending, and
+/// drain. What the drain returned with is recorded, not asserted here: a switch owed would make this thread's own end stop the kernel.
+///
+/// A host that holds the hart for long enough lets the sleeper come due and run before the drainer has its interrupts off. Then the set-up is made again, with a
+/// new sleeper, up to [`DRAIN_TRIES`] times. Only the set-up is repeated, before anything is retired or drained, never the check: no fault is hidden by it.
+fn drain_past_a_wake(hart: usize) {
+    for _ in 0..DRAIN_TRIES {
+        SLEEPER_DUE.store(0, Ordering::SeqCst);
+        SLEEPER_RAN.store(false, Ordering::SeqCst);
+        let sleeper = thread::spawn_on("drain_sleeper", 21, drain_sleeper, 0, hart);
+        while SLEEPER_DUE.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        let due = SLEEPER_DUE.load(Ordering::SeqCst);
+        let drained = crate::irq::off(|| {
+            // (interrupts are off: a sleeper that has not run yet cannot before the drain lets its interrupt in, whatever the clock says)
+            if SLEEPER_RAN.load(Ordering::SeqCst) {
+                return false;
+            }
+            retirer(DRAIN_ITEMS);
+            // (the interrupt, not the clock: an emulator raises it some milliseconds after the time it is armed for)
+            while !(thread::now_ns() >= due && crate::irq::timer_pending()) {
+                if thread::now_ns() >= due + 500 * MS {
+                    DRAIN_NO_TICK.store(true, Ordering::SeqCst);
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            crate::user::drain_epoch_bag();
+            DRAIN_OWED.store(thread::switch_owed(), Ordering::SeqCst);
+            DRAIN_SWITCHED.store(SLEEPER_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
+            DRAIN_DROPPED.store(RETIRED_DROPPED.load(Ordering::SeqCst), Ordering::SeqCst);
+            true
+        });
+        thread::join(sleeper);
+        if drained {
+            return;
+        }
+    }
+    DRAIN_LATE.store(true, Ordering::SeqCst);
+}
+
+/// X7 (T284): a timer interrupt taken while a drain keeps the thread on its hart wakes a higher-priority thread and moves the designation; the switch is made
+/// before the drain returns. Fails with the switch left standing: the caller's exit, block or yield would then act on the other thread.
+fn a_switch_asked_for_during_a_drain_is_made_before_it_returns() -> Result<(), String> {
+    let hart = usize::from(smp::started() > 1); // (the two need one hart between them, any hart)
+    RETIRED_DROPPED.store(0, Ordering::SeqCst);
+    DRAIN_LATE.store(false, Ordering::SeqCst);
+    DRAIN_NO_TICK.store(false, Ordering::SeqCst);
+    thread::join(thread::spawn_on(
+        "drainer",
+        20,
+        drain_past_a_wake,
+        hart,
+        hart,
+    ));
+    if DRAIN_LATE.load(Ordering::SeqCst) {
+        return Err(
+            "the sleeper ran before the drain began in every try: the test proved nothing".into(),
+        );
+    }
+    if DRAIN_NO_TICK.load(Ordering::SeqCst) {
+        return Err(
+            "no timer interrupt was pending 500 ms after the sleeper was due: the test proved nothing"
+                .into(),
+        );
+    }
+    if DRAIN_OWED.load(Ordering::SeqCst) {
+        return Err("the drain returned with a switch owed (X7)".into());
+    }
+    if !DRAIN_SWITCHED.load(Ordering::SeqCst) {
+        return Err("no switch was made during the drain: the test proved nothing".into());
+    }
+    let dropped = DRAIN_DROPPED.load(Ordering::SeqCst);
+    if dropped != DRAIN_ITEMS {
+        return Err(format!(
+            "the drain gave back {dropped} of {DRAIN_ITEMS} retired blocks: it switched before it had finished"
+        ));
+    }
+    Ok(())
 }
 
 /// PM1 (KERNEL-V1-SPEC 5.3): harts go offline and come back in a random order while sleepers keep waking (their timers migrate), the last online hart refuses, and the
@@ -832,6 +991,14 @@ pub const TESTS: &[Test] = &[
         "harts_go_offline_and_come_back",
         harts_go_offline_and_come_back,
     ),
+    (
+        "a_hart_going_offline_waits_for_its_bag",
+        a_hart_going_offline_waits_for_its_bag,
+    ),
+    (
+        "a_switch_asked_for_during_a_drain_is_made_before_it_returns",
+        a_switch_asked_for_during_a_drain_is_made_before_it_returns,
+    ),
     ("harts_come_online", harts_come_online),
     ("ipi_reaches_every_hart", ipi_reaches_every_hart),
     (
@@ -1062,10 +1229,37 @@ fn say_passed_at_arming(passed: u32) {
 /// then fires in the call, which the spinners' count does not see, and the window measures nothing.
 const PASSED_AT_ARMING_MAX: u32 = 3;
 
+/// The vector configuration every hart is put in before the CPU timers' check: `vill`, the reset state (a reserved `vtype` bit).
+///
+/// The emulator keys its translated code on the hart's vector configuration (`vtype`, `vill`, whether `vl` is the maximum), with the
+/// vector unit off or on, and a hart keeps what was last set on it. The first pass of the expiry under a configuration the emulator
+/// has not seen translates the whole path anew, 1 to 3 ms on a loaded host, which the spinner's CPU clock is charged, with no hart
+/// stopped and no interrupt late for any witness to see (T284, OD507). Hardware has no such cost.
+fn vector_config_reset(_: usize) {
+    crate::fp::reset_vector_config();
+}
+
+/// One vector configuration on every hart, and one expiry of each CPU clock under it that is not judged for lateness, so that
+/// every window the check judges runs code already translated (`vector_config_reset`). No thread that runs afterwards in these
+/// tests sets a configuration.
+fn warm_the_cpu_expiry() -> Result<(), String> {
+    for h in 0..smp::started() {
+        thread::join(thread::spawn_on("vec_reset", 20, vector_config_reset, 0, h));
+    }
+    // (the last hart: the arming reaches it by an inter-hart interrupt, when there is more than one)
+    thread_cpu_timer_round(smp::started().min(CPU_SEEN.len()) - 1, None, false)?;
+    // (a process's clock: its expiry is a path of its own)
+    match joining_window().0 {
+        Err(e) if !e.contains(" ns late;") => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Round one of the CPU timers' check, on hart `h`: a thread pinned to it spins and a timer on its CPU clock must fire within the bound.
 /// `plant`: the hart's inter-hart interrupt handler is held that long (ns) with interrupts off as the timer is armed, so that the kernel is late.
+/// `judged`: whether the lateness is held to the bound (`false`: the warm-up, which only asks that the timer fires, and not early).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
-fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
+fn thread_cpu_timer_round(h: usize, plant: Option<u64>, judged: bool) -> Result<(), String> {
     use crate::user::timers::probe;
     use kcore::timer::CpuSubject;
     let n = smp::started().min(CPU_SEEN.len());
@@ -1118,6 +1312,9 @@ fn thread_cpu_timer_round(h: usize, plant: Option<u64>) -> Result<(), String> {
             ));
         }
         let at = seen_here.load(Ordering::SeqCst);
+        if !judged && at >= deadline {
+            break; // (an early timer falls through: it fails in the warm-up too)
+        }
         // (T345: the spinner is charged the time the host did not run its hart, so what its own hart was paused inside the window comes off the lateness; a
         // hart taken late by the host once, 4.4 ms of 5.65 ms late, is not two harts, which is all the retake below excuses)
         let own_pause_ns = crate::pause::paused_on(h, n0, n1) * 1000;
@@ -1187,7 +1384,7 @@ fn the_cpu_timer_check_fails_when_the_kernel_is_late() -> Result<(), String> {
     }
     let mut last = String::new();
     for _ in 0..5 {
-        let r = witnessed(|| thread_cpu_timer_round(h, Some(10 * MS)));
+        let r = witnessed(|| thread_cpu_timer_round(h, Some(10 * MS), true));
         crate::smp::LATE_PLANT_NS.store(crate::smp::LATE_PLANT_DEFAULT_NS, Ordering::SeqCst);
         match r {
             Err(e)
@@ -1223,8 +1420,9 @@ fn cpu_timer_rounds() -> Result<(), String> {
     use kcore::timer::CpuSubject;
     let n = smp::started().min(CPU_SEEN.len());
     let step = 5 * MS;
+    warm_the_cpu_expiry()?;
     for h in 0..n {
-        thread_cpu_timer_round(h, None)?;
+        thread_cpu_timer_round(h, None, true)?;
     }
     // the process: one thread per hart
     let table = thread::clock_table();
@@ -1892,27 +2090,70 @@ fn a_payer_of_a_dying_list_keeps_the_collector_busy() -> Result<(), String> {
     Ok(())
 }
 
+/// How many 1 ms sleeps `user_threads_run_in_parallel` waits for both spinners to reach their spin (a failure, not a hang).
+const SPINNER_WAIT_TICKS: u32 = 2_000;
+
+/// Wait until two more spinners than `before` have said they reached their spin (a frame of its own).
+#[inline(never)]
+fn wait_for_two_spinners(before: u64) -> bool {
+    for _ in 0..SPINNER_WAIT_TICKS {
+        if smp::SPINNERS_READY.load(Ordering::SeqCst) >= before + 2 {
+            return true;
+        }
+        thread::sleep_ns(MS);
+    }
+    false
+}
+
 /// Two user processes, free to run anywhere, spin in user mode: at some moment two harts were in
 /// user mode at the same time (the kernel counts the harts in user mode; recorded hart ids would
-/// only show migration).
+/// only show migration). The window starts when both have said they are at their spin (`debug_stat`
+/// 455): before it a process demand-faults its start-up pages, and on a loaded host that took more
+/// than the whole window (T284: `a` still in one page fault 58 ms after taking it).
 fn user_threads_run_in_parallel() -> Result<(), String> {
     use crate::user;
     let n = smp::started();
     if n < 2 {
         return Ok(());
     }
+    let before = smp::SPINNERS_READY.load(Ordering::SeqCst);
+    let spinners = start_two_spinners()?;
+    let ready = wait_for_two_spinners(before);
     user::reset_user_mode_high_water();
-    let a = user::start(user::CRASH_ELF, 15);
-    let b = user::start(user::CRASH_ELF, 15);
-    let (a, b) = (
-        a.map_err(|e| format!("{e:?}"))?,
-        b.map_err(|e| format!("{e:?}"))?,
-    );
     thread::sleep_ns(80 * MS);
     let high = user::max_harts_in_user_mode();
-    for (pid, tid) in [a, b] {
+    for (pid, tid, _end) in spinners {
         user::end_process(pid, -7);
         user::finish(pid, tid);
+    }
+    judge_parallel(ready, high)
+}
+
+/// One spinner of `user_threads_run_in_parallel` (a frame of its own), with the kernel's end of its startup channel, which lives as long as it does.
+#[inline(never)]
+fn start_spinner() -> Result<(u64, kcore::sched::Tid, crate::user::KernelEnd), String> {
+    crate::user::start_with_roots(crate::user::CRASH_ELF, 3100).map_err(|e| format!("{e:?}"))
+}
+
+/// Both spinners; if the second cannot start, the first is ended.
+#[inline(never)]
+fn start_two_spinners() -> Result<[(u64, kcore::sched::Tid, crate::user::KernelEnd); 2], String> {
+    let first = start_spinner()?;
+    match start_spinner() {
+        Ok(second) => Ok([first, second]),
+        Err(e) => {
+            crate::user::end_process(first.0, -7);
+            crate::user::finish(first.0, first.1);
+            Err(e)
+        }
+    }
+}
+
+/// The verdict of `user_threads_run_in_parallel` (a frame of its own).
+#[inline(never)]
+fn judge_parallel(ready: bool, high: usize) -> Result<(), String> {
+    if !ready {
+        return Err("a spinner never reached its spin".into());
     }
     if high < 2 {
         return Err(format!("never more than {high} hart in user mode at once"));

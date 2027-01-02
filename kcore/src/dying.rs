@@ -162,6 +162,31 @@ impl Dying {
         core::mem::take(&mut self.dead)
     }
 
+    /// Hand the whole list to the registry, for [`Dying::adopt`] by a thread that may pay it (HR2: a thread that has given back its charge takes no
+    /// section). No lock and no room.
+    pub fn orphan<T: Object>(&mut self, shared: &Shared<T>) {
+        shared.orphan_push(false, core::mem::replace(&mut self.head, NIL));
+        shared.orphan_push(true, core::mem::replace(&mut self.ready, NIL));
+        shared.orphan_note_dead(self.take_dead_peers());
+    }
+
+    /// Take every list handed over onto this one.
+    pub fn adopt<T: Object>(&mut self, shared: &Shared<T>) {
+        for ready in [false, true] {
+            let mut next = shared.orphan_take(ready);
+            while next != NIL {
+                let i = next;
+                next = shared.link(i, Link::Dying);
+                if ready {
+                    self.push_ready(shared, i);
+                } else {
+                    self.push_head(shared, i);
+                }
+            }
+        }
+        self.dead |= shared.orphan_take_dead();
+    }
+
     /// One reference to `id` is given up (a closed handle's, a message's handle, a held body's). The count goes down in one take of the slot's lock; the last
     /// one begins the destruction ([`Dying::begin`]), in the take of the pair's locks for an end with a peer, in which the survivor is told (its word and
     /// observers settle in that take, as the hot path's destruction does), so no moment shows the end gone and its peer not told. A stale id is skipped.
@@ -450,9 +475,6 @@ fn begin_unpublish<T: Object>(env: &mut DyEnv<'_, T>, id: ObjId, obj: &mut T, ge
     let charged = T::q_charged(&q);
     if !(port && T::q_units(&q) > INLINE_PORT_SLOTS && obj.adopt_q(id, &mut q)) {
         T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
-    }
-    if port {
-        shared.obs_counters().port_gone();
     }
     charged
 }

@@ -18,9 +18,9 @@
 use abi::rights::Rights;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, hot, object_signal, Kobjs};
+use kcore::ipc::{event_create, hot, object_signal};
 use kcore::object::ObjId;
-use kcore::observe::{Answer, Notify, ObsKind, Via, View};
+use kcore::observe::{Answer, ObsKind, Via, View};
 use kcore::park::Park;
 use kcore::sync::{AtomicU32, Ordering};
 
@@ -181,17 +181,13 @@ fn finished(w: &World) {
 }
 
 /// Take what the section collected, in the section (the value leaves with it; the wakes are made, and the answer given back, later).
-fn answer(o: &mut Objects) -> Notify {
-    o.reg.cx().take_notify()
+fn answer(o: &mut Objects) -> Vec<u64> {
+    o.reg.cx().take_wakes()
 }
 
-/// After the section: wake the threads the answer names, then give the answer back in a section of its own (another changer may have run between).
-fn act(w: &World, n: Notify) {
-    let ids: Vec<u64> = n.threads.iter().copied().collect();
-    wake(w, &ids);
-    let mut g = w.objs.lock().unwrap();
-    g.reg.cx().recycle_notify(n);
-    assert_eq!(g.reg.obs_lost(), 0, "a wake found no room in the answer");
+/// After the section: wake the threads the answer names.
+fn act(w: &World, n: Vec<u64>) {
+    wake(w, &n);
 }
 
 fn mutator(w: Arc<World>) {
@@ -201,8 +197,7 @@ fn mutator(w: Arc<World>) {
             let Objects { reg, table, h, .. } = &mut *g;
             object_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
             // (the answer is dropped with the section)
-            let n = answer(&mut g);
-            g.reg.cx().recycle_notify(n);
+            answer(&mut g);
         }
         thread::yield_now();
         // the wake is decided from what is still listed, after the section: the section took the waiter off its list
@@ -344,11 +339,11 @@ fn deciding_the_wake_outside_the_section_is_caught() {
 // ---- ORG2 (K22, pair P14): admission is one compare-and-swap on a stack of free records, with no lock and no map ----
 
 /// Four threads admit and retire in a loop over a table of three records (so the stack is empty now and then and the same record is popped and pushed
-/// back while another pop is under way: the ABA the stack's tag stops). No record is held by two threads at once, the count of admitted threads ends at 0, and
-/// every record is back on the stack.
+/// back while another pop is under way: the ABA the stack's tag stops). No record is held by two threads at once, no record names a thread at the
+/// end, and every record is back on the stack.
 #[cfg(shuttle)]
 fn admit_model() {
-    let mut reg = kcore::ipc::KOwned::new();
+    let reg = kcore::ipc::KOwned::new();
     let shared = reg.shared().clone();
     // (the table the checker sees: the first three records only, the others held out of play by the test)
     let spare: Vec<u32> = (3..shared.recs().capacity() as u32)
@@ -385,11 +380,12 @@ fn admit_model() {
     for r in spare {
         shared.recs().push_free(r);
     }
-    assert_eq!(
-        shared.obs_counters().room().0,
-        0,
-        "every thread was retired"
-    );
+    for r in 0..shared.recs().capacity() as u32 {
+        assert!(
+            shared.recs().thread(r).is_none_or(|t| t == u64::MAX),
+            "record {r} still names a thread: it was not retired"
+        );
+    }
     assert_eq!(
         shared.recs().free_len(),
         shared.recs().capacity(),
@@ -428,7 +424,7 @@ fn chain_model() {
             .unwrap());
     }
     let shared = reg.shared().clone();
-    let mut first = Answer::with_room(0, 0).unwrap();
+    let mut first = Answer::new();
     {
         let mut v = View::new(&shared, &reg.reg.timers, &mut first);
         hot::object_signal(&mut v, &table, h, 0, BIT_SET).unwrap();
@@ -457,7 +453,7 @@ fn chain_model() {
     let signaller = {
         let (shared, seen, woken) = (shared.clone(), second_matched.clone(), woken.clone());
         thread::spawn(move || {
-            let mut second = Answer::with_room(0, 0).unwrap();
+            let mut second = Answer::new();
             {
                 let mut g = objs.lock().unwrap();
                 let (reg, table) = &mut *g;

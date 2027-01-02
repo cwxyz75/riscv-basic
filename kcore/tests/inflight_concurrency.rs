@@ -46,7 +46,7 @@ fn read_one(shared: &Shared<kcore::ipc::KObj>, table: &mut HandleTable, ch: Hand
     let timers = TimerSet::new();
     let mut jobs = Jobs::new();
     let mut ans = Answer::new();
-    ans.fit(shared).unwrap();
+    ans.fit().unwrap();
     let mut view = View::new(shared, &timers, &mut ans);
     let got = hot::channel_read(
         &mut view,
@@ -120,7 +120,7 @@ fn model() {
             };
             let mut dying = Dying::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut cx = Cx {
                 reach: &reach,
                 dying: &mut dying,
@@ -173,7 +173,7 @@ fn model() {
             let timers = TimerSet::new();
             let mut jobs = Jobs::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut view = View::new(&shared, &timers, &mut ans);
             hot::channel_write(&mut view, &mut wtable, wa, b"e".to_vec(), &[ev], &mut jobs)
                 .unwrap();
@@ -458,7 +458,7 @@ fn socket_model() {
             };
             let mut dying = Dying::new();
             let mut ans = Answer::new();
-            ans.fit(&shared).unwrap();
+            ans.fit().unwrap();
             let mut cx = Cx {
                 reach: &reach,
                 dying: &mut dying,

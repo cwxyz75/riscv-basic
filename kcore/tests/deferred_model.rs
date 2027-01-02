@@ -19,15 +19,20 @@
 //! and, for each negative control (each must FAIL; `make os-models-loom`, `make os-models-shuttle`), with `--features`:
 //!   fault-deferred-look-first  fault-deferred-kick-lost  fault-lift-plain-store  fault-help-try-running
 #![cfg(any(loom, shuttle))]
-use kcore::deferred::{KickWord, Lift, PendingSet, KIND_DEVICE};
-use kcore::park::Park;
+use kcore::deferred::PendingSet;
 use kcore::sync::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(shuttle)]
+use kcore::{
+    deferred::{KickWord, Lift, KIND_DEVICE},
+    park::Park,
+};
 
 #[cfg(loom)]
 use loom::{sync::Arc, thread};
 #[cfg(shuttle)]
 use shuttle::{sync::Arc, thread};
 
+#[cfg(shuttle)]
 /// A thread's sleep in the model: block until the park word says notified (the kernel's `sleep_until_on` + `reschedule`, with the wake of 3.7).
 fn sleep(p: &Park) {
     while !p.take_notified() {
@@ -35,6 +40,7 @@ fn sleep(p: &Park) {
     }
 }
 
+#[cfg(shuttle)]
 struct World {
     /// The queue's items, as a count (the model's "is it empty").
     queued: AtomicUsize,
@@ -45,6 +51,7 @@ struct World {
     ran: AtomicUsize,
 }
 
+#[cfg(shuttle)]
 impl World {
     fn new() -> Arc<World> {
         Arc::new(World {
@@ -100,6 +107,7 @@ impl World {
     }
 }
 
+#[cfg(shuttle)]
 fn worker_never_sleeps_with_an_item() {
     let w = World::new();
     let worker = {
@@ -130,6 +138,7 @@ fn worker_never_sleeps_with_an_item() {
     assert!(!w.kicks.owed(), "the owed kick was made at the return");
 }
 
+#[cfg(shuttle)]
 /// The lift: W1 raises to 20 and stays; W2 raises to 12 and goes; the worker resets. Quiescent priority: 20.
 fn lift_model(w1_leaves: bool) {
     let lift = Arc::new(Lift::new());
@@ -254,6 +263,7 @@ fn claim(units: &AtomicUsize) -> bool {
     false
 }
 
+#[cfg(shuttle)]
 /// Help, device kind: the helper sleeps on the completion with the lift and is woken by the item's end.
 fn help_device() {
     let lift = Arc::new(Lift::new());

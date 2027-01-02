@@ -185,8 +185,21 @@ fn unpack_free(h: u64) -> (u32, u32) {
     ((h >> 32) as u32, h as u32)
 }
 
+/// Told of every record that goes on an answer's chain and comes off it (a debug kernel's check of the rule of [`crate::observe::Answer::drain_wakes`]:
+/// a hart that owes a wake passes no preemption point, window or sleep and does not turn its interrupts on). Both calls are made on the hart that owes
+/// the wake, with no allocation and no lock.
+pub trait ChainWatch: Sync {
+    /// A record was claimed for a chain.
+    fn claimed(&self);
+    /// A record came off a chain.
+    fn drained(&self);
+}
+
 /// The records (see the module comment).
 pub struct RecArena {
+    /// The debug kernel's check of the chains ([`ChainWatch`]).
+    #[cfg(debug_assertions)]
+    watch: Option<&'static dyn ChainWatch>,
     /// The head of the stack of free records (ORG2, K22: admission has no map and no list under a lock): the index in the low 32 bits ([`NIL`]: none), a
     /// **tag** in the high 32 bits, bumped by every push and pop, so that a pop whose top was taken and put back meanwhile fails its compare-and-swap
     /// (ABA). A free record is one whose thread is `u64::MAX` (`Rec::fresh(u64::MAX)`); the stack links them through `Cell::free_next`.
@@ -222,6 +235,8 @@ impl RecArena {
             left -= n;
         }
         let a = RecArena {
+            #[cfg(debug_assertions)]
+            watch: None,
             free: crate::sync::AtomicU64::new(pack_free(0, NIL)),
             blocks: blocks.into_boxed_slice(),
             len: cap,
@@ -462,7 +477,7 @@ impl RecArena {
         }
     }
 
-    /// Claim record `i` for the chain of an answer whose wake vector is full: true when the caller owns it now, and then it must link it and drain it
+    /// Claim record `i` for an answer's chain (every wake goes on one, A3): true when the caller owns it now, and then it must link it and drain it
     /// ([`RecArena::wake_unchain`]); false when it is on some answer's chain already, whose owner wakes it after its delivery clears the flag, so after
     /// the caller's match wrote its word and unlinked the record.
     pub(crate) fn wake_chain_claim(&self, i: u32) -> bool {
@@ -479,6 +494,10 @@ impl RecArena {
             return false;
         }
         c.wake_next.store(NIL, crate::sync::Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        if let Some(w) = self.watch {
+            w.claimed();
+        }
         true
     }
 
@@ -499,7 +518,20 @@ impl RecArena {
         };
         let next = c.wake_next.load(crate::sync::Ordering::Relaxed);
         c.wake_queued.swap(false, crate::sync::Ordering::AcqRel);
+        #[cfg(debug_assertions)]
+        if let Some(w) = self.watch {
+            w.drained();
+        }
         next
+    }
+
+    /// Tell `w` of every claim and drain from now on (debug builds; nothing in a release build).
+    pub fn set_chain_watch(&mut self, w: &'static dyn ChainWatch) {
+        #[cfg(debug_assertions)]
+        {
+            self.watch = Some(w);
+        }
+        let _ = w;
     }
 
     /// Is record `i` on the chain of some answer?
@@ -510,7 +542,12 @@ impl RecArena {
 
     /// A table of `cap` records holding this one's first records (growth, while the registry is the table's only owner).
     pub fn grown(&self, cap: usize) -> RecArena {
-        let a = RecArena::new(cap.max(self.capacity()));
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut a = RecArena::new(cap.max(self.capacity()));
+        #[cfg(debug_assertions)]
+        {
+            a.watch = self.watch;
+        }
         for i in 0..self.capacity() {
             let i = i as u32;
             if let Some(r) = self.get(i) {

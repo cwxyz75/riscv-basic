@@ -247,7 +247,7 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
         .store(0, core::sync::atomic::Ordering::Relaxed);
     // (KSC4: the process's own growth record, read before anything can switch: the call settles what it added to its table, as the full path does)
     let growth = super::trap::growth_for(frame);
-    let mut ans = match take_answer(cx.shared) {
+    let mut ans = match take_answer() {
         Some(a) => a,
         None => return false,
     };
@@ -406,39 +406,41 @@ fn run_rest(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
 
 /// This hart's answer, emptied and fitted for every wake a call can collect (an R point, before any lock: it allocates only to grow). `None`: no memory
 /// (the full path).
-fn take_answer(shared: &kcore::object::Shared<ipc::KObj>) -> Option<kcore::fbox::FBox<Answer>> {
+fn take_answer() -> Option<kcore::fbox::FBox<Answer>> {
     let mut a = match crate::percpu::this().hot_ans.take() {
         Some(a) => a,
         None => new_answer()?,
     };
     a.clear();
-    take_room_back(&mut a);
-    if a.refit(shared).is_err() {
+    take_bufs_back(&mut a);
+    if a.refit().is_err() {
         give_answer(a);
         return None;
     }
+    thread::note_hot_bufs(|| a.has_bufs());
     Some(a)
 }
 
-/// This hart's spare room into `a`, if `a` has none. Allocates nothing.
-fn take_room_back(a: &mut Answer) {
-    let cell = &crate::percpu::this().hot_room;
+/// This hart's spare buffers into `a`, if `a` has none. Allocates nothing. The caller notes what `a` then holds (`thread::note_hot_bufs`).
+fn take_bufs_back(a: &mut Answer) {
+    let cell = &crate::percpu::this().hot_bufs;
     if let Some(r) = cell.take() {
-        if let Some(r) = a.put_room(r) {
+        if let Some(r) = a.put_bufs(r) {
             drop(cell.put(r));
         }
     }
 }
 
-/// The answer's room to this hart for a sleep: a sleeper holds no buffer (the wake vector has a place for every thread, and a sleeper that
-/// kept it made the heap grow with the square of the threads). A second room on the hart is freed.
-fn give_room(a: &mut Answer) {
+/// The answer's buffers to this hart for a sleep: a sleeper holds none of them (`kcore::observe::NoteBufs`, some 12 KiB). A second set on the
+/// hart is freed. The wakes it collected are made: a chain crosses no sleep.
+fn give_bufs(a: &mut Answer) {
     debug_assert!(
-        a.threads().is_empty() && !a.needs_full_after(),
+        !a.has_wakes() && !a.needs_full_after(),
         "a call sleeps with its wakes or notes not acted on"
     );
-    if let Some(r) = a.take_room() {
-        drop(crate::percpu::this().hot_room.put(r));
+    if let Some(r) = a.take_bufs() {
+        thread::note_hot_bufs(|| false);
+        drop(crate::percpu::this().hot_bufs.put(r));
     }
 }
 
@@ -452,6 +454,7 @@ fn new_answer() -> Option<kcore::fbox::FBox<Answer>> {
 /// The answer back to this hart (the hart's own if it has none; another is dropped, with no lock held).
 fn give_answer(mut a: kcore::fbox::FBox<Answer>) {
     a.clear();
+    thread::note_hot_bufs(|| false);
     drop(crate::percpu::this().hot_ans.put(a));
 }
 
@@ -474,22 +477,7 @@ fn reply_of(r: Result<(Option<u64>, Option<u64>), HotError>) -> Out {
 /// bindings of moved handles whose objects have bindings, `Answer::gone`; references a failed copy could not give back, `Answer::release`), which it
 /// does here, with no `OBJ0`, before the call returns (rare).
 fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
-    crate::heap::nofail(|| {
-        for s in ans.threads().slices() {
-            if sync {
-                thread::wake_many_sync(s);
-            } else {
-                thread::wake_many_quiet(s);
-            }
-        }
-        ans.drain_wakes(cx.shared.recs(), &mut |t| {
-            if sync {
-                thread::wake_many_sync(&[t]);
-            } else {
-                thread::wake_many_quiet(&[t]);
-            }
-        });
-    });
+    crate::heap::nofail(|| thread::wake_chain_quiet(ans, cx.shared.recs(), sync));
     if ans.needs_full_after() {
         finish_full(ans);
     }
@@ -507,11 +495,8 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 /// more, and the process's teardown ends the bindings of the handles it still holds).
 #[cold]
 #[inline(never)]
-fn finish_without_cx(ans: &mut Answer, woken: bool) {
+fn finish_without_cx(ans: &mut Answer) {
     drop(ans.take_gone());
-    if woken {
-        ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
-    }
     let Some(reg) = super::registry() else { return };
     let mut dying = thread::dying_get();
     reg.release_owed_later(ans, &mut dying);
@@ -519,12 +504,68 @@ fn finish_without_cx(ans: &mut Answer, woken: bool) {
     // (the wakes the destructions collected, as a context's end makes them)
     crate::irq::off(|| {
         crate::heap::nofail(|| {
-            for s in ans.threads().slices() {
-                thread::wake_many(s);
-            }
-            ans.drain_wakes(reg.shared().recs(), &mut |t| thread::wake_many(&[t]));
+            thread::wake_chain(ans, reg.shared().recs());
         })
     });
+}
+
+/// `debug_stat` 461 (debug builds): the thread whose next `finish_full` finds its hart's spare buffers gone once it has paid, as when the payment
+/// switched and another thread on that hart took them; and how many times one has.
+#[cfg(debug_assertions)]
+static LOSE_BUFS_OF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(debug_assertions)]
+static BUFS_LOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn lose_hart_bufs(arm: u64) -> u64 {
+    #[cfg(debug_assertions)]
+    {
+        if arm == 0 {
+            return BUFS_LOST.load(Ordering::Relaxed);
+        }
+        if arm == 2 {
+            let me = thread::current();
+            let _ = LOSE_BUFS_OF.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed);
+            return 1;
+        }
+        LOSE_BUFS_OF.store(thread::current(), Ordering::Relaxed);
+        1
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = arm;
+        0
+    }
+}
+
+#[cfg(debug_assertions)]
+fn lose_bufs_if_armed() {
+    let me = thread::current();
+    if LOSE_BUFS_OF
+        .compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        drop(crate::percpu::this().hot_bufs.take());
+        BUFS_LOST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The notes and references of a hot answer onto the context `cx`, and the answer's buffers back to this hart. Interrupts off. (The notes move to the
+/// call's own answer, which stays the registry's own kind: the hart's section is kept for the next call.)
+fn hand_over(cx: &mut super::call::CallCx, ans: &mut Answer) {
+    let gone = ans.take_gone();
+    {
+        let mut objs = cx.objs();
+        let mut v = objs.view();
+        for &(o, t, h) in gone.iter() {
+            v.handle_gone(o, t, h);
+        }
+    }
+    ans.put_gone(gone);
+    for &o in ans.release().iter() {
+        cx.objs().release_later(o);
+    }
+    ans.clear();
+    give_bufs(ans);
 }
 
 /// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished with **no `OBJ0`** (ORG4, B1; cold: a moved handle whose object has
@@ -537,28 +578,26 @@ fn finish_full(ans: &mut Answer) {
     // (the thread's own section when the heap has no other, WN5, if its room takes the removed handles' notes: a hot write leaves one for each
     // handle it moved. Else wait for a section)
     let fits = ans.gone().len() <= kcore::observe::OWN_NOTES;
-    let made = if fits {
-        super::call::CallCx::new().or_else(|_| super::call::CallCx::own_or_patient())
+    // (HR2: the answer's buffers go back to the hart in the same stretch, interrupts off, that takes the section their contents move to: a thread is
+    // charged for one of the two. While `new_patient_with` waits for a section it holds the buffers alone)
+    let mut hand = |cx: &mut super::call::CallCx| hand_over(cx, ans);
+    let made = if !fits {
+        super::call::CallCx::new_patient_with(&mut hand)
+    } else if let Ok(cx) = super::call::CallCx::new_with(&mut hand) {
+        Ok(cx)
+    } else if let Some(mut cx) = super::call::CallCx::own() {
+        crate::irq::off(|| hand(&mut cx));
+        Ok(cx)
     } else {
-        super::call::CallCx::new_patient()
+        super::call::CallCx::new_patient_with(&mut hand)
     };
     match made {
-        Ok(mut cx) => {
-            // (the notes move to the call's own answer, which stays the registry's own kind: the hart's section is kept for the next call)
-            let gone = ans.take_gone();
-            {
-                let mut objs = cx.objs();
-                let mut v = objs.view();
-                for &(o, t, h) in gone.iter() {
-                    v.handle_gone(o, t, h);
-                }
-            }
-            for &o in ans.release().iter() {
-                cx.objs().release_later(o);
-            }
+        Ok(cx) => {
             super::call::call_end(cx);
+            #[cfg(debug_assertions)]
+            lose_bufs_if_armed();
         }
-        Err(_) => finish_without_cx(ans, true),
+        Err(_) => finish_without_cx(ans),
     }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
     // completed by the device worker (IOMMU6, IOMMU7, ODV1), a dying VMO's pages and a pager's notice by the memory worker (OMM4); what is left here is the copy
@@ -1023,6 +1062,10 @@ fn once_finish(
     fallback: &mut bool,
     donate: &mut Lend<'_>,
 ) -> Result<Counts, HotError> {
+    // (the take may have woken a writer, and a long copy has preemption points: the wakes are made first)
+    if read.data().len() > super::trap::COPY_CHUNK {
+        wake_before_copy(cx, ans);
+    }
     if copy_out_chunked(cx, bytes_at, read.data()).is_err()
         || copy_handles_out(cx, handles_at, read.handles()).is_err()
     {
@@ -1092,6 +1135,10 @@ fn read_held(
     if held.handles() > 0 && cx.ht.with_table(|t| t.room()) < held.handles() {
         read_abort(cx, ans, held);
         return Err(Status::Quota.into());
+    }
+    // (the take may have woken a writer, and a long copy has preemption points: the wakes are made first)
+    if held.data().len() > super::trap::COPY_CHUNK {
+        wake_before_copy(cx, ans);
     }
     if copy_out_chunked(cx, bytes_at, held.data()).is_err() || cx.disturbed() {
         *fallback = true;
@@ -1209,6 +1256,12 @@ fn copy_out_pieces(cx: &Ctx, ptr: u64, bytes: &[u8]) -> (Result<(), Status>, boo
         }
     }
     (Ok(()), moved)
+}
+
+/// The wakes a hot call's take collected, made before its copy out: the copy has preemption points, and a wake crosses none. A frame of its own (KT13).
+#[inline(never)]
+fn wake_before_copy(cx: &Ctx, ans: &mut Answer) {
+    crate::heap::nofail(|| thread::wake_chain_quiet(ans, cx.shared.recs(), false));
 }
 
 /// The record of `socket_readv` or `socket_writev` and its vector, copied in before any lock: the flags, the buffers and their total. `None` for anything the full path
@@ -1380,8 +1433,12 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], vectored: bool) 
             Handle(a[0]),
             max,
             &mut kmem::lazy_jobs(),
-            |claim| {
+            |v, claim| {
                 drop(pin.take());
+                // (the take may have woken a writer, and a long copy has preemption points: the wakes are made first)
+                if claim.n() > super::trap::COPY_CHUNK {
+                    wake_before_copy(cx, v.answer());
+                }
                 // (in `COPY_CHUNK` pieces with a window between, as the channel read's copy: a 64 KiB read is not one stretch with interrupts off)
                 let res = hot_scatter(cx, claim, segs, &mut moved);
                 if res.is_err() {
@@ -1475,14 +1532,15 @@ fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> 
 fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
     cx.moved = true;
     // (a woken wait makes nothing: what it wakes later goes on the answer's chain, and the room it gets back below is one a hart has spare)
-    give_room(ans);
+    give_bufs(ans);
     {
         let v = View::new(cx.shared, cx.timers, ans);
         let c: &Ctx = cx;
         // (the look takes no lock, IPF1: the thread prepared to block first, so whoever unlinks the record after the look finds it prepared)
         thread::wait_deadline_futex_quiet(|| c.disturbed() || !v.listed_now(rec), deadline);
     }
-    take_room_back(ans);
+    take_bufs_back(ans);
+    thread::note_hot_bufs(|| ans.has_bufs());
 }
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
@@ -2197,6 +2255,15 @@ fn call_awaited(
     let out = call_wait_reply(cx, ans, rec, &mut made, registered);
     if !matches!(out, Out::CallCold(_)) {
         // (the call is over: its record leaves the caller's end, with the wait's registration and a reply no read took, CALL2)
+        // (HR2: a read whose own end was finished on the full path left the answer with no buffers, and its payment may have let another thread take
+        // the hart's. Ending the record releases the handles of a reply no read took, which cannot be refused: room for the releases alone, a frame
+        // at most. Whatever takes handles refits first, refusably, and nothing else after `finish_full` releases without that)
+        if !ans.has_bufs() {
+            take_bufs_back(ans);
+            // (refused only when the emergency reserve has none: a debug panic at a release, up to `MAX_MSG_HANDLES` references leaked in release)
+            let _ = crate::heap::nofail(|| ans.fit_releases());
+            thread::note_hot_bufs(|| ans.has_bufs());
+        }
         call_record_end(cx, ans, &made);
         call_end(me);
     }
@@ -2273,9 +2340,10 @@ fn call_wait_reply(
         }
         // (a reply's take may need the room for its handles' notes: made if the hart had none spare. Refused, the full path's reply half takes the
         // reply or keeps the call, WN6; no wait for memory)
-        if ans.refit(cx.shared).is_err() {
+        if ans.refit().is_err() {
             return cold(call);
         }
+        thread::note_hot_bufs(|| ans.has_bufs());
         let mut fallback = false;
         let r = read_message(
             cx,
@@ -2349,7 +2417,7 @@ fn end_without_cx(call: &ksys::Call) {
     let (Some(shared), Some(timers)) = (obj_shared(), hot_timers()) else {
         return;
     };
-    let Some(mut ans) = take_answer(shared) else {
+    let Some(mut ans) = take_answer() else {
         return;
     };
     {
@@ -2368,7 +2436,7 @@ fn end_without_cx(call: &ksys::Call) {
         ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
     }
     // (not woken yet: the withdraw's signal edges are made with the destructions' wakes)
-    finish_without_cx(&mut ans, false);
+    finish_without_cx(&mut ans);
     give_answer(ans);
 }
 

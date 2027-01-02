@@ -4,6 +4,6 @@ sigqueue/12-1 the same
 sigqueue/9-1 calls setuid, which the library does not have (one user); its limit is optional and SIGQUEUE_MAX is -1
 sigwaitinfo/3-1 waits for a signal that is not blocked, which POSIX leaves undefined (here its handler runs and the wait is EINTR; Linux returns it from the wait)
 sigwaitinfo/6-1 wants SI_USER of `raise`, which is SI_TKILL, here as on Linux (`sigrt.expected`)
-sigaction/16-1 needs a thread of its own at SCHED_FIFO: this system gives a program no scheduling policy, and a Linux host that runs it unprivileged answers UNTESTED too
+sigaction/16-1 wants `sem_wait` restarted after a handler installed with SA_RESTART: here it fails with EINTR, as USER-VIEW-SPEC says (Linux restarts it)
 kill/2-2 calls setuid to become a user that may not signal process 1: this system has one user
 kill/3-1 the same (an unprivileged Linux host answers UNRESOLVED)

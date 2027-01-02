@@ -168,6 +168,9 @@ pub unsafe extern "C" fn verror(status: c_int, errnum: c_int, fmt: *const c_char
     let _entry = crate::sig::enter();
     let err = crate::file::stderr.0;
     crate::file::fflush(crate::file::stdout.0);
+    // (the message whole; a refused lock leaves each call below to fail by itself)
+    let mut rec = crate::file::Hold::new();
+    let _held = rec.take(err);
     let prog = crate::start::program_name();
     crate::file::fputs(prog, err);
     crate::file::fputs(c": ".as_ptr(), err);
@@ -197,6 +200,9 @@ pub unsafe extern "C" fn verror_at_line(
     let _entry = crate::sig::enter();
     let err = crate::file::stderr.0;
     crate::file::fflush(crate::file::stdout.0);
+    // (the message whole; a refused lock leaves each call below to fail by itself)
+    let mut rec = crate::file::Hold::new();
+    let _held = rec.take(err);
     let prog = crate::start::program_name();
     crate::file::fputs(prog, err);
     crate::file::fputs(c":".as_ptr(), err);
@@ -319,7 +325,7 @@ pub unsafe extern "C" fn mkostemp(tmpl: *mut c_char, flags: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_sigmask(how: c_int, set: *const u64, old: *mut u64) -> c_int {
-    let _entry = crate::sig::enter();
+    // (no entry of its own: `sigprocmask`'s is the call's end, where a handler it lets in runs)
     let was = crate::errno::get();
     if crate::sig::sigprocmask(how, set, old) == 0 {
         return 0;
@@ -373,7 +379,7 @@ pub unsafe extern "C" fn vfscanf(
 ) -> c_int {
     let _entry = crate::sig::enter();
     let fmt = core::ffi::CStr::from_ptr(fmt).to_bytes();
-    let r = (*f).scan_stream(fmt);
+    let r = crate::file::scan_stream(f, fmt);
     crate::compat::store_scanned(&r, ap);
     r.ret
 }

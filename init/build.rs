@@ -160,6 +160,9 @@ fn build_c_archive(name: &str, sources: &[PathBuf], extra: &[String]) -> Option<
                     "-nostdlibinc",
                     "-fPIE",
                     "-fno-stack-protector",
+                    // (frame records, so that a walk names the callers: `rt/src/trace.rs`)
+                    "-fno-omit-frame-pointer",
+                    "-momit-leaf-frame-pointer",
                     "-O2",
                 ])
                 .args(extra)
@@ -239,6 +242,8 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/fdthreads.c"),
             Path::new(dir).join("../libc/tests/c/limits.c"),
             Path::new(dir).join("../libc/tests/c/rwlock.c"),
+            Path::new(dir).join("../libc/tests/c/sched.c"),
+            Path::new(dir).join("../libc/tests/c/trace.c"),
             Path::new(dir).join("../libc/tests/c/tls.c"),
             Path::new(dir).join("../libc/tests/c/args.c"),
             Path::new(dir).join("../libc/tests/c/children.c"),
@@ -268,9 +273,11 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/faults.c"),
             Path::new(dir).join("../libc/tests/c/sigasync.c"),
             Path::new(dir).join("../libc/tests/c/sigrt.c"),
+            Path::new(dir).join("../libc/tests/c/sigctx.c"),
             Path::new(dir).join("../libc/tests/c/cancel.c"),
             Path::new(dir).join("../libc/tests/c/timers.c"),
             Path::new(dir).join("../libc/tests/c/stdiocost.c"),
+            Path::new(dir).join("../libc/tests/c/stdiolock.c"),
         ],
         &["-Wall".to_string()],
     )
@@ -318,6 +325,12 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     watch(&timers);
     watch(&timers_skipped);
     names.extend(pts_group(&root, &timers, &timers_skipped));
+    // the scheduling group: `ctest pts sched`
+    let sched = Path::new(dir).join("../libc/tests/c/pts.sched.list");
+    let sched_skipped = Path::new(dir).join("../libc/tests/c/pts.sched.skipped");
+    watch(&sched);
+    watch(&sched_skipped);
+    names.extend(pts_group(&root, &sched, &sched_skipped));
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join("pts_src");
     std::fs::create_dir_all(&out).ok()?;
     let mut files = Vec::new();
@@ -386,6 +399,18 @@ fn pts_group(root: &Path, list: &Path, skipped: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for entry in lines(list) {
         let d = entry.trim_start_matches('?');
+        // (an entry with a `/` is one case)
+        if d.contains('/') {
+            if !skip.iter().any(|s| s == d)
+                && root
+                    .join("conformance/interfaces")
+                    .join(format!("{d}.c"))
+                    .exists()
+            {
+                out.push(d.to_string());
+            }
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(root.join("conformance/interfaces").join(d)) else {
             continue;
         };
@@ -595,6 +620,7 @@ fn main() {
     // (no symbol tables either: the image is held in several copies, so each program's 1 MiB of symbols cost several; on CI's machine
     // the tables were twice the size and the hog test found 26 MiB of heap left instead of 120)
     println!("cargo:rustc-link-arg=--strip-all");
+    link_maps();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CC_RISCV");
     println!("cargo:rerun-if-changed=../libc/include");
@@ -669,6 +695,26 @@ fn main() {
     } else {
         println!(
             "cargo:warning=no RISC-V C compiler found (set CC_RISCV): `ctest` and `lua` are stubs"
+        );
+    }
+}
+
+/// A linker map beside each program (`<profile>/<name>.map`): the programs have no symbol tables, and `kernel/build.rs` takes from the maps the
+/// names that a `##TRACE` line is resolved with.
+fn link_maps() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // (`<target>/<triple>/<profile>/build/...`: how deep is cargo's to choose)
+    let profile = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .unwrap();
+    for entry in std::fs::read_dir("src/bin").unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        println!(
+            "cargo:rustc-link-arg-bin={name}=-Map={}",
+            profile.join(format!("{name}.map")).display()
         );
     }
 }

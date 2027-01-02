@@ -461,11 +461,8 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
     } else {
         0
     });
-    w.push(if t.terminated {
-        t.cpu_ns
-    } else {
-        live.map_or(0, |tid| c.machine.thread_cpu_ns(tid))
-    });
+    // (a last thread tearing its process down has left the set and is not TERMINATED yet: its final figure, not 0, HR2)
+    w.push(live.map_or(t.cpu_ns, |tid| c.machine.thread_cpu_ns(tid)));
     w.push(t.tid.unwrap_or(0));
     sched(live.and_then(|tid| c.machine.thread_sched(tid)), w);
 }

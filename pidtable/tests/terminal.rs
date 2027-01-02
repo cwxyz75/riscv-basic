@@ -451,3 +451,30 @@ fn each_change_of_the_foreground_is_named_once_until_it_is_taken() {
     assert_eq!(t.take_changed(), Some(term));
     assert_eq!(t.tty_state(term), (0, false));
 }
+
+#[test]
+fn a_member_whose_parent_has_ended_gets_the_terminals_signals_with_its_group() {
+    let mut t = Table::new(()).unwrap();
+    let (_, sh, term) = shell(&mut t);
+    // (a shell takes the terminal back from the background)
+    t.set_sets(sh, 0, bit(TTOU), 0).unwrap();
+    let orphan_of = |t: &mut Table<()>| {
+        let lead = job(t, sh, 1)[0];
+        let kid = run(t, lead, flags::FORK);
+        t.exit(lead, 0, &mut |_, _| {});
+        settle(t);
+        (lead, kid)
+    };
+    let (_, behind) = orphan_of(&mut t);
+    let (group, front) = orphan_of(&mut t);
+    t.tcsetpgrp(sh, group, false).unwrap();
+    assert!(drain(&mut t).is_empty());
+    t.tty_signal(term, Key::Int);
+    assert_eq!(drain(&mut t), [(front, ends(INT))]);
+    let (_, last) = orphan_of(&mut t);
+    let group = t.info(last).unwrap().pgid;
+    t.tcsetpgrp(sh, group, false).unwrap();
+    assert_eq!(t.tty_hangup(term).map(|x| x.0), Some(sh));
+    assert_eq!(drain(&mut t), [(last, ends(HUP))]);
+    assert!(t.info(behind).is_some_and(|i| i.pending == 0));
+}

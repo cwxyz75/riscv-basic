@@ -131,13 +131,8 @@ fn the_reply_is_in_the_record_and_never_in_the_queue() {
     // (a reply to a call whose request nobody has read is refused: CALLER_GONE is for calls that ended, but nothing is read yet to answer)
     assert_eq!(w.serve(), id, "the read returns the call's reply id");
     w.reply(id, &[]).unwrap();
-    let n = w.reg.cx().take_notify();
-    assert_eq!(
-        n.threads.iter().copied().collect::<Vec<_>>(),
-        vec![CALLER],
-        "the reply woke the caller"
-    );
-    w.reg.cx().recycle_notify(n);
+    let n = w.reg.cx().take_wakes();
+    assert_eq!(n.to_vec(), vec![CALLER], "the reply woke the caller");
     assert!(
         w.reg.cx().obs_call_replied(end, id),
         "the reply is in the record"
@@ -214,8 +209,7 @@ fn a_plain_message_with_old_txid_bytes_wakes_nothing() {
     let mut w = world();
     let id = w.call(1, true);
     let end = w.caller.get(w.a).unwrap().obj;
-    let n = w.reg.cx().take_notify();
-    w.reg.cx().recycle_notify(n);
+    w.reg.cx().take_wakes();
     assert_eq!(w.serve(), id);
     for first in [1u32, 7, 0x8000_0001, id as u32] {
         let mut m = first.to_le_bytes().to_vec();
@@ -223,13 +217,12 @@ fn a_plain_message_with_old_txid_bytes_wakes_nothing() {
         m.extend_from_slice(b"reply");
         channel_write_in(&mut w.reg.cx(), &mut w.server, w.b, &m, &[], &mut w.jobs).unwrap();
     }
-    let n = w.reg.cx().take_notify();
+    let n = w.reg.cx().take_wakes();
     assert!(
-        n.threads.is_empty(),
+        n.is_empty(),
         "no thread was woken by a plain message: {:?}",
-        n.threads.iter().collect::<Vec<_>>()
+        n.iter().collect::<Vec<_>>()
     );
-    w.reg.cx().recycle_notify(n);
     assert!(w.reg.cx().obs_call_waits(end, id), "the call still waits");
     assert!(!w.reg.cx().obs_call_replied(end, id));
     // (the four are plain messages in the caller's queue, each with no reply id)
@@ -663,12 +656,10 @@ fn a_resumed_call_waits_again_and_the_reply_wakes_it() {
         .cx()
         .obs_register(CALLER, end, kcore::observe::ObsKind::Call(id), v)
         .unwrap());
-    let n = w.reg.cx().take_notify();
-    w.reg.cx().recycle_notify(n);
+    w.reg.cx().take_wakes();
     w.reply(id, &[]).unwrap();
-    let n = w.reg.cx().take_notify();
-    assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![CALLER]);
-    w.reg.cx().recycle_notify(n);
+    let n = w.reg.cx().take_wakes();
+    assert_eq!(n.to_vec(), vec![CALLER]);
     assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
     w.end(id);
     w.reg.cx().obs_audit().unwrap();
@@ -1170,9 +1161,8 @@ fn a_second_call_registers_the_threads_record_after_the_first_ended() {
     assert_eq!(w.reply(id1, &[]), Err(Status::CallerGone));
     assert_eq!(w.serve(), id2);
     w.reply(id2, &[]).unwrap();
-    let n = w.reg.cx().take_notify();
-    assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![CALLER]);
-    w.reg.cx().recycle_notify(n);
+    let n = w.reg.cx().take_wakes();
+    assert_eq!(n.to_vec(), vec![CALLER]);
     w.end(id2);
     w.reg.cx().obs_audit().unwrap();
 }

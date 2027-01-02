@@ -1504,17 +1504,14 @@ fn a_spawned_thread_has_its_wait_record_before_it_runs() {
     let mut w = world();
     let reg = w.us.shared.reg.shared().clone();
     let free = reg.recs().free_len();
-    let admitted = reg.obs_counters().room().0;
     let hold = reg.obs_hold().expect("a free record");
     assert_eq!(reg.recs().free_len(), free - 1);
-    assert_eq!(reg.obs_counters().room().0, admitted, "not yet a thread's");
     let mut s = w.spawn(w.plain()).unwrap();
     let tid = 1000 + w.us.parts.count() as u64;
     let rec = hold.keep();
     reg.obs_bind(rec, tid);
     w.register(&mut s);
     assert_eq!(reg.recs().thread(rec), Some(tid));
-    assert_eq!(reg.obs_counters().room().0, admitted + 1);
     assert_eq!(reg.obs_matched(rec), None);
     assert!(w.us.shared.reg.obs_registration_of(rec).is_none());
     reg.obs_retire(rec);
@@ -1527,7 +1524,6 @@ fn a_refused_spawn_gives_its_wait_record_back() {
     let mut w = world();
     let reg = w.us.shared.reg.shared().clone();
     let free = reg.recs().free_len();
-    let admitted = reg.obs_counters().room().0;
     {
         let _hold = reg.obs_hold().expect("a free record");
         // (an entry that is not executable: refused after the record was taken)
@@ -1536,5 +1532,77 @@ fn a_refused_spawn_gives_its_wait_record_back() {
         assert!(w.spawn(rec).is_err());
     }
     assert_eq!(reg.recs().free_len(), free);
-    assert_eq!(reg.obs_counters().room().0, admitted);
+}
+
+/// A record rewritten since the plan, from a stack to the caller's own, is stale: nothing stays of the call, neither the handle it had made nor the
+/// thread's charge (the next round makes both again).
+#[test]
+fn a_record_that_lost_its_stack_since_the_plan_leaves_no_handle_and_no_charge() {
+    let mut w = world();
+    let mut r = w.plain();
+    r[5] = u64::from(sp::CALLER_STACK) << 32;
+    r[6] = BASE + 0x10_000;
+    w.record(r);
+    let a = [w.ph, REC, 56, 0, 0, 0];
+    let rec = {
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+        ksys::thread_spawn_record(
+            &w.us,
+            &mut own,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            a,
+        )
+        .expect("the record")
+    };
+    let room = |w: &W| w.us.shared.procs[&1].handles.with_table(|t| t.room());
+    let before = (room(&w), w.threads_charged(JobId::ROOT));
+    let pre = ksys::spawn_pre(STACK_ARENA_BASE, 16, 0);
+    let r = {
+        let mut t = ksys::Spaces::one(&w.us.shared.procs, 2);
+        ksys::thread_spawn_pre(
+            &mut w.us,
+            &mut t,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            (1, 10),
+            (a, pre),
+            &rec,
+        )
+    };
+    assert_eq!(r.err(), Some(ksys::SpawnErr::Stale));
+    assert_eq!((room(&w), w.threads_charged(JobId::ROOT)), before);
+}
+
+/// HR2 (acceptance): a thread is charged, when it is made, for the section its calls can hold. A job whose kernel-bytes limit admitted eight threads by
+/// the record and stack alone admits fewer, the refusal is the limit's (QUOTA), and when the threads are gone the job has all its bytes back.
+#[test]
+fn a_threads_section_is_charged_when_it_is_made() {
+    use kcore::job::{Jobs, Payer};
+    let mut jobs = Jobs::new();
+    let without = kcore::job::THREAD_BASE_BYTES + ksys::KSTACK_PAGES * 4096;
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: 8 * without,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let mut admitted = 0u64;
+    let refusal = loop {
+        match ksys::charge_thread(&mut jobs, Payer::unpoliced(j)) {
+            Ok(()) => admitted += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(refusal, kcore::job::JobError::Exceeded, "the job's limit");
+    // (fewer, by what the section adds: as many as the limit holds of a thread's whole cost)
+    let cost = without + kcore::job::THREAD_SECTION_BYTES;
+    assert_eq!(admitted, 8 * without / cost, "the section is paid for");
+    assert!(admitted < 8);
+    for _ in 0..admitted {
+        ksys::credit_thread(&mut jobs, j);
+    }
+    assert_eq!(jobs.usage(j).unwrap().get(Resource::KernelBytes), 0);
 }

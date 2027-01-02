@@ -378,11 +378,12 @@ impl W {
             .unwrap();
         for obj in self.us.objs().take_cleanups() {
             if let ipc::KObj::Pager(mut b) = obj {
-                pager_destroyed(
+                let end = pager_destroyed(
                     &mut self.env,
                     &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                     &mut b,
                 );
+                self.env.close_end(end);
             }
         }
     }

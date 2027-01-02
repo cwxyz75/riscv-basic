@@ -7448,8 +7448,6 @@ pub fn port_create_limit_in(
         .try_reserve(PORT_FIRST)
         .map_err(|_| Status::NoMemory)?;
     create_room(reg, table, 1)?;
-    // (WOB1) the answer of a section has room to name this port
-    reg.obs_port_made().map_err(|_| Status::NoMemory)?;
     q.objects_with(reg, 1, port_record_bytes(), abi::deny::PORT)?;
     let obj = make_port(reg, q, port);
     Ok(table
@@ -9414,7 +9412,18 @@ fn timer_set_cpu_arm(
 ) -> Result<(ObjId, bool), Status> {
     let obj = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     let sub = cpu_subject_of(reg, table, spec.clock, Handle(subject))?;
-    Ok((obj, timer_set_cpu(reg, obj, spec, sub)?))
+    let changed = timer_set_cpu(reg, obj, spec, sub)?;
+    // (HR2: the thread was read before the timer was listed, and the sweep that ends it may have run between: read again. It is marked gone before that
+    // sweep, so either the sweep found the record or this finds the mark. Threads only: a thread id is not used again, a process's clock is.)
+    if let crate::timer::CpuSubject::Thread(tid) = sub {
+        if matches!(
+            cpu_subject_of(reg, table, spec.clock, Handle(subject)),
+            Ok(crate::timer::CpuSubject::Gone)
+        ) {
+            cpu_subject_gone(reg, crate::timer::Subject::Thread(tid));
+        }
+    }
+    Ok((obj, changed))
 }
 
 /// `timer_set` (OF1, OF2): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have, or a `subject`
@@ -9811,7 +9820,7 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
 
 /// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
 pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
-    cpu_subject_gone_with(reg, subject, &mut || true);
+    cpu_subject_gone_with(reg, subject, &mut |_| true);
 }
 
 /// [`cpu_subject_gone`] with `between` run after each full batch, where no timer's lock is held: a subject can have as many timers as its job's memory pays
@@ -9820,25 +9829,28 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
 pub fn cpu_subject_gone_with(
     reg: &mut Kobjs,
     subject: crate::timer::Subject,
-    between: &mut dyn FnMut() -> bool,
+    between: &mut dyn FnMut(&mut Kobjs) -> bool,
 ) {
-    loop {
-        let mut out = [None; crate::timer::BATCH];
-        let n = reg.timers.subject_gone(subject, &mut out);
-        for p in out.iter().take(n).flatten() {
-            // (the raise and its settle in one take: OSP4 review finding 4)
-            obj_settled(reg, p.obj, |o| match o {
-                KObj::Timer(t) => t.timer.raise_gone(p.gen).then_some(((), signals::SIGNALED)),
-                _ => None,
-            });
-        }
-        if n < crate::timer::BATCH {
-            break;
-        }
-        if !between() {
+    while subject_gone_batch(reg, subject) == crate::timer::BATCH {
+        if !between(reg) {
             break;
         }
     }
+}
+
+/// One batch of [`cpu_subject_gone_with`]: how many timers fired (a frame of its own, for the batch they are collected in: KT13).
+#[inline(never)]
+fn subject_gone_batch(reg: &mut Kobjs, subject: crate::timer::Subject) -> usize {
+    let mut out = [None; crate::timer::BATCH];
+    let n = reg.timers.subject_gone(subject, &mut out);
+    for p in out.iter().take(n).flatten() {
+        // (the raise and its settle in one take: OSP4 review finding 4)
+        obj_settled(reg, p.obj, |o| match o {
+            KObj::Timer(t) => t.timer.raise_gone(p.gen).then_some(((), signals::SIGNALED)),
+            _ => None,
+        });
+    }
+    n
 }
 
 /// Move up to `budget` timers from hart `from`'s queue to `to`'s (a hart going offline, PM1): each under its own `OBJ`, out of `from`'s `TIMERQ`, then into

@@ -473,8 +473,7 @@ fn ipc_handle_replace(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     // (the negative-control kernel loses the wake of the waiters registered through the replaced handle: they must then sleep on, and the test that
     // guards the wake must fail)
     if c.faults.skip_forced_touch {
-        let n = c.objs.take_notify();
-        c.objs.recycle_notify(n);
+        c.objs.drop_wakes();
     }
     Ok((Some(nh.0), None))
 }

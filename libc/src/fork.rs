@@ -151,6 +151,9 @@ static FORK_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 
 type Handler = Option<unsafe extern "C" fn()>;
 
+/// The forking thread's scheduling, for the child (`sched::before_fork`).
+static SCHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The registered `pthread_atfork` handlers: prepare, parent, child.
 static ATFORK: Mutex<Vec<(Handler, Handler, Handler)>> = Mutex::new(Vec::new());
 
@@ -276,6 +279,8 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
     // is the one that will be there when the regions are cloned)
     crate::thread::wait_exited();
     FORK_DEPTH.store(outer, Ordering::SeqCst);
+    // (POSIX: the child is scheduled as this thread is)
+    SCHED.store(crate::sched::before_fork(), Ordering::SeqCst);
     // (the timers' notifier holds no lock over the copy; a thread it made before this is a second thread after all)
     let mut quiet = Some(crate::ptimer::quiet_notifier());
     let r = if crate::thread::single_threaded() {
@@ -722,7 +727,10 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     // (the list of threads is the parent's: only this one is here, DL5)
     rt::tls::after_fork();
     // (the thread control block is the parent's copy, with the parent's thread's kernel id in it)
+    let parent = crate::thread::cached_tid();
     crate::thread::forget_tid();
+    crate::thread::set_threaded(false);
+    crate::file::fork_child(parent, crate::thread::my_tid());
     crate::compat::fork_child_fix(remap);
     // (this process's own connection, no children and no bell of the parent's, before anything reads a connection: `sig::fork_child`
     // may start the signal thread)
@@ -741,6 +749,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     // (what an epoll set still has is bound to a port of the child's own)
     crate::poll::fork_child();
     crate::fd::rebuild_sets();
+    crate::sched::after_fork(SCHED.load(Ordering::SeqCst));
     let hs = handlers();
     run(hs.iter().map(|h| h.2));
     drop(_entry);

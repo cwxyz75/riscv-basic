@@ -60,8 +60,6 @@ pub trait Env {
     /// The kernel's write of `msg` on the peer of channel end `end` (`ipc::hot::kernel_write`): the bytes are staged by the implementation before any
     /// lock.
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status>;
-    /// Close the kernel's handle `h` in its own table (a pager's request-channel end, at its destruction).
-    fn close_kernel_end(&mut self, h: Handle);
     /// Wake `tids` (no lock held).
     fn wake(&mut self, tids: &[Tid]);
     /// Run the next step of each read request whose address is in `reqs` (AVR2): the waits that ended were theirs, and the thread that ended them runs the steps, with
@@ -969,13 +967,15 @@ pub fn flush_after_fail<M: PhysMem, E: Env + ?Sized>(
 
 /// The last handle to a pager was closed (`p` is the destroyed object's body, the caller's: no lock reaches it any more): it is dead (`alive` false
 /// first, P15), every wait for its pages fails (`PEER_CLOSED`), a swap area's I/O is undone and its slot of the areas' table freed, the pager leaves its
-/// job's list (and its use of the job goes), and the kernel's end of its channel is closed. Nothing is looked up to find the end, and nothing is allocated
+/// job's list (and its use of the job goes), and the kernel's end of its channel is handed back for the caller to close
+/// (the kernel closes it on the section of the payment that destroys the pager, which takes no memory: HR2). Nothing is looked up to find the end, and nothing is allocated
 /// (KT9). With no lock held.
+#[must_use]
 pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
     p: &mut ipc::PagerObj,
-) {
+) -> Handle {
     // (a section the caller left open ends first: the kernel's table and the end's object come before the family in the order)
     mem.end();
     p.alive = false;
@@ -994,8 +994,8 @@ pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
             j.release(job);
         });
     }
-    env.close_kernel_end(p.end);
     settle(env, mem, had_area);
+    p.end
 }
 
 /// One batch of a dead pager's waits ended with `result` (the lock of the pager held by the caller's own: its body), the threads woken and the requests' steps run after it; how many
@@ -2091,18 +2091,31 @@ pub fn pager_leftovers<E: Env + ?Sized>(env: &mut E) -> (usize, usize) {
 /// Every live pager's waits, as text (a stall report: `tid:vmo/page=req` for up to 8 linked waiters of each), from the jobs' lists.
 pub fn describe<E: Env + ?Sized>(env: &mut E) -> alloc::string::String {
     let mut out = alloc::string::String::new();
+    let mut left = 0usize;
     let mut cursor = kcore::job::PressureCursor::start();
     loop {
         let mut batch = [NO_OBJ; 16];
         let n = next_pagers(env.jobs(), &mut cursor, &mut batch);
         if n == 0 && cursor.ended() {
+            if left > 0 {
+                use core::fmt::Write as _;
+                let _ = write!(out, "{left} more pagers not described");
+            }
             return out;
         }
         for &o in batch.iter().take(n) {
-            describe_one(env, o, &mut out);
+            // (the report is one string: bounded, however many pagers there are)
+            if out.len() < DESCRIBE_BYTES {
+                describe_one(env, o, &mut out);
+            } else {
+                left = left.saturating_add(1);
+            }
         }
     }
 }
+
+/// Past this many bytes of text `describe` counts the pagers instead of describing them.
+const DESCRIBE_BYTES: usize = 8192;
 
 /// The waiters `describe` shows of one pager: `(tid, vmo uid, page, req)`.
 type Seen = [kcore::pager::Seen; 8];
@@ -3083,6 +3096,18 @@ impl HostEnv {
 }
 
 #[cfg(feature = "host")]
+impl HostEnv {
+    /// Close the end [`pager_destroyed`] handed back: the host's stand-in for the kernel's close on the payment's section.
+    pub fn close_end(&mut self, h: Handle) {
+        let mut objs = Kobjs::new(&self.reg, &mut self.sec);
+        let _ = self.ktable.lock().close(&mut objs, h);
+        while objs.take_cleanup().is_some() {}
+        objs.drop_wakes();
+        objs.answer().clear();
+    }
+}
+
+#[cfg(feature = "host")]
 impl Env for HostEnv {
     fn reg(&self) -> &Registry<KObj> {
         &self.reg
@@ -3128,18 +3153,12 @@ impl Env for HostEnv {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         let mut jobs = self.jobs.clone();
         let r = ipc::hot::kernel_write(&mut objs.view(), end, data, &mut jobs);
+        objs.drop_wakes();
         objs.answer().clear();
         r.map_err(|e| match e {
             ipc::HotError::Status(s) => s,
             _ => Status::ShouldWait,
         })
-    }
-
-    fn close_kernel_end(&mut self, h: Handle) {
-        let mut objs = Kobjs::new(&self.reg, &mut self.sec);
-        let _ = self.ktable.lock().close(&mut objs, h);
-        while objs.take_cleanup().is_some() {}
-        objs.answer().clear();
     }
 
     fn wake(&mut self, tids: &[Tid]) {
@@ -3159,12 +3178,14 @@ impl Env for HostEnv {
     fn raise_readable(&mut self, obj: ObjId) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         ipc::read_request_done(&mut objs.view(), obj);
+        objs.drop_wakes();
         objs.answer().clear();
     }
 
     fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| f(fl));
+        objs.drop_wakes();
         objs.answer().clear();
     }
 

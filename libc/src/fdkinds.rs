@@ -476,8 +476,16 @@ impl Special {
     /// # Safety
     /// `out` is writable for `n` bytes.
     pub unsafe fn read(&self, out: *mut u8, n: usize) -> isize {
+        self.read_with(out, n, false)
+    }
+
+    /// [`Special::read`]; with `dontwait`, `EAGAIN` where it would sleep.
+    ///
+    /// # Safety
+    /// As `read`.
+    pub(crate) unsafe fn read_with(&self, out: *mut u8, n: usize, dontwait: bool) -> isize {
         if let Kind::Signal(s) = &self.kind {
-            return read_signals(s, out, n, &self.flags);
+            return read_signals(s, out, n, &self.flags, dontwait);
         }
         if n < 8 {
             return fail(EINVAL);
@@ -508,7 +516,7 @@ impl Special {
                 Kind::Timer(h) => (*h, sg::SIGNALED),
                 Kind::Signal(_) | Kind::Pid(_) => return fail(EBADF),
             };
-            if self.nonblock() {
+            if dontwait || self.nonblock() {
                 return fail(EAGAIN);
             }
             if let Err(e) = Self::sleep(wait.0, wait.1) {
@@ -517,8 +525,26 @@ impl Special {
         }
     }
 
+    /// Sleep until a `read` that does not wait may have something to take.
+    pub(crate) fn wait_readable(&self) -> Result<(), c_int> {
+        match &self.kind {
+            Kind::Event(c) => {
+                evcount::sync(c);
+                Self::sleep(c.event, READABLE)
+            }
+            Kind::Timer(h) => Self::sleep(*h, sg::SIGNALED),
+            Kind::Signal(s) => signals_wait(s),
+            Kind::Pid(_) => Err(EINVAL),
+        }
+    }
+
     /// `write`: an eventfd's alone.
     pub fn write(&self, data: &[u8]) -> isize {
+        self.write_with(data, false)
+    }
+
+    /// [`Special::write`]; with `dontwait`, `EAGAIN` where it would sleep.
+    pub(crate) fn write_with(&self, data: &[u8], dontwait: bool) -> isize {
         let Kind::Event(c) = &self.kind else {
             return fail(EINVAL);
         };
@@ -532,7 +558,7 @@ impl Special {
         if evcount::add(c, v) {
             return 8;
         }
-        if self.nonblock() {
+        if dontwait || self.nonblock() {
             return fail(EAGAIN);
         }
         // the pulses from before the next try
@@ -540,10 +566,72 @@ impl Special {
             Ok(w) => w,
             Err(e) => return fail(e),
         };
-        let r = evcount::add_waiting(c, v, || wait.next());
+        let mut counted = crate::poll::forks();
+        let r = evcount::add_waiting(c, v, || {
+            let r = wait.next();
+            count_the_child(c, &mut counted);
+            r
+        });
         match r {
             Ok(()) => 8,
             Err(e) => fail(e),
+        }
+    }
+}
+
+/// The count of stuck writers is in memory a `fork` child shares, and a handler run in a writer's wait may fork: the child's writer goes
+/// on waiting, and gives its count back as the parent's does, so it is counted again. `counted`: [`crate::poll::forks`] when this process
+/// last counted the writer.
+fn count_the_child(c: &impl evcount::Counter, counted: &mut u64) {
+    let now = crate::poll::forks();
+    if now != *counted {
+        evcount::Counter::stuck_add(c);
+        *counted = now;
+    }
+}
+
+/// A `stdio` write's wait for room in an eventfd: `evcount::add_waiting`'s, held apart so that the write is tried between the sleeps.
+pub(crate) struct Room {
+    s: Arc<Special>,
+    wait: crate::poll::EdgeWait,
+    counted: core::cell::Cell<u64>,
+}
+
+impl Room {
+    pub(crate) fn new(s: &Arc<Special>) -> Result<Room, c_int> {
+        let Kind::Event(c) = &s.kind else {
+            return Err(EINVAL);
+        };
+        let wait = crate::poll::EdgeWait::new(c.event, DRAINED)?;
+        // (counted before the next try: a read that makes room after it pulses)
+        evcount::Counter::stuck_add(c);
+        Ok(Room {
+            s: s.clone(),
+            wait,
+            counted: core::cell::Cell::new(crate::poll::forks()),
+        })
+    }
+
+    /// Whether this waits on `s`: a `dup2` run by a handler may have put another on the descriptor.
+    pub(crate) fn waits_on(&self, s: &Arc<Special>) -> bool {
+        Arc::ptr_eq(&self.s, s)
+    }
+
+    pub(crate) fn next(&self) -> Result<(), c_int> {
+        let r = self.wait.next();
+        if let Kind::Event(c) = &self.s.kind {
+            let mut counted = self.counted.get();
+            count_the_child(c, &mut counted);
+            self.counted.set(counted);
+        }
+        r
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Kind::Event(c) = &self.s.kind {
+            evcount::Counter::stuck_sub(c);
         }
     }
 }
@@ -571,7 +659,13 @@ const _: () = assert!(SIGINFO_BYTES == 128);
 
 /// # Safety
 /// `out` is writable for `n` bytes.
-unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) -> isize {
+unsafe fn read_signals(
+    s: &SignalSet,
+    out: *mut u8,
+    n: usize,
+    flags: &Shared,
+    dontwait: bool,
+) -> isize {
     let room = n / SIGINFO_BYTES;
     if room == 0 {
         return fail(EINVAL);
@@ -615,24 +709,29 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) ->
         if done > 0 {
             return (done * SIGINFO_BYTES) as isize;
         }
-        if flags.get(NONBLOCK) {
+        if dontwait || flags.get(NONBLOCK) {
             return fail(EAGAIN);
         }
-        let event = s.event.load(Ordering::Acquire);
-        if event == 0 {
-            return fail(ENOMEM); // (no room for one in this `fork` child)
-        }
-        // (registered while it sleeps: a change of the set's mask by another thread wakes it)
-        let set = s as *const SignalSet as usize;
-        if !crate::sigsend::reading(set, true) {
-            return fail(ENOMEM);
-        }
-        let slept = Special::slept(crate::sig::wait_signalfd(&[(event, READABLE)], &s.mask));
-        crate::sigsend::reading(set, false);
-        if let Err(e) = slept {
+        if let Err(e) = signals_wait(s) {
             return fail(e);
         }
     }
+}
+
+/// Sleep until a signal of the set may be pending.
+fn signals_wait(s: &SignalSet) -> Result<(), c_int> {
+    let event = s.event.load(Ordering::Acquire);
+    if event == 0 {
+        return Err(ENOMEM); // (no room for one in this `fork` child)
+    }
+    // (registered while it sleeps: a change of the set's mask by another thread wakes it)
+    let set = s as *const SignalSet as usize;
+    if !crate::sigsend::reading(set, true) {
+        return Err(ENOMEM);
+    }
+    let slept = Special::slept(crate::sig::wait_signalfd(&[(event, READABLE)], &s.mask));
+    crate::sigsend::reading(set, false);
+    slept
 }
 
 fn install(f: Arc<Special>, flags: c_int) -> c_int {

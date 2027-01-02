@@ -952,16 +952,10 @@ fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
             kcore::observe::Via::NONE
         )
         .unwrap());
-    let n = w.reg.cx().take_notify();
-    w.reg.cx().recycle_notify(n);
+    w.reg.cx().take_wakes();
     ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
-    let n = w.reg.cx().take_notify();
-    assert_eq!(
-        n.threads.try_to_vec().unwrap(),
-        vec![5],
-        "the waiter of the port is woken"
-    );
-    w.reg.cx().recycle_notify(n);
+    let n = w.reg.cx().take_wakes();
+    assert_eq!(n, vec![5], "the waiter of the port is woken");
 }
 
 /// WN3: a poll over the registry's own view is not refused for the dead bindings one call's pruning leaves (it prunes at most `RELEASE_UNITS`): it takes

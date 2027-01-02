@@ -5,6 +5,11 @@
 //! decision beside OD127 first. Rule for every later item: an interface item added to `arch/riscv64` is added here in the same PR.
 #![allow(dead_code, unused_variables, clippy::missing_safety_doc)]
 
+#[cfg(feature = "latency-marks")]
+compile_error!(
+    "`latency-marks` is riscv64 only: its marks are RISC-V hint instructions (scripts/irqoff.py)"
+);
+
 pub mod aia {
     pub const PAGE_COUNT: usize = 0;
     /// (OSP4 part 3) no interrupt vector waits to be placed on this port.
@@ -213,6 +218,10 @@ pub mod fp {
     pub fn thread_gone(tid: u64) {
         unimplemented!()
     }
+    #[cfg(not(feature = "release"))]
+    pub fn reset_vector_config() {
+        unimplemented!()
+    }
     pub struct Spares {
         pub fp: kcore::fbox::FBox<kcore::fp::FpThread>,
         pub vec: kcore::fbox::FBox<kcore::fp::VecThread>,
@@ -277,6 +286,18 @@ pub mod irq {
         unimplemented!()
     }
     pub fn window() {
+        unimplemented!()
+    }
+    pub fn timer_pending() -> bool {
+        unimplemented!()
+    }
+    pub struct Kept;
+    impl Kept {
+        pub fn let_in(&mut self) {
+            unimplemented!()
+        }
+    }
+    pub fn kept<R>(f: impl FnOnce(&mut Kept) -> R) -> R {
         unimplemented!()
     }
 }
@@ -537,6 +558,11 @@ pub mod cpu {
         unimplemented!()
     }
     pub fn thread_pointer() -> usize {
+        unimplemented!()
+    }
+    /// # Safety
+    /// As the riscv64 layer's. (A stub: AR1c.)
+    pub unsafe fn word_at_thread_pointer(offset: usize) -> usize {
         unimplemented!()
     }
     /// # Safety

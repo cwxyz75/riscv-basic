@@ -134,13 +134,6 @@ pub(crate) fn irq_owners() -> Option<&'static kcore::irqown::IrqOwners> {
     unsafe { p.as_ref() }
 }
 
-/// The room of each hart's interrupt answer (`PerHart::irq_ans`): the wakes one external interrupt's fires collect before they are made. A device's
-/// interrupt object is waited on by its driver's thread or bound to one port, so a fire wakes one or two threads; past this room a wake goes on the
-/// answer's chain and is made all the same (`Answer::drain_wakes`), so the bound costs only speed.
-const IRQ_WAKES: usize = 32;
-/// The ports one external interrupt's fires may name (a hint).
-const IRQ_PORTS: usize = 8;
-
 /// The process table's shared index (OSP5 item 3), kept for good once `fresh_state` made the table: what a path that holds no `UserState` reads a process's
 /// header through ([`proc_head`]).
 static PROCS_SHARED: core::sync::atomic::AtomicPtr<ksys::ProcShared> =
@@ -298,6 +291,45 @@ fn epoch_work() {
     klock::kdomain::reclaim_slots();
 }
 
+/// Give back all that is due on this hart's bag, [`klock::kdomain::SAFE_POINT_ITEMS`] to a section with interrupts let in between two (B1). For work that
+/// has just retired a burst (`pay`, a process's teardown): **no other hart can empty the bag**, and this one may reach no safe point for as long as it runs
+/// one compute-bound thread, so what is left would stay, credited to its job and not free. The thread stays on this hart throughout (`irq::kept`),
+/// and the switch a tick or a wake asked for meanwhile is made on leaving (X7): the caller may move to another hart there. No lock held, no read section open.
+///
+/// Bounded (CONCURRENCY.md): twice the parts of a full bag. The rounds beyond one bag's are for another hart pinned at the time, which holds the items back
+/// for the length of one lookup; one pinned past the bound leaves the rest to this hart's next safe point.
+///
+/// **The bag is the one the caller retired into.** A teardown retires its table's blocks and drains with no window between, and it runs either on a
+/// user process's last thread with interrupts off, or on a kernel thread with them on that is pinned to its hart (the teardown worker, and the boot's
+/// and the tests' `user::finish`: `thread::spawn_boot`'s default affinity), so it cannot move between the two. A thread that could (a self-test's free
+/// one) would leave its items to that hart's next safe point.
+///
+/// On a page fault's path no interrupt is taken on top of the fault's frame (X7) and a switch could move the thread: the parts run in one interrupts-off
+/// stretch there (a pager's close that destroys many objects).
+pub(super) fn drain_epoch_bag() -> u64 {
+    if !klock::kdomain::pending() {
+        return 0;
+    }
+    let let_in = !calls::on_fault_path();
+    let rounds = 2 * klock::epoch::Config::KERNEL.bag_cap / klock::kdomain::SAFE_POINT_ITEMS;
+    // (what is left is counted with interrupts still off, on the hart whose bag was drained: the thread may switch, and move, as this returns)
+    irq::kept(|k| {
+        for _ in 0..rounds {
+            let n = klock::kdomain::reclaim_slots();
+            if !klock::kdomain::pending() {
+                break;
+            }
+            if n == 0 {
+                core::hint::spin_loop();
+            }
+            if let_in {
+                k.let_in();
+            }
+        }
+        klock::kdomain::queued_here()
+    })
+}
+
 /// `kdomain`'s slot sink (OSP5): a slot the epoch reclaimed goes to the calling hart's cache of the kernel's one store of object slots.
 fn slot_sink(i: u32) {
     if let Some(sh) = obj_shared() {
@@ -376,6 +408,7 @@ fn fresh_state() {
     {
         panic!("the observer records");
     }
+    s.reg_boot().set_chain_watch(&crate::percpu::CHAIN_OWED);
     let shared = alloc::sync::Arc::clone(s.objs().shared());
     OBJ_SHARED.store(
         alloc::sync::Arc::into_raw(shared).cast_mut(),
@@ -393,10 +426,8 @@ fn fresh_state() {
         core::sync::atomic::Ordering::Release,
     );
     for h in 0..crate::percpu::count() {
-        let Ok(room) = kcore::observe::Answer::with_room(IRQ_WAKES, IRQ_PORTS) else {
-            panic!("the interrupt answers");
-        };
-        let Ok(a) = kcore::fbox::FBox::try_new_with(move || room) else {
+        // (a fire's wakes go on the answer's chain: it holds no buffer, so an interrupt allocates nothing, X8)
+        let Ok(a) = kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new) else {
             panic!("the interrupt answers");
         };
         irq::off(|| drop(crate::percpu::hart(h).irq_ans.put(a)));
@@ -602,7 +633,7 @@ pub fn report_processes() {
         // (every live kernel object by kind, and each process object with the process it names and whether it ended: which process
         // handle is what keeps a process alive)
         let mut live = [0usize; KIND_NAMES.len()];
-        let mut process_objs = alloc::vec::Vec::new();
+        let mut process_objs = thread::Capped::new(STALL_LINES);
         // (a report on a machine with no memory left says so, and does not panic the kernel it reports on)
         let Some(ids) = reg.try_live_ids() else {
             return alloc::vec![alloc::string::String::from(
@@ -627,13 +658,16 @@ pub fn report_processes() {
             .map(|(&k, n)| (k, n))
             .collect();
         let summary = alloc::format!(
-            "leak: live objects {live:?}; process objects (object, pid, ended) {process_objs:?}"
+            "leak: live objects {live:?}; process objects (object, pid, ended) {:?} and {} more",
+            process_objs.kept,
+            process_objs.left
         );
         // (T278: every process on its way out, in the table or not: how long it has been ending and where its teardown is)
         let dying = dying::report(|pid| procs.contains_key(&pid));
         core::iter::once(summary)
             .chain(dying)
             .chain(procs.iter()
+            .take(STALL_LINES)
             .map(|(pid, p)| {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
                 // (counted under the table's lock, with no list of them: a table of thousands of handles would be one block past the heap's order)
@@ -660,14 +694,14 @@ pub fn report_processes() {
                 let g = p.lock();
                 alloc::format!(
                     "leak: proc {pid} named {name:?}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
-                     handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
+                     (the first {STALL_LIVE_TIDS}) handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
                     p.state(),
                     p.detached,
                     p.killed(),
                     p.exit_code(),
                     p.stopped(),
                     p.threads_alive(),
-                    g.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
+                    g.live_tids.iter().take(STALL_LIVE_TIDS).collect::<alloc::vec::Vec<_>>(),
                     named,
                     g.vmos.len(),
                     p.job,
@@ -676,6 +710,9 @@ pub fn report_processes() {
                     g.exc_channel,
                     p.entry()
                 )
+            }))
+            .chain((procs.len() > STALL_LINES).then(|| {
+                alloc::format!("leak: {} more processes not listed", procs.len().saturating_sub(STALL_LINES))
             }))
             .collect()
     });
@@ -709,13 +746,39 @@ pub fn report_stall() {
     );
 }
 
+/// The most lines of one kind (waiters, user threads, processes) the reports list, and the most live threads of one process; the rest are counted. A list
+/// that grew with the system would be one block past the heap's stated order, and the report would stop the kernel it reports on.
+const STALL_LINES: usize = 128;
+const STALL_LIVE_TIDS: usize = 16;
+
+/// The registrations `stall_waits` lists (a frame of its own, KT13).
+#[inline(never)]
+fn stall_listed_waits(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+) -> thread::Capped<(
+    kcore::sched::Tid,
+    kcore::object::ObjId,
+    kcore::observe::ObsKind,
+    kcore::observe::Via,
+)> {
+    let mut waits = thread::Capped::new(STALL_LINES);
+    for w in reg.obs_each() {
+        waits.push(w);
+    }
+    waits
+}
+
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
 #[inline(never)]
 fn stall_waits(
     reg: &kcore::object::Registry<kcore::ipc::KObj>,
     v: &mut alloc::vec::Vec<alloc::string::String>,
 ) {
-    for (t, o, k, via) in reg.obs_registrations() {
+    let waits = stall_listed_waits(reg);
+    if waits.left > 0 {
+        v.push(alloc::format!("{} more waiters not listed", waits.left));
+    }
+    for &(t, o, k, via) in &waits.kept {
         let kind = ipc::kind_index_of(reg, o)
             .map_or("gone", |k| KIND_NAMES.get(k).copied().unwrap_or("?"));
         let sig = ipc::signals_of_object(reg, o);
@@ -767,11 +830,17 @@ struct StalledThread {
 /// The names are read after the walk (a frame of its own, KT13).
 #[inline(never)]
 fn stall_threads(v: &mut alloc::vec::Vec<alloc::string::String>) {
-    let mut found = alloc::vec::Vec::new();
+    let mut found = thread::Capped::new(STALL_LINES);
     for shard in 0..thread::shards() {
         thread::each_user_part_in(shard, |tid, p| stall_read(tid, p, &mut found));
     }
-    for t in found {
+    if found.left > 0 {
+        v.push(alloc::format!(
+            "{} more user threads not listed",
+            found.left
+        ));
+    }
+    for t in found.kept {
         v.push(stall_line(t));
     }
 }
@@ -780,7 +849,7 @@ fn stall_threads(v: &mut alloc::vec::Vec<alloc::string::String>) {
 fn stall_read(
     tid: kcore::sched::Tid,
     p: &ksys::UserPart,
-    found: &mut alloc::vec::Vec<StalledThread>,
+    found: &mut thread::Capped<StalledThread>,
 ) {
     let state = match p.try_lock() {
         None => None,

@@ -105,10 +105,6 @@ fn consumer(w: Arc<World>) {
     w.sleeping.store(1, Ordering::SeqCst);
 }
 
-fn producer(w: Arc<World>) {
-    producer_n(w, 1);
-}
-
 /// `n` entries published one after another, each followed by the doorbell decision (a ring that already holds an entry the
 /// consumer has not seen is the case the review of S8 showed the old "only when empty" rule loses).
 fn producer_n(w: Arc<World>, n: u32) {
@@ -134,10 +130,6 @@ fn producer_one(w: &World, i: u32) {
     if signal && w.bound.load(Ordering::SeqCst) == 1 {
         w.event.store(1, Ordering::SeqCst);
     }
-}
-
-fn model(v: Variant) {
-    model_n(v, 1)
 }
 
 fn model_n(v: Variant, entries: u32) {

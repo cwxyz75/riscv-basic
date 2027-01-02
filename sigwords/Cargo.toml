@@ -1,0 +1,7 @@
+[package]
+name = "sigwords"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: a thread's signal words, the rules for a handler's ways out, and the tables of what is recorded for it. Pure, no_std, no alloc: `rt` keeps the tables in the thread block."
+
+[dependencies]

@@ -20,8 +20,10 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
+    posix_tests.py --stdiolock-c      print the host's transcript of `libc/tests/c/stdiolock.c` (`ctest stdiolock`, T52; `stdiolock.expected`)
     posix_tests.py --sigasync-c       print the host's transcript of `libc/tests/c/sigasync.c` (`ctest sigasync run`, SGN4; `sigasync.expected`)
     posix_tests.py --sigrt-c          print the host's transcript of `libc/tests/c/sigrt.c` (`ctest sigrt run`, SGN8; `sigrt.expected`)
+    posix_tests.py --sigctx-c         print the host's transcript of `libc/tests/c/sigctx.c` (`ctest sigctx run`; `sigctx.expected`)
     posix_tests.py --cancel-c         print the host's transcript of `libc/tests/c/cancel.c` (`ctest cancel`, SGN4; `cancel.expected`)
     posix_tests.py --faults-c         print the host's transcript of `libc/tests/c/faults.c` (`ctest faults run`, SGN3; `faults.expected`)
     posix_tests.py --eintr-c          print the host's transcript of `libc/tests/c/eintr.c` (`ctest eintr`, SGN2; `eintr.expected`)
@@ -45,12 +47,16 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --tls-c            print the host's transcript of `libc/tests/c/tls.c` (`ctest tls`, DL5; a Linux host's or macOS's: `tls.expected`)
     posix_tests.py --self-test
 """
+import atexit
 import difflib
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SRC = os.path.join(ROOT, "third_party", "fetched", "posixtest", "src", "testcases", "open_posix_testsuite")
@@ -78,12 +84,17 @@ def _lines(path):
 
 def group_cases(root, entries, skipped):
     """The cases of a group of directories (OF5): `entries` is the lines of `pts.pshared.list` (a directory of `root`'s `conformance/interfaces`; `?DIR` is optional) and
-    `skipped` the lines of `pts.pshared.skipped` (the first word of each is a case). A case is `DIR/NAME` for each `NAME.c` in a directory, sorted, that is not skipped.
+    `skipped` the lines of `pts.pshared.skipped` (the first word of each is a case). A case is `DIR/NAME` for each `NAME.c` in a directory, sorted, that is not skipped;
+    an entry with a `/` is that one case.
     `init/build.rs`'s `pts_group` is the same rule. A required directory that is not there is an error."""
     skip = {l.split()[0] for l in skipped}
     out = []
     for e in entries:
         d = e.lstrip("?")
+        if "/" in d:
+            if d not in skip and os.path.isfile(os.path.join(root, "conformance", "interfaces", d + ".c")):
+                out.append(d)
+            continue
         path = os.path.join(root, "conformance", "interfaces", d)
         if not os.path.isdir(path):
             if e.startswith("?"):
@@ -127,6 +138,155 @@ def write_sources(d, names):
     return files
 
 
+# The process groups of the host programs that are running (each id is its leading shell's). `host_run` may be called from any thread (the
+# shell test builds its transcripts in a daemon thread, whose `finally` does not run if the interpreter ends first), so the groups are
+# also ended when the interpreter exits and on SIGTERM; no program starts after that.
+_groups = set()
+_groups_lock = threading.RLock()  # (reentrant: the SIGTERM handler may interrupt the main thread while it holds the lock)
+_closing = False  # the runner is ending
+_starting = False  # the main thread is between a start and its entry: a SIGTERM met there waits in `_pending`
+_pending = None
+
+
+def _end_group(pgrp):
+    """Kill until the group is empty: one `killpg` may miss a child that a member is forking just then (seen on macOS)."""
+    for _ in range(50):  # (bounded: a zombie that is not reaped keeps a Linux group in being)
+        try:
+            os.killpg(pgrp, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            return  # (nobody is left; macOS says EPERM of a group of zombies)
+        time.sleep(0.002)
+
+
+def _end_all_groups():
+    global _closing
+    with _groups_lock:
+        _closing = True  # (daemon threads run on after this)
+        for pgrp in list(_groups):
+            _end_group(pgrp)
+
+
+def _terminated(num, _frame):
+    global _pending
+    if _starting:
+        _pending = num  # (the group is not entered yet: `host_run` calls again once it is)
+        return
+    _end_all_groups()
+    signal.signal(num, signal.SIG_DFL)
+    os.kill(os.getpid(), num)
+
+
+atexit.register(_end_all_groups)
+# (only the main thread may set a handler; one that somebody else set is left alone)
+if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+    signal.signal(signal.SIGTERM, _terminated)
+
+
+def host_run(cmd, timeout, cwd):
+    """`subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)` for a host test program, which may fork: it runs in a
+    process group of its own, and that whole group is ended afterwards, whatever happened. (The output goes to files, so that a child left
+    behind holds no pipe open. A shell leads the group, so that the program is no group leader and may call `setsid`; a program ended by
+    signal N is reported as 128 + N.)"""
+    global _starting
+    main = threading.current_thread() is threading.main_thread()
+    # (`preexec_fn` may deadlock the child of a process with threads; Python 3.9, macOS's own, has nothing else)
+    group = {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with _groups_lock:  # (so that no exit falls between the start and the entry)
+            if _closing:
+                raise RuntimeError("the runner is ending: no host program starts now")
+            if main:
+                _starting = True
+            try:
+                p = subprocess.Popen(["/bin/sh", "-c", '"$0" "$@"; exit $?', *cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=cwd, **group)
+                _groups.add(p.pid)
+            finally:
+                if main:
+                    _starting = False
+                    if _pending is not None:
+                        _terminated(_pending, None)
+        expired = False
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            expired = True
+        finally:
+            with _groups_lock:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                p.wait()  # (the leader is reaped first: as a zombie it would keep the group in being)
+                _end_group(p.pid)
+                _groups.discard(p.pid)
+
+        def text(f):
+            f.seek(0)
+            return f.read().decode(errors="replace")
+
+        if expired:
+            raise subprocess.TimeoutExpired(cmd, timeout, text(out), text(err))
+        return subprocess.CompletedProcess(cmd, p.returncode, text(out), text(err))
+
+
+def host_run_self_test():
+    """`host_run` works from any thread, and what it started is gone when the runner returns, times out, exits with the thread still at
+    work, or is sent SIGTERM."""
+
+    def gone(pid):
+        for _ in range(100):
+            # (`ps`: a zombie that nobody has reaped yet is no process left behind)
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if not state or state.startswith("Z"):
+                return True
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        return False
+
+    with tempfile.TemporaryDirectory() as d:
+        got = []
+        t = threading.Thread(target=lambda: got.append(host_run(["/bin/sh", "-c", "sleep 30 & echo $!"], timeout=10, cwd=d)), daemon=True)
+        t.start()
+        t.join(20)
+        assert got and got[0].returncode == 0, "host_run from a thread that is not the main one"
+        assert gone(int(got[0].stdout)), "the child of a program that ended is left behind"
+        # a runner of its own, which ends while its program runs
+        runner = (
+            "import os, sys, threading, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import posix_tests\n"
+            "def run():\n"
+            "    posix_tests.host_run(['/bin/sh', '-c', 'sleep 30 & echo $! > pid.new; mv pid.new pid; wait'], timeout=60, cwd='.')\n"
+            "if sys.argv[2] != 'main':\n"
+            "    threading.Thread(target=run, daemon=True).start()\n"
+            "else:\n"
+            "    run()\n"
+            "for _ in range(600):\n"
+            "    if os.path.exists('pid') and sys.argv[2] == 'exit':\n"
+            "        sys.exit(3)\n"
+            "    time.sleep(0.05)\n"
+        )
+        pidfile = os.path.join(d, "pid")
+        for how, status in (("exit", 3), ("term", -signal.SIGTERM), ("main", -signal.SIGTERM)):
+            if os.path.exists(pidfile):
+                os.remove(pidfile)
+            p = subprocess.Popen([sys.executable, "-c", runner, os.path.dirname(os.path.abspath(__file__)), how], cwd=d)
+            try:
+                for _ in range(200):
+                    if os.path.exists(pidfile) or p.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert os.path.exists(pidfile), f"{how}: the runner's program did not start"
+                if how != "exit":
+                    p.terminate()
+                assert p.wait(20) == status, f"{how}: the runner ended with {p.returncode}"
+            finally:
+                p.kill()
+                p.wait()
+            with open(pidfile) as f:
+                assert gone(int(f.read())), f"{how}: a process is left behind"
+
+
 def host_transcript(forks=False, pshared=False):
     names = cases() + (pshared_cases() if pshared else [])
     with tempfile.TemporaryDirectory() as d:
@@ -137,7 +297,7 @@ def host_transcript(forks=False, pshared=False):
         if cc.returncode != 0:
             raise SystemExit("could not build the host oracle: " + cc.stderr[-600:])
         group = ["fork"] if forks else ["pshared"] if pshared else []
-        run = subprocess.run([exe, "pts"] + group, capture_output=True, text=True, timeout=300, cwd=d)
+        run = host_run([exe, "pts"] + group, timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host oracle exited {run.returncode}: {run.stdout[-300:]}")
         return run.stdout.splitlines()
@@ -154,7 +314,7 @@ def host_mmap_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "mmap.c")], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host mmap program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "mmap"], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe, "mmap"], timeout=120, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host mmap program exited {run.returncode}: {run.stdout[-300:]}")
         return run.stdout.splitlines()
@@ -203,7 +363,7 @@ def host_pshared_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "pshared.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host pshared program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=d)
+        run = host_run([exe], timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host pshared program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -226,7 +386,7 @@ def host_malloc_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "malloc.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host malloc program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=d)
+        run = host_run([exe], timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host malloc program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -247,7 +407,7 @@ def host_fdthreads_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "fdthreads.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host fdthreads program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host fdthreads program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -268,7 +428,7 @@ def host_files_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "files.c")], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host files program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "files", d], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe, "files", d], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host files program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -281,7 +441,7 @@ def host_locks_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "locks.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host locks program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "all", d], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe, "all", d], timeout=120, cwd=d)
         lines = run.stdout.splitlines()
         if run.returncode != 0 or any(l.startswith("FAIL") for l in lines):
             raise SystemExit(f"the host locks program exited {run.returncode}: {run.stdout[-900:]}")
@@ -303,7 +463,7 @@ def host_sockets_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "sockets_threads.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host sockets program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host sockets program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -325,7 +485,7 @@ def host_wait_c_transcript(name, *args):
         if cc.returncode != 0:
             raise SystemExit(f"could not build the host {name} program: " + cc.stderr[-600:])
         try:
-            run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60, cwd=d)
+            run = host_run([exe, *args], timeout=60, cwd=d)
         except subprocess.TimeoutExpired as e:
             # (what it printed before it stopped says where: a hang is a failure that names its line)
             out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -369,8 +529,14 @@ def wait_self_test():
     attempt(unmet, wait_c_expected, "faults")
     # SGN4: asynchronous delivery and cancellation (Linux is the oracle)
     attempt(unmet, wait_c_expected, "sigasync", "run")
+    # `fflush(NULL)` and `exit` blocked on a full pipe, a handler run meanwhile (Linux is the oracle)
+    attempt(unmet, wait_c_expected, "sigasync", "fflush", expected="sigfflush.expected")
+    # T52: one stream used by several threads (Linux is the oracle)
+    attempt(unmet, wait_c_expected, "stdiolock")
     # SGN8: queued real-time signals and `sigqueue` (Linux is the oracle)
     attempt(unmet, wait_c_expected, "sigrt", "run")
+    # the context of a handler that its own thread runs (Linux is the oracle)
+    attempt(unmet, wait_c_expected, "sigctx", "run")
     attempt(unmet, wait_c_expected, "cancel")
     # SKT5: connected UDP, peek, truncation and the refusal of a closed port (Linux is the oracle)
     attempt(unmet, wait_c_expected, "udp")
@@ -421,7 +587,7 @@ def host_rwlock_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "rwlock.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host rwlock program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe], timeout=120, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host rwlock program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -444,7 +610,7 @@ def host_tls_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "tls.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host tls program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host tls program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -466,7 +632,7 @@ def host_children_c_transcript():
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "children.c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host children program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=60, cwd=d)
+        run = host_run([exe], timeout=60, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host children program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -502,7 +668,7 @@ def host_c_transcript(name):
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", name), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host program: " + cc.stderr[-600:])
-        run = subprocess.run([exe], capture_output=True, text=True, timeout=120, cwd=d)
+        run = host_run([exe], timeout=120, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()
@@ -532,6 +698,7 @@ def group_self_test():
         got = group_cases(d, ["a_dir", "?absent", "b_dir"], ["a_dir/1-1  the reason", "other/1-1  another"])
         assert got == ["a_dir/1-10", "a_dir/2-1", "b_dir/1-1"], got
         assert group_cases(d, ["empty", "?absent"], []) == []
+        assert group_cases(d, ["b_dir/1-1", "a_dir/2-1", "a_dir/9-9", "a_dir/1-1"], ["a_dir/1-1  why"]) == ["b_dir/1-1", "a_dir/2-1"]
         try:
             group_cases(d, ["absent"], [])
         except SystemExit:
@@ -547,13 +714,13 @@ def group_self_test():
         assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
     # SGN12: the signal and timer groups' lists, which `ctest pts signals` and `ctest pts timers` run by their verdicts: every case left out says why, and no
     # reason is that it waits for later work; T334: the process-shared group's list by the same rule
-    for name in ("signals", "timers", "pshared"):
+    for name in ("signals", "timers", "pshared", "sched"):
         entries = _lines(os.path.join(ROOT, "libc", "tests", "c", f"pts.{name}.list"))
         assert entries and len(set(entries)) == len(entries), f"pts.{name}.list is empty or names a directory twice"
         for l in _lines(os.path.join(ROOT, "libc", "tests", "c", f"pts.{name}.skipped")):
             assert len(l.split(None, 1)) == 2, f"a skipped case without its reason: {l}"
             assert not re.search(r"\b(later|deferred|not yet|todo)\b", l, re.I), f"a reason that is \"later\": {l}"
-            assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
+            assert l.split()[0].split("/")[0] in {e.lstrip("?").split("/")[0] for e in entries}, f"a skipped case of a directory that is not listed: {l}"
     # T334: a case whose verdict alone is compared (`pts.c`, `verdict_only`) is a case that runs
     with open(RUNNER) as f:
         names = re.findall(r'"([a-z_0-9]+/[0-9-]+)"', f.read().split("static int verdict_only", 1)[1].split("\n}", 1)[0])
@@ -589,6 +756,7 @@ def must_print_self_test():
 
 
 def self_test():
+    host_run_self_test()
     must_print_self_test()
     case_cc_self_test()
     group_self_test()
@@ -644,8 +812,12 @@ if __name__ == "__main__":
         print("\n".join(host_sockets_c_transcript()))
     elif "--eintr-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("eintr")))
+    elif "--stdiolock-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("stdiolock")))
     elif "--sigrt-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("sigrt", "run")))
+    elif "--sigctx-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("sigctx", "run")))
     elif "--sigasync-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("sigasync", "run")))
     elif "--cancel-c" in sys.argv:

@@ -13,6 +13,8 @@ falloc = { path = "../falloc" }
 fsfmt = { path = "../fsfmt", optional = true }
 # (T287: `sync::Semaphore` is `kshared::usync`, the protocol the host model checks, so every program has it)
 kshared = { path = "../kshared" }
+# (the C library's tables in the thread block: `tls::Records`)
+sigwords = { path = "../sigwords" }
 heapcore = { path = "../heapcore", optional = true }
 
 [features]

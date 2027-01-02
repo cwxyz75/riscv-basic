@@ -1194,6 +1194,11 @@ pub fn retire_thread() {
 /// How many `fork`s are between this process and the one the program started as.
 static FORKS: AtomicU64 = AtomicU64::new(0);
 
+/// How many times this process is a `fork` child's copy.
+pub(crate) fn forks() -> u64 {
+    FORKS.load(Ordering::Relaxed)
+}
+
 /// In a `fork` child: the forking thread's set is the parent's port, and is dropped; no set made before is told of anything.
 pub fn fork_child() {
     FORKS.fetch_add(1, Ordering::Relaxed);

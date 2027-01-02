@@ -26,6 +26,8 @@ int access(const char *path, int mode);
 #define _POSIX_CLOCK_SELECTION 200809L
 #define _POSIX_CPUTIME 200809L
 #define _POSIX_THREAD_CPUTIME 200809L
+#define _POSIX_PRIORITY_SCHEDULING 200809L
+#define _POSIX_THREAD_PRIORITY_SCHEDULING 200809L
 
 #define F_OK 0
 #define X_OK 1
@@ -129,6 +131,8 @@ long fpathconf(int fd, int name);
 #define _SC_MONOTONIC_CLOCK 149
 #define _SC_CPUTIME 138
 #define _SC_THREAD_CPUTIME 139
+#define _SC_PRIORITY_SCHEDULING 10
+#define _SC_THREAD_PRIORITY_SCHEDULING 79
 int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
 int setpgid(pid_t pid, pid_t pgid);
