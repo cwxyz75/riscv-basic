@@ -261,6 +261,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynload"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "failalloc",
+ "falloc",
+ "kshared",
+ "libsys",
+]
+
+[[package]]
 name = "failalloc"
 version = "0.1.0"
 
