@@ -54,3 +54,7 @@ refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
   `libos.so`) still reads it by that table.
 - When `lua` and `sqlite3` are dynamic, `bin/lua-dyn`, `bin/sqlite3-dyn` and their names go, and `init/build.rs`'s flags and
   `scripts/build_dynamic.py`'s become one list.
+
+**2027-01-02 (left by the dynlink epic's smoke fix, OD526).** The suite boots run with 272M (`DEFAULT_RAM`, `scripts/os_boot_test.py`) because the boot image,
+resident twice (kernel bytes and the suite's VMO), holds both the static programs and `libos.so` with the dynamic ones. Part of DL8's work: when the programs
+are dynamic, set it back to 256M and see the 200 children test, the two fence tests and `memd_connection_classes_are_enforced` pass.
