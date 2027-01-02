@@ -563,3 +563,5 @@ kernel/src/arch/aarch64/mod.rs	a2560eed4c8f	ok	HR1: a stub (AR1c), unimplemented
 kernel/src/arch/riscv64/cpu.rs	303d0cee590a	ok	HR1: the caller's contract (tp + offset is an aligned readable word); the body is the one load
 kernel/src/arch/riscv64/cpu.rs	496064e11837	ok	HR1: adds tp and the offset into a scratch register and loads one doubleword; writes no memory, no stack
 kernel/src/smp_tests.rs	d69522e8a6cd	ok	a drop that reads no pointer: it counts; unsafe only by the signature retire_raw takes
+kernel/src/vmofam.rs	abb55168f593	ok	DL10 takes_of: the cell is pinned by `lookup` until the `unpin` after the read, and `takes` is an atomic
+kernel/src/vmofam.rs	3ce9c697ae68	ok	DL10 watch_family: the cell is pinned by `lookup` until the `unpin` after its tag is read
