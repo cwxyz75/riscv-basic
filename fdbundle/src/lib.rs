@@ -411,6 +411,35 @@ pub struct End {
     pub tty: bool,
 }
 
+/// An open file for [`Writer::given`]: its connection, its stream (0: a file with no stored data, read and written by message) and what it was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileEnd<'a> {
+    pub conn: u64,
+    pub stream: u64,
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    /// The absolute path it was opened by.
+    pub path: &'a [u8],
+}
+
+/// What [`Writer::given`] is given at one of descriptors 0, 1 and 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Given<'a> {
+    End(End),
+    File(FileEnd<'a>),
+}
+
+impl Given<'_> {
+    /// The handle that says which description it is.
+    fn handle(&self) -> u64 {
+        match self {
+            Given::End(e) => e.handle,
+            Given::File(f) => f.conn,
+        }
+    }
+}
+
 /// Makes the messages of a bundle.
 #[derive(Default)]
 pub struct Writer {
@@ -638,9 +667,18 @@ impl Writer {
         std: &[Option<End>; 3],
         cwd: Option<(&[u8], u64)>,
     ) -> Result<(), Error> {
-        for (i, end) in std.iter().enumerate() {
-            let Some(end) = end else { continue };
-            let same = |e: &Option<End>| e.is_some_and(|e| e.handle == end.handle);
+        self.given(&std.map(|e| e.map(Given::End)), cwd)
+    }
+
+    /// [`Writer::standard`], where a descriptor may also be an open file (a redirection). Entries with the same handle (a file's is its connection) are one description.
+    pub fn given(
+        &mut self,
+        std: &[Option<Given<'_>>; 3],
+        cwd: Option<(&[u8], u64)>,
+    ) -> Result<(), Error> {
+        for (i, entry) in std.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            let same = |e: &Option<Given<'_>>| e.is_some_and(|e| e.handle() == entry.handle());
             if std[..i].iter().any(same) {
                 continue;
             }
@@ -650,13 +688,39 @@ impl Writer {
                 numbers[n] = j as u32;
                 n += 1;
             }
-            let flags = if end.tty { flags::PIPE_TTY } else { 0 };
-            self.description(
-                flags,
-                &numbers[..n],
-                &Body::Pipe { way: end.way },
-                &[end.handle],
-            )?;
+            match *entry {
+                Given::End(end) => {
+                    let flags = if end.tty { flags::PIPE_TTY } else { 0 };
+                    self.description(
+                        flags,
+                        &numbers[..n],
+                        &Body::Pipe { way: end.way },
+                        &[end.handle],
+                    )?;
+                }
+                Given::File(f) => {
+                    let mut flags = 0;
+                    for (on, bit) in [
+                        (f.read, flags::FILE_READ),
+                        (f.write, flags::FILE_WRITE),
+                        (f.append, flags::FILE_APPEND),
+                    ] {
+                        if on {
+                            flags |= bit;
+                        }
+                    }
+                    let handles = [f.conn, f.stream];
+                    self.description(
+                        flags,
+                        &numbers[..n],
+                        &Body::File {
+                            off: 0,
+                            path: Some(f.path),
+                        },
+                        &handles[..if f.stream == 0 { 1 } else { 2 }],
+                    )?;
+                }
+            }
         }
         if let Some((path, handle)) = cwd {
             self.cwd(path, handle)?;

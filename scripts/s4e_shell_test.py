@@ -919,7 +919,7 @@ def sec_busybox(s):
     step(b"busybox tr a-z A-Z < hello.txt > /tmp/up.txt\n", [b"$ busybox tr a-z A-Z < hello.txt > /tmp/up.txt"], "a program reading and writing files")
     step(b"print (to-json (read-file /tmp/up.txt))\n", [b"$ print (to-json (read-file /tmp/up.txt))", b'"HELLO, WORLD\\n"'], "its output")
     step(b"busybox seq 100000 >> /tmp/up.txt\n", [b"$ busybox seq 100000 >> /tmp/up.txt"], "a program appending a larger output")
-    step(b"print (len (read-file /tmp/up.txt))\n", [b"$ print (len (read-file /tmp/up.txt))", b"588908"], "the appended file is complete: far more than a socket buffer, so the shell drained it while the program ran")
+    step(b"print (len (read-file /tmp/up.txt))\n", [b"$ print (len (read-file /tmp/up.txt))", b"588908"], "the appended file is complete, written by the program itself")
     step(b"busybox seq 3 > /home/nope.txt\n", [b"$ busybox seq 3 > /home/nope.txt", b"sh: /home/nope.txt: permission denied"], "the image is not writable by redirection")
     step(b"busybox sort -r lines.txt\n", [b"$ busybox sort -r lines.txt", b"two", b"three", b"one"], "an applet: sort")
     step(b"busybox tail -n 1 lines.txt\n", [b"$ busybox tail -n 1 lines.txt", b"three"], "an applet: tail")
@@ -1492,6 +1492,44 @@ def sec_one_table(s):
     run("cd /tmp; busybox rm -r ot3; cd /home", what="removed, and back home")
 
 
+def sec_redirections(s):
+    """OT4 (OD498; S4-SPEC amendment 2026-12-30 (seventh), SHELL-SPEC amendment 2026-12-30 (second)): a redirection gives a program the open
+    file itself, for a native command, a C program and a shell callee alike. (Self-contained: it works in `/tmp/ot4`.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() if isinstance(w, str) else w for w in want], what)
+
+    run("cd /tmp; busybox mkdir ot4; cd ot4", what="a directory to work in")
+    run("busybox sh -c 'echo a; cat f >&2' > f", "a", what="the file holds what a program has written while it still runs")
+    run("ctest redir 1 > f", "descriptor 1: regular 1, offset 0", what="a program under > has a file: fstat and lseek")
+    run("busybox printf 0123456789 > n", what="a file to read")
+    run("ctest redir 0 < n", "descriptor 0: regular 1, offset 0", "sought to 4, read 456789", what="and under < can seek")
+    # two appenders at once: each write lands at the end, so no line is lost
+    loop = "i=0; while [ $i -lt 200 ]; do echo {}$i; i=$((i+1)); done"
+    run(f"busybox sh -c '{loop.format('a')}' >> ap | busybox sh -c '{loop.format('b')}' >> ap", what="two programs append at once")
+    run("busybox wc -l < ap", "400", what=">> lost no line")
+    # what the server refuses is the program's own error (the memory filesystem's pool fills)
+    expect_re(s, b"busybox yes > big\n", [b"$ busybox yes > big", re.compile(rb"yes: .*(No space left on device|Disk quota exceeded|Out of memory)"), b"[exit 1]"],
+              "a refused write is the program's error, and the shell says nothing of the file")
+    run("busybox rm big", what="the room back")
+    # a native command, a C program, a shell callee and a stream stage each write, and read
+    run("echo native > w1; busybox echo c > w2; print callee > w3", what="three kinds of writer")
+    run("busybox seq 2 | each @ l do print $l end > w4", what="and a stream stage")
+    run("cat w1 w2 w3 w4", "native", "c", "callee", "1", "2", what="each file has what was written")
+    run("cat < w1", "native", what="a native command reads <")
+    run("busybox cat < w2", "c", what="a C program reads <")
+    run("x = take 1 < w3; print $x", '["callee"]', what="a shell callee reads <")
+    run("echo a > /dev/null; busybox echo b > /dev/null; print c > /dev/null", what="> /dev/null for all three")
+    run("cat < /dev/null; busybox cat < /dev/null; y = take 1 < /dev/null; print (len $y)", "0", what="< /dev/null for all three")
+    run("busybox sh -c 'echo a; echo b >&2; echo c' > g >[2=1]; cat g", "a", "b", "c", what=">[2=1] into a file is one open file")
+    # a file that cannot be opened: the command is not started, and the shell says why
+    run("busybox mkdir made < nofile", "sh: nofile: not found", "[exit 1]", what="a missing input")
+    run("busybox mkdir made > nodir/f", "sh: nodir/f: not found", "[exit 1]", what="a directory that is not there")
+    run("busybox test -e made || echo unstarted", "unstarted", what="neither command was started")
+    run("cd /tmp; busybox rm -r ot4; cd /home", what="removed, and back home")
+
+
 def sec_session(s):
     step = s.step
     step_re = lambda send, want, what: expect_re(s, send, want, what)
@@ -1648,7 +1686,7 @@ NEEDS.update({
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
-    [sec_files_paths, sec_pshared, sec_cwd, sec_one_table],
+    [sec_files_paths, sec_pshared, sec_cwd, sec_one_table, sec_redirections],
     [sec_job_pipeline],
 ]
 
