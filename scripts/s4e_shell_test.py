@@ -1471,6 +1471,27 @@ def sec_cwd(s):
     run("cd /home", what="back home")
 
 
+def sec_one_table(s):
+    """OT3 (OD498; S4-SPEC amendment 2026-12-30 (seventh)): the shell writes a bundle for what it starts, so that `isatty` is right for each of
+    0, 1 and 2, `>[2=1]` is one description, and the working directory travels with it. (Self-contained: it works in `/tmp/ot3`.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() for w in want], what)
+
+    run("busybox sh -c '[ -t 2 ] && echo tty >&2' | cat", "tty", what="output a pipe, error the terminal")
+    run("cd /tmp; busybox mkdir ot3; cd ot3", what="a directory to work in")
+    run("busybox sh -c '[ -t 2 ] || echo no' >[2] e", "no", what="error a file, output the terminal")
+    run("busybox sh -c '[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo all'", "all", what="all three are the terminal at the prompt")
+    run("echo x | busybox sh -c '[ -t 0 ] || a=in; [ -t 1 ] || b=out; [ -t 2 ] && c=err; echo $a $b $c' | cat", "in out err",
+        what="in the middle of a pipeline input and output are not the terminal, error is")
+    run("busybox sh -c 'echo a; echo b >&2' >[2=1] | cat", "a", "b", what=">[2=1] into a pipe keeps the order")
+    run("busybox sh -c 'echo a; echo b >&2; echo c' > o >[2=1]", what=">[2=1] into a file")
+    run("cat o", "a", "b", "c", what="is one description: nothing of one stream overwrites the other")
+    run("busybox pwd", "/tmp/ot3", what="a program started after cd is in that directory")
+    run("cd /tmp; busybox rm -r ot3; cd /home", what="removed, and back home")
+
+
 def sec_streams(s):
     """OT2: native commands run on the C library's start. A native program a C program starts has its starter's descriptors (0 to 2 and higher) and its
     starter's directory, after any `chdir` (T18, OD495). (Self-contained: it works in `/tmp/o2` and removes it.)"""
@@ -1675,7 +1696,7 @@ NEEDS.update({
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
-    [sec_files_paths, sec_pshared, sec_cwd, sec_streams],
+    [sec_files_paths, sec_pshared, sec_cwd, sec_one_table, sec_streams],
     [sec_job_pipeline],
 ]
 
