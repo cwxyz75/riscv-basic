@@ -72937,13 +72937,18 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
     // (a start of the same size first, on the other connection, so that the launcher's heap has grown to what a start needs: what the heap's pages cost is the
     // launcher's own, once, and is not what is measured)
-    {
+    // (its job's handle is **kept** to the end: a job is counted until its record's last use goes, which its processes' teardown may drop after NO_PROCESSES,
+    // with no event, so a job let go here may or may not be counted below. Held, it is counted, whenever that is)
+    let warm_job = {
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
-        let (status, proc) = ask_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs)?;
+        send_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs, 0)?;
+        let (status, got) = launcher_reply_job(rig.ch2, 9, 10_000)?;
         ensure_eq!(status, 0, "the warm-up start");
-        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+        let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
+        hello_took_every_argument(in_w, out_r, proc)?;
         job_settled(rig.programs, R::Processes, 0)?;
-    }
+        pjob
+    };
     let own_before = ledger_of(rig.own)?;
     let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
@@ -72970,8 +72975,8 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     );
     ensure_eq!(
         job_use(rig.programs, R::Jobs)?.0,
-        1,
-        "the program's job is made"
+        2,
+        "the program's job is made, beside the warm-up's"
     );
     let below = ledger_of(rig.programs)?;
     ensure!(
@@ -72999,11 +73004,11 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 2)?;
     job_settled(rig.programs, R::Processes, 0)?;
     job_settled(rig.programs, R::Pages, 0)?;
-    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    usage_settles(rig.programs, R::Jobs, 1, 20_000)?;
     ensure_eq!(
         ledger_of(rig.programs)?,
         below_before,
-        "the program's job is gone and nothing is left below `programs`"
+        "the program's job is gone and nothing is left below `programs` but the warm-up's"
     );
     // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
     let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
@@ -73028,7 +73033,17 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         0,
         "the launcher ended with its clients"
     );
-    for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
+    for h in [
+        in_w,
+        out_r,
+        src,
+        pg,
+        pch,
+        pv,
+        warm_job,
+        rig.programs,
+        rig.own,
+    ] {
         sys::handle_close(h);
     }
     Ok(())
