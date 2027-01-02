@@ -49001,9 +49001,9 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
     let (_lp, lch, lbi) = start_launcher()?;
     let _ = lbi;
     let mut prog = root
-        .open(b"bin/hello", 0, prt::READ)
+        .open(b"bin/hello", 0, prt::READ | prt::EXECUTE)
         .map_err(|e| msg_e(e, line!()))?;
-    let (vmo, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let (vmo, off, len) = prog.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
     ensure!(len > 1000, "the program is {len} bytes");
     // (STR20: what a server gives is a File: no `vmo_write` of it at all)
     ensure_eq!(
@@ -72151,8 +72151,8 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     )
 }
 
-/// DL4: the same of a program started from a file: from a File of the exec form its text and plain read-only data are the file's pages, and from the plain
-/// File (a connection without EXECUTE gets no other) they are a copy. The second start from the exec File charges its job for no page of them, and the
+/// DL4: the same of a program started from a file: from a File of the exec form its text and plain read-only data are the file's pages, and from the same
+/// bytes in a VMO anyone can write they are a copy. The second start from the exec File charges its job for no page of them, and the
 /// file's owner for none either.
 fn programs_of_one_file_share_their_text() -> Outcome {
     let bi = boot_image_vmo()?;
@@ -72179,8 +72179,14 @@ fn programs_of_one_file_share_their_text() -> Outcome {
     let mut charged = [0u64; 3];
     let mut owner = [0u64; 3];
     for (i, exec) in [false, true, true].into_iter().enumerate() {
-        let (x, _, n) =
-            if exec { f.get_vmo_exec() } else { f.get_vmo() }.map_err(|e| msg_e(e, line!()))?;
+        let (x, n) = if exec {
+            let (x, _, n) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+            (x, n)
+        } else {
+            let copy = vmo(len.div_ceil(4096))?;
+            ensure_eq!(sys::vmo_write_all(copy, 0, &hello), 0, "the copy of hello");
+            (copy, len)
+        };
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
         let proc = load_file(x, n, &bytes, &[in_r, out_w], j)?;
@@ -72198,7 +72204,7 @@ fn programs_of_one_file_share_their_text() -> Outcome {
     }
     f.close();
     println!(
-        "share: a load charges {} pages from the plain File, {} and {} from the exec File; {shared} pages are shared; the owner {:?}",
+        "share: a load charges {} pages from a copy, {} and {} from the exec File; {shared} pages are shared; the owner {:?}",
         charged[0], charged[1], charged[2], owner
     );
     for &own in &charged[1..] {
@@ -72555,10 +72561,27 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     let PagerCopy {
         pager: ipg,
         requests: ipch,
-        sent: isent,
+        sent: plain,
         own: ipv,
         src: isrc,
     } = pager_copy_of_bytes(&image, 378)?;
+    // (an image must have EXECUTE, whoever made the File; without MAP the launcher still reads it, DL4)
+    sys::handle_close(plain);
+    let isent = ok(
+        sys::file_create(
+            ipv,
+            u64::from(
+                Rights::READ.0
+                    | Rights::TRANSFER.0
+                    | Rights::INSPECT.0
+                    | Rights::DUPLICATE.0
+                    | rt::abi::rights::FileRights::EXECUTE.bits(),
+            ),
+            0,
+        ),
+        "an image File over the pager's VMO",
+    )?
+    .a1 as u64;
     let (bytes, hs, in_w, out_r) = split_hello_request()?;
     send_launcher(ch, isent, 3, 0, len, &bytes, &hs, 0)?;
     let (key, _at, _n, kind) = pager_request_within(ipch, 30_000)?;

@@ -160,7 +160,7 @@ instance that ended no longer counts once its wait has answered: checked by them
 - **The one other starter of a file is the shell** (`sh.rs`: ish's commands, and `posix_spawn`, `execve` and `vfork` through its spawn service): it opens `bin/<name>` with
   EXECUTE and no WRITE and gives the launcher the exec File. `init`, the session, the supervisors and `initdemo` start entries of the sealed boot image, which is
   no File and is mapped already. No caller of a one-shot `spawn_*` holds a File.
-- **`rt::spawn::Load` refuses a File without EXECUTE** (ACCESS_DENIED), so a connection without it cannot run what it can read. Bytes copied into a holder's own
+- **`rt::spawn::Load` refuses a File without EXECUTE** (ACCESS_DENIED), whoever made the File (a client's own over its pager's VMO too), so a connection without it cannot run what it can read. Bytes copied into a holder's own
   VMO still run: the launcher cannot tell them from any other memory.
 - **`plan()` asks for the x bit of a path only** (the script and interpreters that are paths). The bare-name and `/bin/name` branch does not: `/bin` is the boot
   image's, read-only, every program shown as 0755, so there is nothing unmarked to find there. A later change that makes `/bin` writable, or adds a second
