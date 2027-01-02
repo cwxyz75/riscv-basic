@@ -69,7 +69,9 @@ Nothing is shared between two instances. This is D21.
 
 ## Acceptance
 
-- **Suite (OD426):** `a_running_programs_file_refuses_a_writer`, `a_file_open_for_writing_refuses_to_run`, `a_running_program_can_be_replaced_by_rename`, `the_file_can_be_written_when_the_last_instance_ends`, `a_program_written_closed_and_run_a_thousand_times_is_never_busy`.
+- **Suite (OD426):** `a_running_programs_file_refuses_a_writer`, `a_file_open_for_writing_refuses_to_run`, `a_running_program_can_be_replaced_by_rename`, `the_file_can_be_written_when_the_last_instance_ends`, `a_program_written_closed_and_run_over_and_over_is_never_busy`.
+  (2027-01-02: the last was `a_program_written_closed_and_run_a_thousand_times_is_never_busy`: 2,000 program starts, 101 to 178 s of guest time in every boot that ran it, and the 4 GiB latency
+  boot of PR #1742 ran past its 300 s. It is 100 rounds on each file server now.)
 
 - **Suite:**
   - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check by the charges that text and rodata are shared: the second start charges its job for RELRO, data and its other private memory and for no page of text or rodata, and the charge of the file VMO's owner does not rise. **Do not compare koids** (OD454): the exec form makes a File for each request, so `process_map_info` shows two koids over one VMO.

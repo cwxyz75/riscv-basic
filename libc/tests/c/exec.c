@@ -305,7 +305,13 @@ static void threads(void) {
         pid_t c = fork();
         if (c == 0) {
             pthread_t t[2];
-            if (pthread_create(&t[0], NULL, exec_six, NULL) || pthread_create(&t[1], NULL, exec_six, NULL)) _exit(1);
+            if (pthread_create(&t[0], NULL, exec_six, NULL)) _exit(1);
+            /* (Linux answers EAGAIN while a thread of the process is in `execve`; that `execve` ends this loop with the process) */
+            int r;
+            do
+                r = pthread_create(&t[1], NULL, exec_six, NULL);
+            while (r == EAGAIN);
+            if (r) _exit(1);
             pthread_join(t[0], NULL);
             _exit(2);
         }
