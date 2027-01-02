@@ -290,7 +290,8 @@ fn accounts(p: &prog::Prog) -> i32 {
         Some(b"child") => return accounts_once(p, true),
         _ => {}
     }
-    let Some(cwd) = native::cwd() else {
+    // (a start by the launcher gives the directory as the entry `/`, which is in an account the launcher made; else the working directory)
+    let Some(cwd) = p.env.namespace(b"/").or_else(native::cwd) else {
         return 1;
     };
     let mut dir = Fs::new(cwd);

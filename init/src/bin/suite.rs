@@ -45034,10 +45034,11 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
+    // (the directory is a namespace entry, `/`: the launcher makes an account of each of those, which is what these tests look at, and it opens no bundle)
     let s = Startup::with(
         &[b"probe", b"accounts"],
         &[],
-        &[],
+        &[(b"/", 1)],
         &[(Role::Descriptors, 0)],
     )
     .unwrap();
@@ -45049,12 +45050,7 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
         off,
         len,
         &bytes,
-        &[stdio_bundle_in(
-            Some(in_r_child),
-            out_w_child,
-            b"/",
-            cwd.ch,
-        )?],
+        &[stdio_bundle(Some(in_r_child), out_w_child)?, cwd.ch],
     )?;
     ensure_eq!(status, 0, "the launcher started the program");
     Ok(AccountProbe {
@@ -76851,7 +76847,8 @@ fn a_program_has_no_working_directory_but_its_bundles() -> Outcome {
         offset: off,
         len,
     };
-    for mode in ["nocwd", "rocwd"] {
+    // (`nocwd` twice: with a bundle that names no working directory, and with no bundle at all, where its output goes to dead ends and the exit status says it)
+    for (mode, bundled) in [("nocwd", true), ("nocwd", false), ("rocwd", true)] {
         let root = root_job()?;
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         let (fsd, mut fsroot, _bi) = start_memfsd()?;
@@ -76881,16 +76878,25 @@ fn a_program_has_no_working_directory_but_its_bundles() -> Outcome {
             cwd,
         )
         .map_err(|_| detail("the bundle"))?;
+        // (the bundle's role is the last, so that the start without one leaves the other indices as they are)
+        let mut give = vec![slash.ch, tmp.ch, spawn_theirs];
+        let mut roles = vec![(Role::ServiceSpawn, 2)];
+        if bundled {
+            roles.push((Role::Descriptors, 3));
+            give.push(bundle);
+        } else {
+            sys::handle_close(bundle);
+        }
         let s = Startup::with(
             &[b"ctest", b"inherit", mode.as_bytes(), b"/tmp"],
             &[b"PWD=/tmp"],
             &[(b"/", 0), (b"/tmp", 1)],
-            &[(Role::Descriptors, 2), (Role::ServiceSpawn, 3)],
+            &roles,
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let p = image
-            .spawn_in(&bytes, &[slash.ch, tmp.ch, bundle, spawn_theirs], j)
+            .spawn_in(&bytes, &give, j)
             .map_err(|_| msg_at(line!()))?;
         serve_spawns(spawn_mine, image, j, None, &[])?;
         sys::handle_close(spawn_mine);
