@@ -117,6 +117,13 @@ Held by: `check_pie.py` (`SYSTEM_PROGRAMS`: `libos.so` alone in `DT_NEEDED`, eve
 the suite's `a_daemon_linked_dynamically_serves_and_refuses_for_memory` (the panic's `##TRACE` too);
 `check_libos.py` (the names at `LIBOS_SYSTEM` are exactly `rtcore`'s); `alloc_check.py` (`rtcore`'s closure is a root, without the C library).
 
+## A server's protocol is not the ABI
+
+What a program binds is the names and versions above; the protocols are the library's, and change with it. The suite's
+`a_stored_program_survives_a_changed_file_protocol` (DL9) holds it: a dynamic program built once and committed (`tests/dyncat/`) still reads a file under a
+`libos.so` and a `memfsd` whose file protocol was changed incompatibly (`proto`'s `variant` feature: `OPEN` and `READ` renumbered, `a` moved before
+`rights`), while the same source linked statically is refused. The names the stored program binds are in `libos/released.txt`.
+
 ## The loader
 
 `libos.so` is the interpreter of a dynamic program (`PT_INTERP`). Its starter maps and relocates it as any static PIE and gives it two roles:
