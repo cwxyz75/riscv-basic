@@ -663,15 +663,6 @@ pub fn set_table(t: pathres::Table) {
 /// `ELOOP`, as a status of this layer (too many symlinks).
 const LOOP: i32 = -999;
 
-/// What a standard stream is, from the rights of the handle it came as.
-fn kind_of(have: u32) -> Kind {
-    match (have & Rights::READ.0 != 0, have & Rights::WRITE.0 != 0) {
-        (true, false) => Kind::PipeRead,
-        (false, true) => Kind::PipeWrite,
-        _ => Kind::Duplex,
-    }
-}
-
 /// The rights a started program gets for the stream `h` of `kind`: all of this handle's, but for a pipe's end only those of
 /// its way.
 pub(crate) fn rights_for_child(h: u64, kind: Kind) -> u32 {
@@ -681,41 +672,6 @@ pub(crate) fn rights_for_child(h: u64, kind: Kind) -> u32 {
         _ => return Rights::SAME.0,
     };
     rt::sys::handle_basic(h).map_or(Rights::SAME.0, |b| b.rights as u32 & !other_way)
-}
-
-/// Install the three standard streams the startup message named (handles 0 = absent): descriptions like any other, which `close` ends. A program
-/// with no separate standard error (its `Stderr` is its `Stdout`) has one description at 1 and 2, as `2>&1` makes it.
-pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: bool) {
-    for (i, h) in [stdin, stdout, stderr].into_iter().enumerate() {
-        if h == 0 {
-            continue;
-        }
-        if i == 2 && h == stdout {
-            if let Some(e) = lookup(1) {
-                install_at(2, e);
-                continue;
-            }
-        }
-        // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
-        // a duplicate)
-        let tty = if i == 0 { tty_in } else { tty_out };
-        // (a pipe's end is given with the right to read or to write, not both: the shell's pipelines)
-        let kind = match rt::sys::handle_basic(h) {
-            Ok(b) if !tty => kind_of(b.rights as u32),
-            _ => Kind::Duplex,
-        };
-        install_at(i, stream(h, tty, kind, false));
-    }
-}
-
-/// Close descriptors 0 to 2 (what a bundle replaces: [`crate::bundle::receive`]).
-pub(crate) fn clear_std() {
-    let old: [Option<Entry>; 3] = {
-        let mut g = FDS.lock();
-        let t: &mut Table<Entry> = &mut g;
-        [t.take(0), t.take(1), t.take(2)]
-    };
-    drop(old);
 }
 
 /// Put `e` at descriptor `fd` (replacing what is there), whatever the soft limit: a started program's inherited descriptors (DSC2). `fd` is below the

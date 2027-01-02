@@ -50,7 +50,7 @@ fn sample_startup() -> Startup {
         &[b"ls", b"-l"],
         &[],
         &[(b".", 0)],
-        &[(Role::Stdin, 1), (Role::Stdout, 2)],
+        &[(Role::ServiceFs, 1), (Role::ServiceLaunch, 2)],
     )
     .unwrap()
 }
@@ -59,7 +59,7 @@ const STARTUP_HEX: &str =
     "52 41 54 53  02 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
      0c 00 00 00  ff ff ff ff \
      01 00 00 00 2e  00 00 00 00 \
-     01 00 00 00 01 00 00 00  02 00 00 00 02 00 00 00 \
+     03 00 00 00 01 00 00 00  04 00 00 00 02 00 00 00 \
      02 00 00 00 6c 73  02 00 00 00 2d 6c";
 
 /// The same message with the strings in a VMO, the fourth of four handles (index 3).
@@ -67,7 +67,7 @@ const STARTUP_SPLIT_HEAD_HEX: &str =
     "52 41 54 53  02 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
      0c 00 00 00  03 00 00 00 \
      01 00 00 00 2e  00 00 00 00 \
-     01 00 00 00 01 00 00 00  02 00 00 00 02 00 00 00";
+     03 00 00 00 01 00 00 00  04 00 00 00 02 00 00 00";
 const STARTUP_SPLIT_STRINGS_HEX: &str = "02 00 00 00 6c 73  02 00 00 00 2d 6c";
 
 fn sp(p: &[u8]) -> Result<Vec<&[u8]>, PathError> {
@@ -218,7 +218,7 @@ fn startup_v2_split_golden_bytes() {
     let big = Startup {
         args: fvv(vec![vec![b'a'; 40_000]]),
         namespace: fvn(vec![(b".".to_vec(), 0)]),
-        roles: fvr(vec![(Role::Stdin, 1), (Role::Stdout, 2)]),
+        roles: fvr(vec![(Role::ServiceFs, 1), (Role::ServiceLaunch, 2)]),
         ..Startup::default()
     };
     let Encoded::Split { head, strings } = big.encode().unwrap() else {
@@ -259,15 +259,15 @@ fn startup_rejects_every_kind_of_malformation() {
     let mut c = good.clone();
     c[8] = 9;
     assert!(d(&c, 3).is_err());
-    // unknown role (13: the retired BlkIrq) and duplicate role (both Stdin)
+    // unknown role (13: the retired BlkIrq) and duplicate role (both ServiceFs)
     let mut r = good.clone();
     let n = r.len() - 12;
     r[n - 8] = 13;
     assert_eq!(d(&r, 3), Err(StartupError::UnknownRole));
     let mut r = good.clone();
-    r[n - 8] = 1;
+    r[n - 8] = 3;
     assert_eq!(d(&r, 3), Err(StartupError::DuplicateRole));
-    // the same handle index twice (stdout also uses index 1)
+    // the same handle index twice (the second role also uses index 1)
     let mut x = good.clone();
     x[n - 4] = 1;
     assert_eq!(d(&x, 3), Err(StartupError::DuplicateHandle));
@@ -303,7 +303,7 @@ fn startup_carries_100000_arguments() {
         args: fvv(args),
         env: fvv(env),
         namespace: fvn(vec![(b".".to_vec(), 0)]),
-        roles: fvr(vec![(Role::Stdin, 1), (Role::Stdout, 2)]),
+        roles: fvr(vec![(Role::ServiceFs, 1), (Role::ServiceLaunch, 2)]),
     };
     let total: usize = s.args.iter().chain(&s.env).map(|x| x.len()).sum();
     assert!(total > 1_700_000, "{total}");
@@ -356,7 +356,7 @@ fn startup_names_up_to_252_handles() {
             .map(|i| (format!("/n{i}").into_bytes(), i as u32))
             .collect()),
         roles: fvr((0..roles)
-            .map(|i| (Role::from_u32(1 + i as u32).unwrap(), (ns + i) as u32))
+            .map(|i| (Role::from_u32(3 + i as u32).unwrap(), (ns + i) as u32))
             .collect()),
         ..Startup::default()
     };
@@ -376,7 +376,7 @@ fn startup_names_up_to_252_handles() {
 
 #[test]
 fn a_split_header_whose_handle_a_role_also_names_is_a_duplicate() {
-    // roles: Stdin -> index 1, Stdout -> index 2; the strings handle is index 1 too
+    // roles: ServiceFs -> index 1, ServiceLaunch -> index 2; the strings handle is index 1 too
     let mut head = hex(STARTUP_SPLIT_HEAD_HEX);
     head[28] = 1;
     assert_eq!(
@@ -445,7 +445,7 @@ fn startup_seeded_random_round_trips_and_mutations_never_panic() {
         }
         for i in 0..nroles {
             s.roles
-                .try_push((Role::from_u32(1 + i as u32).unwrap(), (nns + i) as u32))
+                .try_push((Role::from_u32(3 + i as u32).unwrap(), (nns + i) as u32))
                 .unwrap();
         }
         for _ in 0..rng.below(20) {
@@ -2384,7 +2384,7 @@ fn big_startup(nargs: usize, roles: usize) -> Startup {
         env: fvv(vec![b"A=1".to_vec()]),
         namespace: fvn(vec![(b"/n".to_vec(), 0)]),
         roles: fvr((0..roles)
-            .map(|i| (Role::from_u32(1 + i as u32).unwrap(), 1 + i as u32))
+            .map(|i| (Role::from_u32(3 + i as u32).unwrap(), 1 + i as u32))
             .collect()),
     }
 }

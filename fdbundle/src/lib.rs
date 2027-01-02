@@ -1,5 +1,5 @@
-//! The descriptor bundle (DSC2, OD428; S4-SPEC, the amendment of 2026-12-20 (second)): how a C program passes its open descriptions to a
-//! program it starts. A bundle is **a channel's worth of messages**, each message a header and records, each record one open description
+//! The descriptor bundle (DSC2, OD428; S4-SPEC, the amendments of 2026-12-20 (second) and 2026-12-30 (sixth)): how a program passes its open
+//! descriptions to a program it starts. A bundle is **a channel's worth of messages**, each message a header and records, each record one open description
 //! (not one descriptor): its kind, its flags, the descriptor numbers that share it, a body the kind needs and the handles it holds.
 //! The shell and the launcher pass the channel on unread; only the program that writes it and the program that reads it look inside.
 //!

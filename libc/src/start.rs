@@ -1,5 +1,4 @@
-//! Program start: read the startup message, set up `argv`, the environment and the standard
-//! streams, run `main`.
+//! Program start: read the startup message and the descriptor bundle, set up `argv`, the environment and the descriptor table, run `main`.
 
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int};
@@ -59,15 +58,6 @@ pub fn run_main() -> i32 {
     // (kept for as long as the process, as `argv` is: a Rust program asks it for its services, `crate::native::env`)
     let env: &'static rt::startup::Env = alloc::boxed::Box::leak(alloc::boxed::Box::new(env));
     crate::native::keep(env);
-    let out = env.handle(Role::Stdout).unwrap_or(0);
-    crate::fd::init_std(
-        env.handle(Role::Stdin).unwrap_or(0),
-        out,
-        // no separate standard error: it shares standard output
-        env.handle(Role::Stderr).unwrap_or(out),
-        env.var(b"STDIN") == Some(&b"tty"[..]),
-        env.var(b"STDOUT") == Some(&b"tty"[..]),
-    );
     crate::spawn::init(env.handle(Role::ServiceSpawn).unwrap_or(0));
     crate::sig::init();
     crate::wallclock::init(
@@ -104,12 +94,10 @@ pub fn run_main() -> i32 {
     {
         crate::fd::DEFAULT_GID.store(g, Ordering::Relaxed);
     }
-    // the descriptors the starting program gave (DSC2): read to the end of the bundle before `main`. They replace the standard streams the startup
-    // message named, which a C starter's bundle repeats: descriptor 0 to 2 is what the starter had there, a dead end (below) if it had nothing. The working
-    // directory the bundle names is the program's, not the startup message's `.`.
+    // the descriptors the starting program gave (DSC2): read to the end of the bundle before `main`. They are the whole table, standard streams included:
+    // what the starter had nothing at is a dead end (below) at 0 to 2. The working directory the bundle names is the program's, not the startup message's `.`.
     let mut timers = crate::bundle::Timers::default();
     if let Some(b) = env.handle(Role::Descriptors) {
-        crate::fd::clear_std();
         let cwd;
         (cwd, timers) = crate::bundle::receive(b);
         if cwd {
@@ -132,7 +120,7 @@ pub fn run_main() -> i32 {
     if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {
         crate::fd::inherit_limits(v);
     }
-    crate::file::init_std_buffering();
+    crate::file::set_std_buffering();
     let argv = leak_array(&env.startup.args);
     // (the program's name, for `error` and friends: the last component of `argv[0]`)
     // SAFETY: `argv` is a leaked array of `args.len()` strings followed by NULL.

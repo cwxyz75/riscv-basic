@@ -120,25 +120,30 @@ fn spawn_child(p: &prog::Prog) -> i32 {
         b"probe",
         &[b"probe", b"accounts", b"once"],
         &[],
-        false,
+        true,
         registration.is_some(),
     ) {
         Ok(proto::spawn::Encoded::Inline(m)) => m,
         _ => return -3,
     };
-    let mut hs = [0u64; 5];
-    let mut n = 3;
-    for h in hs.iter_mut().take(3) {
-        let d = sys::handle_duplicate(out, Rights::SAME.0);
-        if d.status != 0 {
-            return d.status;
-        }
-        *h = d.a1 as u64;
+    // (the child's output and errors are this program's output, one description at 1 and 2; it is given no input)
+    let d = sys::handle_duplicate(out, Rights::SAME.0);
+    if d.status != 0 {
+        return d.status;
     }
+    let output = Some(rt::bundle::Stream {
+        handle: d.a1 as u64,
+        tty: false,
+    });
+    let Ok(bundle) = rt::bundle::standard([None, output, output], None) else {
+        return -5;
+    };
+    let mut hs = [bundle, 0, 0];
+    let mut n = 1;
     if let Some(r) = registration.as_mut() {
-        hs[3] = r.take_conn();
-        hs[4] = r.take_token();
-        n = 5;
+        hs[1] = r.take_conn();
+        hs[2] = r.take_token();
+        n = 3;
     }
     let w = sys::channel_write(ch, msg.as_ptr(), msg.len(), hs.as_ptr(), n);
     if w.status != 0 {
@@ -350,6 +355,20 @@ fn run() -> i32 {
         Ok(p) => p,
         Err(c) => return c,
     };
+    // (OT6) `probe one <label>`: what `ctest onetable child <label>` does, for a Rust program (`libc/tests/c/onetable.c`)
+    if p.args().first().map(|a| &a[..]) == Some(&b"one"[..]) {
+        let label = p.args().get(1).map_or(&b"?"[..], |a| &a[..]);
+        let mut line = label.to_vec();
+        line.extend_from_slice(if native::isatty(prog::STDOUT) {
+            b" tty=1\n"
+        } else {
+            b" tty=0\n"
+        });
+        return match p.out(&line) {
+            Ok(()) => 0,
+            Err(_) => 3,
+        };
+    }
     if p.args().first().map(|a| &a[..]) == Some(&b"fd"[..]) {
         return descriptor(&p);
     }

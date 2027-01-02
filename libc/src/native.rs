@@ -50,6 +50,11 @@ pub fn read(fd: c_int, buf: &mut [u8]) -> Result<usize, c_int> {
     usize::try_from(n).map_err(|_| errno())
 }
 
+/// `isatty(3)`: whether descriptor `fd`'s description is the terminal.
+pub fn isatty(fd: c_int) -> bool {
+    crate::fd::isatty(fd) != 0
+}
+
 /// `write(2)` until every byte of `bytes` is written.
 pub fn write_all(fd: c_int, mut bytes: &[u8]) -> Result<(), c_int> {
     while !bytes.is_empty() {
