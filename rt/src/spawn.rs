@@ -55,16 +55,18 @@ impl Source for VmoSource {
         }
         sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
     }
-    /// A VMO sealed against writes, which the kernel holds every holder to (the boot image is, from boot): anything else, a File and a handle that merely
-    /// lacks WRITE included, is copied.
+    /// What [`image_backing`] says. (This source reads with `vmo_read`, which refuses a File: a File is [`Load`]'s.)
     fn backing(&self) -> Option<Backing> {
         image_backing(self.vmo, self.base)
     }
 }
 
 /// [`Source::backing`] of the image at `at` in `vmo`: what the kernel says of the object and of this handle to it. A kernel call that fails says no (the
-/// image is then copied). Two kinds of image are mapped: a VMO sealed against writes (the boot image), and a **File of the exec form** (DL4: EXECUTE and
-/// no WRITE), whose server refuses writers while it is held.
+/// image is then copied). Two kinds of image are mapped: a VMO sealed against writes (the boot image, which the kernel holds every holder to), and a **File with
+/// EXECUTE and no WRITE**, the shape of the file protocol's exec form, whose server refuses writers while it is held. **That is the server's promise, not the
+/// kernel's:** a client can make such a File over memory it can still write, or over its own pager's, and then the program it started is not the bytes that were
+/// checked, and it can change them or hold them back. That hurts its own program only, which holds what that client forwarded and nothing more, in a job of that
+/// client's; the loader touches none of it.
 fn image_backing(vmo: u64, at: u64) -> Option<Backing> {
     let basic = sys::handle_basic(vmo).ok()?;
     let has = |r: u32| basic.rights & u64::from(r) != 0;

@@ -62,7 +62,7 @@ pub trait Source {
     }
 }
 
-/// An image in memory it can be mapped from ([`Source::backing`]): memory nobody can write, ever, or (`held`) a file that nobody can write while
+/// An image in memory it can be mapped from ([`Source::backing`]): memory nobody can write, ever, or (`held`) a file whose server lets nobody write it while
 /// it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backing {

@@ -49878,6 +49878,48 @@ fn a_program_loaded_from_the_disk_forks() -> Outcome {
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
+    text_of_a_disk_file_is_mapped(&mut disk)
+}
+
+/// A program started from a file of the disk has its text mapped from the file: a mapping that executes and that nothing could ever write (a copy's would keep
+/// write in its ceiling).
+fn text_of_a_disk_file_is_mapped(disk: &mut Fs) -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let hello = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read hello"))?;
+    write_file(disk, b"hello", &hello)?;
+    let (x, len) = exec_file(disk, b"hello")?.map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (bytes, input, in_r, output, out_w) = hello_startup(&[b"hello"])?;
+    let proc = load_file(x, len, &bytes, &[in_r, out_w], j)?;
+    sys::handle_close(x);
+    let p = Running {
+        proc,
+        input,
+        output,
+    };
+    p.answers()?;
+    let (mut at, mut text) = (0u64, 0u32);
+    loop {
+        let mut rec = [0u64; 8];
+        let r = ok(sys::process_map_info(p.proc, at, &mut rec), "map_info")?;
+        let (bytes, perms, ceiling) = (rec[1], rec[2], rec[3]);
+        if bytes == 0 {
+            break;
+        }
+        if perms & PF_X != 0 && ceiling & PF_W == 0 {
+            text += 1;
+        }
+        at = r.a1 as u64;
+        if at == 0 {
+            break;
+        }
+    }
+    ensure!(text > 0, "the text is the file's own pages");
+    p.end(false)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
     Ok(())
 }
 

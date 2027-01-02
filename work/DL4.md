@@ -149,6 +149,9 @@ An `OPEN_NODE` open (`chmod`) is given no data handle, so that it is no writer.
 instance that ended no longer counts once its wait has answered: checked by them, no kernel change.
 - **A File is mapped from only if all its text can be** (`Backing::held`): a File's bytes are kept unchanged by its executable mappings alone, so an image
   whose text had to be copied has its rodata copied too.
+- **"Nobody can write it while it runs" is the file server's promise.** A client can make a File of the same shape over memory it still writes, and then it
+  can change its child's text after the start, though the launcher's caller is given no MAP_INTO. A later design must not rely on "the caller cannot alter
+  the child" (the launcher adding handles of its own, per-job namespaces).
 - **Only `Load` takes a File.** The one-shot `spawn_*` calls read with `vmo_read`, which a File does not take. **For slice E:** a starter that has a File
   uses `Load` or the launcher.
 

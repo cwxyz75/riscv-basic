@@ -1396,32 +1396,74 @@ fn the_machine_maps_what_can_be_shared_and_reads_none_of_it() {
     for (name, img) in corpus() {
         let parsed = elf::parse_source(img.as_slice()).unwrap();
         let (e1, r1) = from_memory(&img, true, None);
-        let mut env = Fake::new();
-        env.memory = vec![0xa5; AT as usize];
-        env.memory.extend_from_slice(&img);
-        env.memory.resize(env.memory.len() + 8192, 0xa5);
-        let hs = with_handles(&mut env);
-        let b = Backing {
-            vmo: IMAGE_VMO,
-            at: AT,
-            exec: true,
-            held: false,
-        };
-        let m = Machine::new(img.len() as u64, 7, fv(STARTUP), fv(&hs)).backed(Some(b));
-        let (env, r2, reads) = drive(env, m, &img, None, None);
-        assert_eq!(env.shared, e1.shared, "{name}");
-        assert!(env.shared > 0, "{name}");
-        assert_eq!(outcome(&e1, r1), outcome(&env, r2), "{name}");
-        for s in &parsed.segments {
-            if svc::aload::segment_plan(&parsed, s, Some(b), img.len() as u64)
-                .from
-                .is_some()
-            {
-                assert!(
-                    !reads.iter().any(|x| x.2 && x.0 == s.offset),
-                    "{name}: a shared segment was read"
-                );
+        let want = outcome(&e1, r1);
+        for held in [false, true] {
+            let b = backing(true, held);
+            let (env, r2, reads) = backed_machine(&img, b, None);
+            assert_eq!(env.shared, e1.shared, "{name}, held {held}");
+            assert!(env.shared > 0, "{name}");
+            assert_eq!(want, outcome(&env, r2), "{name}, held {held}");
+            for s in &parsed.segments {
+                if svc::aload::segment_plan(&parsed, s, Some(b), img.len() as u64)
+                    .from
+                    .is_some()
+                {
+                    assert!(
+                        !reads.iter().any(|x| x.2 && x.0 == s.offset),
+                        "{name}: a shared segment was read"
+                    );
+                }
             }
         }
     }
+}
+
+/// DL4: nothing of a held File is mapped, its read-only data included, if its text cannot be (here: no EXECUTE), by the machine as by the plan; of
+/// sealed memory the read-only data still is.
+#[test]
+fn the_machine_copies_all_of_a_held_file_whose_text_it_cannot_map() {
+    let img = dl2_image(31, 0x1800);
+    let (sealed, r, _) = backed_machine(&img, backing(false, false), None);
+    assert!(r.is_ok() && sealed.shared > 0);
+    let (held, r, _) = backed_machine(&img, backing(false, true), None);
+    assert!(r.is_ok());
+    assert_eq!(held.shared, 0);
+}
+
+#[test]
+fn a_failure_of_any_call_of_a_machine_that_maps_leaves_nothing() {
+    for (name, img) in corpus().into_iter().take(5) {
+        let (e0, r0, _) = backed_machine(&img, backing(true, true), None);
+        assert!(r0.is_ok() && e0.shared > 0);
+        for k in 0..e0.calls {
+            let (e, r, _) = backed_machine(&img, backing(true, true), Some(k));
+            assert!(r.is_err(), "{name}: call {k}");
+            assert!(e.is_clean(), "{name}: call {k}: {:?}", e.open);
+        }
+    }
+}
+
+fn backing(exec: bool, held: bool) -> Backing {
+    Backing {
+        vmo: IMAGE_VMO,
+        at: AT,
+        exec,
+        held,
+    }
+}
+
+/// [`machine`] for an image that `b` may be mapped from.
+fn backed_machine(
+    img: &[u8],
+    b: Backing,
+    fail_at: Option<usize>,
+) -> (Fake, Result<u64, SpawnError>, Reads) {
+    let mut env = Fake::new();
+    env.memory = vec![0xa5; AT as usize];
+    env.memory.extend_from_slice(img);
+    env.memory.resize(env.memory.len() + 8192, 0xa5);
+    let hs = with_handles(&mut env);
+    env.fail_at = fail_at;
+    let m = Machine::new(img.len() as u64, 7, fv(STARTUP), fv(&hs)).backed(Some(b));
+    drive(env, m, img, None, None)
 }
