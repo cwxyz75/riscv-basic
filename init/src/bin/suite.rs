@@ -49991,17 +49991,19 @@ fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
     })
 }
 
-/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a thousand times over, and never
-/// TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What is written is
-/// four bytes after the program's last.)
-fn a_program_written_closed_and_run_a_thousand_times_is_never_busy() -> Outcome {
+/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a hundred times over on each file
+/// server, and never TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What
+/// is written is four bytes after the program's last. No round's result hangs on timing: the server takes its ended writers before it reads the count
+/// (`fileserver`'s `reap_writers`), and an instance's count drops before TERMINATED is raised. A round is a program start, tens of milliseconds under QEMU: a
+/// thousand were over a third of a kernel-only boot's 300 s.)
+fn a_program_written_closed_and_run_over_and_over_is_never_busy() -> Outcome {
     on_both_file_servers("fsdbusyk", |dir, run| {
         write_file(dir, b"p", &run.hello)?;
         let end = run.hello.len() as u64;
         let mut x = dir
             .open(b"p", 0, prt::READ | prt::EXECUTE)
             .map_err(|e| msg_e(e, line!()))?;
-        for i in 0..1000u32 {
+        for i in 0..100u32 {
             let mut w = dir
                 .open(b"p", 0, prt::READ | prt::WRITE)
                 .map_err(|e| msg_e(e, line!()))?;
@@ -86556,7 +86558,7 @@ pub fn app_main() -> i32 {
         ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
         ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
         ("the_file_can_be_written_when_the_last_instance_ends", the_file_can_be_written_when_the_last_instance_ends),
-        ("a_program_written_closed_and_run_a_thousand_times_is_never_busy", a_program_written_closed_and_run_a_thousand_times_is_never_busy),
+        ("a_program_written_closed_and_run_over_and_over_is_never_busy", a_program_written_closed_and_run_over_and_over_is_never_busy),
         (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
@@ -89738,7 +89740,7 @@ pub fn app_main() -> i32 {
         "a_file_open_for_writing_refuses_to_run",
         "a_running_program_can_be_replaced_by_rename",
         "the_file_can_be_written_when_the_last_instance_ends",
-        "a_program_written_closed_and_run_a_thousand_times_is_never_busy",
+        "a_program_written_closed_and_run_over_and_over_is_never_busy",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",
