@@ -4,6 +4,7 @@ kind: slice
 title: The kernel's clock object, timers armed on it, and the C library machinery it replaces
 area: kernel
 horizon: long
+epic: clock
 refs: [OD494, OD481, KERNEL-V1-SPEC, FS-SPEC, S4-SPEC, INVARIANTS-CK6]
 ---
 Build the amendments of 2026-12-30 (OD494): KERNEL-V1-SPEC, FS-SPEC and S4-SPEC (`ClockStep`). The text and a way to build it are in

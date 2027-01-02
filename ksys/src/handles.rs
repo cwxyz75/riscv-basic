@@ -116,6 +116,7 @@ pub fn reads_handles_only(n: usize) -> bool {
             | nr::OBJECT_SIGNAL_PEER
             | nr::SOCKET_SHUTDOWN
             | nr::TIMER_CANCEL
+            | nr::CLOCK_SET
             | nr::TIMER_TAKE
     )
 }

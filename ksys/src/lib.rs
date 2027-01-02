@@ -353,8 +353,10 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::TIMER_CANCEL => status_reply(
             ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
         ),
+        // (CLK1: the second result is the cancelled answer of a `CANCEL_ON_SET` timer, 0 or 1)
         nr::TIMER_TAKE => status_reply(
-            ipc::timer_take_in(&mut c.objs, &c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
+            ipc::timer_take_answer_in(&mut c.objs, &c.handles, h(a, 0), &c.timer)
+                .map(|(n, cancelled)| (Some(n), Some(u64::from(cancelled)))),
         ),
         _ => return None,
     })
@@ -387,7 +389,8 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
             | nr::SOCKET_CREATE
             | nr::PORT_CREATE
             | nr::EVENT_CREATE
-            | nr::TIMER_CREATE,
+            | nr::TIMER_CREATE
+            | nr::CLOCK_CREATE,
             _,
         ) => Some(LedgerCall::Create(n)),
         (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE, _) => {
@@ -435,6 +438,7 @@ pub fn ipc_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::CHANNEL_READ => ipc_channel_read(a, c),
         nr::CHANNEL_REPLY => ipc_channel_reply(a, c),
         nr::TIMER_SET => ipc_timer_set(a, c),
+        nr::CLOCK_SET => ipc_clock_set(a, c),
         _ => return None,
     })
 }
@@ -488,6 +492,7 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         nr::PORT_CREATE => abi::deny::PORT,
         nr::EVENT_CREATE => abi::deny::EVENT,
         nr::TIMER_CREATE => abi::deny::TIMER,
+        nr::CLOCK_CREATE => abi::deny::CLOCK,
         // (not reached: `ledger_call_of` decodes only these as `Create`)
         _ => return fail(Status::BadSyscall),
     };
@@ -522,6 +527,9 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
             }
             nr::PORT_CREATE => ipc::port_create_limit_in(objs, handles, &mut quota, limit)
                 .map(|p| (Some(p.0), None)),
+            nr::CLOCK_CREATE => {
+                ipc::clock_create_in(objs, handles, &mut quota).map(|k| (Some(k.0), None))
+            }
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
@@ -561,7 +569,58 @@ fn ipc_pressure(a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
 fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let r = timer_set_read(a, c)
         .and_then(|rec| timer_set_apply(&mut c.objs, &c.handles, h(a, 0), &c.timer, rec));
+    status_reply(r.map(timer_set_results))
+}
+
+/// What a `timer_set` answers: nothing, but on a clock object (CLK1) `a2` is the cancelled answer (0 or 1; `a1` is 0).
+pub fn timer_set_results(cancelled: Option<bool>) -> (Option<u64>, Option<u64>) {
+    match cancelled {
+        Some(c) => (Some(0), Some(u64::from(c))),
+        None => (None, None),
+    }
+}
+
+/// `clock_set(clock, ptr, size)` (CLK1): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::clock`:
+/// INVALID_ARGS for a size outside it or a bad pointer, NOT_SUPPORTED for a non-zero tail past it), then its fields (INVALID_ARGS for an unknown `flags`
+/// bit or a correction beyond the bound). Nothing changes on an error. This is the whole call in one section, for the host; the kernel reads the record
+/// ([`clock_set_read`]), publishes, and walks the timers with a preemption point between two slices.
+#[inline(never)]
+fn ipc_clock_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let r = clock_set_read(a, c).and_then(|(offset, ppb, step)| {
+        ipc::clock_set_in(
+            &mut c.objs,
+            &c.handles,
+            h(a, 0),
+            offset,
+            ppb,
+            step,
+            c.timer.now,
+        )
+    });
     status_reply(r.map(|()| (None, None)))
+}
+
+/// The record of a `clock_set`, read and checked: `(offset, ppb, step)`; nothing changes.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+// INVARIANT: `read_versioned_in` returns exactly `abi::clock::BYTES` (24) bytes, read at word indices below 3, so `try_into` of eight bytes cannot fail
+#[inline(never)]
+pub fn clock_set_read<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+) -> Result<(i64, i64, bool), Status> {
+    use abi::clock as ck;
+    const _: () = assert!(ck::V1_WORDS == 3);
+    ipc::clock_set_check(&c.objs, &c.handles, h(a, 0))?;
+    let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], ck::MIN_BYTES, ck::BYTES)?;
+    let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    if w(2) & !ck::FLAGS_KNOWN != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    Ok((w(0) as i64, w(1) as i64, w(2) & ck::STEP != 0))
 }
 
 /// The record of a `timer_set`, read and checked (the handle's checks and the record's: see `ipc_timer_set`); nothing changes.
@@ -572,16 +631,13 @@ fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 )]
 // INVARIANT: `read_versioned_in` returns exactly `abi::timer::BYTES` (48) bytes, read at word indices below 6, so the slices are inside it and `try_into` of eight bytes cannot fail
 #[inline(never)]
-pub fn timer_set_read<M: PhysMem>(
-    a: &[u64; 6],
-    c: &mut Ctx<'_, M>,
-) -> Result<(kcore::timer::Spec, u64), Status> {
+pub fn timer_set_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<TimerRecord, Status> {
     use abi::timer as tm;
     const _: () = assert!(tm::V2_WORDS == 6);
     ipc::timer_set_check(&c.objs, &c.handles, h(a, 0))?;
     let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::MIN_BYTES, tm::BYTES)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
-    if w(4) & !tm::FLAGS_KNOWN != 0 {
+    if w(4) & !tm::FLAGS_KNOWN != 0 || (w(4) != 0 && w(0) != tm::CLOCK_WALL) {
         return Err(Status::InvalidArgs);
     }
     let spec = kcore::timer::Spec {
@@ -590,8 +646,11 @@ pub fn timer_set_read<M: PhysMem>(
         period: w(2),
         slack: (w(3) != tm::SLACK_KEEP).then_some(w(3)),
     };
-    Ok((spec, w(5)))
+    Ok((spec, w(5), w(4) & tm::CANCEL_ON_SET != 0))
 }
+
+/// What [`timer_set_read`] returns: what is asked, the `subject` handle, and `CANCEL_ON_SET`.
+pub type TimerRecord = (kcore::timer::Spec, u64, bool);
 
 /// The arming of a `timer_set` whose record [`timer_set_read`] returned: the clock and the subject, the quota of CPU timers, the arming itself. Needs no memory
 /// of the caller's; it may take the scheduler's locks.
@@ -601,9 +660,13 @@ pub fn timer_set_apply(
     handles: &dyn Lookup,
     timer: Handle,
     env: &kcore::timer::Env,
-    rec: (kcore::timer::Spec, u64),
-) -> Result<(), Status> {
-    ipc::timer_set_in(objs, handles, timer, env, rec)
+    (spec, subject, cancel_on_set): TimerRecord,
+) -> Result<Option<bool>, Status> {
+    if spec.clock == abi::timer::CLOCK_WALL {
+        return ipc::timer_set_wall_in(objs, handles, timer, env, (spec, subject, cancel_on_set))
+            .map(Some);
+    }
+    ipc::timer_set_in(objs, handles, timer, env, (spec, subject)).map(|()| None)
 }
 
 /// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with

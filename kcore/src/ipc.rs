@@ -810,6 +810,15 @@ pub struct PressureObj {
 /// The key under which pressure objects are listed (`Object::track_key`; since JBO1 the only kind listed: a job's object is named by its job's head).
 pub const PRESSURE_KEY: u64 = u64::MAX;
 
+/// A clock object (D41, CLK1): what `clock_set` says is in its cell (`kcore::wallclock`), which the timers armed on the clock read.
+pub struct ClockObj {
+    pub cell: crate::wallclock::ClockRef,
+    /// The clock has stepped: `STEPPED` is up.
+    pub stepped: bool,
+    /// What was last published in the cell, for a call that still holds the cell's name after the object ended.
+    pub last: crate::wallclock::Setting,
+}
+
 /// A timer object (OF1, KERNEL-V1-SPEC 3.6): its own state (the deadline, the period, the slack, the count, the signal, its home hart and its arming's
 /// generation), under the object's lock (OSP4); its entry waits in its hart's queue (`Registry::timers`, under the hart's `TIMERQ`). The registry takes the
 /// entry out with the object (`Object::timer`).
@@ -1348,6 +1357,7 @@ pub enum KObj {
     Pressure(PressureObj),
     /// A timer (OF1): a deadline with no thread attached, and the level signal SIGNALED a port can bind.
     Timer(TimerObj),
+    Clock(ClockObj),
     /// The swap resource (T323, S6-SPEC amendment 2026-12-01): a child of the root resource, the authority to set a job's NONPAGED flag (and, with the swap
     /// areas, to register one). Derived from the root resource with `resource_swap`; held by the swap pager and the service that attaches swap areas only.
     Swap,
@@ -1445,6 +1455,7 @@ impl KObj {
             KObj::ReadRequest(_) => 17,
             KObj::Stream(_) => 18,
             KObj::File(..) => 19,
+            KObj::Clock(_) => 20,
         }
     }
 
@@ -1473,6 +1484,7 @@ impl KObj {
             KObj::ReadRequest(_) => kind::READ_REQUEST,
             KObj::Stream(_) => kind::STREAM,
             KObj::File(..) => kind::FILE,
+            KObj::Clock(_) => kind::CLOCK,
         }
     }
 }
@@ -1544,7 +1556,15 @@ impl Object for KObj {
             KObj::Process(_) => ProcessRights::MASK.bits(),
             KObj::Job(_) => JobRights::MASK.bits(),
             KObj::IoDomain(_) => DomainRights::MASK.bits(),
+            KObj::Clock(_) => abi::rights::ClockRights::MASK.bits(),
             _ => 0,
+        }
+    }
+
+    fn clock_cell(&self) -> Option<crate::wallclock::ClockRef> {
+        match self {
+            KObj::Clock(c) => Some(c.cell),
+            _ => None,
         }
     }
 
@@ -1915,6 +1935,7 @@ impl Object for KObj {
             // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
             KObj::Job(j) => job_record_bytes(j.id),
             KObj::Timer(_) => crate::timer::record_bytes(),
+            KObj::Clock(_) => clock_record_bytes(),
             KObj::Port(_) | KObj::PortShell(_) => port_record_bytes(),
             KObj::Channel(c) => c
                 .reserved
@@ -4428,6 +4449,224 @@ pub fn event_create_in(
         .expect("room was checked"))
 }
 
+// ---- the clock object (D41, CLK1) ----
+
+/// `clock_create`: a clock object charged to the payer, its setting 0 (`kcore::wallclock`). NO_MEMORY when no cell can be had.
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn clock_create_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
+    create_room(reg, table, 1)?;
+    let qs = reg.timers.queues().cloned().ok_or(Status::NoMemory)?;
+    let cell = qs.clock_new()?;
+    if let Err(e) = q.objects_with(reg, 1, clock_record_bytes(), abi::deny::CLOCK) {
+        qs.clock_retire(cell);
+        return Err(e);
+    }
+    let obj = q.make(
+        reg,
+        KObj::Clock(ClockObj {
+            cell,
+            stepped: false,
+            last: Default::default(),
+        }),
+    );
+    Ok(table
+        .insert(reg, obj, Rights::CLOCK)
+        .expect("room was checked"))
+}
+
+/// The kernel bytes a clock holds beyond its object body: its cell.
+fn clock_record_bytes() -> u64 {
+    crate::job::charged_bytes(core::mem::size_of::<crate::wallclock::ClockCell>() as u64)
+}
+
+/// The handle checks of `clock_set` alone (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), before the record is read.
+pub fn clock_set_check(reg: &Registry<KObj>, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
+    clock_of(reg, table, h, abi::rights::ClockRights::SET.rights()).map(|_| ())
+}
+
+/// The clock behind a handle that carries `need`: its cell's name and what it last said.
+fn clock_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(crate::wallclock::ClockRef, crate::wallclock::Setting), Status> {
+    // (the kind first, then the right: as every handle argument)
+    let (r, at) = resolve_with(reg, table, h, None, Rights::NONE, |o| match o {
+        KObj::Clock(c) => Some((c.cell, c.last)),
+        _ => None,
+    })?;
+    match at {
+        None => Err(Status::WrongType),
+        Some(_) if !r.rights.contains(need) => Err(Status::AccessDenied),
+        Some(at) => Ok(at),
+    }
+}
+
+/// `clock_set`'s first half: the new setting published under the clock's `OBJ`, and, for a step, `STEPPED` asserted in the same take. The second half is
+/// the walk that turns the timers armed on the clock ([`ClockWalk`], [`clock_walk_step`]), which the caller runs to its end with no lock held between
+/// the steps. INVALID_ARGS (nothing changed) for a correction beyond `MAX_PPB`.
+pub fn clock_publish_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    offset: i64,
+    ppb: i64,
+    step: bool,
+) -> Result<ClockWalk, Status> {
+    let max = crate::wallclock::MAX_PPB;
+    if !(max.saturating_neg()..=max).contains(&ppb) {
+        clock_set_check(reg, table, h)?;
+        return Err(Status::InvalidArgs);
+    }
+    let (_, (at, published)) = resolve_settled_id(
+        &mut reg.view(),
+        table,
+        h,
+        Some(abi::info::kind::CLOCK),
+        abi::rights::ClockRights::SET.rights(),
+        |timers, o, _| match (o, timers.queues()) {
+            (KObj::Clock(c), Some(qs)) => {
+                c.last = qs
+                    .clock_publish(c.cell, offset, ppb, step)
+                    .ok_or(Status::BadHandle)?;
+                c.stepped |= step;
+                Ok(((c.cell, c.last), step.then_some(signals::STEPPED)))
+            }
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    Ok(ClockWalk::new(at, published))
+}
+
+/// Where `clock_set`'s walk of the timers armed on a clock is: a hart and a place in its queue.
+#[derive(Clone, Copy, Debug)]
+pub struct ClockWalk {
+    at: crate::wallclock::ClockRef,
+    published: crate::wallclock::Setting,
+    hart: usize,
+    cursor: u32,
+    end: Option<u32>,
+    /// A timer of `hart`'s queue has been turned.
+    any: bool,
+}
+
+impl ClockWalk {
+    pub fn new(at: crate::wallclock::ClockRef, published: crate::wallclock::Setting) -> ClockWalk {
+        ClockWalk {
+            at,
+            published,
+            any: false,
+            hart: 0,
+            cursor: 0,
+            end: None,
+        }
+    }
+}
+
+/// The most timers one slice of the walk names (a short array: the walk runs deep in a kernel stack).
+const WALL_NAMES: usize = 8;
+
+/// What one [`clock_walk_step`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockStep {
+    /// The hart whose queue had timers turned and is done with: its hardware timer is armed for the old keys (named once, not once a slice).
+    pub turned: Option<usize>,
+    pub done: bool,
+}
+
+/// One step of `clock_set`'s walk (KW1): one hold of one hart's `TIMERQ` to name at most [`WALL_NAMES`] timers armed on the clock, let go; then
+/// each timer under its own `OBJ` (its hart's `TIMERQ` under it) turned by the clock's setting as it is now ([`Timer::turn`]). Allocates nothing.
+pub fn clock_walk_step(v: &mut View<'_, KObj>, walk: &mut ClockWalk, now: u64) -> ClockStep {
+    let Some(harts) = v.timers().queues().map(|qs| qs.harts()) else {
+        return ClockStep {
+            turned: None,
+            done: true,
+        };
+    };
+    if walk.hart >= harts {
+        return ClockStep {
+            turned: None,
+            done: true,
+        };
+    }
+    let mut named = [None; WALL_NAMES];
+    let (n, hart_done) = clock_slice(v, walk, &mut named);
+    for &id in named.iter().take(n).flatten() {
+        clock_turn(v, id, walk.at, walk.published, now);
+    }
+    walk.any |= n > 0;
+    let turned = (hart_done && walk.any).then_some(walk.hart);
+    if hart_done {
+        walk.any = false;
+        walk.hart = walk.hart.saturating_add(1);
+        walk.cursor = 0;
+        walk.end = None;
+    }
+    ClockStep {
+        turned,
+        done: walk.hart >= harts,
+    }
+}
+
+/// The slice's hold of the hart's `TIMERQ`. A frame of its own (KT13).
+#[inline(never)]
+fn clock_slice(
+    v: &mut View<'_, KObj>,
+    walk: &mut ClockWalk,
+    named: &mut [Option<ObjId>],
+) -> (usize, bool) {
+    v.timers().queues().map_or((0, true), |qs| {
+        qs.wall_slice(walk.hart, walk.at, &mut walk.cursor, &mut walk.end, named)
+    })
+}
+
+/// One timer a slice of the walk named, under its `OBJ`. A timer destroyed since is not found; one set again or moved since is turned by what it is now.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn clock_turn(
+    v: &mut View<'_, KObj>,
+    id: ObjId,
+    at: crate::wallclock::ClockRef,
+    published: crate::wallclock::Setting,
+    now: u64,
+) {
+    v.with_pair_settled(id, None, |cx, s, _| {
+        let (changed, up) = match (s.obj.as_mut(), cx.timers.queues()) {
+            (Some(KObj::Timer(t)), Some(qs)) => (true, t.timer.turn(qs, id, at, published, now)),
+            _ => (false, false),
+        };
+        Settled {
+            out: (),
+            changed: up && changed,
+            asserted: signals::SIGNALED,
+            arrived: None,
+        }
+    });
+}
+
+/// `clock_set` whole, for the host tests: publish, then the walk to its end.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // INVARIANT: one call's arguments
+pub fn clock_set_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    offset: i64,
+    ppb: i64,
+    step: bool,
+    now: u64,
+) -> Result<(), Status> {
+    let mut walk = clock_publish_in(reg, table, h, offset, ppb, step)?;
+    let mut v = reg.view();
+    while !clock_walk_step(&mut v, &mut walk, now).done {}
+    Ok(())
+}
+
 /// Clear then set user signals on an event, or on the caller's **own** channel end or socket end (IPK1: `event_signal` until then). Needs SIGNAL.
 pub fn object_signal(
     reg: &mut Kobjs,
@@ -4880,6 +5119,13 @@ fn fill_of(o: &KObj, peer: Option<&KObj>) -> u32 {
 fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
     match o {
         KObj::Event(e) => e.signals,
+        KObj::Clock(c) => {
+            if c.stepped {
+                signals::STEPPED
+            } else {
+                0
+            }
+        }
         KObj::Job(j) => {
             if j.no_processes {
                 signals::NO_PROCESSES
@@ -9401,6 +9647,45 @@ fn cpu_subject_of(
     }
 }
 
+/// `timer_set` on a clock object (`CLOCK_WALL`, CLK1): the timer (SET), then the clock (INSPECT); `spec`'s deadline and period are wall times.
+/// INVALID_ARGS for any other clock number. Answers **cancelled** (`true`) when the timer, set with `CANCEL_ON_SET`, had a step nobody had taken and
+/// this set has the flag too. The change and its settle in one take of the timer's `OBJ`.
+pub fn timer_set_wall_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    env: &crate::timer::Env,
+    (spec, clock, cancel_on_set): (crate::timer::Spec, u64, bool),
+) -> Result<bool, Status> {
+    timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+    if spec.clock != abi::timer::CLOCK_WALL {
+        return Err(Status::InvalidArgs);
+    }
+    let (at, last) = clock_of(reg, table, Handle(clock), Rights::INSPECT)?;
+    let (_, cancelled) = timer_with_settled(
+        reg,
+        table,
+        h,
+        abi::rights::TimerRights::SET,
+        |t, qs, id, timers| {
+            let was = t.cpu_wait().map(|w| w.subject);
+            let told = t.cancel_due();
+            let (changed, cancelled) =
+                t.set_wall(qs, id, env.hart, env.now, spec, at, last, cancel_on_set);
+            // (a wall timer is in no CPU list: it leaves the bucket it was in, under the timer's `OBJ` still)
+            if was.is_some() {
+                timers.cpu_sync(id, was, t, None);
+            }
+            let up = t.signaled() && (!told || changed);
+            (
+                cancelled,
+                changed.then_some(if up { signals::SIGNALED } else { 0 }),
+            )
+        },
+    )?;
+    Ok(cancelled)
+}
+
 /// `timer_set` on a CPU clock: the timer and its subject resolved, then the change (its own function: `timer_set_in`'s frame stays under the stack bound).
 #[inline(never)]
 fn timer_set_cpu_arm(
@@ -9592,27 +9877,47 @@ pub fn timer_cancel_in(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result
 }
 
 /// `timer_take` (OF1): the expirations since the last set or take, and clear them (the signal goes down). The timer's `OBJ`, then its hart's `TIMERQ` (and,
-/// for a periodic timer re-homed on the calling hart, that hart's after it).
+/// for a periodic timer re-homed on the calling hart, that hart's after it). For a `CANCEL_ON_SET` timer see [`timer_take_answer_in`].
 pub fn timer_take_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
-    let (_, n) = timer_with_settled(
+    timer_take_answer_in(reg, table, h, env).map(|(n, _)| n)
+}
+
+/// `timer_take`'s whole answer: `(expirations, cancelled)`. A `CANCEL_ON_SET` timer whose clock has stepped since it last answered answers
+/// `(0, true)`, once for all the steps so far, and keeps its expiry for the take after.
+pub fn timer_take_answer_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    env: &crate::timer::Env,
+) -> Result<(u64, bool), Status> {
+    let (_, r) = timer_with_settled(
         reg,
         table,
         h,
         abi::rights::TimerRights::SET,
         |t, qs, id, timers| {
+            if t.take_cancelled(qs, id) {
+                return ((0, true), Some(0));
+            }
             let now = timers.clock_time(t, env.now);
             let was = t.cpu_wait().map(|w| w.subject);
+            let told = t.cancel_due();
             let (n, changed) = t.take_on(qs, id, env.hart, now);
             timers.cpu_sync(id, was, t, None); // (the list follows the body under the same `OBJ`)
-            (n, changed.then_some(0))
+                                               // (a step that arrived while a periodic timer was re-homed raises the signal)
+            let up = !told && t.cancel_due();
+            (
+                (n, false),
+                (changed || up).then_some(if up { signals::SIGNALED } else { 0 }),
+            )
         },
     )?;
-    Ok(n)
+    Ok(r)
 }
 
 /// What `object_get_info`'s TIMER topic shows of the timer behind `h` (needs INSPECT).
@@ -9853,46 +10158,42 @@ fn subject_gone_batch(reg: &mut Kobjs, subject: crate::timer::Subject) -> usize 
     n
 }
 
-/// Move up to `budget` timers from hart `from`'s queue to `to`'s (a hart going offline, PM1): each under its own `OBJ`, out of `from`'s `TIMERQ`, then into
-/// `to`'s, one at a time. Returns how many are left on `from`. Allocates nothing.
-pub fn timers_migrate(reg: &Registry<KObj>, from: usize, to: usize, budget: usize) -> usize {
-    let Some(qs) = reg.timers.queues() else {
+/// Move up to `budget` timers from hart `from`'s queue to `to`'s (a hart going offline, PM1; the kernel's idle step, which holds no `OBJ0`: F3): each
+/// under its own `OBJ`, out of `from`'s `TIMERQ`, then into `to`'s, one at a time. Returns how many are left on `from`. Allocates nothing.
+pub fn timers_migrate_in(v: &mut View<'_, KObj>, from: usize, to: usize, budget: usize) -> usize {
+    let Some((harts, to)) = v.timers().queues().map(|qs| (qs.harts(), qs.ix(to))) else {
         return 0;
     };
-    if from >= qs.harts() || qs.ix(to) == from {
-        return qs.homed(from);
+    let homed = |v: &View<'_, KObj>| v.timers().queues().map_or(0, |qs| qs.homed(from));
+    if from >= harts || to == from {
+        return homed(v);
     }
     for _ in 0..budget {
-        let Some(obj) = qs.last_on(from) else { break };
-        // (a timer whose object is being destroyed leaves with it: the next call goes on)
-        if with_timer(reg, obj, |t| t.timer.carry(qs, obj, from, to)) != Some(true) {
+        let Some(obj) = v.timers().queues().and_then(|qs| qs.last_on(from)) else {
             break;
-        }
-    }
-    qs.homed(from)
-}
-
-/// `timers_migrate` over a view (the kernel's idle step, which holds no `OBJ0`: F3): each timer under its own `OBJ`, one queue's `TIMERQ` at a time.
-pub fn timers_migrate_in(v: &View<'_, KObj>, from: usize, to: usize, budget: usize) -> usize {
-    let Some(qs) = v.timers().queues() else {
-        return 0;
-    };
-    if from >= qs.harts() || qs.ix(to) == from {
-        return qs.homed(from);
-    }
-    for _ in 0..budget {
-        let Some(obj) = qs.last_on(from) else { break };
-        let moved = v
-            .with_obj(obj, |o| match o {
-                KObj::Timer(t) => Some(t.timer.carry(qs, obj, from, to)),
-                _ => None,
-            })
-            .flatten();
+        };
+        // (a timer whose object is being destroyed leaves with it: the next call goes on)
+        let moved = v.with_pair_settled(obj, None, |cx, s, _| {
+            let (moved, up) = match (s.obj.as_mut(), cx.timers.queues()) {
+                (Some(KObj::Timer(t)), Some(qs)) => {
+                    let told = t.timer.cancel_due();
+                    let moved = t.timer.carry(qs, obj, from, to);
+                    (moved, !told && t.timer.cancel_due())
+                }
+                _ => (false, false),
+            };
+            Settled {
+                out: moved,
+                changed: up,
+                asserted: signals::SIGNALED,
+                arrived: None,
+            }
+        });
         if moved != Some(true) {
             break;
         }
     }
-    qs.homed(from)
+    homed(v)
 }
 
 /// The timers' invariants across their objects (the tests' audit; walks the live objects, so it allocates): the table's own (`TimerSet::audit`), every timer's

@@ -3803,10 +3803,9 @@ pub(crate) fn send_timer_held(mut h: Held<'static>, sig: c_int, tid: u64) {
     }
 }
 
-/// The wall clock has stepped (the signal thread): the timers armed for a wall-clock time are turned again, and each thread asleep until one is
+/// The wall clock has stepped (the signal thread): each thread asleep until a wall-clock time is
 /// interrupted, to turn its own. (The one walk of the threads, made once a step.)
 pub(crate) fn stepped() {
-    crate::ptimer::stepped();
     let mut h = TABLE.lock();
     crate::sigsend::interrupt_sleepers(&mut h);
 }

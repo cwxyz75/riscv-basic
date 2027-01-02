@@ -2,23 +2,19 @@
 //! bound by a key to the signal thread's port (EDGE), which marks the signal pending when it expires. The expirations are taken when the signal is
 //! taken (by a handler, a `sigwait` or a `signalfd`), so that what gathered meanwhile is its overrun, and the next expiry after that raises the
 //! object's signal again. CPU-time timers are kernel CPU clocks' (`timer_set_cpu`). A timer on `CLOCK_REALTIME` with an absolute time, and a
-//! timerfd armed so, is armed on the monotonic clock and **turned again at each step** of the wall clock.
+//! timerfd armed so, is armed **on the clock object** (CLK1): the kernel turns it at each step of the wall clock, whoever holds it.
 //!
 //! The table is part of the signal table's state (its lock: `sig::table`), so `fork` finds it still. A `fork` child has no timer; `exec` hands the
 //! time left on `alarm` to the program.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use clockmodel::page::{reconvert, Params};
 use rt::abi::signals as sg;
 use rt::sys;
 
 use crate::errno;
-use crate::fd::{Entry, Passing};
-use crate::fdkinds::Special;
 use crate::thread::Timespec;
 use crate::wallclock;
 
@@ -84,8 +80,6 @@ struct Timer {
     clock: Clock,
     notify: Notify,
     value: usize,
-    /// The clock page an absolute wall-clock time was turned under (`None`: nothing for a step to do).
-    real: Option<Params>,
     overrun: c_int,
     /// Set with a time (a one-shot that has fired stays so).
     armed: bool,
@@ -93,8 +87,6 @@ struct Timer {
     waiting: bool,
     /// The arrival's number of that (`sig::sent_now`): a real-time signal's instances are taken in order of arrival.
     since: u64,
-    /// Expirations of a waiting timer that a step of the clock had to take before it armed the timer again.
-    carry: u64,
     /// `SIGEV_THREAD`: an expiry whose thread the notifier has not made yet.
     due: bool,
 }
@@ -106,27 +98,8 @@ pub(crate) struct Taken {
     pub(crate) overrun: c_int,
 }
 
-/// A timerfd armed with an absolute wall-clock time, or one to be told of a step (`TFD_TIMER_CANCEL_ON_SET`). One process turns it: the one
-/// that armed it, through its `exec`s ([`walls_take`], [`fd_adopt`]).
-#[derive(Clone, Copy)]
-pub(crate) struct Fd {
-    pub(crate) handle: u64,
-    /// The next expiry on the monotonic clock is read from the timer; this is the page it was turned under.
-    pub(crate) under: Params,
-    /// The period, to arm it again after a cancel.
-    pub(crate) period: u64,
-    pub(crate) cancel_on_set: bool,
-    pub(crate) cancelled: bool,
-    /// Cancelled: its next expiry on the monotonic clock, to arm it with after the read (`None`: it had none left).
-    pub(crate) next: Option<u64>,
-    /// An `exec` under way has handed it on: no step turns it here. The calls on the descriptor still find it, so that one that arms or
-    /// closes it meanwhile replaces or drops it, and there is nothing to give back.
-    pub(crate) handed: bool,
-}
-
 pub(crate) struct Timers {
     list: Vec<Timer>,
-    fds: Vec<Fd>,
     next: u64,
 }
 
@@ -134,7 +107,6 @@ impl Timers {
     pub(crate) const fn new() -> Timers {
         Timers {
             list: Vec::new(),
-            fds: Vec::new(),
             next: FIRST_ID,
         }
     }
@@ -158,8 +130,6 @@ impl Timers {
 
 /// The signals some timer waits to have taken: what a delivery looks at before it takes the table's lock.
 static WAITING: AtomicU64 = AtomicU64::new(0);
-/// How many timerfds the table holds (`Timers::fds`): a timerfd's read and close look before they take the table's lock.
-static TRACKED: AtomicUsize = AtomicUsize::new(0);
 /// The word the notifier thread of `SIGEV_THREAD` sleeps on.
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 /// Held by the notifier while it works (it may hold the heap's or a thread start's lock then), and by `fork` over the copy. **Lock order: before
@@ -221,12 +191,10 @@ fn make_on_port(id: u64, clock: Clock, notify: Notify, value: usize) -> Result<T
         clock,
         notify,
         value,
-        real: None,
         overrun: 0,
         armed: false,
         waiting: false,
         since: 0,
-        carry: 0,
         due: false,
     })
 }
@@ -243,7 +211,12 @@ fn left(t: &Timer) -> (u64, u64) {
     if r.armed == 0 {
         return (0, r.period);
     }
-    let now = cpu_now(t.clock);
+    // (a timer armed on the clock object shows its wall deadline)
+    let now = if r.clock == rt::abi::timer::CLOCK_WALL {
+        wallclock::real_ns()
+    } else {
+        cpu_now(t.clock)
+    };
     let mut next = r.deadline;
     if next <= now && r.period != 0 {
         next = next.saturating_add(((now - next) / r.period + 1).saturating_mul(r.period));
@@ -261,14 +234,12 @@ fn arm(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
 
 fn set(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
     t.waiting = false;
-    t.carry = 0;
     t.due = false;
     t.overrun = 0;
     t.armed = value != 0;
     if t.armed {
         TO_ASK.store(true, Ordering::SeqCst);
     }
-    t.real = None;
     if value == 0 {
         return sys::timer_cancel(t.handle).status == 0;
     }
@@ -281,11 +252,13 @@ fn set(t: &mut Timer, abs: bool, value: u64, period: u64) -> bool {
     };
     match t.clock {
         Clock::Mono => sys::timer_set(t.handle, at(sys::clock_ns()).max(1), period, 0).status == 0,
+        // (a time of day is armed on the clock object; a relative time, and any time of a program with no clock, on the monotonic clock)
+        Clock::Real if abs && wallclock::clock() != 0 => {
+            sys::timer_set_wall(t.handle, wallclock::clock(), value, period, 0, 0).status == 0
+        }
         Clock::Real => {
             let deadline = if abs {
-                let p = wallclock::params();
-                t.real = Some(p);
-                p.mono_of(value)
+                wallclock::params().mono_of(value)
             } else {
                 at(sys::clock_ns())
             };
@@ -512,71 +485,6 @@ fn fired(key: u64) {
     }
 }
 
-/// The wall clock has stepped: arm again what was armed for a wall-clock time, and cancel what asked to be told.
-pub(crate) fn stepped() {
-    let mut h = crate::sig::table();
-    // (read under the lock an arming takes: none is turned back to an older clock)
-    let new = wallclock::params();
-    let timers = h.timers();
-    for t in &mut timers.list {
-        let Some(old) = t.real else {
-            continue;
-        };
-        t.real = Some(new);
-        // (arming lowers the count, and a signal that is pending has it still to tell)
-        if t.waiting {
-            t.carry = t.carry.saturating_add(sys::timer_take(t.handle).a1 as u64);
-        }
-        rearm(t.handle, &old, &new);
-    }
-    for f in &mut timers.fds {
-        turn(f, &new);
-    }
-}
-
-/// A timerfd under the clock as it is `new`: nothing for one already turned to it.
-fn turn(f: &mut Fd, new: &Params) {
-    if f.handed {
-        return;
-    }
-    let old = core::mem::replace(&mut f.under, *new);
-    if old.generation == new.generation {
-        return;
-    }
-    if f.cancel_on_set {
-        f.next = if f.cancelled {
-            f.next.map(|n| reconvert(n, &old, new))
-        } else {
-            sys::timer_record(f.handle)
-                .ok()
-                .filter(|r| r.armed != 0)
-                .map(|r| reconvert(r.deadline, &old, new))
-        };
-        f.cancelled = true;
-        // (readable now: the read says ECANCELED)
-        sys::timer_set(f.handle, 1, 0, rt::abi::timer::SLACK_KEEP);
-    } else {
-        rearm(f.handle, &old, new);
-    }
-}
-
-/// An armed timer's next expiry (for a periodic one, the first not yet taken), turned again: one that is past under the new clock fires at once,
-/// with the periods the step passed over counted.
-fn rearm(handle: u64, old: &Params, new: &Params) {
-    let Ok(r) = sys::timer_record(handle) else {
-        return;
-    };
-    if r.armed == 0 {
-        return;
-    }
-    sys::timer_set(
-        handle,
-        reconvert(r.deadline, old, new).max(1),
-        r.period,
-        rt::abi::timer::SLACK_KEEP,
-    );
-}
-
 // ---- the taking of a signal ----
 
 /// A timer waits for the taking of `sig`.
@@ -647,7 +555,7 @@ fn thread_of(notify: Notify) -> Option<u64> {
 fn take_expirations(t: &mut Timer) -> Option<Taken> {
     t.waiting = false;
     TO_ASK.store(true, Ordering::SeqCst);
-    let n = (sys::timer_take(t.handle).a1 as u64).saturating_add(core::mem::take(&mut t.carry));
+    let n = sys::timer_take(t.handle).a1 as u64;
     // (after the taking: the next expiry raises the signal again)
     crate::sigthread::rearm_timer(key(t.id));
     if n == 0 {
@@ -1131,196 +1039,13 @@ pub extern "C" fn timer_getoverrun(id: u64) -> c_int {
 
 // ---- timerfd ----
 
-/// `timerfd_settime`: with `Some((wall, period, cancel_on_set))`, an absolute wall-clock time, the timer is armed here (under the lock a step's
-/// turning takes, so no step falls between) and remembered; with `None` it is forgotten, and the caller arms or disarms it. The status of the arming.
-pub(crate) fn fd_arm(handle: u64, real: Option<(u64, u64, bool)>) -> Result<(), c_int> {
-    if real.is_some() {
-        // (the signal thread hears the step)
-        crate::sigthread::need(false).map_err(|_| EAGAIN)?;
-    }
-    if real.is_none() && TRACKED.load(Ordering::SeqCst) == 0 {
-        return Ok(());
-    }
-    let mut h = crate::sig::table();
-    let fds = &mut h.timers().fds;
-    fds.retain(|f| f.handle != handle);
-    TRACKED.store(fds.len(), Ordering::SeqCst);
-    let Some((wall, period, cancel_on_set)) = real else {
-        return Ok(());
-    };
-    if fds.try_reserve(1).is_err() {
-        return Err(12);
-    }
-    let under = wallclock::params();
-    let due = under.mono_of(wall).max(1);
-    if sys::timer_set(handle, due, period, rt::abi::timer::SLACK_KEEP).status != 0 {
-        return Err(12);
-    }
-    fds.push(Fd {
-        handle,
-        under,
-        period,
-        cancel_on_set,
-        cancelled: false,
-        next: None,
-        handed: false,
-    });
-    TRACKED.store(fds.len(), Ordering::SeqCst);
-    Ok(())
-}
-
-/// The descriptor is closed.
-pub(crate) fn fd_closed(handle: u64) {
-    if TRACKED.load(Ordering::SeqCst) == 0 {
-        return;
-    }
-    let mut h = crate::sig::table();
-    let fds = &mut h.timers().fds;
-    fds.retain(|f| f.handle != handle);
-    TRACKED.store(fds.len(), Ordering::SeqCst);
-}
-
-/// A timerfd a step has cancelled and no read has told yet: what is left of it and its period, as they were asked for.
-pub(crate) fn fd_left(handle: u64) -> Option<(u64, u64)> {
-    if TRACKED.load(Ordering::SeqCst) == 0 {
-        return None;
-    }
-    let mut h = crate::sig::table();
-    let f = h
-        .timers()
-        .fds
-        .iter()
-        .find(|f| f.handle == handle && f.cancelled)?;
-    Some(f.next.map_or((0, 0), |n| {
-        (n.saturating_sub(sys::clock_ns()).max(1), f.period)
-    }))
-}
-
-/// A read of the timerfd: whether a step has cancelled it since (the read is then `ECANCELED`, and the timer is armed as it was asked again).
-pub(crate) fn fd_cancelled(handle: u64) -> bool {
-    if TRACKED.load(Ordering::SeqCst) == 0 {
-        return false;
-    }
-    let mut h = crate::sig::table();
-    let Some(f) = h.timers().fds.iter_mut().find(|f| f.handle == handle) else {
-        return false;
-    };
-    if !core::mem::take(&mut f.cancelled) {
-        return false;
-    }
-    let next = f.next.take();
-    sys::timer_cancel(handle);
-    sys::timer_take(handle);
-    // (one whose time the step passed expires at once, as Linux's; one that had expired stays so)
-    if let Some(next) = next {
-        sys::timer_set(handle, next.max(1), f.period, rt::abi::timer::SLACK_KEEP);
-    }
-    true
-}
-
-/// What `exec` takes of the timerfd `handle` for the program it starts: this process turns it no more, so that no step turns it twice.
-/// [`fd_back`] has it turned here again if the start fails.
-fn fd_take(handle: u64) -> Option<Fd> {
-    if TRACKED.load(Ordering::SeqCst) == 0 {
-        return None;
-    }
-    let mut h = crate::sig::table();
-    let f = h
-        .timers()
-        .fds
-        .iter_mut()
-        .find(|f| f.handle == handle && !f.handed)?;
-    let taken = *f;
-    f.handed = true;
-    Some(taken)
-}
-
-/// The start failed. A record still marked is as it was taken (but for a read's taking of a cancel), and a step since is acted on now; one
-/// that a thread has armed or closed meanwhile is not marked.
-fn fd_back(handle: u64) {
-    let mut h = crate::sig::table();
-    let new = wallclock::params();
-    if let Some(f) = h
-        .timers()
-        .fds
-        .iter_mut()
-        .find(|f| f.handle == handle && f.handed)
-    {
-        f.handed = false;
-        turn(f, &new);
-    }
-}
-
-/// The wall-clock timerfds that an `exec` under way hands on. Dropped, the start having failed, they are this process's again.
-#[derive(Default)]
-pub(crate) struct Walls(Vec<(Arc<Special>, u64)>);
-
-impl Walls {
-    /// The program has them.
-    pub(crate) fn gone(&mut self) {
-        self.0.clear();
-    }
-}
-
-impl Drop for Walls {
-    fn drop(&mut self) {
-        // (the description is held until its record is this process's again, so its handle is the same timer's)
-        for (_held, handle) in self.0.drain(..) {
-            fd_back(handle);
-        }
-    }
-}
-
-/// [`fd_take`] for each timerfd that crosses in `p`, which is told of them.
-pub(crate) fn walls_take(p: &mut Passing) -> Result<Walls, c_int> {
-    let mut held = Walls::default();
-    for (number, e) in &p.entries {
-        let (Entry::Special(sp), Ok(number)) = (e, u32::try_from(*number)) else {
-            continue;
-        };
-        let Some(handle) = crate::fdkinds::timer_handle(sp) else {
-            continue;
-        };
-        if number >= fdbundle::MAX_NUMBER {
-            continue;
-        }
-        if held.0.try_reserve(1).is_err() || p.walls.try_reserve(1).is_err() {
-            return Err(12);
-        }
-        // (a description at a second number has been taken)
-        if let Some(f) = fd_take(handle) {
-            held.0.push((sp.clone(), handle));
-            p.walls.push((number, f));
-        }
-    }
-    Ok(held)
-}
-
-/// This process turns `f` from now on (the program an `exec` started, at its start-up). A step since its reading is acted on here: the signal
-/// thread tells of those that follow.
-pub(crate) fn fd_adopt(mut f: Fd) {
-    // (refused for room, as `alarm` at a start: the steps before now are acted on, and no later one is until a step heard by a thread
-    // started since)
-    let _ = crate::sigthread::need(false);
-    let mut h = crate::sig::table();
-    turn(&mut f, &wallclock::params());
-    let fds = &mut h.timers().fds;
-    if fds.try_reserve(1).is_ok() {
-        fds.push(f);
-    }
-    TRACKED.store(fds.len(), Ordering::SeqCst);
-}
-
 // ---- fork ----
 
-/// In a `fork` child (the table's lock held): no timer is its own. The handles it was given to the parent's are closed; a timerfd's stays with
-/// its descriptor, which is shared.
+/// In a `fork` child (the table's lock held): no timer is its own. The handles it was given to the parent's are closed.
 pub(crate) fn fork_child(t: &mut Timers) {
     for x in t.list.drain(..) {
         close(&x);
     }
-    t.fds.clear();
-    TRACKED.store(0, Ordering::SeqCst);
     // SAFETY: the calling thread is the copy of the one that holds it over the `fork` (its guard is the parent's and is never dropped here).
     unsafe { NOTIFYING.force_unlock() };
     WAITING.store(0, Ordering::SeqCst);

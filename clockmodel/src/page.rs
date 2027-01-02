@@ -54,6 +54,10 @@ impl Params {
         if wall == u64::MAX {
             return u64::MAX;
         }
+        // (every time has reached 0; and with a negative offset the walk down below would take a step for each nanosecond of it)
+        if wall == 0 {
+            return 0;
+        }
         let w = i128::from(wall) - i128::from(self.offset);
         if w <= 0 {
             return 0;
@@ -76,14 +80,6 @@ impl Params {
         let o = i128::from(wall) - m - m * self.ppb() / BILLION;
         o.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
-}
-
-/// A monotonic deadline that stood for an absolute wall time under `old`, turned again under `new`: the conversion a step asks for.
-pub fn reconvert(mono: u64, old: &Params, new: &Params) -> u64 {
-    if mono == u64::MAX {
-        return u64::MAX;
-    }
-    new.mono_of(old.wall(mono))
 }
 
 /// One copy of the parameters in the page.
@@ -158,8 +154,22 @@ impl Page {
         next
     }
 
+    /// [`Page::read`] with the count the reading was published under: a later publication has a greater one.
+    pub fn read_versioned(&self) -> (Params, u64) {
+        loop {
+            if let Some(p) = self.try_read_versioned() {
+                return p;
+            }
+            spin_loop();
+        }
+    }
+
     /// One look: the published reading, or `None` if the writer published another during the look. A reader writes nothing.
     pub fn try_read(&self) -> Option<Params> {
+        self.try_read_versioned().map(|(p, _)| p)
+    }
+
+    fn try_read_versioned(&self) -> Option<(Params, u64)> {
         let before = self.seq.load(Ordering::Acquire);
         let slot = &self.slots[(before & 1) as usize];
         let p = Params {
@@ -168,7 +178,7 @@ impl Page {
             ppb: slot.ppb.load(Ordering::Relaxed) as i64,
         };
         fence(Ordering::Acquire);
-        (self.seq.load(Ordering::Relaxed) == before).then_some(p)
+        (self.seq.load(Ordering::Relaxed) == before).then_some((p, before))
     }
 
     /// The published reading. It looks again only when the writer published during the look, so it waits for nobody: a writer that is stopped

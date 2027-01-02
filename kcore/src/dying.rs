@@ -65,6 +65,9 @@ impl<T: Object> DyEnv<'_, T> {
         if let Some(t) = obj.timer() {
             self.timers.destroy(id, t);
         }
+        if let (Some(c), Some(qs)) = (obj.clock_cell(), self.timers.queues()) {
+            qs.clock_retire(c);
+        }
     }
 }
 

@@ -8,8 +8,6 @@ pub const OP_NOW: u16 = 1;
 pub const OP_SET: u16 = 2;
 pub const REQUEST_LEN: usize = 8;
 pub const SET_LEN: usize = 16;
-/// The bit of the clock step event that is set at each step (one of `abi::signals::USER_MASK`; nobody clears it: a waiter binds EDGE).
-pub const STEP_SIGNAL: u32 = 1 << 24;
 pub const REPLY_LEN: usize = 24;
 
 pub mod status {

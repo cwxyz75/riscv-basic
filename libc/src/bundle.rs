@@ -400,19 +400,6 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
         if let Some((value, period)) = p.alarm {
             w.alarm(value, period).map_err(error)?;
         }
-        for (at, f) in &p.walls {
-            let body = Body::TimerWall {
-                at: *at,
-                generation: f.under.generation,
-                offset: f.under.offset,
-                ppb: f.under.ppb,
-                period: f.period,
-                cancel_on_set: f.cancel_on_set,
-                cancelled: f.cancelled,
-                next: f.next.map_or(0, |n| n.max(1)),
-            };
-            w.process(&body, &[]).map_err(error)?;
-        }
         Ok(())
     })();
     if let Err(e) = built {
@@ -523,8 +510,6 @@ enum Later {
     Cwd(Vec<u8>, u64),
     Alarm(u64, u64),
     Listening(u32, u64),
-    /// What turns the timerfd at a number; its handle is filled in once that is installed.
-    Wall(u32, crate::ptimer::Fd),
 }
 
 /// Where a bundle's descriptions go: a started program's own table at the numbers the records name, or (SCM_RIGHTS, SKT8) a table of the receive's own, whose numbers are the
@@ -640,17 +625,8 @@ pub(crate) struct Timers(Vec<Later>);
 impl Timers {
     pub(crate) fn start(self) {
         for l in self.0 {
-            match l {
-                Later::Alarm(value, period) => crate::ptimer::alarm_inherit(value, period),
-                Later::Wall(at, mut f) => {
-                    if let Some(Entry::Special(sp)) = fd::lookup_raw(at as c_int) {
-                        if let Some(handle) = crate::fdkinds::timer_handle(&sp) {
-                            f.handle = handle;
-                            crate::ptimer::fd_adopt(f);
-                        }
-                    }
-                }
-                _ => {}
+            if let Later::Alarm(value, period) = l {
+                crate::ptimer::alarm_inherit(value, period);
             }
         }
     }
@@ -683,7 +659,7 @@ pub(crate) fn receive(h: u64) -> (bool, Timers) {
                 cwd = true;
             }
             // (with no room to keep it, it is not armed: as when its arming is refused)
-            t @ (Later::Alarm(..) | Later::Wall(..)) => {
+            t @ Later::Alarm(..) => {
                 if timers.0.try_reserve(1).is_ok() {
                     timers.0.push(t);
                 }
@@ -936,39 +912,6 @@ fn take(
                 return Err(());
             }
             fd::locks::inherit_token(e.handles[0]);
-            return Ok(());
-        }
-        Body::TimerWall {
-            at,
-            generation,
-            offset,
-            ppb,
-            period,
-            cancel_on_set,
-            cancelled,
-            next,
-        } => {
-            // (from a starter alone, as the alarm)
-            if !sink.inherits() {
-                return Err(());
-            }
-            later.try_reserve(1).map_err(|_| ())?;
-            later.push(Later::Wall(
-                *at,
-                crate::ptimer::Fd {
-                    handle: 0,
-                    under: clockmodel::page::Params {
-                        generation: *generation,
-                        offset: *offset,
-                        ppb: *ppb,
-                    },
-                    period: *period,
-                    cancel_on_set: *cancel_on_set,
-                    cancelled: *cancelled,
-                    next: Some(*next).filter(|&n| n != 0),
-                    handed: false,
-                },
-            ));
             return Ok(());
         }
         Body::Alarm { value, period } => {
