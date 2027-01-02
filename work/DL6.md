@@ -92,3 +92,6 @@ refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b, OD454]
 - **Deviation from the acceptance text, for the owner:** "a unit test calls through the C ABI on the host where the function is pure" cannot be done: the C
   library does not build for the host (`rt` is RISC-V). The pure cores the C calls are made of are tested on the host in `cfmt` and the other pure crates,
   `os`'s own pure helpers in `os/tests/pure.rs`, and the C ABI is called through in QEMU (`a_program_built_on_os_alone_runs`).
+
+**2027-01-02 (the epic merges): open, and waiting for the owner.** Everything else is built and reviewed. One acceptance line is unmet and stays so
+until the owner rules on the deviation above: "a unit test calls through the C ABI on the host where the function is pure". DL8 does not wait for it.

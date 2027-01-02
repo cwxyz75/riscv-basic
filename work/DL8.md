@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: dynlink
-blocked_by: [DL1]
+blocked_by: []
 refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
 ---
 
@@ -44,3 +44,13 @@ refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
 - The `proto` check passes, and its self-test refuses a planted `proto` import in a tool.
 - **Suite:** the daemons start dynamically, and `a_server_out_of_memory_refuses_and_lives` and falloc's daemon tests still pass.
 - **Measure and record in the PR:** the boot image's size before and after; the RAM in use after boot before and after (with D21's `spawnmany`).
+
+**2027-01-02 (left by DL1 and DL7, closed with the epic's smoke; their tickets are in git history).**
+- Only a launcher `sessiond` starts holds the interpreter: the suite's launchers, `init` and the supervisors call no `rt::spawn::set_interpreter`, and a
+  dynamic program is `BadElf` from them. A launcher from `sessiond` serves libraries from `memfsd`.
+- Nothing runs `rt::ldsvc::serve_boot_image` outside the suite: `init` starts it when a daemon is dynamic.
+- Not measured, and DL8 measures both: the shared lock of libos's VMO family, and the spawn time of a dynamic program (`spawn_bench.py` times static ones).
+- DL1's change step 5 ("`rt::library`'s hand table goes") is not done: the loader preloads libsys, but `rt` (static programs, and the code inside
+  `libos.so`) still reads it by that table.
+- When `lua` and `sqlite3` are dynamic, `bin/lua-dyn`, `bin/sqlite3-dyn` and their names go, and `init/build.rs`'s flags and
+  `scripts/build_dynamic.py`'s become one list.
