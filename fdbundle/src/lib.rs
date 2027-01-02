@@ -403,6 +403,14 @@ pub fn without_skipped(bytes: &[u8], handles: &[u64]) -> Option<Stripped> {
     Some(out)
 }
 
+/// One standard stream for [`Writer::standard`]: a pipe's or the terminal's end, which way it goes (the rights its handle has) and whether it is the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct End {
+    pub handle: u64,
+    pub way: Way,
+    pub tty: bool,
+}
+
 /// Makes the messages of a bundle.
 #[derive(Default)]
 pub struct Writer {
@@ -619,6 +627,39 @@ impl Writer {
                 put(&mut b, &r.data.to_le_bytes())?;
             }
             self.record(K_EPOLL_REGS, 0, &[], &b, &[])?;
+        }
+        Ok(())
+    }
+
+    /// The common case of a starter without the C library's table: descriptors 0, 1 and 2 (`None`: nothing is given there) and the working directory. Ends that name the
+    /// same handle are one description at each of their numbers (`2>&1`), which the first of them says the way and the terminal of.
+    pub fn standard(
+        &mut self,
+        std: &[Option<End>; 3],
+        cwd: Option<(&[u8], u64)>,
+    ) -> Result<(), Error> {
+        for (i, end) in std.iter().enumerate() {
+            let Some(end) = end else { continue };
+            let same = |e: &Option<End>| e.is_some_and(|e| e.handle == end.handle);
+            if std[..i].iter().any(same) {
+                continue;
+            }
+            let mut numbers = [0u32; 3];
+            let mut n = 0;
+            for (j, _) in std.iter().enumerate().skip(i).filter(|(_, e)| same(e)) {
+                numbers[n] = j as u32;
+                n += 1;
+            }
+            let flags = if end.tty { flags::PIPE_TTY } else { 0 };
+            self.description(
+                flags,
+                &numbers[..n],
+                &Body::Pipe { way: end.way },
+                &[end.handle],
+            )?;
+        }
+        if let Some((path, handle)) = cwd {
+            self.cwd(path, handle)?;
         }
         Ok(())
     }

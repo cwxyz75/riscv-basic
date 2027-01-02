@@ -408,7 +408,8 @@ pub(crate) fn bundle_of(fds: &[c_int]) -> Result<(Bundle, Vec<Arc<fd::File>>), c
     for (i, &n) in fds.iter().enumerate() {
         match fd::lookup_raw(n) {
             None => return Err(EBADF),
-            Some(Entry::Epoll(_)) => return Err(EINVAL),
+            // (neither has a record: an epoll set's numbers are this process's, and a dead end is not handed on)
+            Some(Entry::Epoll(_) | Entry::Dead(_)) => return Err(EINVAL),
             Some(e) => entries.push((i, e)),
         }
     }
