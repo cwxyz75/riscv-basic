@@ -1455,7 +1455,7 @@ pub fn app_main() -> i32 {
     // else of the tree
     if let Some(loader) = env.handle(Role::LoaderService) {
         let Ok(lib) = server.srv.backend.fs.lookup(ROOT, b"lib") else {
-            return 6;
+            return 6; // (the skeleton makes `lib`: a memfsd without it is broken)
         };
         server.srv.backend.fs.owner_hold(memfs::ROOT_OWNER);
         let ext = Ext {

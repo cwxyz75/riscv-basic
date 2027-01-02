@@ -90,13 +90,43 @@ fn the_loader_connection_is_no_file_connection() {
     }
     .encode()
     .unwrap();
-    // (the file protocol's header is a `Load` of a name no library has, or nothing at all: never a STAT)
+    // as it is, it is no request of this protocol
+    let whole = msg.to_vec();
+    f.srv.link.replies.clear();
+    f.srv.request(fileserver::Req { key, rid: 0 }, &whole, None);
+    for (_, bytes, h) in f.srv.link.replies.drain(..) {
+        assert_eq!((bytes.len(), h), (proto::ldsvc::REPLY_LEN, None));
+        assert_ne!(bytes[4..8], [0; 4], "refused");
+    }
+    // (with the reserved bytes cleared the header is a `Load` of a name no library has, or nothing at all: never a STAT)
     msg[6..8].fill(0);
     f.srv.link.replies.clear();
     f.srv.request(fileserver::Req { key, rid: 0 }, &msg, None);
     let (_, bytes, h) = f.srv.link.replies.pop().expect("answered");
     assert_eq!((bytes.len(), h), (proto::ldsvc::REPLY_LEN, None));
     assert_ne!(bytes[4..8], [0; 4], "refused");
+}
+
+#[test]
+fn a_clone_past_the_accounts_limit_is_refused_and_its_end_closed() {
+    let (mut f, _, lib) = loader();
+    let limits = svc::Limits {
+        conns: 2,
+        ..svc::Limits::NONE
+    };
+    let account = f.srv.link.open_account(svc::ROOT, limits).unwrap();
+    let ch = f.channel();
+    let key = f.srv.add_loader(account, ch, lib, ()).unwrap();
+    let second = f.channel();
+    assert_eq!(
+        ask(&mut f, key, Request::Clone, Some(second)).0.status,
+        status::OK
+    );
+    let (conns, third) = (f.srv.link.conns.len(), f.channel());
+    let (r, h) = ask(&mut f, key, Request::Clone, Some(third));
+    assert_eq!((r.status, h), (status::NO_MEMORY, None));
+    assert_eq!(f.srv.link.conns.len(), conns);
+    assert!(f.srv.link.closed_handles.contains(&third));
 }
 
 #[test]

@@ -112,7 +112,8 @@ pub fn set_interpreter(image: u64) -> bool {
 static LOADER_SERVICE: AtomicU64 = AtomicU64::new(0);
 
 /// Give this process's spawns their loader service: a new channel of the one on `ch` is made for each dynamic program whose asker named none
-/// (`proto::ldsvc::Request::Clone`, a call the service answers at once). The handle is taken, and kept for as long as the process runs. `false`, with it
+/// (`proto::ldsvc::Request::Clone`, a call the service answers at once; the service is **trusted**, as whoever gave this process the role is: it is waited on
+/// with no deadline). The handle is taken, and kept for as long as the process runs. `false`, with it
 /// closed: one is held already.
 pub fn set_loader_service(ch: u64) -> bool {
     let set = LOADER_SERVICE
@@ -515,10 +516,10 @@ impl aload::Env for SysEnv {
     fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32> {
         program_view(program, job)
     }
-    fn loader_service(&mut self) -> Result<Option<u64>, i32> {
+    fn loader_service(&mut self, job: u64) -> Result<Option<u64>, i32> {
         match LOADER_SERVICE.load(Ordering::Acquire) {
             0 => Ok(None),
-            ch => crate::ldsvc::clone_of(ch).map(Some),
+            ch => crate::ldsvc::clone_of(ch, job).map(Some),
         }
     }
     fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool {

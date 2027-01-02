@@ -23,7 +23,13 @@ pub fn ask(ch: u64, request: Request<'_>, send: &[u64]) -> Result<(Reply, u64), 
     }
     let mut rep = [0u8; ldsvc::REPLY_LEN];
     let mut got = [0u64; 1];
-    let (n, handles) = match crate::rpc::call(ch, &msg, send, &mut rep, &mut got, u64::MAX) {
+    let mut called = crate::rpc::call(ch, &msg, send, &mut rep, &mut got, u64::MAX);
+    // (a kept call, an interrupted one or a reply that could not be copied out, sends nothing when waited for again)
+    if let Err(crate::rpc::CallError::Interrupted(id) | crate::rpc::CallError::Kept(_, id)) = called
+    {
+        called = crate::rpc::resume(ch, id, &mut rep, &mut got, u64::MAX);
+    }
+    let (n, handles) = match called {
         Ok(r) => r,
         Err(e) => {
             // (still ours if the request did not go, and names nothing if it went: closing is right either way)
@@ -52,9 +58,10 @@ fn close_all(handles: &[u64]) {
     }
 }
 
-/// A new channel of the service on `ch`, for a program this process starts: made here, so that it is this process that pays for it (OD523).
-pub fn clone_of(ch: u64) -> Result<u64, i32> {
-    let c = sys::channel_create();
+/// A new channel of the service on `ch`, for a program this process starts: made by the asker, charged to `job` (the program's; 0: this process's), so that
+/// the service's table has nothing to give away (OD523).
+pub fn clone_of(ch: u64, job: u64) -> Result<u64, i32> {
+    let c = sys::channel_create_in(job);
     if c.status != 0 {
         return Err(c.status);
     }
@@ -209,6 +216,7 @@ impl Service for BootService {
 pub fn serve_boot_image(image: u64, ch: u64) -> i32 {
     let p = sys::port_create();
     if p.status != 0 {
+        close_all(&[image, ch]);
         return p.status;
     }
     let mut service = BootService {
@@ -226,6 +234,7 @@ pub fn serve_boot_image(image: u64, ch: u64) -> i32 {
         },
     };
     if service.core.add_conn(ch, svc::ROOT, ()).is_none() {
+        close_all(&[image, ch, p.a1 as u64]);
         return Status::InvalidArgs.code();
     }
     let code = service::run(&mut service);

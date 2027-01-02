@@ -15129,7 +15129,7 @@ fn serves_libos(ch: u64, bi: u64) -> Result<(u64, u64), Detail> {
         let (st, none, ..) = ld_load(ch, name)?;
         ensure_eq!((st, none), (status::NOT_FOUND, 0), "not served");
     }
-    let second = rt::ldsvc::clone_of(ch).map_err(|s| detail(&format!("clone: {s}")))?;
+    let second = rt::ldsvc::clone_of(ch, 0).map_err(|s| detail(&format!("clone: {s}")))?;
     Ok((h, second))
 }
 
@@ -15170,6 +15170,15 @@ fn loader_service_of_the_boot_image_serves_by_offset() -> Outcome {
     LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
     let thread = rt::tls::spawn(ld_boot_service, theirs as usize).map_err(|_| msg_at(line!()))?;
     let (h, second) = serves_libos(ch, bi)?;
+    // it can be passed on, mapped and read, and nothing that would change it, whatever the image's handle may do
+    let allowed = Rights::READ.0
+        | VmoRights::MAP.bits()
+        | VmoRights::EXECUTE.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0;
+    let rights = sys::handle_basic(h).map_err(|_| msg_at(line!()))?.rights as u32;
+    ensure_eq!(rights & !allowed, 0, "no other right");
     // it is that library's pages and no more of the image, byte for byte
     let (off, len) = image_entry(bi, b"lib/libos.so")?;
     let basic = sys::handle_basic(h).map_err(|_| msg_at(line!()))?;
@@ -15282,10 +15291,10 @@ fn loader_service_channel_is_cloned_by_the_launcher_for_each_child() -> Outcome 
             let p = proc.ok_or_else(|| msg_at(line!()))?;
             wait_ended(p, 5000)?;
             sys::handle_close(p);
-            // the other end of what the launcher sent was the program's alone: it is closed with it
+            // nothing holds the other end of what the launcher sent once the program is gone
             ok(
                 sys::object_wait(got[0], sig::PEER_CLOSED, sys::clock_get() + 5000),
-                "the program held the other end",
+                "the other end closed with the program",
             )?;
         }
         sys::handle_close(got[0]);

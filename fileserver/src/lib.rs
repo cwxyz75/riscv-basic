@@ -693,7 +693,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> ldsvc::Libraries for Direc
 
     fn connect(&mut self, end: u64) -> Result<(), i32> {
         let refused = |server: &mut Server<B, T>, st: i32| {
-            server.link.close_handle(end);
+            // (the end of a request that will be run again stays)
+            if !server.backend.missed() {
+                server.link.close_handle(end);
+            }
             Err(st)
         };
         let Some(account) = self.account else {
@@ -821,8 +824,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     if let Some(h) = a.handle {
                         self.link.close_handle(h);
                     }
-                } else {
-                    let _ = self.link.reply_copy(rq, &a.bytes, a.handle);
+                } else if self.link.reply_copy(rq, &a.bytes, a.handle) == Sent::Closed {
+                    self.release_closed();
                 }
             }
             None => self.close_conn(rq.key),
