@@ -1098,6 +1098,8 @@ os-ktest-release-content: suite-sources
 	scripts/user_cargo.sh build --release
 	python3 scripts/check_pie.py --self-test
 	python3 scripts/check_pie.py $(USER_DIR)/release
+	# DL1: the dynamic programs are all there, as the loader's tests need them
+	python3 scripts/check_pie.py $(USER_DIR)/release --fixtures
 	# AB7: no program makes a system call of its own (only the test programs `crash` and `suite` plant them)
 	python3 scripts/check_ecall.py --self-test
 	python3 scripts/check_ecall.py $(USER_DIR)/release

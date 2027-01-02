@@ -4,7 +4,10 @@
 
 extern int a_data;                /* in `libdyna.so`: the program and `libdynb.so` reach it through their GOTs */
 extern int *a_self;               /* `&a_data`, a relocated word in `libdyna.so`'s data */
-extern _Thread_local int a_tls;   /* in `libdyna.so`, reached by all three modules */
+#ifndef A_TLS_MODEL
+#define A_TLS_MODEL
+#endif
+extern _Thread_local int a_tls A_TLS_MODEL; /* in `libdyna.so`, reached by all three modules */
 int a_bump(void);                 /* `++a_tls` */
 void a_note(char c);              /* a constructor's mark */
 const char *a_order(void);        /* the marks, in the order the constructors ran */

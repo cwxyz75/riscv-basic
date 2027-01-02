@@ -196,16 +196,19 @@ def problems(d, stats=False):
 
 
 class Fixture:
-    def __init__(self, needed, program=False, init=True, fini=True, tls=False):
-        self.needed, self.program, self.init, self.fini, self.tls = needed, program, init, fini, tls
+    def __init__(self, needed, program=False, init=True, fini=True, tls=False, relocs=()):
+        self.needed, self.program, self.init, self.fini, self.tls, self.relocs = needed, program, init, fini, tls, relocs
+
+
+R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64, R_RISCV_TLS_TPREL64 = 2, 5, 7, 9, 11
 
 
 # The dynamic modules the build makes (`scripts/build_dynamic.py`), with the DT_NEEDED of each in order: the diamond of DL1's fixtures, which the loader's
 # tests run. Each has constructors or destructors, and `cdyn` and `libdyna.so` have thread-locals.
 FIXTURES = {
-    "libdyna.so": Fixture([b"libos.so"], tls=True),
-    "libdynb.so": Fixture([b"libdyna.so", b"libos.so"]),
-    "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True),
+    "libdyna.so": Fixture([b"libos.so"], tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
+    "libdynb.so": Fixture([b"libdyna.so", b"libos.so"], relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
+    "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_TPREL64)),
     # `apps/oshello` built without the `static` feature: Rust, on `os` alone
     "oshello-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
 }
@@ -250,6 +253,14 @@ def fixture_problems_of(name, data, want):
             bad.append(f"no {what}")
     if want.tls and not any(p[0] == PT_TLS for p in phs):
         bad.append("no PT_TLS")
+    kinds = set()
+    for table, size in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
+        where = file_offset(phs, tags.get(table, 0), tags.get(size, 0)) if tags.get(size, 0) else None
+        if where is not None:
+            kinds |= {info & 0xFFFFFFFF for _, info, _ in struct.iter_unpack("<QQQ", data[where[0] : where[0] + tags[size]])}
+    missing = [k for k in want.relocs if k not in kinds]
+    if missing:
+        bad.append(f"no relocation of type {missing}")
     text = lambda names: ", ".join(n.rstrip(b"\0").decode(errors="replace") for n in names) or "none"
     return bad, f"{name}: interpreter {text(interp)}; needs {text(needed)}; libos.so versions {text(versions or [])}"
 
@@ -345,9 +356,10 @@ def self_test():
     assert any("-z text" in m for m in dyn(plt_text=True)), dyn(plt_text=True)
 
     # a fixture is held to what it is: the synthetic program has none of the loader's tables, and none is there in an empty directory
-    module, line = fixture_problems_of("cdyn", dynamic(), Fixture([b"liba.so", b"libos.so"], program=True, tls=True))
+    want = Fixture([b"liba.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_TLS_TPREL64,))
+    module, line = fixture_problems_of("cdyn", dynamic(), want)
     assert "interpreter libos.so" in line and "needs libos.so" in line and "LIBOS_1" in line, line
-    for what in ("DT_NEEDED", "DT_GNU_HASH", "DT_INIT_ARRAY", "DT_FINI_ARRAY", "PT_TLS"):
+    for what in ("DT_NEEDED", "DT_GNU_HASH", "DT_INIT_ARRAY", "DT_FINI_ARRAY", "PT_TLS", "relocation of type"):
         assert any(what in m for m in module), (what, module)
     assert any("not built" in m for m in fixture_problems(os.path.dirname(os.path.abspath(__file__)))), "no fixture is a script"
 

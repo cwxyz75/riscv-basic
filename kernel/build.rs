@@ -139,6 +139,14 @@ fn main() {
                     src.display()
                 ),
             };
+        // (and only those are dynamic that are meant to be: `apps/`'s two builds share a binary name, and an interrupted `build_dynamic.py` must not put the
+        // dynamic one in the static one's place)
+        if !bytes.is_empty() && !library && dynamic != matches!(name, "cdyn" | "oshello-dyn") {
+            panic!(
+                "{}: dynamic is {dynamic}, which this program is not meant to be",
+                src.display()
+            );
+        }
         if !bytes.is_empty() && !dynamic && !library {
             let want = (abi::version::MAJOR, abi::version::MINOR);
             match kcore::elf::abi_note(&bytes) {

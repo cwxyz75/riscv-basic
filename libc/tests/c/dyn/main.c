@@ -7,13 +7,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* (the program reaches `a_tls` by the initial-exec model, so a static TLS offset of another module is relocated, `R_RISCV_TLS_TPREL64`) */
+#define A_TLS_MODEL __attribute__((tls_model("initial-exec")))
 #include "dyn.h"
 
 extern char **environ;
 
 static _Thread_local int own = 5;
-static int *words[] = {&a_data};        /* a word of the program relocated against a library */
-static const char *const names[] = {"one", "two"}; /* and against itself */
+/* (neither static nor const, so that the compiler keeps the words and reads them) */
+int *words[] = {&a_data};          /* a word of the program relocated against a library */
+const char *names[] = {"one", "two"}; /* and against itself */
 
 __attribute__((constructor)) static void main_init(void) {
     printf("main init\n");
