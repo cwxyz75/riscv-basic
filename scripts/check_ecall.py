@@ -35,7 +35,7 @@ def programs():
     src = open(os.path.join(os.path.dirname(__file__), "..", "kernel", "build.rs")).read()
     block = src[src.index("for name in ["):]
     block = block[: block.index("] {")]
-    return re.findall(r'"([a-z0-9_.]+)"', block)
+    return re.findall(r'"([a-z0-9_.-]+)"', block)
 
 
 def problems(d, tool):

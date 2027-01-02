@@ -1,0 +1,18 @@
+[package]
+name = "os"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (DL6, OD423): what a program written in Rust uses of libos.so: the C ABI declarations and safe types over them, the program's entry, allocator and panic handler"
+
+[dependencies]
+falloc = { path = "../falloc" }
+oslibc = { path = "../libc", optional = true }
+rt = { path = "../rt", features = ["heap"], optional = true }
+
+[features]
+# The library is linked into the program, as every program's is until DL8: `rt` then brings the entry, the heap, the panic handler and the ABI note. Without it the
+# program is dynamic (`libos.so` is its interpreter), its closure is `os` and `falloc` alone, and this crate brings the entry, the allocator and the panic handler.
+static = ["dep:oslibc", "dep:rt"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("riscv-os"))'] }

@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores)
 
 TIMEOUT = float(os.environ.get("S4_TIMEOUT", "90"))
-BANNER = (b"riscv-os S4a init ready; image: bin/init bin/crash bin/hello bin/launcher bin/memfsd bin/consoled bin/spin bin/echo bin/cat bin/ls bin/probe bin/sh bin/hog bin/bomb bin/ipchog bin/blkd bin/devmgr bin/basic bin/ctest bin/lua bin/registryd bin/netsup bin/netdrv bin/netd bin/dhcpc bin/ping bin/udpecho bin/netinfo bin/rngd bin/fetch bin/httpd bin/fsd bin/clockd bin/volmgr bin/devd bin/authd bin/busybox bin/kilo bin/sqlite3 bin/gzip bin/sessiond bin/pidd bin/procd bin/ps bin/free bin/nproc bin/memd bin/unixd bin/forkbomb bin/waitkid lib/libos.so bin/cdyn lib/libdyna.so lib/libdynb.so etc/boot etc/mounts etc/trusted "
+BANNER = (b"riscv-os S4a init ready; image: bin/init bin/crash bin/hello bin/launcher bin/memfsd bin/consoled bin/spin bin/echo bin/cat bin/ls bin/probe bin/sh bin/hog bin/bomb bin/ipchog bin/blkd bin/devmgr bin/basic bin/ctest bin/lua bin/registryd bin/netsup bin/netdrv bin/netd bin/dhcpc bin/ping bin/udpecho bin/netinfo bin/rngd bin/fetch bin/httpd bin/fsd bin/clockd bin/volmgr bin/devd bin/authd bin/busybox bin/kilo bin/sqlite3 bin/gzip bin/sessiond bin/pidd bin/procd bin/ps bin/free bin/nproc bin/memd bin/unixd bin/forkbomb bin/waitkid bin/oshello lib/libos.so bin/cdyn bin/oshello-dyn lib/libdyna.so lib/libdynb.so etc/boot etc/mounts etc/trusted "
           b"home/hello.txt home/lines.txt home/sub/inner.txt")
 
 

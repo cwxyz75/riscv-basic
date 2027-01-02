@@ -206,6 +206,8 @@ FIXTURES = {
     "libdyna.so": Fixture([b"libos.so"], tls=True),
     "libdynb.so": Fixture([b"libdyna.so", b"libos.so"]),
     "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True),
+    # `apps/oshello` built without the `static` feature: Rust, on `os` alone
+    "oshello-dyn": Fixture([b"libos.so"], program=True, init=False, fini=False),
 }
 
 

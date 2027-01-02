@@ -109,10 +109,12 @@ fn main() {
         "unixd",
         "forkbomb",
         "waitkid",
+        "oshello",
         // (DL1: the shared library a dynamic program is started as; in the boot image as `lib/libos.so`)
         "libos.so",
-        // DL1: the dynamic C program and its two libraries (`scripts/build_dynamic.py`), `bin/cdyn` and `lib/*.so`
+        // DL1: the dynamic programs (`scripts/build_dynamic.py`): the C one with its two libraries, and `oshello` linked against `libos.so`
         "cdyn",
+        "oshello-dyn",
         "libdyna.so",
         "libdynb.so",
     ] {

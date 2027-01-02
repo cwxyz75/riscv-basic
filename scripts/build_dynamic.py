@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Build the dynamically linked programs (DL1) and check them: `cdyn`, a C program with two shared libraries of its own (`libc/tests/c/dyn/`), linked against
-`libos.so` with `libc/crt/crt1.S`. `scripts/user_cargo.sh build` runs this after the packages are built; its arguments are cargo's (`--release`). The outputs go
+`libos.so` with `libc/crt/crt1.S`; and `oshello-dyn`, `apps/oshello` built without the `static` feature. `scripts/user_cargo.sh build` runs this once
+`libos.so` is built; its arguments are cargo's (`--release`). The outputs go
 beside the other programs (`target/user/<target>/<profile>/`), where `kernel/build.rs` takes them for the boot image.
 
 It is a link step of its own and not `init/build.rs`'s: cargo links only what rustc makes, and these need `libos.so`, which `scripts/build_libos.py` has just
-built (a build script also runs under clippy, where there is none). Without a RISC-V C compiler nothing is made, as `ctest` is then a stub."""
+built (a build script also runs under clippy, where there is none). Without a RISC-V C compiler the C modules are not made, as `ctest` is then a stub."""
 import filecmp
 import os
+import shutil
 import subprocess
 import sys
 
@@ -15,7 +17,8 @@ import build_libos  # noqa: E402
 import check_pie  # noqa: E402
 
 ROOT = build_libos.ROOT
-OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn")
+C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn")
+RUST_OUTPUTS = ("oshello-dyn",)
 # the same set as `init/build.rs`'s `probe_march`: the profile by name, else its mandatory extensions
 MARCH = (
     "rva23u64",
@@ -54,10 +57,21 @@ def find_march(clang):
     sys.exit(f"build_dynamic: {clang} accepts none of the RVA23U64 -march strings")
 
 
-def build(out, work):
+def build_rust(out, work, argv):
+    # (`apps/build.rs` links against `LIBOS_SO`; the binary lands under the static one's name, which the static build that follows takes back)
+    build_libos.run(
+        [os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "apps", "build", "--no-default-features", *argv],
+        env={**os.environ, "LIBOS_SO": os.path.join(out, "libos.so")},
+    )
+    shutil.copy(os.path.join(out, "oshello"), os.path.join(work, "oshello-dyn"))
+    os.remove(os.path.join(out, "oshello"))
+
+
+def build_c(out, work):
+    """The C modules; False without a compiler."""
     clang = find_clang()
     if clang is None:
-        print("build_dynamic: no RISC-V C compiler (set CC_RISCV): the dynamic programs are left out", file=sys.stderr)
+        print("build_dynamic: no RISC-V C compiler (set CC_RISCV): the dynamic C program and its libraries are left out", file=sys.stderr)
         return False
     march = find_march(clang)
     lld = os.path.join(build_libos.llvm_tools(), "rust-lld")
@@ -94,24 +108,24 @@ def main(argv):
     out = os.path.dirname(build_libos.library(argv))
     work = os.path.join(out, "dynamic")
     os.makedirs(work, exist_ok=True)
-    made = False
+    made = ()
     try:
-        if build(out, work):
-            bad = check_pie.fixture_problems(work, report=True)
-            if bad:
-                sys.exit("build_dynamic:\n" + "\n".join(bad))
-            # (an unchanged file is left as it is, so that what watches it does not build again)
-            for name in OUTPUTS:
-                new, old = os.path.join(work, name), os.path.join(out, name)
-                if not (os.path.exists(old) and filecmp.cmp(new, old, shallow=False)):
-                    os.replace(new, old)
-            made = True
+        build_rust(out, work, argv)
+        names = RUST_OUTPUTS + (C_OUTPUTS if build_c(out, work) else ())
+        bad = check_pie.fixture_problems(work, report=True, fixtures={n: check_pie.FIXTURES[n] for n in names})
+        if bad:
+            sys.exit("build_dynamic:\n" + "\n".join(bad))
+        # (an unchanged file is left as it is, so that what watches it does not build again)
+        for name in names:
+            new, old = os.path.join(work, name), os.path.join(out, name)
+            if not (os.path.exists(old) and filecmp.cmp(new, old, shallow=False)):
+                shutil.copy(new, old)
+        made = names
     finally:
         # (a build or check that fails, or that could not be made, leaves nothing behind for a later step to take)
-        if not made:
-            for name in OUTPUTS:
-                if os.path.exists(os.path.join(out, name)):
-                    os.remove(os.path.join(out, name))
+        for name in RUST_OUTPUTS + C_OUTPUTS:
+            if name not in made and os.path.exists(os.path.join(out, name)):
+                os.remove(os.path.join(out, name))
 
 
 if __name__ == "__main__":
