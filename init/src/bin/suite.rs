@@ -19790,12 +19790,13 @@ fn swap_rig_once<F: FnOnce(&SwapRig) -> Outcome>(small: bool, body: &mut Option<
     let mut held = CloseOnDrop(Vec::new());
     let mut procs = KillProcsOnDrop(Vec::new());
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
-    // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
-    // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
-    let _ = boot_image_vmo()?;
     // (the deferred work of the tests before, by its events, as `av_rig_once`: a level that has not changed for a few naps may be a destruction waiting for its next slice)
     av_quiet();
     reclaim_settle();
+    // (the boot image's copy, about 8,400 frames (33 MiB), is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room,
+    // which the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room
+    // is measured, and after the deferred work above, since while the last test's pad is still being given back the machine has no room for the copy)
+    let _ = boot_image_vmo()?;
     // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
     // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
     let until = sys::clock_get() + 20_000;
@@ -82469,11 +82470,12 @@ extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
 }
 
 /// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
-/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 2,000 threads asleep on an
-/// event make such a section about 26 KiB; 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
+/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 1,500 threads asleep on an
+/// event make such a section about 20 KiB (2.5 times the bound; with 2,000 the threads took all but 2.5 MiB of the 256 MiB machine's free memory, and a
+/// slower runner's spawns ran out); 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
 /// each.
 fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
-    const SLEEPERS: u64 = 2000;
+    const SLEEPERS: u64 = 1500;
     const BLOCKED: u64 = 128;
     const STACK: u64 = 4 * 4096;
     const ALL: u64 = SLEEPERS + 2 * BLOCKED;
