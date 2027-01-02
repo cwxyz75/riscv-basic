@@ -36,6 +36,7 @@ mod lowat;
 mod math;
 mod misc;
 mod msg;
+pub mod native;
 mod netdb;
 mod peercred;
 mod pids;

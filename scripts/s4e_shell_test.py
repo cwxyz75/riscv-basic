@@ -199,7 +199,7 @@ def sec_basics(s):
     # errors of programs, with their exit codes
     step(b"cat nope\n", [b"$ cat nope", b"cat: nope: not found", b"[exit 1]"], "cat: missing file")
     step(b"cat sub\n", [b"$ cat sub", b"cat: sub: not a file", b"[exit 1]"], "cat: a directory")
-    step(b"cat ../x\n", [b"$ cat ../x", b"cat: ../x: bad path", b"[exit 1]"], "cat: a path with ..")
+    step(b"cat ../x\n", [b"$ cat ../x", b"cat: ../x: not found", b"[exit 1]"], "cat: a path with .. is resolved as in a C program")
     step(b"ls nope\n", [b"$ ls nope", b"ls: nope: not found", b"[exit 1]"], "ls: missing directory")
     step(b"ls hello.txt\n", [b"$ ls hello.txt", b"ls: hello.txt: not a directory", b"[exit 1]"],
          "ls: a file")
@@ -1471,6 +1471,54 @@ def sec_cwd(s):
     run("cd /home", what="back home")
 
 
+def sec_streams(s):
+    """OT2: native commands run on the C library's start. A native program a C program starts has its starter's descriptors (0 to 2 and higher) and its
+    starter's directory, after any `chdir` (T18, OD495). (Self-contained: it works in `/tmp/o2` and removes it.)"""
+    step = s.step
+
+    def run(line, *want, what):
+        step(line.encode() + b"\n", [b"$ " + line.encode()] + [w.encode() for w in want], what)
+
+    def probe(write):
+        return ["open /etc/trusted: -108", "open ../x: -108", f"write ./f: {write}", "clone: ok", "clone all: -3", "root: absent",
+                "dev null: 0", "dev zero: 0", "tmp: 0", "spawn: 0"]
+
+    def probe_confined(line, times, what):
+        """`probe` under a read-only grant: it may not write where it was started; what else it is given is the grant's business, not this test's."""
+        names = [b"open /etc/trusted", b"open ../x", b"write ./f", b"clone", b"clone all", b"root", b"dev null", b"dev zero", b"tmp", b"spawn"]
+        want = [b"$ " + line.encode()] + [b"write ./f: -3" if n == b"write ./f" else re.compile(re.escape(n) + rb": .*") for n in names] * times
+        expect_re(s, line.encode() + b"\n", want, what)
+
+    run("cd /tmp", what="cd to /tmp")
+    run("busybox mkdir o2 o2/sub o2/sub/deep", what="directories for the programs to work in")
+    run("cd o2", what="cd into it")
+    # a C program's redirections reach a native program
+    run("busybox sh -c '/bin/ls > out; echo $?; cat out'", "0", "out", "sub/", what="a native program's output goes to its starter's file")
+    run("busybox sh -c 'echo hello > h; /bin/cat < h'", "hello", what="a native program reads its starter's file")
+    run("busybox sh -c '/bin/echo x > /dev/null; echo $?; /bin/cat < /dev/null; echo $?'", "0", "0", what="and /dev/null")
+    run("busybox sh -c 'cd /tmp; echo z > zz; /bin/ls'", "zz", what="after cd a native program is where its starter is")
+    run("busybox sh -c '/bin/echo x | /bin/cat; /bin/ls >> app; /bin/ls >> app; cat app'", "x", *(["app", "h", "out", "sub/"] * 2),
+        what="a pipe, and appends: the file holds both listings")
+    run("busybox sh -c '/bin/probe fd 3 3> f3; cat f3'", "written to 3", what="a descriptor above 2")
+    run("ctest inherit nativefd /tmp", "ok: a native program writes to descriptor 3 (posix_spawn, adddup2)", what="and posix_spawn's adddup2")
+    run("busybox sh -c 'seq 100000 > big; (/bin/cat big; echo $? > st) | head -n 1; cat st; rm big st'", "1", "141",
+        what="a native program whose reader has gone ends as a C program does")
+    # T18: the starter's directory as it is now, not the one the starter was started in
+    run("busybox sh -c 'cd sub; echo in > in; /bin/probe; /bin/cat in'", *probe(0), "in", what="after cd: a native program makes and reads files there")
+    run("busybox ls -1 sub", "deep", "f", "in", what="what it made is in the subdirectory")
+    run("busybox sh -c '(cd sub/deep; /bin/probe > /dev/null; true); ls sub/deep; rm sub/deep/f'", "f", what="a fork child's program, after the child's cd")
+    run("busybox sh -c 'cd sub/deep; exec /bin/probe > /dev/null'", what="a program exec'ed after cd")
+    run("busybox ls -1 sub/deep", "f", what="... made its file there")
+    # ... and no more than the starter's: read-only stays read-only, and the start directory (writable) is not what the program holds
+    probe_confined('confine { "/home": "r" } do busybox sh -c "cd /home; /bin/probe" end', 1, "after cd to a read-only place it may not write")
+    run('confine { "/home": "r" } do busybox sh -c "cd /home; /bin/ls" end', "hello.txt", "lines.txt", "sub/", what="... and what it holds is that place")
+    probe_confined('confine { ".": "r" } do busybox sh -c "/bin/probe; cd sub/deep; /bin/probe" end', 2, "under a read-only grant it may not write")
+    run("busybox ls -1", "app", "f3", "h", "out", "sub", what="nothing was made in the start directory")
+    run("cd /tmp", what="back")
+    run("busybox rm -r o2", what="removed")
+    run("cd /home", what="back home")
+
+
 def sec_session(s):
     step = s.step
     step_re = lambda send, want, what: expect_re(s, send, want, what)
@@ -1627,7 +1675,7 @@ NEEDS.update({
 PARTS = [
     [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
     [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
-    [sec_files_paths, sec_pshared, sec_cwd],
+    [sec_files_paths, sec_pshared, sec_cwd, sec_streams],
     [sec_job_pipeline],
 ]
 

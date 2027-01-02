@@ -10,11 +10,11 @@ extern crate alloc;
 mod prog;
 
 use alloc::vec::Vec;
-use proto::file::{flags, rights};
-use rt::fs::Fs;
+use oslibc::native;
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
@@ -25,65 +25,31 @@ pub fn app_main() -> i32 {
         args.remove(0);
     }
     let path: &[u8] = args.first().copied().unwrap_or(b".");
-    let want = rights::READ | rights::ENUMERATE;
-    let Some((base, rel)) = p.base_for(path) else {
-        return match p.complain(path, "not found") {
-            Ok(()) => 1,
-            Err(c) => c,
-        };
-    };
-    let mut start = Fs::new(base); // borrowed: the program's own connection stays open
-    let dir = if rel.is_empty() || rel == b"." {
-        start.clone_conn(want)
-    } else {
-        start.open(rel, flags::DIRECTORY, want)
-    };
-    let mut dir = match dir {
-        Ok(d) => d,
-        Err(e) => {
-            return match p.complain(path, prog::why(e)) {
-                Ok(()) => 1,
-                Err(c) => c,
-            };
-        }
-    };
-    let listing = dir.read_dir();
-    let mut entries = match listing {
+    let mut entries = match p.read_dir(path) {
         Ok(e) => e,
         Err(e) => {
-            dir.close();
             return match p.complain(path, prog::why(e)) {
                 Ok(()) => 1,
                 Err(c) => c,
             };
         }
     };
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<u8> = Vec::new();
-    for e in &entries {
+    for (name, is_dir, is_link, _, _) in &entries {
+        // (the entry's own path, for the calls that describe it)
+        let mut full = path.to_vec();
+        if full.last() != Some(&b'/') {
+            full.push(b'/');
+        }
+        full.extend_from_slice(name);
         if long {
-            // one STAT per entry (a link is described itself, with its target)
-            let st = dir.stat_stop(&e.name, flags::NOFOLLOW).ok();
-            let (kind, mode, size) = match &st {
-                Some(s) => (
-                    s.info.kind,
-                    if s.info.mode == proto::file::ABSENT {
-                        match s.info.kind {
-                            2 => 0o755,
-                            3 => 0o777,
-                            _ => 0o644,
-                        }
-                    } else {
-                        s.info.mode
-                    },
-                    s.size,
-                ),
-                None => (1, 0, 0),
-            };
-            out.push(match kind {
-                2 => b'd',
-                3 => b'l',
-                proto::file::KIND_SOCKET => b's',
+            // one `lstat` per entry (a link is described itself, with its target)
+            let (mode, size) = native::lstat(&full).unwrap_or((0, 0));
+            out.push(match mode & 0o170_000 {
+                0o040_000 => b'd',
+                0o120_000 => b'l',
+                0o140_000 => b's',
                 _ => b'-',
             });
             for (bit, c) in [
@@ -101,19 +67,18 @@ pub fn app_main() -> i32 {
             }
             out.extend_from_slice(alloc::format!(" {size} ").as_bytes());
         }
-        out.extend_from_slice(&e.name);
-        if e.is_dir {
+        out.extend_from_slice(name);
+        if *is_dir {
             out.push(b'/');
         }
-        if long && e.is_link {
-            if let Ok(t) = dir.readlink(&e.name) {
+        if long && *is_link {
+            if let Ok(t) = native::readlink(&full) {
                 out.extend_from_slice(b" -> ");
                 out.extend_from_slice(&t);
             }
         }
         out.push(b'\n');
     }
-    dir.close();
     match p.out(&out) {
         Ok(()) => 0,
         Err(c) => c,

@@ -16,7 +16,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | Number | Status | Meaning | Errno (libc) | Returned by |
 |---|---|---|---|---|
 | -100 | `NOT_FOUND` | The name or path does not exist. | `ENOENT` 2 | devd, fsd, memfsd, procd, registryd |
-| -101 | `EXISTS` | The name already exists (an exclusive create, a link, a publish). | `EEXIST` 17 | fsd, memfsd, registryd |
+| -101 | `EXISTS` | The name already exists (an exclusive create, a link, a publish). | `EEXIST` 17 | devd, fsd, memfsd, registryd |
 | -102 | `NOT_EMPTY` | A directory to remove has entries. | `ENOTEMPTY` 39 | fsd, memfsd |
 | -103 | `IS_DIRECTORY` | The operation needs a file and the name is a directory. | `EISDIR` 21 | devd, fsd, memfsd, procd |
 | -104 | `NOT_DIRECTORY` | The operation needs a directory and the name is not one. | `ENOTDIR` 20 | devd, fsd, memfsd, procd |

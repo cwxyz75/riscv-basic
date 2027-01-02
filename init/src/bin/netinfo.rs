@@ -12,8 +12,9 @@ use rt::fs::Fs;
 use rt::net::Net;
 use rt::sys;
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,

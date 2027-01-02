@@ -62164,6 +62164,14 @@ fn devd_serves_null_and_zero() -> Outcome {
         Some(DENIED),
         "nothing can be created in /dev"
     );
+    root.open(b"null", pfl::CREATE | pfl::TRUNCATE, prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?
+        .close();
+    ensure_eq!(
+        code(root.open(b"null", pfl::CREATE | pfl::EXCLUSIVE, prt::WRITE)),
+        Some(pst::EXISTS),
+        "an exclusive create finds the device there"
+    );
     ensure_eq!(
         code(root.open(b"nope", 0, prt::READ)),
         Some(pst::NOT_FOUND),

@@ -11,6 +11,7 @@ extern crate alloc;
 mod prog;
 
 use alloc::format;
+use oslibc::native;
 use proto::file::{flags, rights};
 use rt::fs::Fs;
 use rt::sys;
@@ -97,7 +98,7 @@ fn spawn_child(p: &prog::Prog) -> i32 {
     let Some(ch) = p.env.handle(proto::startup::Role::ServiceSpawn) else {
         return -1;
     };
-    let Some(out) = p.stdout else {
+    let Some(out) = native::socket_handle(prog::STDOUT) else {
         return -2;
     };
     // (SGN6) the child is registered before the shell is asked: the shell starts nothing that has no PID
@@ -181,18 +182,16 @@ fn opens(p: &prog::Prog) -> i32 {
     } else {
         rights::READ
     };
-    let Some(cwd) = p.env.namespace(b".") else {
+    let Some(cwd) = native::cwd() else {
         return 1;
     };
     let mut dir = Fs::new(cwd);
     if let Err(c) = p.out(b"ready\n") {
         return c;
     }
-    if let Some(stdin) = p.stdin {
-        let mut b = [0u8; 1];
-        if rt::io::read(stdin, &mut b) != Ok(1) {
-            return 3;
-        }
+    let mut go = [0u8; 1];
+    if native::read(prog::STDIN, &mut go) != Ok(1) {
+        return 3;
     }
     let mut streams = alloc::vec::Vec::new();
     let end = loop {
@@ -210,18 +209,36 @@ fn opens(p: &prog::Prog) -> i32 {
     if let Err(c) = p.out(format!("opened {} refused {}\n", streams.len(), end).as_bytes()) {
         return c;
     }
-    if let Some(stdin) = p.stdin {
-        let mut b = [0u8; 8];
-        while let Ok(n) = rt::io::read(stdin, &mut b) {
-            if n == 0 {
-                break;
-            }
-        }
-    }
+    wait_for_end_of_input();
     for s in streams {
         sys::handle_close(s);
     }
     0
+}
+
+fn wait_for_end_of_input() {
+    let mut b = [0u8; 8];
+    while let Ok(n) = native::read(prog::STDIN, &mut b) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// `probe fd <n>` (OT2): write a line to descriptor `n`, which the starter put there.
+fn descriptor(p: &prog::Prog) -> i32 {
+    let Some(n) = p
+        .args()
+        .get(1)
+        .and_then(|a| core::str::from_utf8(a).ok())
+        .and_then(|a| a.parse::<i32>().ok())
+    else {
+        return 2;
+    };
+    match native::write_all(n, format!("written to {n}\n").as_bytes()) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 fn accounts(p: &prog::Prog) -> i32 {
@@ -230,7 +247,7 @@ fn accounts(p: &prog::Prog) -> i32 {
         Some(b"child") => return accounts_once(p, true),
         _ => {}
     }
-    let Some(cwd) = p.env.namespace(b".") else {
+    let Some(cwd) = native::cwd() else {
         return 1;
     };
     let mut dir = Fs::new(cwd);
@@ -247,14 +264,7 @@ fn accounts(p: &prog::Prog) -> i32 {
     if let Err(c) = p.out(format!("clones {} refused {}\n", held.len(), end).as_bytes()) {
         return c;
     }
-    if let Some(stdin) = p.stdin {
-        let mut b = [0u8; 8];
-        while let Ok(n) = rt::io::read(stdin, &mut b) {
-            if n == 0 {
-                break;
-            }
-        }
-    }
+    wait_for_end_of_input();
     for c in held {
         c.close();
     }
@@ -319,12 +329,16 @@ fn sock(p: &prog::Prog) -> i32 {
     0
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
     };
+    if p.args().first().map(|a| &a[..]) == Some(&b"fd"[..]) {
+        return descriptor(&p);
+    }
     if p.args().first().map(|a| &a[..]) == Some(&b"sock"[..]) {
         return sock(&p);
     }
@@ -337,7 +351,7 @@ pub fn app_main() -> i32 {
     if p.args().first().map(|a| &a[..]) == Some(&b"opens"[..]) {
         return opens(&p);
     }
-    let Some(cwd) = p.env.namespace(b".") else {
+    let Some(cwd) = native::cwd() else {
         return match p.out(b"probe: no working directory\n") {
             Ok(()) => 1,
             Err(c) => c,
