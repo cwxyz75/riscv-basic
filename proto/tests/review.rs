@@ -142,7 +142,7 @@ fn file_framing_is_strict() {
     .unwrap();
     assert_eq!(file::decode_request(&bad_flags), Err(FrameError::BadBits));
     let bad_rights = Request {
-        rights: 0x20, // (0x10 is PUBLISH since slice SD)
+        rights: 0x40, // (0x10 is PUBLISH since slice SD, 0x20 EXECUTE since DL4)
         payload: b"",
         ..req.clone()
     }

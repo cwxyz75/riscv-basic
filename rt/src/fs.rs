@@ -746,6 +746,16 @@ impl Fs {
         file_bytes: u64,
         rights: u32,
     ) -> Result<Fs, FsError> {
+        self.account_with(0, (conns, inflight, held_bytes), file_bytes, rights)
+    }
+
+    fn account_with(
+        &mut self,
+        flags: u16,
+        (conns, inflight, held_bytes): (u32, u32, u32),
+        file_bytes: u64,
+        rights: u32,
+    ) -> Result<Fs, FsError> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(c.status.into());
@@ -755,7 +765,7 @@ impl Fs {
         let c = file_bytes.to_le_bytes();
         match self.call(
             file::op::ACCOUNT,
-            0,
+            flags,
             rights,
             a,
             u64::from(held_bytes),
@@ -782,39 +792,16 @@ impl Fs {
     }
 
     /// Like [`Fs::account`], with this connection's own rights, which the caller does not know (the launcher gets directory
-    /// connections it did not make): everything first, and if that is denied, each right alone (refused with `AccessDenied` before
-    /// anything changes; a probe that succeeds is closed again and the server gives its account back), then all that were allowed.
-    /// A server that does not serve accounts refuses every probe (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no
+    /// connections it did not make): one request, which the server answers with the rights it holds for this connection
+    /// (`file::account::SAME_RIGHTS`). A server that does not serve accounts refuses (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no
     /// rights: both are `Err` and the caller keeps what it has (the shell, which knows its servers serve accounts, takes a `BAD_REQUEST` as a refusal of the limits instead).
     pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, FsError> {
-        let denied = abi::status::Status::AccessDenied.code();
-        let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);
-        let file = limits.file_bytes_wire();
-        match self.account(conns, inflight, held, file, file::rights::ALL) {
-            Err(e) if e == denied => {}
-            other => return other,
-        }
-        let mut mask = 0;
-        for bit in [
-            file::rights::READ,
-            file::rights::WRITE,
-            file::rights::ENUMERATE,
-            file::rights::CREATE,
-            file::rights::PUBLISH,
-        ] {
-            match self.account(conns, inflight, held, file, bit) {
-                Ok(probe) => {
-                    probe.close();
-                    mask |= bit;
-                }
-                Err(e) if e == denied => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if mask == 0 {
-            return Err(denied.into());
-        }
-        self.account(conns, inflight, held, file, mask)
+        self.account_with(
+            file::account::SAME_RIGHTS,
+            (limits.conns, limits.inflight, limits.held_bytes),
+            limits.file_bytes_wire(),
+            0,
+        )
     }
 
     /// Registry: publish `name`, handing the registry `listener` (the end of a channel the service listens
@@ -1412,7 +1399,16 @@ impl Fs {
 
     /// A File of the file's VMO (read-only unless the connection may write; a boot-image file's own bytes, T307): a duplicate of the server's lender (STR17), and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
     pub fn get_vmo(&mut self) -> Result<(u64, u64, u64), FsError> {
-        let a = self.call(file::op::GETVMO, 0, 0, 0, 0, &[], None)?;
+        self.get_vmo_flags(0)
+    }
+
+    /// The exec form (OD423): [`Fs::get_vmo`] with EXECUTE on the File and never WRITE, on a connection that has EXECUTE; on one that has not, the plain File.
+    pub fn get_vmo_exec(&mut self) -> Result<(u64, u64, u64), FsError> {
+        self.get_vmo_flags(file::getvmo::EXEC)
+    }
+
+    fn get_vmo_flags(&mut self, flags: u16) -> Result<(u64, u64, u64), FsError> {
+        let a = self.call(file::op::GETVMO, flags, 0, 0, 0, &[], None)?;
         if a.status != 0 {
             if let Some(h) = a.handle {
                 sys::handle_close(h);

@@ -30,6 +30,14 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
         let _ = self.accounts().close(account);
     }
 
+    fn charge_held(&mut self, account: AccountId, bytes: u32) -> Result<(), Refuse> {
+        self.accounts().charge_held(account, bytes)
+    }
+
+    fn release_held(&mut self, account: AccountId, bytes: u32) {
+        Core::release_held(self, account, bytes);
+    }
+
     fn try_add_conn(
         &mut self,
         ch: u64,

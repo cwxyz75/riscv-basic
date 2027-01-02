@@ -143,9 +143,14 @@ fn describe(
         Entry::File(f) => {
             // (a connection of its own, as a started program has always had; and, for a file with a stream, a duplicate of the same stream, whose offset and
             // append mode the two share. A file with no stream is written at its end from then on, by both sides: a writer's position is not shared)
-            let c = fd::conn(f.ch)
-                .clone_conn_bare(f.rights())
-                .map_err(|e| fd::errno_of(e.status()))?;
+            let clone = |r: u32| fd::conn(f.ch).clone_conn_bare(r).map_err(|e| e.status());
+            // (a directory's keeps EXECUTE where it has it)
+            let c = if f.directory {
+                fd::with_execute(f.rights(), clone)
+            } else {
+                clone(f.rights())
+            }
+            .map_err(fd::errno_of)?;
             let conn = made.keep(c.ch)?;
             let mut hs = [conn, 0];
             let mut n = 1;
