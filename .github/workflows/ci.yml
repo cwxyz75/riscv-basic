@@ -127,7 +127,7 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: make compile-tests-kcore
-      # Q-MODELGATE (OD518): the loom and shuttle model tests, which the step above builds to nothing; `cargo check` only.
+      # Q-MODELGATE (OD519): the loom and shuttle model tests, which the step above builds to nothing; `cargo check` only.
       - name: Check the model tests under loom and shuttle without running them (the feature gate)
         if: ${{ needs.changes.outputs.smoke != 'true' }}
         env:
@@ -701,7 +701,7 @@ jobs:
         run: rustup toolchain install
       - name: The futex requeue negative controls under loom and shuttle, and the scheduler, hart set, port and channel controls on the host
         run: make os-models-futex-requeue
-      # The epic gate's half of the feature gate's `make compile-models` (OD518; `host` has no time for it there): the models no target runs, and warnings.
+      # The epic gate's half of the feature gate's `make compile-models` (OD519; `host` has no time for it there): the models no target runs, and warnings.
       - name: Check the model tests under loom and shuttle without running them (the epic gate)
         run: make compile-models
 

@@ -6,11 +6,13 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/types.h>
@@ -487,6 +489,155 @@ static int stepexeced_test(long long at, pid_t setter) {
     return 0;
 }
 
+/* CLK1: a timerfd armed for a time of day belongs to no process. Three holders of four timerfds (one by `fork`, one by a program started, one over a socket),
+ * and the process that armed them ended before either step. Each holder does what it is told, a byte for the act and a byte for the timer. */
+enum { FWD, CANCEL, AGAIN, BACK, TIMERS };
+
+static char act(const int *fds, char what, int which) {
+    struct pollfd p = {fds[which], POLLIN, 0};
+    uint64_t n = 0;
+    if (what == 'w')
+        return poll(&p, 1, 20000) == 1 ? '1' : '0';
+    if (what == 'q')
+        return poll(&p, 1, 0) == 0 ? '1' : '0';
+    if (read(fds[which], &n, sizeof n) == sizeof n)
+        return n == 1 ? '1' : '+';
+    return errno == ECANCELED ? 'C' : errno == EAGAIN ? 'E' : '?';
+}
+
+static void holder(const int *fds, int cmd, int rep) {
+    char c[2];
+    while (read(cmd, c, 2) == 2) {
+        char r = act(fds, c[0], c[1]);
+        CHECK(write(rep, &r, 1) == 1);
+    }
+    _exit(0);
+}
+
+static char ask(int cmd, int rep, char what, int which) {
+    char c[2] = {what, (char)which}, r = 0;
+    CHECK(write(cmd, c, 2) == 2);
+    CHECK(read(rep, &r, 1) == 1);
+    return r;
+}
+
+static void send_fds(int sock, const int *fds, int count) {
+    char byte = 'f', control[CMSG_SPACE(TIMERS * sizeof(int))];
+    struct iovec v = {&byte, 1};
+    struct msghdr m = {0};
+    memset(control, 0, sizeof control);
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = CMSG_SPACE(count * sizeof(int));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(count * sizeof(int));
+    memcpy(CMSG_DATA(c), fds, count * sizeof(int));
+    CHECK(sendmsg(sock, &m, 0) == 1);
+}
+
+static void receive_fds(int sock, int *fds, int count) {
+    char byte, control[CMSG_SPACE(TIMERS * sizeof(int))];
+    struct iovec v = {&byte, 1};
+    struct msghdr m = {0};
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    CHECK(recvmsg(sock, &m, 0) == 1);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    CHECK(c && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(count * sizeof(int)));
+    memcpy(fds, CMSG_DATA(c), count * sizeof(int));
+}
+
+static void arm_at(int fd, int flags, long long at) {
+    struct itimerspec s = {{0, 0}, ts(at)};
+    CHECK(timerfd_settime(fd, TFD_TIMER_ABSTIME | flags, &s, 0) == 0);
+}
+
+/* the arming process: the timerfds are made and shared first, and armed after, so that no holder but this one was ever told of the arming */
+static void arming_process(const char *self, int sock, int cmd_fork, int rep_fork, int cmd_prog, int rep_prog,
+                           long long at, long long back_at) {
+    int fds[TIMERS];
+    for (int i = 0; i < TIMERS; i++)
+        CHECK((fds[i] = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK)) >= 0);
+    send_fds(sock, fds, TIMERS);
+    pid_t g = fork();
+    CHECK(g >= 0);
+    if (g == 0)
+        holder(fds, cmd_fork, rep_fork);
+    posix_spawn_file_actions_t a;
+    CHECK(posix_spawn_file_actions_init(&a) == 0);
+    for (int i = 0; i < TIMERS; i++)
+        CHECK(posix_spawn_file_actions_adddup2(&a, fds[i], 40 + i) == 0);
+    CHECK(posix_spawn_file_actions_adddup2(&a, cmd_prog, 50) == 0);
+    CHECK(posix_spawn_file_actions_adddup2(&a, rep_prog, 51) == 0);
+    char *av[] = {(char *)"ctest", (char *)"timers", (char *)"holder", 0};
+    extern char **environ;
+    pid_t e;
+    CHECK(posix_spawn(&e, self, &a, 0, av, environ) == 0);
+    arm_at(fds[FWD], 0, at);
+    arm_at(fds[CANCEL], TFD_TIMER_CANCEL_ON_SET, at + 600 * SEC);
+    arm_at(fds[AGAIN], 0, at);
+    arm_at(fds[BACK], 0, back_at);
+    _exit(0);
+}
+
+static int holders_test(const char *self) {
+    int sv[2], cmd_fork[2], rep_fork[2], cmd_prog[2], rep_prog[2], fds[TIMERS], status;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(pipe(cmd_fork) == 0 && pipe(rep_fork) == 0 && pipe(cmd_prog) == 0 && pipe(rep_prog) == 0);
+    long long at = ns_on(CLOCK_REALTIME) + 600 * SEC;
+    long long armed = ns_on(CLOCK_MONOTONIC), back_at = ns_on(CLOCK_REALTIME) + 3 * SEC;
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        close(cmd_fork[1]), close(rep_fork[0]), close(cmd_prog[1]), close(rep_prog[0]), close(sv[0]);
+        arming_process(self, sv[1], cmd_fork[0], rep_fork[1], cmd_prog[0], rep_prog[1], at, back_at);
+    }
+    close(cmd_fork[0]), close(rep_fork[1]), close(cmd_prog[0]), close(rep_prog[1]), close(sv[1]);
+    receive_fds(sv[0], fds, TIMERS);
+    CHECK(waitpid(p, &status, 0) == p && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#define FORKED(w, t) ask(cmd_fork[1], rep_fork[0], w, t)
+#define PROGRAM(w, t) ask(cmd_prog[1], rep_prog[0], w, t)
+#define SOCKET(w, t) act(fds, w, t)
+    /* back: each still waits when the time the old clock gave has passed, and hears it at the time of the new one */
+    set_clock(ns_on(CLOCK_REALTIME) - 3 * SEC);
+    while (ns_on(CLOCK_MONOTONIC) - armed < 4 * SEC)
+        nap(100);
+    CHECK(FORKED('q', BACK) == '1' && PROGRAM('q', BACK) == '1' && SOCKET('q', BACK) == '1');
+    CHECK(FORKED('w', BACK) == '1' && PROGRAM('w', BACK) == '1' && SOCKET('w', BACK) == '1');
+    CHECK(ns_on(CLOCK_REALTIME) >= back_at && ns_on(CLOCK_MONOTONIC) - armed >= 5900 * MS);
+    printf("a step backwards holds a shared timerfd whose arming process has ended\n");
+    fflush(stdout);
+    /* that step, told once: to whoever reads first */
+    CHECK(FORKED('r', CANCEL) == 'C');
+    CHECK(SOCKET('r', CANCEL) == 'E' && PROGRAM('r', CANCEL) == 'E' && FORKED('r', CANCEL) == 'E');
+    printf("the step is told to the next reader, once\n");
+    /* set again by another holder: the old setting moves nothing */
+    arm_at(fds[AGAIN], 0, at + 600 * SEC);
+    set_clock(at - 200 * MS);
+    CHECK(FORKED('w', FWD) == '1' && PROGRAM('w', FWD) == '1' && SOCKET('w', FWD) == '1');
+    CHECK(ns_on(CLOCK_REALTIME) >= at);
+    CHECK(PROGRAM('r', FWD) == '1' && SOCKET('r', FWD) == 'E');
+    printf("a step forwards fires a shared timerfd whose arming process has ended\n");
+    nap(100);
+    CHECK(SOCKET('q', AGAIN) == '1' && FORKED('q', AGAIN) == '1');
+    struct itimerspec left;
+    CHECK(timerfd_gettime(fds[AGAIN], &left) == 0 && left.it_value.tv_sec >= 590 && left.it_value.tv_sec <= 600);
+    printf("a timerfd set again by another holder is not moved by the old setting\n");
+    CHECK(PROGRAM('r', CANCEL) == 'C');
+    CHECK(SOCKET('r', CANCEL) == 'E' && FORKED('r', CANCEL) == 'E');
+    printf("the next step is told once more\n");
+    /* (the holders end at the end of their commands) */
+    char c;
+    close(cmd_fork[1]), close(cmd_prog[1]);
+    CHECK(read(rep_fork[0], &c, 1) == 0 && read(rep_prog[0], &c, 1) == 0);
+    return 0;
+}
+
 static int nocall_test(void) {
     struct timespec a;
     struct timeval v;
@@ -536,6 +687,12 @@ int timers_test(int argc, char **argv) {
         return stepexec_test(argv[0]);
     if (strcmp(what, "stepexeced") == 0 && argc > 4)
         return stepexeced_test(atol(argv[3]), (pid_t)atoi(argv[4]));
+    if (strcmp(what, "holders") == 0)
+        return holders_test(argv[0]);
+    if (strcmp(what, "holder") == 0) {
+        int fds[TIMERS] = {40, 41, 42, 43};
+        holder(fds, 50, 51);
+    }
     if (strcmp(what, "nocall") == 0)
         return nocall_test();
     if (strcmp(what, "date") == 0)

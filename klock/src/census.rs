@@ -11,8 +11,8 @@ use crate::Class;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-/// How many path ids there are (`0..=255`: system calls by number, then the traps, then the kernel threads; the kernel gives them their meaning).
-pub const PATHS: usize = 256;
+/// How many path ids there are (`0..=511`: system calls by number, then the traps, then the kernel threads; the kernel gives them their meaning).
+pub const PATHS: usize = 512;
 /// Words in a path's row: its entries, then `(takes outside a refill, takes in a refill)` per class.
 pub const ROW: usize = 1 + 2 * CLASSES;
 /// Words in a table.
@@ -20,7 +20,7 @@ pub const WORDS: usize = PATHS * ROW;
 
 /// The word of the takes of class number `class` (1 to `CLASSES`) on path `path`, outside a refill (`refilling` false) or inside one; `None` for a path
 /// or a class number out of range (the take is dropped, never written elsewhere).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: path < 256 and class <= CLASSES, so the sum is below WORDS
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: path < 512 and class <= CLASSES, so the sum is below WORDS
 pub fn cell(path: usize, class: usize, refilling: bool) -> Option<usize> {
     if path >= PATHS || class == 0 || class > CLASSES {
         return None;
@@ -29,7 +29,7 @@ pub fn cell(path: usize, class: usize, refilling: bool) -> Option<usize> {
 }
 
 /// The word of path `path`'s entries; `None` for a path out of range.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: path < 256
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: path < 512
 pub fn entries_cell(path: usize) -> Option<usize> {
     (path < PATHS).then_some(path * ROW)
 }
@@ -91,7 +91,7 @@ impl Default for Census {
 }
 
 impl Census {
-    /// A table of zeros (allocates [`WORDS`] words: about 100 KiB, in blocks of [`PATHS_PER_BLOCK`] paths).
+    /// A table of zeros (allocates [`WORDS`] words: about 200 KiB, in blocks of [`PATHS_PER_BLOCK`] paths).
     pub fn new() -> Census {
         Census {
             blocks: (0..PATHS / PATHS_PER_BLOCK)

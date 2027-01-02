@@ -1728,12 +1728,6 @@ unsafe fn exec_start(
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
     // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
     let mut passing = Spawned::of_table()?.passing()?;
-    // (a wall-clock timerfd is turned by the program from now on; a `vfork` child's are its parent's)
-    let mut walls = if in_vfork_child() {
-        Default::default()
-    } else {
-        crate::ptimer::walls_take(&mut passing)?
-    };
     // (`alarm` runs on in the program; a `vfork` child has none of its own)
     let alarm = if in_vfork_child() {
         None
@@ -1745,9 +1739,6 @@ unsafe fn exec_start(
     let started = start(&name, &args, &env, passing, Unsent(0));
     if let (Err(_), Some((deadline, period))) = (&started, alarm) {
         crate::ptimer::alarm_inherit(deadline, period);
-    }
-    if started.is_ok() {
-        walls.gone();
     }
     started
 }
@@ -1851,11 +1842,6 @@ unsafe fn exec_in_place(
         }
         crate::reactor::drain();
         e
-    };
-    // (as the alarm: the program turns the wall-clock timerfds; a return from here on gives them back)
-    let _walls = match crate::ptimer::walls_take(&mut passing) {
-        Ok(w) => w,
-        Err(e) => return failed(e),
     };
     crate::testhooks::exec_hold();
     let h = match start(&name, &args, &env, passing, conn) {

@@ -6,6 +6,8 @@ description = "OS track: pure kernel logic (no hardware, no unsafe), tested on t
 
 [dependencies]
 abi = { path = "../abi" }
+# CLK1: the clock page's type and conversions, which the kernel's clock object shares with the programs that read `clockd`'s page.
+clockmodel = { path = "../clockmodel" }
 falloc = { path = "../falloc" }
 # FA3: usync, ring, elf, fdt and iommutree (and the atomics `kcore::sync` re-exports) live in this alloc-free crate, which user space links without kcore.
 kshared = { path = "../kshared" }

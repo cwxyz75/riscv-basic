@@ -73,7 +73,7 @@ pub mod path {
     /// from the return's tail.
     pub const FIRST_RUN: u16 = SYSCALLS + 21;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
-    pub const OTHER_THREAD: u16 = 255;
+    pub const OTHER_THREAD: u16 = 511;
 }
 const _: () = assert!(path::FIRST_RUN < path::OTHER_THREAD);
 

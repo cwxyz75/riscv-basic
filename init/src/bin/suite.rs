@@ -10378,7 +10378,7 @@ fn timer_set_errors() -> Outcome {
             "a word past the known ones"
         );
         let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
-        let (clock1, flags1) = ([3u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
+        let (clock1, flags1) = ([4u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
         ensure_eq!(
             st(set(t, &clock1, 40)),
             Some(S::InvalidArgs),
@@ -10479,6 +10479,128 @@ fn timer_set_errors() -> Outcome {
             u64::MAX - 1,
             "the largest slack a timer can be given"
         );
+        // CLK1: a clock object, `clock_set`, and a timer armed on it (`CLOCK_WALL`, 3)
+        let c = ok(sys::clock_create(), "clock_create")?.a1 as u64;
+        let no_memory_for_it = job_kb(root_job()?, u64::MAX, u64::MAX, u64::MAX, 1)?;
+        ensure_eq!(
+            st(sys::clock_create_in(no_memory_for_it)),
+            Some(S::Quota),
+            "clock_create at the job's kernel-byte limit"
+        );
+        sys::handle_close(no_memory_for_it);
+        ensure_eq!(
+            st(sys::clock_set(stale, 0, 0, false)),
+            Some(S::BadHandle),
+            "clock_set, stale"
+        );
+        ensure_eq!(
+            st(sys::clock_set(e, 0, 0, false)),
+            Some(S::WrongType),
+            "clock_set, an event"
+        );
+        let c_rights = sys::handle_basic(c)
+            .map_err(|r| detail_of("HANDLE_BASIC", r))?
+            .rights as u32;
+        let no_set = weaker(c, c_rights & !rt::abi::rights::ClockRights::SET.bits())?;
+        ensure_eq!(
+            st(sys::clock_set(no_set, 0, 0, false)),
+            Some(S::AccessDenied),
+            "clock_set without SET"
+        );
+        let words = [0u64, 0, 0, 1];
+        let record = words.as_ptr() as usize;
+        ensure_eq!(
+            st(sys::clock_set_raw(c, record, 23)),
+            Some(S::InvalidArgs),
+            "a record of 23 bytes"
+        );
+        ensure_eq!(
+            st(sys::clock_set_raw(c, 8, 24)),
+            Some(S::InvalidArgs),
+            "a bad record pointer"
+        );
+        ensure_eq!(
+            st(sys::clock_set_raw(c, record, 32)),
+            Some(S::NotSupported),
+            "a word past the known ones"
+        );
+        let flag = [0u64, 0, 2];
+        ensure_eq!(
+            st(sys::clock_set_raw(c, flag.as_ptr() as usize, 24)),
+            Some(S::InvalidArgs),
+            "a flag the kernel does not know"
+        );
+        ensure_eq!(
+            st(sys::clock_set(c, 0, i64::MAX, false)),
+            Some(S::InvalidArgs),
+            "a rate correction out of range"
+        );
+        let wall = |clock: u64, at: u64, flags: u64| sys::timer_set_wall(t, clock, at, 0, 0, flags);
+        ensure_eq!(
+            st(wall(stale, 1 << 60, 0)),
+            Some(S::BadHandle),
+            "a stale clock"
+        );
+        ensure_eq!(
+            st(wall(e, 1 << 60, 0)),
+            Some(S::WrongType),
+            "an event is no clock"
+        );
+        let blind = weaker(c, Rights::DUPLICATE.0)?;
+        ensure_eq!(
+            st(wall(blind, 1 << 60, 0)),
+            Some(S::AccessDenied),
+            "a clock handle without INSPECT"
+        );
+        ensure_eq!(
+            st(wall(c, 1 << 60, 2)),
+            Some(S::InvalidArgs),
+            "a flag of timer_set not known"
+        );
+        // an hour ahead of the monotonic clock; a step past it fires the timer in the call, and the take is told of the step once first
+        ensure_eq!(
+            st(wall(
+                no_set,
+                3_600_000_000_000,
+                rt::abi::timer::CANCEL_ON_SET
+            )),
+            Some(S::Ok),
+            "a timer on the clock"
+        );
+        ensure_eq!(
+            ok(sys::object_signals(t), "object_signals")?.a1 as u32 & rt::abi::signals::SIGNALED,
+            0,
+            "armed, not due"
+        );
+        ok(sys::clock_set(c, 7_200_000_000_000, 0, true), "clock_set")?;
+        ensure!(
+            ok(sys::object_signals(t), "object_signals")?.a1 as u32 & rt::abi::signals::SIGNALED
+                != 0,
+            "fired by the time clock_set returned"
+        );
+        ensure!(
+            ok(sys::object_signals(c), "object_signals")?.a1 as u32 & rt::abi::signals::STEPPED
+                != 0,
+            "the clock says it stepped"
+        );
+        let told = ok(sys::timer_take(t), "timer_take")?;
+        ensure_eq!((told.a1, told.a2), (0, 1), "the cancelled answer");
+        let after = ok(sys::timer_take(t), "timer_take")?;
+        ensure_eq!((after.a1, after.a2), (1, 0), "then the expiry");
+        // the clock's end: a timer holds no reference to it, and fires when it last said
+        ok(
+            sys::timer_set_wall(t, c, 1 << 62, 0, 0, 0),
+            "a timer on the clock",
+        )?;
+        for h in [c, no_set, blind] {
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            ok(sys::object_signals(t), "object_signals")?.a1 as u32 & rt::abi::signals::SIGNALED,
+            0,
+            "still armed"
+        );
+        ok(sys::timer_cancel(t), "timer_cancel")?;
         Ok(())
     })();
     sys::handle_close(t);
@@ -11185,7 +11307,8 @@ fn every_creating_call_names_its_payer() -> Outcome {
             "a job handle without MANAGE",
         )?
         .a1 as u64;
-        let calls: [(&str, &dyn Fn(u64) -> Ret); 14] = [
+        let calls: [(&str, &dyn Fn(u64) -> Ret); 15] = [
+            ("clock_create", &|j| sys::clock_create_in(j)),
             ("channel_create", &|j| sys::channel_create_in(j)),
             ("socket_create", &|j| sys::socket_create_in(j)),
             ("event_create", &|j| sys::event_create_in(j)),
@@ -11974,7 +12097,7 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
     use rt::abi::deny as d;
     let root = root_job()?;
     let r = (|| {
-        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD | d::TIMER;
+        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD | d::TIMER | d::CLOCK;
         let p = job_denying(root, policy)?;
         let g = job(p, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild: its own mask is empty
         let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -11995,6 +12118,11 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
                 st(sys::event_create_in(j)),
                 Some(S::AccessDenied),
                 "event_create"
+            );
+            ensure_eq!(
+                st(sys::clock_create_in(j)),
+                Some(S::AccessDenied),
+                "clock_create"
             );
             ensure_eq!(
                 st(sys::timer_create_in(j)),
@@ -13351,7 +13479,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 17, 0)),
+        st(sys::object_wait(e, 1 << 18, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -17074,13 +17202,13 @@ fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
 /// runs, and after the walk's end the families' count of linked fence sleepers (`debug_stat` 373) is 0. Two writers' processes (`W1`, `W2`) per run, all
 /// made before twelve mappers of the 32 MiB VMO that touch every page, so the walk visits the writers first and the rest of the walk is long; each writer
 /// stores into the first page once a millisecond at priority 20, above the walker's 5, so its first store after its visit meets the fence whatever the
-/// hart count. When both sleep on the fence (373 is 2), `W1` is killed: once its process has ended, 373 is 1. That is the proof, with no timing in it,
+/// hart count. When both sleep on the fence (373 is 2), `W1` is killed: the next count seen is 1 (the leave is looked for, not the process's end, T387). That is the proof, with no timing in it,
 /// that `W1` left by itself while the walk ran: the walk's end collects every sleeper, `W2` with it, so a 1 there means the end had not come (smoke
 /// 48891454581: the timed form, a sleep of 5 ms and a look at the walker's return, failed at one and two harts). A run in which the walk ended before
-/// both slept, or before `W1`'s process ended, is made again, three times at most, each with writers of its own (made first: a writer made after the
+/// both slept, or before `W1` left, is made again, three times at most, each with writers of its own (made first: a writer made after the
 /// mappers would be visited last). Main runs at 31 for the runs, above the walker's lend (20), so its look each millisecond is not kept off the hart.
-/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice), and nearly all
-/// of the walk is still ahead at the kill, so the writer leaves first at every hart count.
+/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice): the debug
+/// kernel's walk (some 300 ms there) is far longer than a slice, so the writer leaves first.
 fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     const PAGES: u64 = 8192;
     const RUNS: usize = 3;
@@ -17089,8 +17217,6 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
     let (mut seen, mut runs) = (false, 0);
-    // (what each run saw, for the failure's message: a run that ends with no proof says how it ended, and a red CI boot is all there is to read)
-    let mut trail = String::new();
     let run = (|| -> Outcome {
         for _ in 0..2 * RUNS {
             writers.push(Some(start_fpeer(v, 3)?));
@@ -17115,6 +17241,17 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 0,
                 "fence sleepers linked before the run"
             );
+            // (each run needs the long walk: the last run's walk left every mapper's translations read-only, so they are written again. With them left so,
+            // the walk of a later run was over in a few ms, less than the writers need to fall asleep or the killed one to leave: T387)
+            // (a wait longer than `call`'s: after a walk each page is a write fault, 8192 a mapper, seconds in the debug kernel on a slow host)
+            for m in &mappers {
+                m.send(b'M', 0, [0, 0, 0, 0, 0])?;
+                ensure_eq!(
+                    m.reply(30_000)?.1 as u64,
+                    PAGES,
+                    "a mapper writes every page"
+                );
+            }
             // (each writer stores into its own word of the first page, its stop word the next one, which nobody sets, once a millisecond at 20)
             for (i, w) in writers[2 * r..2 * r + 2].iter().enumerate() {
                 let at = 64 * i as u32;
@@ -17141,9 +17278,16 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 // W1 is killed while both sleep on the fence: it leaves the list by itself and its process ends; W2 is still linked unless the walk ended
                 if let Some(w1) = writers[2 * r].take() {
                     sys::process_kill(w1.proc, 0);
+                    // (the look is at the leave itself, not after the process's end: the teardown that follows the leave takes as long as the rest of the
+                    // walk or longer, 7 to 18 ms at four harts in the release kernel, T387)
+                    let mut left = sys::debug_stat(373);
+                    while left >= 2 && sys::clock_get() < deadline {
+                        inv_sleep(1);
+                        left = sys::debug_stat(373);
+                    }
+                    linked_after = left as u64;
                     let ended = wait_ended(w1.proc, 10_000);
                     let linked = sys::debug_stat(373);
-                    linked_after = linked as u64;
                     w1.end();
                     outcome = ended.and_then(|()| {
                         ensure!(
@@ -17152,20 +17296,19 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                         );
                         Ok(())
                     });
-                    seen = linked == 1;
+                    seen = left == 1;
                 }
             }
             let walk_done_after_kill = FW_DONE.load(Ordering::SeqCst) != 0;
             while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
                 inv_sleep(1);
             }
-            let _ = core::fmt::Write::write_fmt(
-                &mut trail,
-                format_args!(
-                    " [run {runs}: both asleep {asleep}, walk done at that look {walk_done_at_look}, linked after the kill {}, walk done after the kill {walk_done_after_kill}, {} ms]",
-                    if linked_after == u64::MAX { -1 } else { linked_after as i64 },
-                    sys::clock_get().saturating_sub(sent_at)
-                ),
+            // (printed, not kept for the failure's message: a `Detail` holds 200 bytes, which cut the record off in its first run, T387)
+            println!(
+                "killed fence sleeper, run {runs}: both asleep {asleep}, walk done at that look {walk_done_at_look}, linked at the first change after the kill {}, walk done after the kill {walk_done_after_kill}, the SNAPSHOT {} ms long, {} ms",
+                if linked_after == u64::MAX { -1 } else { linked_after as i64 },
+                FW_DONE.load(Ordering::SeqCst).saturating_sub(FW_BEGAN.load(Ordering::SeqCst)),
+                sys::clock_get().saturating_sub(sent_at)
             );
             fw_end(walker);
             for w in writers[2 * r..2 * r + 2].iter_mut() {
@@ -17195,7 +17338,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
         }
         ensure!(
             seen,
-            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence:{trail}"
+            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence (each run's record is printed above)"
         );
         println!(
             "killed fence sleeper: left the family's list in run {runs}, the other writer still asleep on the fence"
@@ -37859,7 +38002,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 17, 1)),
+        st(sys::port_bind(p, e, 1 << 18, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -59893,7 +60036,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
     start_clockd_with(bi, job_h, devmgr_ch, None, prt::READ)
 }
 
-/// [`start_clockd`], with the clock page and the step event the service keeps, and a view with `rights` (`WRITE`: it may set the clock).
+/// [`start_clockd`], with the clock page and the clock object the service keeps, and a view with `rights` (`WRITE`: it may set the clock).
 fn start_clockd_with(
     bi: u64,
     job_h: u64,
@@ -59949,7 +60092,7 @@ fn start_clockd_with(
 }
 
 /// SGN5: `ctest timers <case>` with a clock of its own: a device manager, a clock service that reads the RTC and keeps the clock page, and
-/// the program with the read-only page, the step event and `/svc/clock` (which it may set the clock through only if `may_set`).
+/// the program with the read-only page, the clock object and `/svc/clock` (which it may set the clock through only if `may_set`).
 fn timers_with_a_clock(case: &[u8], may_set: bool) -> Result<(i64, Vec<u8>), Detail> {
     ctest_with_a_clock(&[b"ctest", b"timers", case], may_set, 60_000)
 }
@@ -59961,7 +60104,7 @@ fn ctest_with_a_clock(args: &[&[u8]], may_set: bool, ms: u64) -> Result<(i64, Ve
         .ok_or_else(|| msg_at(line!()))
 }
 
-/// Several `ctest` commands at once, each `(arguments, clock)`: a clock is a page, a step event and a clock service of its own, numbered from 0,
+/// Several `ctest` commands at once, each `(arguments, clock)`: a clock is a page, a clock object and a clock service of its own, numbered from 0,
 /// all with one device manager. What each ended with and printed, in order; a `pts` command runs under a process server shared by them.
 fn ctests_with_clocks(
     programs: &[(&[&[u8]], usize)],
@@ -60000,8 +60143,8 @@ fn ctests_with_clocks(
             "the reply",
         )?;
         let page = vmo(1)?;
-        let step = ok(sys::event_create(), "event_create")?.a1 as u64;
-        let (mut view, started) = start_clockd_with(bi, mj, cd_mine, Some((page, step)), rights)?;
+        let object = ok(sys::clock_create(), "clock_create")?.a1 as u64;
+        let (mut view, started) = start_clockd_with(bi, mj, cd_mine, Some((page, object)), rights)?;
         procs.extend(started);
         // (the clock service has read the RTC and written the page once it answers)
         let mut probe = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
@@ -60009,7 +60152,7 @@ fn ctests_with_clocks(
         c.now(sys::clock_get() + 8000)
             .map_err(|_| msg_at(line!()))?;
         drop(c);
-        clocks.push((view, page, step));
+        clocks.push((view, page, object));
     }
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -60021,7 +60164,10 @@ fn ctests_with_clocks(
     procs.push(fsd);
     // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7. `timers stepexec` execs as a program
     // of a session does: it has a process server and a spawn channel, and what is started for it is given the clock as a launcher gives it)
-    let execs = programs.first().and_then(|p| p.0.get(2)) == Some(&&b"stepexec"[..]);
+    let execs = matches!(
+        programs.first().and_then(|p| p.0.get(2)),
+        Some(&b"stepexec" | &b"holders")
+    );
     let pids = match programs.first().and_then(|p| p.0.get(1)) {
         Some(&b"pts") => Some(PidRig::start()?),
         _ if execs => Some(PidRig::start()?),
@@ -60050,9 +60196,9 @@ fn ctests_with_clocks(
         let step_view = ok(
             sys::handle_duplicate(
                 step,
-                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0,
             ),
-            "the event",
+            "the clock object",
         )?
         .a1 as u64;
         let (out_mine, out_theirs) = socket()?;
@@ -60100,7 +60246,7 @@ fn ctests_with_clocks(
             (
                 Role::ClockStep,
                 step,
-                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0,
             ),
         ];
         let served = serve_spawns(mine, image, pj, pids.as_ref().map(|r| r.conn), &clock);
@@ -60251,7 +60397,8 @@ fn alarm_stops_a_loop() -> Outcome {
     )
 }
 
-/// SGN5: a step of the wall clock wakes what sleeps until an absolute time, forwards and back.
+/// SGN5: a step of the wall clock wakes what sleeps until an absolute time, forwards and back; CLK1: and fires a timer armed for a time of day,
+/// whoever holds it.
 fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
     timers_check(
         timers_with_a_clock(b"step", true)?,
@@ -60270,6 +60417,16 @@ fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
         0,
         "a step after exec fires the inherited realtime timerfd\n\
          a step after exec cancels the inherited timerfd that asked\n",
+    )?;
+    // CLK1: nobody turns it: shared by `fork`, by a program started and over a socket, its arming process ended
+    timers_check(
+        timers_with_a_clock(b"holders", true)?,
+        0,
+        "a step backwards holds a shared timerfd whose arming process has ended\n\
+         the step is told to the next reader, once\n\
+         a step forwards fires a shared timerfd whose arming process has ended\n\
+         a timerfd set again by another holder is not moved by the old setting\n\
+         the next step is told once more\n",
     )
 }
 

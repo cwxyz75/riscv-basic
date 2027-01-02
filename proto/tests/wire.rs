@@ -2311,7 +2311,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         (Role::Process.to_u32(), Role::ServicePid.to_u32()),
         (65, 66)
     );
-    // SGN5: the read-only clock page and the step event
+    // SGN5: the read-only clock page and the clock object
     assert_eq!(Role::from_u32(67), Some(Role::Clock));
     assert_eq!(Role::from_u32(68), Some(Role::ClockStep));
     assert_eq!((Role::Clock.to_u32(), Role::ClockStep.to_u32()), (67, 68));

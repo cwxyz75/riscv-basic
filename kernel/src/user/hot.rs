@@ -1507,7 +1507,7 @@ fn timer_record(cx: &mut Ctx, ptr: u64, size: u64) -> Option<kcore::timer::Spec>
     for (x, c) in w.iter_mut().zip(raw.as_chunks::<8>().0) {
         *x = u64::from_le_bytes(*c);
     }
-    if w[4] & !tm::FLAGS_KNOWN != 0 || w[0] != tm::CLOCK_MONOTONIC || w[5] != 0 {
+    if w[4] != 0 || w[0] != tm::CLOCK_MONOTONIC || w[5] != 0 {
         return None;
     }
     Some(kcore::timer::Spec {

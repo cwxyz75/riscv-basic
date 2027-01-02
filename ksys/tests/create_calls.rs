@@ -421,6 +421,7 @@ mod payer {
         ("event_create", abi::deny::EVENT),
         ("port_create", abi::deny::PORT),
         ("timer_create", abi::deny::TIMER),
+        ("clock_create", abi::deny::CLOCK),
         ("vmo_create", abi::deny::VMO),
         ("vmo_create_large", abi::deny::VMO),
         ("vmo_create_child", abi::deny::VMO),
@@ -1021,12 +1022,13 @@ mod payer {
             };
             match name {
                 "channel_create" | "socket_create" | "event_create" | "port_create"
-                | "timer_create" => {
+                | "timer_create" | "clock_create" => {
                     let n = match name {
                         "channel_create" => nr::CHANNEL_CREATE,
                         "socket_create" => nr::SOCKET_CREATE,
                         "event_create" => nr::EVENT_CREATE,
                         "timer_create" => nr::TIMER_CREATE,
+                        "clock_create" => nr::CLOCK_CREATE,
                         _ => nr::PORT_CREATE,
                     };
                     let p = self.us.shared.procs.get(&1).unwrap();
@@ -1494,6 +1496,7 @@ fn makes(call: &str) -> Option<Makes> {
         "event_create" => Kind(d::EVENT),
         "port_create" => Kind(d::PORT),
         "timer_create" => Kind(d::TIMER),
+        "clock_create" => Kind(d::CLOCK),
         "vmo_create" | "vmo_create_child" | "vmo_create_physical" | "pager_create_vmo" => {
             Kind(d::VMO)
         }
@@ -1532,6 +1535,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "timer_set"
         | "timer_cancel"
         | "timer_take"
+        | "clock_set"
         | "object_signals"
         | "object_wait"
         | "object_wait_bytes"
@@ -1764,7 +1768,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 27, "the creating calls");
+    assert_eq!(creating, 28, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
