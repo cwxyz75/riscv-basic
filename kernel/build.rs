@@ -270,11 +270,12 @@ fn main() {
         // walk() prefixes every name with "/": drop it
         image_files.push((n[1..].to_vec(), d));
     }
-    // DL9 9A: the protocol-change test's files, in every kernel that holds the suite and not in the system as it is used. The stored `dyncat` is committed
+    // DL9 9A: the protocol-change test's files, in every kernel that runs the suite and not in the interactive ones, the shipped one among them. The stored `dyncat` is committed
     // and never built (`tests/dyncat/PROVENANCE.txt`). `image` is a boot image of its own: the stored program with the changed `libos.so`.
-    let shipped = std::env::var_os("CARGO_FEATURE_RELEASE").is_some()
-        && std::env::var_os("CARGO_FEATURE_RELEASE_SUITE").is_none();
-    if !shipped {
+    // (the same condition as `main.rs`'s choice between the suite and the interactive boot)
+    let suite = std::env::var_os("CARGO_FEATURE_INTERACTIVE").is_none()
+        || std::env::var_os("CARGO_FEATURE_RELEASE_SUITE").is_some();
+    if suite {
         let stored = PathBuf::from(&dir).join("../tests/dyncat/dyncat");
         println!("cargo:rerun-if-changed={}", stored.display());
         let stored = std::fs::read(&stored).expect("read tests/dyncat/dyncat");

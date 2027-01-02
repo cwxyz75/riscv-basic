@@ -8,9 +8,9 @@ its C ABI. Changed in place with the code.
 `libos/symbols.txt` is every export, as `name@NODE`. The build fails (`scripts/check_libos.py`, run by every user build) unless the built `.dynsym` is
 exactly that list.
 
-- `LIBOS_1` is the interface. It is not released yet, so a line may still move or go; once released it only grows, and a later addition may open
+- `LIBOS_1` is the interface. It is not released yet, so a line that `released.txt` does not hold may still move or go; once released it only grows, and a later addition may open
   `LIBOS_2`. An export is never changed in place: a new meaning is a new name or a new version.
-- What a release fixes is in `libos/released.txt` too (empty until then): the build fails if a line of it left `symbols.txt` or moved.
+- What a release fixes is in `libos/released.txt` too (until a release, only the names a stored program in the tree binds): the build fails if a line of it left `symbols.txt` or moved.
 - The check sees names, not signatures: a `#[no_mangle]` function with Rust's ABI would pass it. An export is `extern "C"`.
 - `LIBOS_SYSTEM` is the system surface, for the dynamic programs of the system set alone ("The system set"). No interface: version-locked to the boot image.
 - `LIBOS_PRIVATE` is the library's test hooks. No interface: they may change and go, and a program that is not a test of the library binds none.
@@ -122,7 +122,8 @@ the suite's `a_daemon_linked_dynamically_serves_and_refuses_for_memory` (the pan
 What a program binds is the names and versions above; the protocols are the library's, and change with it. The suite's
 `a_stored_program_survives_a_changed_file_protocol` (DL9) holds it: a dynamic program built once and committed (`tests/dyncat/`) still reads a file under a
 `libos.so` and a `memfsd` whose file protocol was changed incompatibly (`proto`'s `variant` feature: `OPEN` and `READ` renumbered, `a` moved before
-`rights`), while the same source linked statically is refused. The names the stored program binds are in `libos/released.txt`.
+`rights`; a read of `memfsd`'s regular files goes through the File `OPEN` gives, so the suite meets the change in `OPEN` and
+`proto/tests/variant.rs` holds the wire form of both), while the same source linked statically is refused. The names the stored program binds are in `libos/released.txt`.
 
 ## The loader
 
