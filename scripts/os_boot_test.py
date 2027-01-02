@@ -1189,8 +1189,18 @@ def run_streaming(cmd):
     """Run QEMU, collect its output, and (when the guest announces its UDP echo program) run the host client against it."""
     import threading
     import time
-    proc = host_cores.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    proc = host_cores.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     chunks = []
+
+    def say_when():
+        # (QEMU's own messages are not in the serial log: each is passed on with the last test done, or nothing says which test a device error came from)
+        for raw in proc.stderr:
+            done = next((c for c in reversed(chunks) if c.startswith(b"##TEST ")), None)
+            last = done[7:].split()[0].decode(errors="replace") if done else "(none yet)"
+            print(f"{raw.decode(errors='replace').rstrip()}  [after ##TEST {last}]", file=sys.stderr, flush=True)
+
+    errs = threading.Thread(target=say_when, daemon=True)
+    errs.start()
     # (T284: the injector's `##HOSTSTALL` lines go into the log between the guest's whole lines)
     stall = host_stall.from_env(proc, chunks.append)
     last_out = [time.monotonic()]
@@ -1238,6 +1248,7 @@ def run_streaming(cmd):
             stall.stop()
             print(stall.summary(), file=sys.stderr)
     t.join(timeout=5)
+    errs.join(timeout=5)
     for c in client + tcp_client + http_client:
         c.join(timeout=60)
     return b"".join(chunks), status, timed_out
@@ -1681,7 +1692,7 @@ SHARD_J_TESTS = [
     "a_file_open_for_writing_refuses_to_run",
     "a_running_program_can_be_replaced_by_rename",
     "the_file_can_be_written_when_the_last_instance_ends",
-    "a_program_written_closed_and_run_a_thousand_times_is_never_busy",
+    "a_program_written_closed_and_run_over_and_over_is_never_busy",
     "memfsd_a_private_child_lets_the_file_grow_and_be_cut", "a_file_reads_the_same_through_read_write_and_a_shared_mapping", "an_unlinked_mapped_file_keeps_its_data",
     "a_vmo_mapped_by_a_stranger_still_cannot_be_shrunk", "memfsd_holds_each_client_account_to_a_file_bytes_quota", "memfsd_exits_when_every_client_is_gone",
     "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass", "a_creation_short_of_room_takes_no_second_section", "a_call_that_reaps_at_its_send_takes_no_second_section", "a_call_that_reaps_as_it_takes_its_reply_takes_no_second_section", "a_thread_joined_at_its_jobs_limit_can_be_made_again", "threads_that_end_together_are_uncharged_one_a_hart_at_most", "a_cpu_timer_set_on_an_ending_thread_fires", "a_threads_cpu_time_never_steps_back_as_it_ends", "job_syscalls_check_handles_rights_and_arguments", "object_get_info_topics",

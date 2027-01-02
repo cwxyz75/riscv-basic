@@ -494,7 +494,7 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
     crate::pause::watch(10_000 * 1_000_000);
     WBB_LOST.store(false, SeqCst);
     let mut rs = kcore::pause::Resampler::new();
-    let resumed_after = loop {
+    let (resumed_after, cover) = loop {
         WBB_WOKEN.store(false, SeqCst);
         WBB_COUNTED.store(false, SeqCst);
         let n1 = thread::now_ns();
@@ -537,23 +537,42 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
         let resumed_after = n2.saturating_sub(WBB_WAKE_NS.load(SeqCst));
         WBB_WOKEN.store(true, SeqCst);
         thread::join(waker);
-        let pause = match crate::pause::covering(n1, n2, WBB_PAUSE_US) {
+        let cover = crate::pause::covering(n1, n2, WBB_PAUSE_US);
+        let pause = match cover {
             kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
             _ => None,
         };
         match rs.judge(pause, WBB_PAUSE_US) {
-            kcore::pause::Verdict::Keep => break resumed_after,
+            kcore::pause::Verdict::Keep => break (resumed_after, cover),
             kcore::pause::Verdict::Retake { hart, late_us } => {
                 crate::pause::report("wake_before_block_is_not_lost", hart, late_us)
             }
             kcore::pause::Verdict::GiveUp { hart, late_us } => {
                 crate::pause::report("wake_before_block_is_not_lost", hart, late_us);
-                break resumed_after; // (judged as it is: a host that never runs the harts is a failure too)
+                break (resumed_after, cover); // (judged as it is: a host that never runs the harts is a failure too)
             }
         }
     };
     crate::pause::watch(0);
+    if resumed_after > WBB_RESUME_NS {
+        wbb_say_late(resumed_after, cover);
+    }
     wbb_judge_block(resumed_after)
+}
+
+/// A late wake of the second half, before it is judged (the verdict is not changed by this): what the pause detector saw in its
+/// window (T429: `None`, every hart took its timer interrupts; `OneHart`, one was late).
+#[inline(never)]
+fn wbb_say_late(resumed_after: u64, cover: kcore::pause::Cover) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        crate::console::Console,
+        "##SLOW wake_before_block_is_not_lost ran {} us after the wake that counted; the detector: {cover:?}",
+        resumed_after / 1000
+    );
+    if let kcore::pause::Cover::OneHart { hart, late_us } = cover {
+        crate::pause::say(hart, late_us); // (`##LATEIRQ`: what the late interrupt interrupted)
+    }
 }
 
 /// The second half's verdict (a frame of its own, as `wbb_judge`).
