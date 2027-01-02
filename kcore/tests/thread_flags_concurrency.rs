@@ -5,6 +5,7 @@
 //!
 //! The negative control wakes **before** it stores the flag (the order the global count's mirror could be seen in): the wake finds the sleeper Idle or has its
 //! effect before the flag is there, the sleeper looks at the flag, finds it clear, blocks, and nothing wakes it again: the checkers must catch it.
+//! The second drops the fence between the store and the wake, which loom alone must catch.
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test thread_flags_concurrency
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test thread_flags_concurrency
 #![cfg(any(loom, shuttle))]
@@ -188,7 +189,12 @@ fn waking_before_storing_the_flag_is_caught() {
     assert!(is_caught(Variant::WakeBeforeStore));
 }
 
+// A missing fence shows only where memory is weaker than sequential consistency. Shuttle's is not, so under it this variant is correct code: loom's alone.
 #[test]
+#[cfg_attr(
+    shuttle,
+    ignore = "shuttle is sequentially consistent: it cannot see a missing fence"
+)]
 fn storing_and_waking_with_no_fence_between_is_caught() {
     assert!(is_caught(Variant::NoFence));
 }

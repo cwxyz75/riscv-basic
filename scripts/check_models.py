@@ -10,7 +10,11 @@ A model file is `#![cfg(any(loom, shuttle))]` (or part of one is), so `compile-t
 
 The `fault-*` features of the negative controls are not checked (OD518 has the figures), nor is Miri.
 
-`--list` prints what would be checked; `--self-test` checks the two readers against planted text.
+Compiled is not run, so `unrun_problems` (here, `--runs`, and `scripts/check_job_coverage.py`, which the commit hook and CI's `docs` job run) fails
+unless every file is also **run** under each cfg it names by a CI job of `ci.yml`: a `cargo test` line of a target the job makes (or of the job's
+own), with no `fault-*` feature (a negative control must fail, so it is no passing run) and no choice of test functions (OD519).
+
+`--list` prints what would be checked; `--runs` the run check alone; `--self-test` checks the readers against planted text.
 """
 import glob
 import os
@@ -71,9 +75,9 @@ def makefile_models(makefile):
     return out
 
 
-def wanted():
-    """{rustflags: {package: set of tests}}."""
-    runs = makefile_models(open(os.path.join(ROOT, "Makefile")).read())
+def tree_models():
+    """{(cfg, package, test)}: each model file of the tree under each cfg it names."""
+    out = set()
     crates = [os.path.dirname(m) for d in ("*", os.path.join("home", "*")) for m in glob.glob(os.path.join(ROOT, d, "Cargo.toml"))]
     for crate in crates:
         for path in glob.glob(os.path.join(crate, "src", "**", "*.rs"), recursive=True):
@@ -87,7 +91,68 @@ def wanted():
         if cfgs:
             manifest = open(os.path.join(crate, "Cargo.toml")).read()
             package = re.search(r'^name\s*=\s*"([^"]+)"', manifest, re.M).group(1)
-            runs |= {(f"--cfg {c}", package, name) for c in cfgs}
+            out |= {(c, package, name) for c in cfgs}
+    return out
+
+
+def recipes(makefile):
+    """{target: (prerequisites, recipe lines)}."""
+    out = {}
+    for m in re.finditer(r"^([\w.%-]+):(?![=])([^\n=]*)\n((?:\t[^\n]*\n|#[^\n]*\n)*)", makefile.replace("\\\n", " "), re.M):
+        pre, lines = out.get(m.group(1), ([], []))
+        out[m.group(1)] = (pre + m.group(2).split("#")[0].split(), lines + [x[1:] for x in m.group(3).split("\n") if x.startswith("\t")])
+    return out
+
+
+def ci_commands(ci, makefile):
+    """The command lines CI runs: ci.yml's own, and the recipes of every target it makes, with their prerequisites and `$(MAKE)` calls."""
+    rules = recipes(makefile)
+    lines = [x for x in ci.replace("\\\n", " ").split("\n") if not x.lstrip().startswith("#")]
+    todo = [t for x in lines for m in re.findall(r"(?:^\s*(?:- )?(?:run:\s*)?|&&\s*)make ([^#&|;]+)", x) for t in m.split()]
+    done = set()
+    while todo:
+        target = todo.pop()
+        if target in done or target not in rules:
+            continue
+        done.add(target)
+        pre, recipe = rules[target]
+        todo += pre + [t for x in recipe for m in re.findall(r"\$\(MAKE\) ([^#&|;]+)", x) for t in m.split()]
+        lines += recipe
+    return lines
+
+
+def whole_runs(lines):
+    """{(cfg, package, test)} that `lines` run to pass, every function of it."""
+    out = set()
+    for line in lines:
+        line = line.strip().lstrip("@-")
+        flags = re.search(r'RUSTFLAGS="([^"]*)"', line)
+        if line.startswith(("#", "echo")) or not flags or not re.search(r"\bcargo test\b", line):
+            continue
+        cargo, _, harness = line.partition(" -- ")
+        if re.search(r"neg_control|--no-run|--features[ =]\S*fault-|\|\|", line):
+            continue
+        # (a filter, `--skip` or `--ignored` runs a choice of the functions)
+        if any(not re.fullmatch(r"--(nocapture|test-threads=\d+)", a) for a in harness.split()):
+            continue
+        for c in re.findall(r"--cfg (loom|shuttle)\b", flags.group(1)):
+            for package in re.findall(r"\s-p[ =](\S+)", cargo):
+                out |= {(c, package, t) for t in re.findall(r"\s--test[ =](\S+)", cargo)}
+    return out
+
+
+def unrun_problems(ci=None, makefile=None):
+    ci = ci if ci is not None else open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
+    makefile = makefile if makefile is not None else open(os.path.join(ROOT, "Makefile")).read()
+    unrun = tree_models() - whole_runs(ci_commands(ci, makefile))
+    return [f"{package}/tests/{test}.rs names `{c}` and no CI job runs it whole under {c} (a model that is compiled and never run proves nothing)"
+            for c, package, test in sorted(unrun)]
+
+
+def wanted():
+    """{rustflags: {package: set of tests}}."""
+    runs = makefile_models(open(os.path.join(ROOT, "Makefile")).read())
+    runs |= {(f"--cfg {c}", package, name) for c, package, name in tree_models()}
     out = {}
     for flags, package, test in runs:
         out.setdefault(flags, {}).setdefault(package, set()).add(test)
@@ -104,6 +169,20 @@ def self_test():
     assert makefile_models("\tcargo test -p kcore --test a\n") == set()
     assert attribute_cfgs('#[cfg_attr(miri, ignore = "shuttle\'s stacks")]\n') == set()
     assert unit_model("#[cfg(all(test, loom))]\nmod t {}\n") and not unit_model("#[cfg(all(test, not(any(loom, shuttle))))]\n")
+    ci = "jobs:\n  m:\n    steps:\n      - run: make a\n"
+    mk = 'a: b\n\t@$(MAKE) c\nb:\n\tRUSTFLAGS="--cfg loom" cargo test -p k --release --test x\nc:\n\tRUSTFLAGS="--cfg shuttle" cargo test -p k --test x --test y\n'
+    assert whole_runs(ci_commands(ci, mk)) == {("loom", "k", "x"), ("shuttle", "k", "x"), ("shuttle", "k", "y")}
+    # (none of these is a run: nobody makes the target, a negative control, a choice of functions, a commented-out line)
+    assert whole_runs(ci_commands(ci.replace("make a", "make z"), mk)) == set()
+    for bad in ('--features fault-z --test x', '--test x -- --exact one', '--test x -- --ignored', '--test x one_function -- --skip two', '--test x --no-run'):
+        assert whole_runs([f'\tRUSTFLAGS="--cfg loom" cargo test -p k {bad}']) == set(), bad
+    assert whole_runs(['\t# RUSTFLAGS="--cfg loom" cargo test -p k --test x']) == set()
+    # the tree: no model is unrun, and each is missed once its runs are gone
+    assert not unrun_problems(), unrun_problems()
+    real_ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
+    real_mk = open(os.path.join(ROOT, "Makefile")).read()
+    assert unrun_problems(real_ci, real_mk.replace("--test observer_concurrency", "--test gone"))
+    assert unrun_problems(real_ci.replace("run: make os-models-loom-observers\n", "run: true\n"), real_mk)
     try:
         makefile_models("\texport RUSTFLAGS='--cfg loom'; cargo test -p kcore --test a\n")
         raise AssertionError("a model line of another form was not refused")
@@ -126,7 +205,12 @@ def main():
     if "--self-test" in sys.argv:
         self_test()
         return 0
-    failed = []
+    failed = unrun_problems()
+    for problem in failed:
+        print(f"check_models: {problem}", file=sys.stderr)
+    if "--runs" in sys.argv:
+        return 1 if failed else 0
+    failed = ["a model that is never run"] if failed else []
     checks = wanted()
     if any(f"--cfg {c}" not in checks for c in CFGS):
         sys.exit("check_models: found no model test under one of loom and shuttle")
