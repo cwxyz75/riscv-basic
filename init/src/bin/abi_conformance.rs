@@ -243,7 +243,7 @@ fn run(lib: &Lib, r: &mut Report) {
     );
     r.expect(
         lib,
-        lib.raw(abi::syscall::number(7)).status == Status::BadSyscall.code(),
+        lib.raw(abi::syscall::number(129)).status == Status::BadSyscall.code(),
         "an unassigned number is BAD_SYSCALL",
     );
     // the version
@@ -1044,7 +1044,7 @@ fn timers(lib: &Lib, r: &mut Report) {
         set(&long, 64).status == Status::NotSupported.code(),
         "a byte past the known words",
     );
-    let (flag, clock) = ([0, 1, 0, 0, 1, 0u64], [3, 1, 0, 0, 0, 0u64]);
+    let (flag, clock) = ([0, 1, 0, 0, 1, 0u64], [4, 1, 0, 0, 0, 0u64]);
     r.expect(
         lib,
         set(&flag, 40).status == Status::InvalidArgs.code(),

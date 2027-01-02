@@ -203,11 +203,11 @@ struct Start {
     pid: u32,
     /// `job` is the asker's (SGN9): no job was made, and it goes back in the reply.
     in_job: bool,
-    /// SGN5: the launcher's views of the clock page and the step event, of which each program is given duplicates.
+    /// SGN5: the launcher's views of the clock page and the clock object, of which each program is given duplicates.
     clock: ClockViews,
 }
 
-/// SGN5: the read-only view of the clock page and the step event (WAIT) the launcher was given (0: none).
+/// SGN5: the read-only view of the clock page and the clock object (no SET) the launcher was given (0: none).
 #[derive(Clone, Copy, Default)]
 struct ClockViews {
     page: u64,
@@ -459,7 +459,7 @@ impl Start {
             });
             rt::pid::Gate::new(b.pidd, core::mem::take(&mut b.token), strings, b.proc_ns)
         });
-        // (every program holds the clock page and its step event, from here: SGN5. One that cannot be given them is not started)
+        // (every program holds the clock page and the clock object, from here: SGN5. One that cannot be given them is not started)
         let (fwd, startup) = self.with_clock(fwd)?;
         match Load::start(self.image, &startup, &fwd, self.job, gate) {
             Ok(l) => {

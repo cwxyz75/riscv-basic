@@ -491,7 +491,8 @@ fn fresh_state() {
         }
         Err(_) => panic!("no memory for the root job's object at boot"),
     }
-    timers::init(s.reg_boot());
+    let objects = s.backstops.objects;
+    timers::init(s.reg_boot(), objects);
     // (ORG4: the registry, kept for good: every call over it holds `&Registry`, `registry()`)
     REGISTRY.store(
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.shared.reg)).cast_mut(),
@@ -577,7 +578,7 @@ pub fn sweep_epoch() -> u64 {
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
-const KIND_NAMES: [&str; 21] = [
+const KIND_NAMES: [&str; 22] = [
     "channel",
     "event",
     "vmo",
@@ -598,11 +599,12 @@ const KIND_NAMES: [&str; 21] = [
     "readreq",
     "stream",
     "file",
+    "clock",
     "gone",
 ];
 
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
-const KIND_GONE: usize = 20;
+const KIND_GONE: usize = 21;
 
 /// Run `f` over the registry and the process table with **no `OBJ0`**, interrupts off and inside an epoch read section (the rule on
 /// `ksys::ProcTable`): what the two diagnostic reports read. The stall report runs on a hart's idle loop, which takes no lock of the kernel's state for them

@@ -3236,6 +3236,7 @@ fn is_creating(n: usize) -> bool {
         n,
         nr::CHANNEL_CREATE
             | nr::EVENT_CREATE
+            | nr::CLOCK_CREATE
             | nr::SOCKET_CREATE
             | nr::PORT_CREATE
             | nr::INTERRUPT_CREATE
@@ -3309,6 +3310,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::TIMER_SET
         | nr::TIMER_CANCEL
         | nr::TIMER_TAKE
+        | nr::CLOCK_CREATE
+        | nr::CLOCK_SET
         | nr::SOCKET_CREATE
         | nr::SOCKET_WRITE
         | nr::SOCKET_WRITEV
@@ -3688,6 +3691,9 @@ fn dispatch_view_routed(
     if let Some(r) = device_call(cx, n, a) {
         return r;
     }
+    if n == nr::CLOCK_SET {
+        return clock_set_call(cx, a);
+    }
     dispatch_view_in(cx, n, a, staged, out)
 }
 
@@ -4029,7 +4035,7 @@ fn timer_set_call(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         &thread::timer_env(nr::TIMER_SET),
         rec,
     )
-    .map(|()| (None, None))
+    .map(ksys::timer_set_results)
     .map_err(|e| (e, None, None))
 }
 
@@ -4039,7 +4045,7 @@ fn timer_set_record(
     objs: &mut ipc::Kobjs,
     p: &Caller<'_>,
     a: &[u64; 6],
-) -> Result<(kcore::timer::Spec, u64), Status> {
+) -> Result<ksys::TimerRecord, Status> {
     // (the caller's space taken at each copy, after the objects: OSP4 part 2)
     let mut space = ksys::Spaces::of_cell(p.aspace);
     let mut mem = crate::vmofam::Session::call();
@@ -4058,6 +4064,76 @@ fn timer_set_record(
         lent: None,
     };
     ksys::timer_set_read(a, &mut ctx)
+}
+
+/// `clock_set(clock, ptr, size)` (CLK1): the record read over the caller's memory and the memory locks, let go; the new setting published under the
+/// clock's `OBJ`; then the timers armed on the clock turned, a slice at a time ([`kcore::ipc::clock_walk_step`]), with the wakes made and a preemption
+/// point between two slices and no lock held across it. The walk goes to its end whatever happens to the caller (a kill takes effect at the return).
+/// A hart whose timers were turned is poked, so that it arms its hardware timer for the new keys.
+#[inline(never)]
+fn clock_set_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let mut walk = clock_set_publish(cx, &a)?;
+    clock_set_walk(cx, &mut walk);
+    Ok((None, None))
+}
+
+/// The record read and the new setting published. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)] // INVARIANT: the error is a `Reply`'s
+fn clock_set_publish(
+    cx: &mut super::call::CallCx,
+    a: &[u64; 6],
+) -> Result<ipc::ClockWalk, (Status, Option<u64>, Option<u64>)> {
+    let (mut objs, caller) = cx.split();
+    let (offset, ppb, step) =
+        clock_set_record(&mut objs, &caller, a).map_err(|e| (e, None, None))?;
+    ipc::clock_publish_in(&mut objs, caller.handles, Handle(a[0]), offset, ppb, step)
+        .map_err(|e| (e, None, None))
+}
+
+/// `clock_set`'s walk, to its end. A frame of its own (KT13).
+#[inline(never)]
+fn clock_set_walk(cx: &mut super::call::CallCx, walk: &mut ipc::ClockWalk) {
+    loop {
+        let step = {
+            let (mut objs, _) = cx.split();
+            let now = thread::now_ns();
+            ipc::clock_walk_step(&mut objs.view(), walk, now)
+        };
+        if let Some(hart) = step.turned {
+            thread::timers_changed_on(hart);
+        }
+        if step.done {
+            return;
+        }
+        cx.window();
+    }
+}
+
+/// `clock_set`'s first section: the memory locks are held in here only.
+#[inline(never)]
+fn clock_set_record(
+    objs: &mut ipc::Kobjs,
+    p: &Caller<'_>,
+    a: &[u64; 6],
+) -> Result<(i64, i64, bool), Status> {
+    let mut space = ksys::Spaces::of_cell(p.aspace);
+    let mut mem = crate::vmofam::Session::call();
+    let mut ctx = ksys::Ctx {
+        objs: objs.reborrow(),
+        handles: ksys::Handles::new(p.handles),
+        job: p.job,
+        aspace: &mut space,
+        mem: &mut mem,
+        faults: ksys_faults(),
+        timer: kcore::timer::Env::default(),
+        job_sched: thread::job_sched(),
+        windows: crate::kmem::device_windows(),
+        defer_out: false,
+        deferred: None,
+        lent: None,
+    };
+    ksys::clock_set_read(a, &mut ctx)
 }
 
 /// `system_set_placement(resource, policy)`.

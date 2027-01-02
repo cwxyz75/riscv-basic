@@ -811,6 +811,53 @@ pub mod sys {
             ],
         )
     }
+    /// Arm a timer on a clock object (CLK1; `clock` needs INSPECT): `deadline` and `period` are wall times, in nanoseconds since 1970, and `flags` is 0
+    /// or `abi::timer::CANCEL_ON_SET`. `a2` of the result is the cancelled answer (a step nobody had taken, 0 or 1).
+    pub fn timer_set_wall(
+        timer: u64,
+        clock: u64,
+        deadline: u64,
+        period: u64,
+        slack: u64,
+        flags: u64,
+    ) -> Ret {
+        timer_set_record(
+            timer,
+            &[
+                abi::timer::CLOCK_WALL,
+                deadline,
+                period,
+                slack,
+                flags,
+                clock,
+            ],
+        )
+    }
+    /// A clock object (CLK1), charged to the caller's job: returns its handle.
+    pub fn clock_create() -> Ret {
+        syscall(CLOCK_CREATE, [0; 6])
+    }
+    /// `clock_create` charged to `job`.
+    pub fn clock_create_in(job: u64) -> Ret {
+        syscall(CLOCK_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// Say how wall time follows from the monotonic clock (`abi::clock`: `offset` in nanoseconds, `ppb`, whether the time jumped); needs SET.
+    pub fn clock_set(clock: u64, offset: i64, ppb: i64, step: bool) -> Ret {
+        let record = [
+            offset as u64,
+            ppb as u64,
+            if step { abi::clock::STEP } else { 0 },
+        ];
+        clock_set_raw(
+            clock,
+            record.as_ptr() as usize,
+            core::mem::size_of_val(&record),
+        )
+    }
+    /// `clock_set` with a record of any pointer and size (for the tests of its errors).
+    pub fn clock_set_raw(clock: u64, ptr: usize, size: usize) -> Ret {
+        syscall(CLOCK_SET, [clock as usize, ptr, size, 0, 0, 0])
+    }
     /// `timer_set_record` for the monotonic clock: fire at `deadline` (ns), then every `period` ns (0: once), no later than `slack` ns after.
     pub fn timer_set(timer: u64, deadline: u64, period: u64, slack: u64) -> Ret {
         timer_set_record(
@@ -831,7 +878,8 @@ pub mod sys {
     pub fn timer_cancel(timer: u64) -> Ret {
         syscall(TIMER_CANCEL, [timer as usize, 0, 0, 0, 0, 0])
     }
-    /// The expirations since the last set or take, cleared (the signal goes down); `a1` of the result (needs SET).
+    /// The expirations since the last set or take, cleared (the signal goes down); `a1` of the result (needs SET). `a2` is the cancelled answer of a
+    /// `CANCEL_ON_SET` timer on a clock (1: the clock stepped; then `a1` is 0 and the expiry is kept).
     pub fn timer_take(timer: u64) -> Ret {
         syscall(TIMER_TAKE, [timer as usize, 0, 0, 0, 0, 0])
     }

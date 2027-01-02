@@ -242,19 +242,6 @@ pub enum Body<'a> {
     Listening { at: u32 },
     /// `alarm`'s next expiry on the monotonic clock and its interval, in nanoseconds (SGN5: what `exec` hands the program). No handle, no number.
     Alarm { value: u64, period: u64 },
-    /// What turns the timerfd at descriptor `at`, armed for a wall-clock time, at a step of the clock, which an `exec` hands the program: the
-    /// clock page's reading its monotonic expiry was worked out under (`generation`, `offset`, `ppb`), its period, whether a step cancels it,
-    /// whether one has and no read has said so, and then the monotonic expiry to arm it with after that read (0: none). No handle, no number.
-    TimerWall {
-        at: u32,
-        generation: u64,
-        offset: i64,
-        ppb: i64,
-        period: u64,
-        cancel_on_set: bool,
-        cancelled: bool,
-        next: u64,
-    },
 }
 
 const K_FILE: u16 = 1;
@@ -275,9 +262,7 @@ const K_LOCK_OWNER: u16 = 16;
 const K_LOCK_TOKEN: u16 = 17;
 // (18 was a child's record: the process server says what children an `exec`'s program has)
 const K_LISTENING: u16 = 19;
-const K_TIMER_WALL: u16 = 20;
-/// The bytes of a [`Body::TimerWall`] record.
-const TIMER_WALL_BYTES: usize = 45;
+// (20 was a wall-clock timerfd's turning, until the kernel turns it: CLK1. Not reused)
 
 /// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
 pub const MAX_UNIX_ADDR: usize = 110;
@@ -609,7 +594,6 @@ impl Writer {
             | Body::Alias { .. }
             | Body::Cwd { .. }
             | Body::Alarm { .. }
-            | Body::TimerWall { .. }
             | Body::Kept { .. }
             | Body::LockOwner { .. }
             | Body::LockToken
@@ -647,7 +631,7 @@ impl Writer {
         self.record(K_CWD, 0, &[], path, &[handle])
     }
 
-    /// A record of no numbers about the process itself: [`Body::Kept`], [`Body::LockOwner`], [`Body::LockToken`], [`Body::Listening`] or [`Body::TimerWall`], with
+    /// A record of no numbers about the process itself: [`Body::Kept`], [`Body::LockOwner`], [`Body::LockToken`] or [`Body::Listening`], with
     /// its `handles`.
     pub fn process(&mut self, body: &Body<'_>, handles: &[u64]) -> Result<(), Error> {
         let mut b = Vec::new();
@@ -678,28 +662,6 @@ impl Writer {
             Body::Listening { at } => {
                 put(&mut b, &at.to_le_bytes())?;
                 K_LISTENING
-            }
-            Body::TimerWall {
-                at,
-                generation,
-                offset,
-                ppb,
-                period,
-                cancel_on_set,
-                cancelled,
-                next,
-            } => {
-                put(&mut b, &at.to_le_bytes())?;
-                put(&mut b, &generation.to_le_bytes())?;
-                put(&mut b, &offset.to_le_bytes())?;
-                put(&mut b, &ppb.to_le_bytes())?;
-                put(&mut b, &period.to_le_bytes())?;
-                put(&mut b, &next.to_le_bytes())?;
-                put(
-                    &mut b,
-                    &[u8::from(cancel_on_set) | u8::from(cancelled) << 1],
-                )?;
-                K_TIMER_WALL
             }
             _ => return Err(Error::Invalid),
         };
@@ -925,7 +887,7 @@ impl Decoder {
             K_CWD => (handles.len() == 1, 0, false),
             K_KEPT => (handles.is_empty(), 0, false),
             K_LOCK_OWNER | K_LOCK_TOKEN | K_LISTENING => (handles.len() == 1, 0, false),
-            K_ALARM | K_TIMER_WALL => (handles.is_empty(), 0, false),
+            K_ALARM => (handles.is_empty(), 0, false),
             _ => return false,
         };
         if !nh_ok || flags & !flag_mask != 0 || (nnum == 0) == wants_numbers {
@@ -1166,21 +1128,6 @@ impl Decoder {
                     return None;
                 }
                 Body::Listening { at: rd_u32(b, 0) }
-            }
-            K_TIMER_WALL => {
-                if b.len() != TIMER_WALL_BYTES || b[44] > 3 {
-                    return None;
-                }
-                Body::TimerWall {
-                    at: rd_u32(b, 0),
-                    generation: rd_u64(b, 4),
-                    offset: rd_u64(b, 12) as i64,
-                    ppb: rd_u64(b, 20) as i64,
-                    period: rd_u64(b, 28),
-                    next: rd_u64(b, 36),
-                    cancel_on_set: b[44] & 1 != 0,
-                    cancelled: b[44] & 2 != 0,
-                }
             }
             K_ALARM => {
                 if b.len() != 16 || rd_u64(b, 0) == 0 {
