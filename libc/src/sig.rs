@@ -2151,7 +2151,6 @@ extern "C" {
 // `__os_call_on(top, f, arg)`: `f(arg)` with `sp` at `top`; a `longjmp` out of it leaves the stack as it leaves any.
 core::arch::global_asm!(
     ".globl __os_call_on",
-    ".hidden __os_call_on",
     "__os_call_on:",
     "  addi a0, a0, -16",
     "  sd ra, 0(a0)",

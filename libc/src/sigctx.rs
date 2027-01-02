@@ -50,7 +50,6 @@ core::arch::global_asm!(
     ".option push",
     ".option arch, +v",
     ".globl __os_context_call",
-    ".hidden __os_context_call",
     "__os_context_call:",
     "  addi sp, sp, -16",
     "  sd ra, 8(sp)",
@@ -144,7 +143,6 @@ core::arch::global_asm!(
 
 core::arch::global_asm!(
     ".globl __os_call_below",
-    ".hidden __os_call_below",
     "__os_call_below:",
     "  bnez a0, 1f",
     "  mv a0, sp",

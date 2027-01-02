@@ -22,12 +22,6 @@
     ret
 .size \name, .-\name
 .endm
-# (the targets that no header declares are the stubs' own: hidden, so a shared library does not export them)
-.hidden verror
-.hidden verror_at_line
-.hidden vexecl
-.hidden vexeclp
-.hidden vexecle
 variadic error, verror, 3, 40
 variadic error_at_line, verror_at_line, 5, 56
 variadic execl, vexecl, 2, 32

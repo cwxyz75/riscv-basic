@@ -4,7 +4,7 @@
 Checks the built `oslibc` rlib against `libc/include/`:
 
 * every symbol the library exports (global, default visibility, not a Rust name) is declared in a header, or is named in
-  `libc/private-symbols.txt` (a test hook: the `LIBOS_PRIVATE` node of `libos.so`, no interface);
+  `libos/symbols.txt` at `LIBOS_PRIVATE` (a test hook, no interface) or in `libos/local.txt` (kept local by `libos.so`'s version script);
 * every function and object a header declares is exported, or is named in `libc/declared-only.txt` (declared for sources to compile, not provided);
 * neither list holds a name that no longer belongs in it;
 * the layouts programs compile in (`LAYOUTS` below) are written out as compile-time assertions, on the Rust types (`libc/src/layout.rs`) and on
@@ -24,7 +24,8 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INCLUDE = os.path.join(ROOT, "libc", "include")
-PRIVATE = os.path.join(ROOT, "libc", "private-symbols.txt")
+SYMBOLS = os.path.join(ROOT, "libos", "symbols.txt")
+LOCAL = os.path.join(ROOT, "libos", "local.txt")
 DECLARED_ONLY = os.path.join(ROOT, "libc", "declared-only.txt")
 LAYOUT_RS = os.path.join(ROOT, "libc", "src", "layout.rs")
 LAYOUT_C = os.path.join(ROOT, "libc", "tests", "c", "layout.c")
@@ -365,7 +366,7 @@ def judge(exported, declared, private, declared_only, tests):
             faults.append(f"`{n}` is exported as {what} and should be {want} (an assembly symbol needs `.type` and `.size`)")
     declared, exported = set(declared), set(exported)
     for n in sorted(exported - declared - set(private)):
-        faults.append(f"`{n}` is exported and no header declares it: declare it, hide it (`.hidden`), or list a test hook in libc/private-symbols.txt")
+        faults.append(f"`{n}` is exported and no header declares it: declare it, keep it local (libos/local.txt), or list a test hook at LIBOS_PRIVATE (libos/symbols.txt)")
     for n in sorted(declared - exported - set(declared_only)):
         faults.append(f"`{n}` is declared in libc/include and the library does not export it")
     for n in private:
@@ -374,15 +375,15 @@ def judge(exported, declared, private, declared_only, tests):
         if n in declared:
             faults.append(f"private `{n}` is declared in a header: it is part of the interface")
         elif n not in exported:
-            faults.append(f"private `{n}` is not exported: take it out of libc/private-symbols.txt")
+            faults.append(f"private `{n}` is not exported: take it out of libos/symbols.txt")
         elif not re.search(rf"\b{n}\b", tests):
             faults.append(f"private `{n}` is used by no C test: it is no test hook (hide it)")
     for n in declared_only:
         if n in exported or n not in declared:
             faults.append(f"`{n}` does not belong in libc/declared-only.txt: it is exported, or no header declares it")
-    for label, listed in (("private-symbols.txt", private), ("declared-only.txt", declared_only)):
+    for label, listed in (("libos/symbols.txt", private), ("libc/declared-only.txt", declared_only)):
         for n in sorted({n for n in listed if listed.count(n) > 1}):
-            faults.append(f"`{n}` is twice in libc/{label}")
+            faults.append(f"`{n}` is twice in {label}")
     return faults
 
 
@@ -451,7 +452,9 @@ def main(argv):
         return None
     build = argv[0] if argv else DEFAULT_BUILD
     exported = exports(library(build))
-    private, declared_only = names(PRIVATE), names(DECLARED_ONLY)
+    private = [line.split("@")[0] for line in names(SYMBOLS) if line.endswith("@LIBOS_PRIVATE")]
+    local, declared_only = names(LOCAL), names(DECLARED_ONLY)
+    exported = {n: what for n, what in exported.items() if n not in local}
     tests = "".join(open(p).read() for p in glob.glob(os.path.join(ROOT, "libc", "tests", "c", "*.c")))
     declared, records = declarations()
     faults = judge(exported, declared, private, declared_only, tests) + unlisted(records) + stale(header_values())

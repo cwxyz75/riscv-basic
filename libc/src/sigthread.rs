@@ -1569,7 +1569,6 @@ extern "C" {
 // returns to the restorer with `sp` at the frame again.
 core::arch::global_asm!(
     ".globl __os_sigstub",
-    ".hidden __os_sigstub",
     "__os_sigstub:",
     "  add t0, sp, a1",
     "  add t1, a2, a1",
@@ -1593,7 +1592,6 @@ core::arch::global_asm!(
     "  la ra, __os_sigreturn",
     "  jr a3",
     ".globl __os_sigreturn",
-    ".hidden __os_sigreturn",
     "__os_sigreturn:",
     "  mv a0, sp",
     "  call {restore}",

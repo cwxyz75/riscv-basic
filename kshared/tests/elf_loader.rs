@@ -535,6 +535,37 @@ fn a_static_pie_with_no_relocations_is_accepted() {
     assert!(parse(&b).unwrap().pie);
 }
 
+/// DL6: `libos.so` is a shared object that needs nothing from anyone: it names itself (`DT_SONAME`), binds its own symbols (`DT_SYMBOLIC`) and defines the
+/// versions of what it exports (`DT_VERSYM`, `DT_VERDEF`, `DT_VERDEFNUM`). The loader of it reads none of them, and relocates it as any static-PIE. A version it
+/// would need from another object is still refused, as a needed object is.
+#[test]
+fn a_self_contained_shared_object_parses() {
+    const DT_SONAME: u64 = 14;
+    const DT_SYMBOLIC: u64 = 16;
+    const DT_VERSYM: u64 = 0x6fff_fff0;
+    const DT_VERDEF: u64 = 0x6fff_fffc;
+    const DT_VERDEFNUM: u64 = 0x6fff_fffd;
+    const DT_VERNEED: u64 = 0x6fff_fffe;
+    const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
+    let mut dynamic = vec![
+        (DT_SONAME, 1),
+        (DT_SYMBOLIC, 0),
+        (DT_VERSYM, 0x2100),
+        (DT_VERDEF, 0x2100),
+        (DT_VERDEFNUM, 2),
+    ];
+    dynamic.extend(good_dyn());
+    let img = parse(&pie(&dynamic, &[(0x2200, 3, 0x40), (0x2208, 3, 0x1000)])).unwrap();
+    assert!(img.pie);
+    for needs in [DT_NEEDED, DT_VERNEED, DT_VERNEEDNUM] {
+        assert_eq!(
+            parse(&pie(&[(needs, 1), (DT_NULL, 0)], &[])),
+            Err(ElfError::Dynamic),
+            "tag {needs:#x}"
+        );
+    }
+}
+
 #[test]
 fn every_static_pie_rule_has_a_rejection() {
     let bad = |dynamic: &[(u64, u64)], relas: &[(u64, u64, u64)], want: ElfError| {
