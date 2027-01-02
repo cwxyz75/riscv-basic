@@ -42,7 +42,9 @@ impl PhysMem for SharedMem {
         self.0.lock().unwrap().read_u64(pa)
     }
     fn write_u64(&mut self, pa: u64, value: u64) {
-        self.0.lock().unwrap().write_u64(pa, value)
+        self.0.lock().unwrap().write_u64(pa, value);
+        // (a page-table entry written: another thread may run between the references and the entries, and between two entries)
+        thread::yield_now();
     }
 }
 
@@ -118,6 +120,8 @@ struct Acc {
     mm: Mm<SharedMem>,
     held: Option<MutexGuard<'static, (Vmos, Jobs)>>,
     image: Vec<Pfn>,
+    /// This fault read the image.
+    read_image: bool,
     nodes: kcore::hold::UnlinkedNodes,
 }
 
@@ -128,6 +132,7 @@ impl Acc {
             mm: sys.view(),
             held: None,
             image: Vec::new(),
+            read_image: false,
             nodes: kcore::hold::UnlinkedNodes::default(),
         }
     }
@@ -170,6 +175,9 @@ impl MemAccess<SharedMem> for Acc {
     fn frozen_image(&mut self, _key: u64) -> Option<&[Pfn]> {
         let image = self.sys.published.lock().unwrap().clone()?;
         self.image = image;
+        self.read_image = true;
+        // (the window DL10 adds: the image read, no reference taken yet)
+        thread::yield_now();
         if self.sys.mutant && !self.sys.read.swap(true, Ordering::SeqCst) {
             while !self.sys.freed.load(Ordering::SeqCst) {
                 thread::yield_now();
@@ -224,6 +232,13 @@ fn toucher(sys: &'static Sys, i: usize) {
         match r {
             Ok(_) | Err(FaultError::NoRegion) => {}
             Err(e) => panic!("a fault on frozen bytes: {e:?}"),
+        }
+        // (the image a fault read is there until the fault is over: its region keeps the root; the kernel's reader holds a pointer into it)
+        if acc.read_image && !sys.mutant {
+            assert!(
+                sys.published.lock().unwrap().is_some(),
+                "the image went under a fault that reads it"
+            );
         }
         drop(acc);
         sys.oracle(&sys.view(), &space, i);

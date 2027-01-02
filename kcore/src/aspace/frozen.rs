@@ -137,6 +137,20 @@ impl Vmos {
         }
     }
 
+    /// Is `id` the image's root or a node above it? The image's frames are there and nowhere else (a SNAPSHOT of the root moves them to a hidden
+    /// parent, and a merge moves them back down the same chain): all pinned, so the swap-out sweep has nothing to take of these, and naming them
+    /// round after round would age every program's mappings of them for nothing.
+    pub(super) fn holds_image(&self, id: u64) -> bool {
+        let mut at = self.image.as_ref().map(|i| i.root);
+        while let Some(node) = at {
+            if node == id {
+                return true;
+            }
+            at = self.vmo(node).and_then(|v| v.parent.map(|l| l.id.get()));
+        }
+        false
+    }
+
     /// VMO `id` is going (`release_last`): the image goes with its root, its pins before the VMO's own references.
     pub(super) fn image_released<M: PhysMem>(&mut self, mm: &mut Mm<M>, id: u64) {
         if self.image.as_ref().is_some_and(|i| i.root == id) {

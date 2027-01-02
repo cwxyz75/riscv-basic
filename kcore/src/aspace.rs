@@ -6514,20 +6514,7 @@ impl Vmos {
                 i = 0;
                 page = 0;
             }
-            let eligible = self.slots.get(i).and_then(|s| {
-                s.vmo
-                    .as_ref()
-                    .filter(|v| {
-                        (if anon {
-                            Self::swappable(v)
-                        } else {
-                            Self::reclaimable(v)
-                        }) && !nonpaged(v.job)
-                    })
-                    .map(|_| s.gen)
-            });
-            if let Some(gen) = eligible {
-                let id = self.id_at(i, gen);
+            if let Some(id) = self.sweepable(i, anon, nonpaged) {
                 if let Some(sc) = Self::vmo_in(&mut self.slots, id)
                     .and_then(|mut v| v.committed.reclaim_scan(page))
                 {
@@ -6559,6 +6546,29 @@ impl Vmos {
             self.set_bit(F_RECLAIM_DUE, false);
         }
         None
+    }
+
+    /// The id of the VMO in slot `i`, if the sweep (`anon`: the swap-out one) takes pages of it. The swap-out sweep passes over the nodes that hold the
+    /// frozen image's frames (DL10: they are pinned). A frame of its own (KT13).
+    #[inline(never)]
+    fn sweepable(
+        &self,
+        i: usize,
+        anon: bool,
+        nonpaged: &mut dyn FnMut(JobId) -> bool,
+    ) -> Option<u64> {
+        let s = self.slots.get(i)?;
+        let v = s.vmo.as_ref()?;
+        let theirs = if anon {
+            Self::swappable(v)
+        } else {
+            Self::reclaimable(v)
+        };
+        if !theirs || nonpaged(v.job) {
+            return None;
+        }
+        let id = self.id_at(i, s.gen);
+        (!(anon && self.holds_image(id))).then_some(id)
     }
 
     /// A swap area was attached: the resident pages this family already has are candidates of the swap-out sweep (T324).
