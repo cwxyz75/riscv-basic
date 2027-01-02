@@ -1,10 +1,11 @@
 //! Binding over the modules in search order, and the relocations of one module (`-z now`: all of them at load).
 
-use crate::object::{Object, Symbol, SHN_ABS, STT_GNU_IFUNC, STT_TLS};
+use crate::object::{Object, Place, Symbol, STT_GNU_IFUNC};
 use crate::tls::TlsSlot;
 use crate::{xword, Error};
 use kshared::tls::DTPREL_BIAS;
 
+const R_RISCV_NONE: u32 = 0;
 const R_RISCV_RELATIVE: u32 = 3;
 const R_RISCV_64: u32 = 2;
 const R_RISCV_JUMP_SLOT: u32 = 5;
@@ -22,10 +23,20 @@ pub struct Module<'a> {
     pub tls: Option<TlsSlot>,
 }
 
-/// The writable words of the module being relocated, by link address. `None` and `false`: the word is not in a writable segment, or not aligned.
+/// The writable words of the module being relocated, by link address. `None` and `false`: the 8 bytes are not all in a writable segment. A word
+/// need not be aligned (a pointer in packed data is relocated where it is), so an implementation reads and writes it as bytes.
 pub trait Words {
     fn read(&self, vaddr: u64) -> Option<u64>;
     fn write(&mut self, vaddr: u64, value: u64) -> bool;
+}
+
+/// Whether a module's relative relocations (`DT_RELR` and `R_RISCV_RELATIVE`) are still to be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relative {
+    Apply,
+    /// Somebody else applied them: `libos.so`, which the spawner relocates as any static PIE. A second time would add the base to a packed word
+    /// twice. The symbolic and TLS relocations are still made.
+    Done,
 }
 
 /// The first definition of `name` at `version` in search order: the module's index and the symbol.
@@ -92,17 +103,15 @@ fn value<'a>(
             let Some((d, s)) = bind(modules, which, index)? else {
                 return Ok(addend); // (an undefined weak symbol is 0)
             };
-            match s.kind() {
-                STT_TLS => return Err(NOT_DATA),
-                STT_GNU_IFUNC => return Err(Error::Unsupported("an indirect function")),
-                _ => {}
+            if s.kind() == STT_GNU_IFUNC {
+                return Err(Error::Unsupported("an indirect function"));
             }
-            let base = if s.shndx == SHN_ABS {
-                0
-            } else {
-                modules.get(d).ok_or(OUTSIDE)?.base
+            let value = match s.place() {
+                Place::Module(v) => modules.get(d).ok_or(OUTSIDE)?.base.wrapping_add(v),
+                Place::Absolute(v) => v,
+                Place::Tls(_) => return Err(NOT_DATA),
             };
-            Ok(base.wrapping_add(s.value).wrapping_add(addend))
+            Ok(value.wrapping_add(addend))
         }
         R_RISCV_TLS_DTPMOD64 | R_RISCV_TLS_DTPREL64 | R_RISCV_TLS_TPREL64 => {
             // (with no symbol: the module's own block, as for its local symbols)
@@ -110,8 +119,12 @@ fn value<'a>(
                 (which, 0)
             } else {
                 match bind(modules, which, index)? {
-                    Some((d, s)) if s.kind() == STT_TLS => (d, s.value),
-                    _ => return Err(NOT_TLS),
+                    Some((d, s)) => match s.place() {
+                        Place::Tls(v) => (d, v),
+                        _ => return Err(NOT_TLS),
+                    },
+                    // (an undefined weak symbol: 0, as for its address; no module and no offset)
+                    None => return Ok(0),
                 }
             };
             let slot = modules.get(d).and_then(|m| m.tls).ok_or(NOT_TLS)?;
@@ -167,12 +180,15 @@ pub fn relocate<'a>(
     modules: &[Module<'a>],
     which: usize,
     words: &mut impl Words,
+    relative: Relative,
 ) -> Result<(), Error<'a>> {
     const BAD: Error<'static> = Error::Malformed("the relocations");
     let module = modules
         .get(which)
         .ok_or(Error::Malformed("no such module"))?;
-    packed(module.object.relr, module.base, words)?;
+    if relative == Relative::Apply {
+        packed(module.object.relr, module.base, words)?;
+    }
     for table in [module.object.rela, module.object.jmprel] {
         for e in table.as_chunks::<24>().0 {
             let (Some(at), Some(info), Some(addend)) = (xword(e, 0), xword(e, 8), xword(e, 16))
@@ -180,7 +196,11 @@ pub fn relocate<'a>(
                 return Err(BAD);
             };
             // (the type in the low half, the symbol in the high)
-            let v = value(modules, which, info as u32, (info >> 32) as u32, addend)?;
+            let kind = info as u32;
+            if kind == R_RISCV_NONE || (relative == Relative::Done && kind == R_RISCV_RELATIVE) {
+                continue;
+            }
+            let v = value(modules, which, kind, (info >> 32) as u32, addend)?;
             if !words.write(at, v) {
                 return Err(OUTSIDE);
             }

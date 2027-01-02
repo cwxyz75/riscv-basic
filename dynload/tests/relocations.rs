@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use dynload::{relocate, static_tls, Error};
+use dynload::{relocate, static_tls, Error, Place, Relative, Words};
 use std::collections::BTreeSet;
 
 #[test]
@@ -15,20 +15,19 @@ fn every_relocation_of_the_diamond_is_as_the_oracle_says() {
     for (i, b) in all.iter().enumerate() {
         let before = b.memory();
         let mut mem = before.clone();
-        relocate(&m, i, &mut mem).unwrap_or_else(|e| panic!("module {i}: {e:?}"));
-        let mut named = BTreeSet::new();
+        relocate(&m, i, &mut mem, Relative::Apply).unwrap_or_else(|e| panic!("module {i}: {e:?}"));
+        // what the oracle names, written over the file's bytes, is all that is written
+        let mut want = before;
         for r in &b.rels {
-            assert_eq!(mem.0[&r.offset], expected(&all, i, r), "module {i}: {r:?}");
-            kinds.insert(r.kind.clone());
-            named.insert(r.offset);
-        }
-        // and nothing else is written
-        for (at, w) in &mem.0 {
-            assert!(
-                named.contains(at) || before.0[at] == *w,
-                "module {i}: {at:#x}"
+            assert_eq!(
+                mem.word(r.offset),
+                expected(&all, i, r),
+                "module {i}: {r:?}"
             );
+            assert!(want.write(r.offset, expected(&all, i, r)));
+            kinds.insert(r.kind.clone());
         }
+        assert_eq!(mem, want, "module {i}");
     }
     // (each type the corpus must hold: RISC-V's psABI has no GLOB_DAT, a GOT word is an R_RISCV_64)
     for k in [
@@ -131,14 +130,14 @@ fn retyped(b: &Built, from: u32, to: u32) -> Built {
 fn a_relocation_the_loader_does_not_know_fails_the_load() {
     let dir = Dir::new("unknown");
     let d = diamond(&dir, "gnu");
-    // COPY (4), DTPMOD32 (6), TLSDESC (12), IRELATIVE (58), NONE (0) and a number that means nothing
-    for kind in [4, 6, 12, 58, 0, 200] {
+    // COPY (4), DTPMOD32 (6), TLSDESC (12), IRELATIVE (58) and a number that means nothing
+    for kind in [4, 6, 12, 58, 200] {
         let bad = retyped(&d.exe, 5, kind);
         let all = [&bad, &d.a, &d.b, &d.c];
         let m = modules(&all);
         let mut mem = bad.memory();
         assert_eq!(
-            relocate(&m, 0, &mut mem),
+            relocate(&m, 0, &mut mem, Relative::Apply),
             Err(Error::Relocation { kind }),
             "{kind}"
         );
@@ -154,7 +153,7 @@ fn a_missing_symbol_fails_the_load_and_names_it() {
     let m = modules(&all);
     let mut mem = d.exe.memory();
     assert_eq!(
-        relocate(&m, 0, &mut mem),
+        relocate(&m, 0, &mut mem, Relative::Apply),
         Err(Error::Missing {
             symbol: b"bfun",
             version: Some(b"LIBOS_1")
@@ -168,11 +167,66 @@ fn a_relocation_outside_the_writable_segments_fails() {
     let d = diamond(&dir, "gnu");
     let all = d.all();
     let m = modules(&all);
-    let mut mem = Memory(Default::default());
+    let mut mem = Memory(Vec::new());
     for i in 0..all.len() {
         assert!(matches!(
-            relocate(&m, i, &mut mem),
+            relocate(&m, i, &mut mem, Relative::Apply),
             Err(Error::Malformed(_))
         ));
     }
+}
+
+#[test]
+fn the_corpus_has_a_relocated_word_that_is_not_aligned() {
+    let dir = Dir::new("unaligned");
+    let d = diamond(&dir, "gnu");
+    assert!(d.a.rels.iter().any(|r| r.offset % 8 != 0), "{:?}", d.a.rels);
+}
+
+#[test]
+fn a_none_relocation_writes_nothing() {
+    let dir = Dir::new("none");
+    let d = diamond(&dir, "gnu");
+    let bad = retyped(&d.exe, 5, 0);
+    let all = [&bad, &d.a, &d.b, &d.c];
+    let m = modules(&all);
+    let (mut mem, mut good) = (bad.memory(), bad.memory());
+    relocate(&m, 0, &mut mem, Relative::Apply).unwrap();
+    relocate(&modules(&d.all()), 0, &mut good, Relative::Apply).unwrap();
+    assert_ne!(mem, good, "the retyped word was a jump slot");
+}
+
+/// A module whose relative relocations somebody else applied (`libos.so`: the spawner, as for any static PIE).
+#[test]
+fn relative_relocations_already_applied_are_not_applied_again() {
+    let dir = Dir::new("done");
+    let d = diamond(&dir, "gnu");
+    let all = d.all();
+    let m = modules(&all);
+    // libc (packed) and libb (`R_RISCV_RELATIVE` or none): what `Apply` does, `Done` does to the memory less the relative words
+    for i in [2, 3] {
+        let mut once = all[i].memory();
+        for r in all[i].rels.iter().filter(|r| r.kind == "R_RISCV_RELATIVE") {
+            assert!(once.write(r.offset, base(i) + r.addend));
+        }
+        let mut done = once;
+        relocate(&m, i, &mut done, Relative::Done).unwrap();
+        let mut whole = all[i].memory();
+        relocate(&m, i, &mut whole, Relative::Apply).unwrap();
+        assert_eq!(done, whole, "module {i}");
+    }
+}
+
+#[test]
+fn a_symbol_says_what_its_value_is_relative_to() {
+    let dir = Dir::new("place");
+    let d = diamond(&dir, "gnu");
+    let o = d.c.object();
+    let of = |n: &str| o.lookup(n.as_bytes(), Some(b"LIBOS_1")).unwrap().unwrap();
+    let value = |n: &str| d.c.syms.iter().find(|s| s.name == n).unwrap().value;
+    assert_eq!(of("cfun").place(), Place::Module(value("cfun")));
+    assert_eq!(of("ctls").place(), Place::Tls(value("ctls")));
+    let abs = dir.shared("libabs.so", ".globl five\n.set five, 5", &[], None);
+    let s = abs.object().lookup(b"five", None).unwrap().unwrap();
+    assert_eq!(s.place(), Place::Absolute(5));
 }

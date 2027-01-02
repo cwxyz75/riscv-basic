@@ -22,7 +22,7 @@ fn load<'a>(
             .find(|l| l.0 == name)
             .expect("asked for a library nobody names");
         seen.push(String::from_utf8_lossy(name).into_owned());
-        o.loaded(lib.1, &lib.2).unwrap();
+        assert_eq!(o.loaded(lib.1, &lib.2).unwrap(), None);
     }
     (seen, o.init_order().unwrap().to_vec())
 }
@@ -108,7 +108,7 @@ fn the_init_arrays_are_where_readelf_would_find_them() {
     let all = d.all();
     let m = modules(&all);
     let mut mem = d.a.memory();
-    dynload::relocate(&m, 1, &mut mem).unwrap();
+    dynload::relocate(&m, 1, &mut mem, dynload::Relative::Apply).unwrap();
     let value = |n: &str| {
         d.a.syms
             .iter()
@@ -117,6 +117,27 @@ fn the_init_arrays_are_where_readelf_would_find_them() {
             .value
     };
     let fini = a.fini_array().unwrap();
-    assert_eq!(mem.0[&fini.vaddr], base(1) + value("afun"));
-    assert_eq!(mem.0[&(fini.vaddr + 8)], base(1) + value("shared_name"));
+    assert_eq!(mem.word(fini.vaddr), base(1) + value("afun"));
+    assert_eq!(mem.word(fini.vaddr + 8), base(1) + value("shared_name"));
+}
+
+/// The same library asked for under two names (its `DT_SONAME` says so once it is there) is one module.
+#[test]
+fn a_library_under_two_names_is_one_module() {
+    let so = Some(b"libf.so.1".as_slice());
+    for exe in [
+        [b"libf.so.1".as_slice(), b"libf.so"],
+        [b"libf.so", b"libf.so.1"],
+    ] {
+        let mut o = LoadOrder::new(&[exe[0], exe[1], b"g"], &[]).unwrap();
+        assert_eq!(o.next(), Some(exe[0]));
+        assert_eq!(o.loaded(so, &[]).unwrap(), None);
+        assert_eq!(o.next(), Some(exe[1]));
+        // the loader drops what it just mapped: it is module 1
+        assert_eq!(o.loaded(so, &[b"h"]).unwrap(), Some(1));
+        assert_eq!(o.next(), Some(b"g".as_slice()));
+        assert_eq!(o.loaded(None, &[exe[1]]).unwrap(), None);
+        assert_eq!(o.next(), None);
+        assert_eq!(*o.init_order().unwrap(), [1, 2, 0]);
+    }
 }

@@ -12,11 +12,19 @@ struct Entry<'a> {
     needed: Option<FVec<&'a [u8]>>,
 }
 
+/// A second name of a library already loaded.
+#[derive(Debug)]
+struct Alias<'a> {
+    name: &'a [u8],
+    index: usize,
+}
+
 /// The load order. Index 0 is the program; the libraries follow in the order to load them.
 #[derive(Debug)]
 pub struct LoadOrder<'a> {
     entries: FVec<Entry<'a>>,
     preloaded: FVec<&'a [u8]>,
+    aliases: FVec<Alias<'a>>,
     /// The entries loaded so far: a prefix.
     loaded: usize,
 }
@@ -29,6 +37,7 @@ impl<'a> LoadOrder<'a> {
         let mut order = LoadOrder {
             entries: FVec::new(),
             preloaded: mine,
+            aliases: FVec::new(),
             loaded: 0,
         };
         order.entries.try_push(Entry {
@@ -46,23 +55,47 @@ impl<'a> LoadOrder<'a> {
         self.entries.get(self.loaded).map(|e| e.name)
     }
 
-    fn known(&self, name: &[u8]) -> bool {
-        self.preloaded.contains(&name)
-            || self
-                .entries
-                .iter()
-                .skip(1)
-                .any(|e| e.name == name || e.soname == Some(name))
+    /// The index of the library that `name` means, if one has been asked for under it or says it is it.
+    fn index_of(&self, name: &[u8]) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, e)| e.name == name || e.soname == Some(name))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.aliases
+                    .iter()
+                    .find(|a| a.name == name)
+                    .map(|a| a.index)
+            })
     }
 
-    /// The library [`LoadOrder::next`] named is loaded: its `DT_SONAME` and `DT_NEEDED`. A refusal changes nothing.
+    /// The library [`LoadOrder::next`] named is loaded: its `DT_SONAME` and `DT_NEEDED`. `Some(i)`: its `DT_SONAME` says it is library `i`, loaded
+    /// before under another name; it is not a module of the load, and the caller drops what it mapped. A refusal changes nothing.
     pub fn loaded(
         &mut self,
         soname: Option<&'a [u8]>,
         needed: &[&'a [u8]],
-    ) -> Result<(), Error<'a>> {
+    ) -> Result<Option<usize>, Error<'a>> {
         if self.loaded >= self.entries.len() {
             return Err(Error::Malformed("a library nobody asked for"));
+        }
+        let same = soname.and_then(|so| {
+            self.entries
+                .iter()
+                .enumerate()
+                .take(self.loaded)
+                .skip(1)
+                .find(|(_, e)| e.soname == Some(so) || e.name == so)
+                .map(|(i, _)| i)
+        });
+        if let Some(index) = same {
+            if let Some(name) = self.next() {
+                self.aliases.try_push(Alias { name, index })?;
+                self.entries.remove(self.loaded);
+            }
+            return Ok(Some(index));
         }
         let mut mine = FVec::new();
         mine.try_extend_from_slice(needed)?;
@@ -71,7 +104,7 @@ impl<'a> LoadOrder<'a> {
             e.soname = soname;
         }
         for &name in needed {
-            if !self.known(name) {
+            if !self.preloaded.contains(&name) && self.index_of(name).is_none() {
                 // (room reserved above)
                 self.entries.try_push(Entry {
                     name,
@@ -84,7 +117,7 @@ impl<'a> LoadOrder<'a> {
             e.needed = Some(mine);
         }
         self.loaded = self.loaded.saturating_add(1);
-        Ok(())
+        Ok(None)
     }
 
     /// The indices (in load order) in the order their init arrays run: a module after everything it needs, the program last. A cycle is broken where
@@ -110,15 +143,8 @@ impl<'a> LoadOrder<'a> {
                 continue;
             };
             walk.try_push((module, at.saturating_add(1)))?;
-            let dep = self
-                .entries
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find(|(_, e)| e.name == name || e.soname == Some(name))
-                .map(|(i, _)| i);
             // (none: a preloaded one)
-            if let Some(dep) = dep {
+            if let Some(dep) = self.index_of(name) {
                 if !seen.contains(&dep) {
                     seen.try_insert(dep)?;
                     walk.try_push((dep, 0))?;

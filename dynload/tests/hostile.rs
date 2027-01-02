@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use dynload::{headers, relocate, Error, LoadOrder, Module, Object, Segment};
+use dynload::{headers, relocate, Error, LoadOrder, Module, Object, Relative, Segment};
 use std::sync::atomic::Ordering::Relaxed;
 
 #[global_allocator]
@@ -56,7 +56,7 @@ fn load(
         });
     }
     for (i, mem) in mems.iter_mut().enumerate() {
-        relocate(&modules, i, mem).map_err(forget)?;
+        relocate(&modules, i, mem, Relative::Apply).map_err(forget)?;
     }
     Ok(())
 }
@@ -125,6 +125,18 @@ fn damaged_images_never_panic() {
                 let Ok(object) = Object::parse(&image, bad.dynamic_bytes()) else {
                     continue;
                 };
+                // (the order over whatever names it now has: each round loads one, and there are only so many names)
+                if let Ok(mut order) = LoadOrder::new(object.needed(), &[]) {
+                    for _ in 0..32 {
+                        if order.next().is_none() {
+                            let _ = order.init_order();
+                            break;
+                        }
+                        if order.loaded(object.soname(), object.needed()).is_err() {
+                            break;
+                        }
+                    }
+                }
                 for i in 0..40 {
                     let _ = object.symbol(i);
                 }
@@ -136,7 +148,7 @@ fn damaged_images_never_panic() {
                     tls: good[0].tls,
                 }];
                 let mut mem = bad.memory();
-                let _ = relocate(&m, 0, &mut mem);
+                let _ = relocate(&m, 0, &mut mem, Relative::Apply);
             }
         }
     }
@@ -152,4 +164,27 @@ fn damaged_images_never_panic() {
         p[0] = [1, 2, 7][rng.next(3)];
         let _ = headers(&p);
     }
+}
+
+/// A refused `loaded` changes nothing: the same call again goes on as if the first had not been made.
+#[test]
+fn a_refused_step_of_the_load_order_changes_nothing() {
+    let (a, b): (&[u8], &[u8]) = (b"a", b"b");
+    for n in 1..20 {
+        let mut order = LoadOrder::new(&[a], &[]).unwrap();
+        failalloc::start(n);
+        failalloc::arm();
+        let got = order.loaded(Some(a), &[b]);
+        if failalloc::disarm() < n {
+            assert!(n > 1, "nothing allocates?");
+            return;
+        }
+        assert_eq!(got, Err(Error::NoMemory));
+        assert_eq!(order.next(), Some(a), "allocation {n}");
+        assert_eq!(order.loaded(Some(a), &[b]), Ok(None));
+        assert_eq!(order.next(), Some(b));
+        assert_eq!(order.loaded(None, &[]), Ok(None));
+        assert_eq!(*order.init_order().unwrap(), [2, 1, 0]);
+    }
+    panic!("20 allocations and not done");
 }

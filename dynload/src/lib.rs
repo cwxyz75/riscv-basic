@@ -8,7 +8,8 @@
 //! * [`static_tls`]: each module's TLS id and offset from `tp` (the arithmetic is `kshared::tls`'s).
 //!
 //! **The order a loader uses.** Map a module and [`Object::parse`] it; ask [`LoadOrder`] what is next until there is nothing; [`static_tls`] over the
-//! modules in load order (`libsys.so`, preloaded, last); [`relocate`] each module once (a second time would add the base to a packed relocation twice);
+//! modules in load order (`libsys.so`, preloaded, last); [`relocate`] each module once (a second time would add the base to a packed relocation twice;
+//! `libos.so`, which the spawner relocated as a static PIE, takes [`Relative::Done`]);
 //! make RELRO read-only; run the init arrays in [`LoadOrder::init_order`] (the program's `DT_PREINIT_ARRAY` first of all), and the fini arrays in the
 //! reverse order, each array from its end.
 //!
@@ -37,9 +38,9 @@ mod reloc;
 mod tls;
 
 pub use image::{headers, Headers, Segment};
-pub use object::{Array, Object, Symbol};
+pub use object::{Array, Object, Place, Symbol};
 pub use order::LoadOrder;
-pub use reloc::{relocate, resolve, Module, Words};
+pub use reloc::{relocate, resolve, Module, Relative, Words};
 pub use tls::{static_tls, StaticTls, TlsSlot};
 
 use falloc::NoMemory;

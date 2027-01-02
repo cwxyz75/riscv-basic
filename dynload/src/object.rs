@@ -46,12 +46,12 @@ const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STB_GNU_UNIQUE: u8 = 10;
-pub(crate) const STT_TLS: u8 = 6;
+const STT_TLS: u8 = 6;
 pub(crate) const STT_GNU_IFUNC: u8 = 10;
 const STV_DEFAULT: u8 = 0;
 const STV_PROTECTED: u8 = 3;
 const SHN_UNDEF: u16 = 0;
-pub(crate) const SHN_ABS: u16 = 0xfff1;
+const SHN_ABS: u16 = 0xfff1;
 /// A `DT_VERSYM` word's bit: the definition is not the default one (`name@V`, not `name@@V`).
 const VERSYM_HIDDEN: u16 = 0x8000;
 
@@ -67,7 +67,27 @@ pub struct Symbol<'a> {
     pub(crate) shndx: u16,
 }
 
+/// What a symbol's value means: what `dlsym` and a relocation make an address of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// From the module's base.
+    Module(u64),
+    /// As it is (`SHN_ABS`).
+    Absolute(u64),
+    /// An offset in the module's TLS block.
+    Tls(u64),
+}
+
 impl Symbol<'_> {
+    pub fn place(&self) -> Place {
+        if self.kind() == STT_TLS {
+            Place::Tls(self.value)
+        } else if self.shndx == SHN_ABS {
+            Place::Absolute(self.value)
+        } else {
+            Place::Module(self.value)
+        }
+    }
     pub(crate) fn kind(&self) -> u8 {
         self.info & 0xf
     }
@@ -445,6 +465,13 @@ impl<'a> Object<'a> {
         const BAD_HASH: Error<'static> = Error::Malformed("the hash table");
         let entry = |i: usize| i.checked_mul(4).and_then(|at| word(t, at)).ok_or(BAD_HASH);
         let (buckets, chains) = (entry(0)?, entry(1)?);
+        // (both counts are the file's: the table they describe must be there, which bounds the walk below by the file's size)
+        let words = u64::from(buckets)
+            .checked_add(u64::from(chains))
+            .and_then(|n| n.checked_add(2));
+        if words.is_none_or(|n| n > (t.len() / 4) as u64) {
+            return Err(BAD_HASH);
+        }
         let h = name.iter().fold(0u32, |h, &c| {
             let h = h.wrapping_shl(4).wrapping_add(u32::from(c));
             (h ^ ((h & 0xf000_0000) >> 24)) & 0x0fff_ffff

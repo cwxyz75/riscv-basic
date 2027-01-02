@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use dynload::{relocate, Error};
+use dynload::{relocate, Error, Relative};
 
 /// Every symbol the oracle lists is found by name and version with the oracle's value, and nothing else is.
 fn check_lookup(b: &Built) {
@@ -141,9 +141,9 @@ fn bound(user: &Built, lib: &Built) -> Result<u64, String> {
     let both = [user, lib];
     let m = modules(&both);
     let mut mem = user.memory();
-    relocate(&m, 0, &mut mem).map_err(|e| format!("{e:?}"))?;
+    relocate(&m, 0, &mut mem, Relative::Apply).map_err(|e| format!("{e:?}"))?;
     assert_eq!(user.rels.len(), 1);
-    Ok(mem.0[&user.rels[0].offset])
+    Ok(mem.word(user.rels[0].offset))
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn a_missing_version_fails_the_load_and_names_it() {
         let m = modules(&both);
         let mut mem = v.new_user.memory();
         assert_eq!(
-            relocate(&m, 0, &mut mem),
+            relocate(&m, 0, &mut mem, Relative::Apply),
             Err(Error::Missing {
                 symbol: b"dup",
                 version: Some(b"LIBOS_2")
@@ -189,4 +189,60 @@ fn a_missing_version_fails_the_load_and_names_it() {
     // the same program with the library it was linked against loads
     assert!(bound(&v.new_user, &v.v2).is_ok());
     assert!(bound(&v.old_user, &v.v1).is_ok());
+}
+
+/// A `DT_HASH` chain that goes round, under a count of symbols larger than the file: refused at once, not walked.
+#[test]
+fn a_damaged_hash_table_is_not_walked_for_ever() {
+    let dir = Dir::new("cycle");
+    let lib = dir.shared("libv.so", V1, &["--hash-style=sysv"], None);
+    let dynamic = lib.dynamic_bytes();
+    let at = dynamic
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .find(|e| e[..8] == 4u64.to_le_bytes())
+        .map(|e| u64::from_le_bytes(e[8..].try_into().unwrap()))
+        .expect("DT_HASH");
+    let p = lib
+        .loads
+        .iter()
+        .find(|p| !p.write && p.vaddr <= at)
+        .unwrap();
+    let table = (p.offset + at - p.vaddr) as usize;
+    let mut bad = lib.clone();
+    let word = |b: &[u8], i: usize| u32::from_le_bytes(b[table + 4 * i..][..4].try_into().unwrap());
+    let buckets = word(&bad.bytes, 0) as usize;
+    let mut set =
+        |i: usize, v: u32| bad.bytes[table + 4 * i..][..4].copy_from_slice(&v.to_le_bytes());
+    set(1, u32::MAX); // nchain
+    for b in 0..buckets {
+        set(2 + b, 1);
+    }
+    set(2 + buckets + 1, 1); // chain[1] = 1
+    assert!(matches!(
+        bad.object().lookup(b"absent", None),
+        Err(Error::Malformed(_))
+    ));
+}
+
+/// The decision of the ticket's "a reference to `name@V` binds only to that version": an unversioned definition ahead in search order (a program's
+/// own `malloc`) does not take a library's versioned reference from the library that has the version.
+#[test]
+fn an_unversioned_definition_does_not_interpose_on_a_versioned_reference() {
+    let dir = Dir::new("interpose");
+    let v1 = dir.shared(
+        "libv.so",
+        V1,
+        &[],
+        Some("LIBOS_1 { global: dup; local: *; };\n"),
+    );
+    let user = dir.shared("libuser.so", USER, &["libv.so"], None);
+    let mine = dir.shared("libmine.so", V1, &[], None);
+    let all = [&user, &mine, &v1];
+    let m = modules(&all);
+    let mut mem = user.memory();
+    relocate(&m, 0, &mut mem, Relative::Apply).unwrap();
+    let dup = v1.syms.iter().find(|s| s.name == "dup").unwrap().value;
+    assert_eq!(mem.word(user.rels[0].offset), base(2) + dup);
 }

@@ -91,3 +91,7 @@ know about) is DL9.
 - **Fable review.**
 
 **2026-12-20 (OD433).** The startup message already carries DSC2's `Descriptors` role and SGN6's `Process` role: number `ProgramImage` and `LoaderService` beside them. The signal thread (SGN3) must not start before relocation is done, and `exec` (SGN9) starts an image by this loader's path.
+
+**2027-01-02 (slice 1A, `dynload`).** The pure half is the crate `dynload` (parse, lookup, binding, relocation, load and init order, static TLS).
+RISC-V has no `R_RISCV_GLOB_DAT`: a GOT word is `R_RISCV_64`. "A reference to `name@V` binds only to that version" is taken to the letter: an
+unversioned definition ahead in search order does not interpose on it (glibc and musl would let it).

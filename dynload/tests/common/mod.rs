@@ -3,7 +3,6 @@
 #![allow(dead_code)] // (each test binary uses its own part)
 
 use dynload::{Module, Object, Segment, Words};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -298,35 +297,52 @@ impl Built {
             .unwrap_or_else(|e| panic!("{}: {e:?}", self.path.display()))
     }
 
-    /// The words of the writable segments, as a loader's copies hold them.
+    /// The writable segments, as a loader's copies hold them.
     pub fn memory(&self) -> Memory {
-        let mut words = BTreeMap::new();
-        for p in self.loads.iter().filter(|p| p.write) {
-            let mut b = self.at(p.offset, p.filesz).to_vec();
-            b.resize(p.memsz as usize, 0);
-            let skip = p.vaddr.wrapping_neg() & 7;
-            let mut at = p.vaddr + skip;
-            for w in b[(skip as usize).min(p.memsz as usize)..]
-                .as_chunks::<8>()
-                .0
-            {
-                words.insert(at, u64::from_le_bytes(*w));
-                at += 8;
-            }
-        }
-        Memory(words)
+        Memory(
+            self.loads
+                .iter()
+                .filter(|p| p.write)
+                .map(|p| {
+                    let mut b = self.at(p.offset, p.filesz).to_vec();
+                    b.resize(p.memsz as usize, 0);
+                    (p.vaddr, b)
+                })
+                .collect(),
+        )
     }
 }
 
+/// `(link address, bytes)` of each writable segment.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Memory(pub BTreeMap<u64, u64>);
+pub struct Memory(pub Vec<(u64, Vec<u8>)>);
+
+impl Memory {
+    /// The segment holding the 8 bytes at `vaddr` (aligned or not), and where they are in it.
+    fn find(&self, vaddr: u64) -> Option<(usize, usize)> {
+        self.0.iter().enumerate().find_map(|(i, (v, b))| {
+            let at = vaddr.checked_sub(*v)? as usize;
+            (at.checked_add(8)? <= b.len()).then_some((i, at))
+        })
+    }
+    pub fn word(&self, vaddr: u64) -> u64 {
+        self.read(vaddr).expect("a writable word")
+    }
+}
 
 impl Words for Memory {
     fn read(&self, vaddr: u64) -> Option<u64> {
-        self.0.get(&vaddr).copied()
+        let (i, at) = self.find(vaddr)?;
+        Some(u64::from_le_bytes(
+            self.0[i].1[at..at + 8].try_into().unwrap(),
+        ))
     }
     fn write(&mut self, vaddr: u64, value: u64) -> bool {
-        self.0.get_mut(&vaddr).map(|w| *w = value).is_some()
+        let Some((i, at)) = self.find(vaddr) else {
+            return false;
+        };
+        self.0[i].1[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        true
     }
 }
 
@@ -413,6 +429,8 @@ pub fn expected(built: &[&Built], m: usize, r: &Rel) -> u64 {
             Some((d, v)) => base(d).wrapping_add(v).wrapping_add(r.addend),
             None => r.addend,
         },
+        // (an undefined weak thread-local symbol: every word about it is 0)
+        k if k.starts_with("R_RISCV_TLS") && def(r.sym).is_none() => 0,
         "R_RISCV_TLS_DTPMOD64" => tls[def(r.sym).expect("defined").0].expect("tls").0,
         "R_RISCV_TLS_DTPREL64" => def(r.sym)
             .expect("defined")
@@ -489,6 +507,8 @@ afun: call cfun@plt
       la.tls.ie a0, ctls_zero
       la.tls.gd a0, a_local
       la.tls.ie a0, a_local
+      la.tls.gd a0, no_tls
+      la.tls.ie a0, no_tls
       ret
 .size afun, .-afun
 .globl shared_name
@@ -496,6 +516,8 @@ afun: call cfun@plt
 shared_name: ret
 .size shared_name, .-shared_name
 .weak nobody
+.weak no_tls
+.type no_tls,@tls_object
 .data
 .balign 8
 .globl adata
@@ -504,6 +526,10 @@ adata: .dword cdata+4
        .dword nobody
        .dword nobody+16
        .dword shared_name
+       .byte 1
+       .dword shared_name
+       .byte 2
+       .dword loc
 .size adata, .-adata
 loc: .dword loc
 .section .tbss,"awT",@nobits
