@@ -49599,7 +49599,8 @@ fn a_running_programs_file_refuses_a_writer() -> Outcome {
         let got = r.read_all().map_err(|e| msg_e(e, line!()))?;
         ensure_eq!(&got[..], b"code", "nothing changed");
         r.close();
-        end_instance(at)
+        end_instance(at)?;
+        an_unraised_instance(dir, b"p")
     })
 }
 
@@ -49617,9 +49618,10 @@ fn a_file_open_for_writing_refuses_to_run() -> Outcome {
         ensure_eq!(code(x.get_vmo_exec()), Some(TEXT_BUSY), "another's writer");
         ensure_eq!(code(w.get_vmo_exec()), Some(TEXT_BUSY), "its own");
         let (v, _, _) = w.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        // (mapped read-only: its ceiling is what counts, since `process_protect` can raise it without asking anybody)
         let at = ok(
-            sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | PF_W | MW),
-            "map it writable",
+            sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW),
+            "map it",
         )?
         .a1 as u64;
         sys::handle_close(v);
@@ -49627,8 +49629,12 @@ fn a_file_open_for_writing_refuses_to_run() -> Outcome {
         ensure_eq!(
             code(x.get_vmo_exec()),
             Some(TEXT_BUSY),
-            "a writable mapping alone"
+            "a mapping that may be written alone"
         );
+        ok(
+            sys::process_protect(me()?, at, 4096, PF_R | PF_W),
+            "raise it to writable",
+        )?;
         let (p, _, _) = x.get_vmo().map_err(|e| msg_e(e, line!()))?;
         sys::handle_close(p);
         ok(sys::process_unmap(me()?, at), "unmap")?;
@@ -49661,6 +49667,23 @@ fn a_running_program_can_be_replaced_by_rename() -> Outcome {
     })
 }
 
+/// An instance whose mapping does not execute now, but may be protected to, holds the file as much (OD426).
+fn an_unraised_instance(dir: &mut Fs, name: &[u8]) -> Outcome {
+    let mut f = dir
+        .open(name, 0, prt::READ | prt::EXECUTE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (x, _, _) = f.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, x, 0, 4096, PF_R | MW),
+        "map it to read",
+    )?
+    .a1 as u64;
+    sys::handle_close(x);
+    f.close();
+    ensure_eq!(write_open_status(dir, name, 0), TEXT_BUSY, "it may be run");
+    end_instance(at)
+}
+
 /// OD426: of two instances the file stays busy while either is left, and can be written as soon as the last one's last mapping is gone.
 fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
     on_both_file_servers("fsdbusyl", |dir| {
@@ -49676,18 +49699,27 @@ fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
 }
 
 /// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a thousand times over, and never
-/// TEXT_BUSY.
+/// TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it.
 fn a_program_written_closed_and_run_a_thousand_times_is_never_busy() -> Outcome {
-    let (_p, mut root, _bi) = start_memfsd()?;
-    let mut tmp = root
-        .open(b"tmp", pfl::DIRECTORY, RW_DIR | prt::EXECUTE)
-        .map_err(|e| msg_e(e, line!()))?;
-    for i in 0..1000u32 {
-        write_file(&mut tmp, b"p", &i.to_le_bytes())?;
-        let at = instance(&mut tmp, b"p")?;
-        end_instance(at)?;
-    }
-    Ok(())
+    on_both_file_servers("fsdbusyk", |dir| {
+        write_file(dir, b"p", b"code")?;
+        let mut x = dir
+            .open(b"p", 0, prt::READ | prt::EXECUTE)
+            .map_err(|e| msg_e(e, line!()))?;
+        for i in 0..1000u32 {
+            write_file(dir, b"p", &i.to_le_bytes())?;
+            let (h, _, _) = x.get_vmo_exec().map_err(|e| msg_e(e, line!()))?;
+            let at = ok(
+                sys::process_map_anywhere(me()?, h, 0, 4096, PF_R | PF_X | MW),
+                "map it to execute",
+            )?
+            .a1 as u64;
+            sys::handle_close(h);
+            end_instance(at)?;
+        }
+        x.close();
+        Ok(())
+    })
 }
 
 /// T16: what `GetVmo` hands out. A read-only connection gets a handle that cannot write; a writable connection one that can; never COMMIT or a

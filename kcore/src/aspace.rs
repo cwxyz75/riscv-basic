@@ -2184,7 +2184,12 @@ impl MapRef {
     const EXECUTABLE: u64 = 1 << 62;
     /// Made from a File (STR7): the file's `outside` counts this region.
     const VIEWED: u64 = 1 << 61;
-    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::VIEWED;
+    /// Of a viewed region, what its ceiling allows (`Region::max_perms`): the file's `write_out` and `exec_out` count by these and not by what the region allows now,
+    /// since `process_protect` can raise it to them without asking the file (OD426, as Linux counts the mode a mapped file was opened with).
+    const MAY_WRITE: u64 = 1 << 60;
+    const MAY_EXEC: u64 = 1 << 59;
+    const FILE: u64 = Self::VIEWED | Self::MAY_WRITE | Self::MAY_EXEC;
+    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::FILE;
 
     /// A window of `pages` pages from VMO page `vmo_page`, writable or not, and not executable (`with_exec` says it is).
     pub const fn new(pages: u64, vmo_page: u64, writable: bool) -> MapRef {
@@ -2215,13 +2220,33 @@ impl MapRef {
         }
     }
 
-    /// The same window, made from a File or not (STR7).
-    pub const fn with_view(self, viewed: bool) -> MapRef {
+    /// The same window, made from a File or not (STR7), with the ceiling `max` of its region.
+    pub const fn with_view(self, viewed: bool, max: Perms) -> MapRef {
         MapRef {
-            pages_and_write: (self.pages_and_write & !Self::VIEWED)
-                | if viewed { Self::VIEWED } else { 0 },
+            pages_and_write: (self.pages_and_write & !Self::FILE)
+                | if viewed { Self::VIEWED } else { 0 }
+                | if viewed && max.write {
+                    Self::MAY_WRITE
+                } else {
+                    0
+                }
+                | if viewed && max.exec {
+                    Self::MAY_EXEC
+                } else {
+                    0
+                },
             vmo_page: self.vmo_page,
         }
+    }
+
+    /// May a viewed region be writable, now or by a `process_protect`?
+    pub const fn may_write(&self) -> bool {
+        self.pages_and_write & Self::MAY_WRITE != 0
+    }
+
+    /// May a viewed region be executable, now or by a `process_protect`?
+    pub const fn may_exec(&self) -> bool {
+        self.pages_and_write & Self::MAY_EXEC != 0
     }
 
     /// Was the region made from a File of its VMO (STR7)?
@@ -2257,15 +2282,15 @@ impl MapRef {
     }
 
     fn set_pages(&mut self, pages: u64) {
-        *self = MapRef::new(pages, self.vmo_page, self.writable())
-            .with_exec(self.executable())
-            .with_view(self.viewed());
+        let file = self.pages_and_write & Self::FILE;
+        *self = MapRef::new(pages, self.vmo_page, self.writable()).with_exec(self.executable());
+        self.pages_and_write |= file;
     }
 
     fn set_perms(&mut self, writable: bool, exec: bool) {
-        *self = MapRef::new(self.pages(), self.vmo_page, writable)
-            .with_exec(exec)
-            .with_view(self.viewed());
+        let file = self.pages_and_write & Self::FILE;
+        *self = MapRef::new(self.pages(), self.vmo_page, writable).with_exec(exec);
+        self.pages_and_write |= file;
     }
 }
 
@@ -3934,9 +3959,9 @@ impl Vmos {
         }
     }
 
-    /// The region at `key` was made from a File of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if it can execute or write. `false` (and nothing counted) for
+    /// The region at `key` was made from a File of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if its ceiling `max` allows it to. `false` (and nothing counted) for
     /// a VMO with no file record or an entry already counted or not there: the region is then not marked as viewed either.
-    pub fn maps_set_view(&mut self, id: u64, key: (u64, u64)) -> bool {
+    pub fn maps_set_view(&mut self, id: u64, key: (u64, u64), max: Perms) -> bool {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
             return false;
         };
@@ -3949,7 +3974,7 @@ impl Vmos {
         if old.viewed() {
             return false;
         }
-        let new = old.with_view(true);
+        let new = old.with_view(true, max);
         if let Some(e) = v.maps.get_mut(&key) {
             *e = new;
         }
@@ -3968,7 +3993,7 @@ impl Vmos {
 
     /// A region's permissions changed (`protect`): whether it allows writing and executing now.
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
-        // (a permission change keeps the view bit: the count of holders is unchanged, `exec_out` and `write_out` follow the permissions)
+        // (a permission change keeps the view bits: the file's counts go by the ceiling, which it does not change)
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
                 let (was_x, was_w) = (m.executable(), m.writable());
@@ -4977,7 +5002,7 @@ impl Vmos {
                         if [r.perms.get().write, true].iter().any(|&w| {
                                 *m == MapRef::new(r.pages, r.vmo_page, w)
                                     .with_exec(r.perms.get().exec)
-                                    .with_view(r.shape.viewed())
+                                    .with_view(r.shape.viewed(), r.max_perms.get())
                             }) => {}
                     other => {
                         return Err(format!(
@@ -13442,7 +13467,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         true
     }
 
-    /// Mark the region at `start` as made from a File of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
+    /// Mark the region at `start` as made from a File of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its ceiling says) until the region goes, and a clone
     /// of it that shares the VMO is counted too. Called with the space's lock held, right after the region was made and before any merge (a merge needs both halves to agree). `false`
     /// (nothing changed, nothing counted) when no region starts there or its VMO has no content size.
     pub fn set_viewed(&mut self, vmos: &mut Vmos, start: u64) -> bool {
@@ -13453,7 +13478,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if r.shape.viewed() {
             return true;
         }
-        if !vmos.maps_set_view(r.vmo.id, (owner, start)) {
+        if !vmos.maps_set_view(r.vmo.id, (owner, start), r.max_perms.get()) {
             return false;
         }
         r.shape = r.shape.with_viewed(true);
@@ -14040,7 +14065,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 perms.get().write,
             )
             .with_exec(perms.get().exec)
-            .with_view(viewed),
+            .with_view(viewed, max_perms.get()),
             self.meter,
         )
         .reserved(); // (`split_at` made the room, `vmos` is `&mut` from its `maps_reserve` to here, and nothing between touches this VMO's list)
@@ -14411,7 +14436,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 r.vmo_page += n;
                 let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
                     .with_exec(r.perms.get().exec)
-                    .with_view(r.shape.viewed());
+                    .with_view(r.shape.viewed(), r.max_perms.get());
                 let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);

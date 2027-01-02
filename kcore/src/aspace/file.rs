@@ -87,13 +87,13 @@ impl Vmo {
         };
         if let Some(o) = old.filter(|o| o.viewed()) {
             f.outside = f.outside.saturating_sub(1);
-            f.exec_out = f.exec_out.saturating_sub(u32::from(o.executable()));
-            f.write_out = f.write_out.saturating_sub(u32::from(o.writable()));
+            f.exec_out = f.exec_out.saturating_sub(u32::from(o.may_exec()));
+            f.write_out = f.write_out.saturating_sub(u32::from(o.may_write()));
         }
         if let Some(n) = new.filter(|n| n.viewed()) {
             f.outside = f.outside.saturating_add(1);
-            f.exec_out = f.exec_out.saturating_add(u32::from(n.executable()));
-            f.write_out = f.write_out.saturating_add(u32::from(n.writable()));
+            f.exec_out = f.exec_out.saturating_add(u32::from(n.may_exec()));
+            f.write_out = f.write_out.saturating_add(u32::from(n.may_write()));
         }
     }
 }

@@ -1914,7 +1914,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     sys::handle_close(w);
     ensure_eq!(
         counts(v)?,
-        (1, 0, 1),
+        (1, 1, 1),
         "the mapping holds the file after its view is closed"
     );
     ensure!(!level(v), "a mapping alone keeps the file held");
@@ -1926,14 +1926,15 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     )?
     .a1 as u64;
     sys::handle_close(w2);
-    ensure_eq!(counts(v)?, (2, 0, 1), "two mappings");
+    // (a read-only mapping through a File that may write and execute is a writer and an executor: `process_protect` can make it either, OD426)
+    ensure_eq!(counts(v)?, (2, 2, 2), "two mappings");
     ok(
         sys::process_unmap_range(me()?, at2 + 4096, 4096),
         "unmap the second page",
     )?;
-    ensure_eq!(counts(v)?, (2, 0, 1), "a split mapping is still one holder");
+    ensure_eq!(counts(v)?, (2, 2, 2), "a split mapping is still one holder");
     ok(sys::process_unmap(me()?, at2), "unmap the first")?;
-    ensure_eq!(counts(v)?, (1, 0, 1), "the second mapping gone");
+    ensure_eq!(counts(v)?, (1, 1, 1), "the second mapping gone");
     ensure!(!level(v), "one mapping still holds the file");
     ok(sys::process_unmap(me()?, at), "unmap the last")?;
     ensure_eq!(

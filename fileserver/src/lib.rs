@@ -255,7 +255,7 @@ pub trait Transport<C> {
 /// The methods with a body are optional. An operation a server does not have answers `NOT_SUPPORTED`.
 pub trait Backend {
     /// A node of the tree.
-    type Node: Copy + Eq;
+    type Node: Copy + Ord;
     /// What a connection keeps for the backend. `Copy`: the handler keeps a copy to give back what `child_ext` took when a connection is refused.
     type Ext: Copy;
     /// What an attempt that missed waits for (given back to [`Backend::park`]).
@@ -559,9 +559,9 @@ pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     spare: Option<FVec<u8>>,
     /// The exec Files charged and not yet returned ([`Server::sweep_exec`]).
     exec_charges: FVec<ExecCharge<B::Node>>,
-    /// The connections counted at a write lender (their lock identity to their key), so that those whose client has closed can be found before a file is said to be open
-    /// for writing ([`Server::reap_writers`]).
-    write_conns: FMap<u64, u64>,
+    /// The connections counted at a write lender (their node and lock identity to their key), so that those whose client has closed can be found before a file is said to be
+    /// open for writing ([`Server::reap_writers`]).
+    write_conns: FMap<(B::Node, u64), u64>,
 }
 
 /// The size of the spare reply buffer: the biggest reply it serves is a `STAT`'s (header and attributes).
@@ -768,7 +768,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             c.lent = lent;
             if lent == Lent::Write {
                 self.write_conns
-                    .insert_reserved(c.lid, key)
+                    .insert_reserved((node, c.lid), key)
                     .map(drop)
                     .reserved();
             }
@@ -785,7 +785,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     /// What a connection that ended held in the lock tables goes, and what that lets others have is granted.
     fn release_locks(&mut self, c: &Conn<B::Node, B::Ext>) {
         if c.lent == Lent::Write {
-            self.write_conns.remove(&c.lid);
+            self.write_conns.remove(&(c.node, c.lid));
         }
         let mut sink = LinkSink::of(&mut self.link);
         match c.role {
@@ -820,9 +820,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
         self.release_closed();
         let mut from = 0;
-        while let Some((&lid, &key)) = self.write_conns.range(from..).next() {
+        while let Some((&(n, lid), &key)) = self.write_conns.range((node, from)..).next() {
+            if n != node {
+                break;
+            }
             from = lid + 1;
-            if self.link.conn(key).is_some_and(|c| c.node == node) && self.link.peer_closed(key) {
+            if self.link.peer_closed(key) {
                 self.close_conn(key);
             }
         }
@@ -843,11 +846,18 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     /// One request arrived on connection `rq.key` (the runtime's `Service::request`), with the handle that came with it: this takes the handle.
     pub fn request(&mut self, rq: Req, msg: &[u8], handle: Option<u64>) {
         // (ahead of the attempt: ending a connection is not a thing an attempt that misses may run again)
-        if let Ok(r) = file::decode_request(msg) {
-            if r.op == op::GETVMO && r.flags & file::getvmo::EXEC != 0 {
-                if let Some(node) = self.link.conn(rq.key).map(|c| c.node) {
-                    self.reap_writers(node);
-                }
+        // (only a connection that may ask for the exec form: READ and EXECUTE)
+        let may_run = pr::READ | pr::EXECUTE;
+        if let Some(node) = self
+            .link
+            .conn(rq.key)
+            .filter(|c| c.rights & may_run == may_run)
+            .map(|c| c.node)
+        {
+            if file::decode_request(msg)
+                .is_ok_and(|r| r.op == op::GETVMO && r.flags & file::getvmo::EXEC != 0)
+            {
+                self.reap_writers(node);
             }
         }
         if let Some(wait) = self.attempt(rq, msg, handle, 0) {

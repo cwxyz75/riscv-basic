@@ -1258,3 +1258,46 @@ fn a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_clos
     vmos.file_unclaim(id, Some(maker));
     vmos.release(&mut mm, &mut jobs, id).unwrap();
 }
+
+/// OD426: a region made through a File is counted in the file's `exec_out` and `write_out` by its **ceiling**, not by what it allows now, which `protect` can raise
+/// without asking the file; each half of a split one keeps it.
+#[test]
+fn a_viewed_region_is_counted_by_what_it_may_be_protected_to() {
+    use kcore::aspace::FileAt;
+    use kcore::object::ObjId;
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 500),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    vmos.reserve_one().unwrap();
+    let id = vmos.create(&mut jobs, 4).id;
+    let mut at = FileAt::NEW;
+    assert!(vmos
+        .set_content_size_step(&mut mm, &mut jobs, id, 4 * PAGE, 1, &mut at)
+        .unwrap());
+    let maker = ObjId::from_words([7, 0]).unwrap();
+    assert_eq!(vmos.file_claim(id, maker, &mut 1), Ok(Some(0)));
+    let vr = vmos.vr(id);
+    let all = pm(true, true, true);
+    a.map_region_max(&mut vmos, BASE, 2, vr, 0, pm(true, false, false), all)
+        .unwrap();
+    assert!(a.set_viewed(&mut vmos, BASE));
+    assert_eq!(vmos.file_counts(id), Some((1, 1, 1)), "read-only now");
+    a.protect_range(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        BASE,
+        PAGE,
+        pm(true, true, false),
+    )
+    .unwrap();
+    assert_eq!(vmos.file_counts(id), Some((2, 2, 2)), "split, one raised");
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, 2 * PAGE)
+        .unwrap();
+    assert_eq!(vmos.file_counts(id), Some((0, 0, 0)));
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
+}

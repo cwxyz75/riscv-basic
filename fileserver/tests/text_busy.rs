@@ -110,8 +110,12 @@ fn a_writer_whose_close_is_not_yet_taken_does_not_refuse() {
     assert_eq!(getvmo(&mut f, x, EXEC).handle, Some(EXEC_HANDLE));
     assert!(f.srv.link.conn(b).is_none());
     // a writer still there among dead ones refuses
-    let live = f.open(f.root, "file", 0, pr::READ | pr::WRITE);
-    assert_eq!(live, Err(st::TEXT_BUSY), "the exec File of above is held");
+    f.srv.backend.exec_live = 0;
+    let dead = f.open(f.root, "file", 0, pr::READ | pr::WRITE).unwrap();
+    let live = f.open(f.root, "file", 0, pr::READ | pr::WRITE).unwrap();
+    f.srv.link.dead.insert(dead);
+    assert_eq!(getvmo(&mut f, x, EXEC).status, st::TEXT_BUSY);
+    assert!(f.srv.link.conn(dead).is_none() && f.srv.link.conn(live).is_some());
 }
 
 #[test]
