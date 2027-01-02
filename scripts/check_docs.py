@@ -1849,6 +1849,60 @@ def may_wait_self_test():
     return 12
 
 
+# Dev-profile optimisation: the OS track is built optimised in the dev profile (root Cargo.toml), crate by crate, and a crate that is added
+# without its `[profile.dev.package.<name>]` entry is built at opt-level 0 with nothing to say so; every program that links it is larger and
+# slower. So each workspace member is either under home/ (opt-level 0 is that track's choice), in this list of crates that only host tools and
+# host tests link, or has an entry that sets opt-level 2.
+OPT_LEVEL_HOST_ONLY = {"doofs-tools", "failalloc", "netsim"}
+
+
+def opt_level_problems(root_toml, manifests):
+    """`manifests`: member directory -> the text of its Cargo.toml."""
+    entries = {}
+    for m in re.finditer(r"^\[profile\.dev\.package\.\"?([\w-]+)\"?\]\n((?:(?!\[).*\n?)*)", root_toml, re.M):
+        entries[m.group(1)] = re.search(r"^opt-level\s*=\s*[23]\s*$", m.group(2), re.M) is not None
+    out = []
+    for member, text in sorted(manifests.items()):
+        name = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text, re.M | re.S)
+        if not name:
+            out.append(f"{member}/Cargo.toml: no package name found")
+        elif not (member.startswith("home/") or name.group(1) in OPT_LEVEL_HOST_ONLY or entries.get(name.group(1))):
+            out.append(f"Cargo.toml: the OS crate {name.group(1)!r} ({member}/) needs `[profile.dev.package.{name.group(1)}]` with `opt-level = 2` "
+                       "(and `debug = 0` if only programs link it); a crate only host code links goes in OPT_LEVEL_HOST_ONLY (scripts/check_docs.py)")
+    return out
+
+
+def workspace_members(root_toml):
+    block = re.search(r"^members\s*=\s*\[(.*?)\]", root_toml, re.M | re.S)
+    return re.findall(r'"([^"]+)"', block.group(1)) if block else []
+
+
+def check_opt_levels():
+    root_toml = read("Cargo.toml")
+    members = workspace_members(root_toml)
+    if not members:
+        return ["Cargo.toml: no workspace members found (scripts/check_docs.py, check_opt_levels)"]
+    return opt_level_problems(root_toml, {m: read(f"{m}/Cargo.toml") for m in members})
+
+
+def opt_level_self_test():
+    crate = lambda n: f'[package]\nname = "{n}"\nversion = "0.1.0"\n'
+    entry = lambda n, lvl=2: f"[profile.dev.package.{n}]\ndebug = 0\nopt-level = {lvl}\n"
+    assert not opt_level_problems(entry("a") + entry("oslibc"), {"a": crate("a"), "libc": crate("oslibc")}), "entries by package name pass"
+    assert not opt_level_problems("", {"home/logo": crate("logo"), "netsim": crate("netsim")}), "home and host-only crates need none"
+    planted = [
+        ("no entry", "", {"a": crate("a")}),
+        ("an entry for the directory, not the package", entry("libc"), {"libc": crate("oslibc")}),
+        ("an entry at opt-level 0", entry("a", 0), {"a": crate("a")}),
+        ("an entry without opt-level, before one that has it", "[profile.dev.package.a]\ndebug = 0\n" + entry("b"), {"a": crate("a")}),
+        ("only a release entry", "[profile.release.package.a]\nopt-level = 2\n", {"a": crate("a")}),
+    ]
+    for what, root_toml, manifests in planted:
+        assert opt_level_problems(root_toml, manifests), f"{what} is refused"
+    assert check_opt_levels() == [], f"the real tree: {check_opt_levels()}"
+    return len(planted)
+
+
 def main():
     problems = []
     for name, phrase, why in STALE:
@@ -1884,7 +1938,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems() + alloc_strict_problems(read("Makefile"))
-    problems += check_tiers() + check_atomics() + check_nofail() + check_windows() + check_section_takes() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths() + check_shell_waits()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_windows() + check_section_takes() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths() + check_shell_waits() + check_opt_levels()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1910,5 +1964,6 @@ if __name__ == "__main__":
         print(f"old-file-paths rule self-test passed ({old_file_paths_self_test()} planted cases)")
         print(f"MAY_WAIT rule self-test passed ({may_wait_self_test()} planted cases)")
         print(f"shell-waits rule self-test passed ({shell_waits_self_test()} planted cases)")
+        print(f"opt-level rule self-test passed ({opt_level_self_test()} planted faults refused)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

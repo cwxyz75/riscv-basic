@@ -148,6 +148,70 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.shell-core]
 opt-level = 2
+# The rest of the OS track's crates (a missing entry is opt-level 0; scripts/check_docs.py refuses one).
+# Those the kernel also links keep their debug info.
+[profile.dev.package.clockmodel]
+opt-level = 2
+[profile.dev.package.dhcp]
+debug = 0
+opt-level = 2
+[profile.dev.package.dns]
+debug = 0
+opt-level = 2
+[profile.dev.package.falloc]
+opt-level = 2
+[profile.dev.package.filelock]
+debug = 0
+opt-level = 2
+[profile.dev.package.fileserver]
+debug = 0
+opt-level = 2
+[profile.dev.package.http1]
+debug = 0
+opt-level = 2
+[profile.dev.package.kfuzz-gen]
+debug = 0
+opt-level = 2
+[profile.dev.package.libsys]
+opt-level = 2
+[profile.dev.package.mapcore]
+debug = 0
+opt-level = 2
+[profile.dev.package.mounts]
+debug = 0
+opt-level = 2
+[profile.dev.package.names]
+opt-level = 2
+[profile.dev.package.pathres]
+debug = 0
+opt-level = 2
+[profile.dev.package.pidtable]
+debug = 0
+opt-level = 2
+[profile.dev.package.pregex]
+debug = 0
+opt-level = 2
+[profile.dev.package.profile]
+debug = 0
+opt-level = 2
+[profile.dev.package.resolve]
+debug = 0
+opt-level = 2
+[profile.dev.package.sigwords]
+debug = 0
+opt-level = 2
+[profile.dev.package.sockshim]
+debug = 0
+opt-level = 2
+[profile.dev.package.stdiocore]
+debug = 0
+opt-level = 2
+[profile.dev.package.supervise]
+debug = 0
+opt-level = 2
+[profile.dev.package.unixshim]
+debug = 0
+opt-level = 2
 
 # The release build (T54). One codegen unit lets the compiler inline across a crate's modules.
 # (No LTO here: the C library crate is `no_builtins` and cannot take part in it. The Makefile turns
