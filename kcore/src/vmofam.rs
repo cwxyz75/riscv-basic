@@ -104,6 +104,13 @@ pub trait MemAccess<M: PhysMem> {
     fn view_alone(&mut self) -> &mut Mm<M> {
         self.mm()
     }
+    /// The frames of the frozen image of the family a region's `key` names (`Vmos::frozen_image`), read with **no lock** (DL10): only a caller that
+    /// holds the address space of a region with a view of the image may ask, whose reference on its VMO keeps the image there. `None`: none is
+    /// told this way, and the fault takes the family's section.
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        let _ = key;
+        None
+    }
     /// Both.
     fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>);
     /// Frames in transit between two families (`pager_supply`'s phases): `delta` frames left a family (positive) or reached one (negative). The
@@ -134,6 +141,9 @@ pub trait MemAccess<M: PhysMem> {
 
 /// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
 impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        (**self).frozen_image(key)
+    }
     fn now_ns(&self) -> u64 {
         (**self).now_ns()
     }
@@ -339,6 +349,9 @@ impl<'a, M: PhysMem> Gapped<'a, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        self.inner.frozen_image(key)
+    }
     fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
         self.inner.hold_nodes()
     }
@@ -394,6 +407,9 @@ impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
+    fn frozen_image(&mut self, _key: u64) -> Option<&[Pfn]> {
+        self.vmos.frozen_image()
+    }
     fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
         &mut self.nodes
     }
@@ -920,6 +936,14 @@ fn new_family_in(
 }
 
 impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        self.fams
+            .fams
+            .iter()
+            .flatten()
+            .find(|f| f.family_key() == key)
+            .and_then(|f| f.frozen_image())
+    }
     fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
         &mut self.nodes
     }

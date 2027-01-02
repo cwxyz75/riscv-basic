@@ -5,9 +5,9 @@
 mod common;
 use common::FakeMem;
 use kcore::aspace::{Access, AddressSpace, ChildMode, VmoRef, Vmos};
-use kcore::frame::FrameDb;
+use kcore::frame::{FrameDb, Pfn};
 use kcore::job::{JobId, Jobs, JobsAt, Limits, SwapAttach};
-use kcore::pagetable::{PageTable, Perms};
+use kcore::pagetable::{PageTable, Perms, PhysMem};
 use kcore::swap::{self, Area, Stage};
 use kcore::vmofam::{MemAccess, Sec, Single};
 use kcore::Mm;
@@ -175,5 +175,168 @@ fn write_out_in_the_gap(through_child: bool) {
     for p in 0..PAGES {
         let pfn = vmos.frame_info(v.id, p).unwrap().0;
         assert_eq!(mm.db.refs(pfn), Some(1), "page {p}: the index alone");
+    }
+}
+
+/// A `Single` that counts the family sections a fault opens, and hands out the store's frozen image as the kernel's family cell does.
+struct Counting<'a> {
+    inner: Single<'a, FakeMem>,
+    sections: u32,
+}
+
+impl<'a> MemAccess<FakeMem> for Counting<'a> {
+    fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, FakeMem> {
+        self.sections += 1;
+        self.inner.fam_keyed(r, key)
+    }
+    fn frozen_image(&mut self, key: u64) -> Option<&[Pfn]> {
+        self.inner.frozen_image(key)
+    }
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, FakeMem> {
+        self.inner.family_of(r)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, abi::status::Status> {
+        self.inner.uids(n)
+    }
+    fn fresh(&mut self) -> Result<Sec<'_, FakeMem>, abi::status::Status> {
+        self.inner.fresh()
+    }
+    fn jobs(&mut self) -> &Jobs {
+        self.inner.jobs()
+    }
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        self.inner.ledger()
+    }
+    fn end(&mut self) {
+        self.inner.end()
+    }
+    fn mm(&mut self) -> &mut Mm<FakeMem> {
+        self.inner.mm()
+    }
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<FakeMem>) {
+        self.inner.jobs_mm()
+    }
+    fn transit(&mut self, delta: i64) {
+        self.inner.transit(delta)
+    }
+    fn notices(&mut self) -> Option<Sec<'_, FakeMem>> {
+        self.inner.notices()
+    }
+    fn reclaimable(&mut self) -> Option<Sec<'_, FakeMem>> {
+        self.inner.reclaimable()
+    }
+    fn swappable(&mut self) -> Option<Sec<'_, FakeMem>> {
+        self.inner.swappable()
+    }
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
+}
+
+/// Pages of the image test's root: more than one fault-around window.
+const IMAGE: u64 = 40;
+/// The child shows the image from this page of it, for this many pages.
+const AT: u64 = 3;
+const SHOWN: u64 = 30;
+
+/// What every read fault of a root's and a child's regions leaves in the page table, and the sections those faults opened; with the image made
+/// (`freeze`) or without, which is the locked path: the independent answer.
+fn faults_of(freeze: bool, order: &[u64]) -> (Vec<Option<u64>>, u32) {
+    use abi::vmo_seals::{GROW, SEAL, SHRINK, WRITE};
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 2000),
+        mem: FakeMem::default(),
+    };
+    let total = mm.db.free_count();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_n(3).unwrap();
+    let root = vmos
+        .create_in(&mut jobs, IMAGE, job, vmos.host_uids(1))
+        .unwrap();
+    for p in 0..IMAGE {
+        vmos.write(&mut mm, &mut jobs, root.id, p * PAGE, &[p as u8 + 1])
+            .unwrap();
+    }
+    vmos.seal(root.id, SEAL | WRITE | SHRINK | GROW).unwrap();
+    if freeze {
+        vmos.freeze_image(&mut mm, root.id).unwrap();
+    }
+    let uids = vmos.host_uids(2);
+    let child = vmos
+        .child_prepare_as(
+            &mut jobs,
+            root.id,
+            AT,
+            SHOWN,
+            job,
+            ChildMode::Private,
+            false,
+            uids,
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, child.id, root.id, AT, SHOWN, ChildMode::Private);
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let text = Perms {
+        read: true,
+        write: false,
+        exec: true,
+        user: true,
+    };
+    let far = BASE + 0x100_0000;
+    a.map_region(&mut vmos, BASE, IMAGE, root, 0, text).unwrap();
+    a.map_region(&mut vmos, far, SHOWN, child, 0, text).unwrap();
+    let mut acc = Counting {
+        inner: Single::new(&mut mm, &mut vmos, &mut jobs),
+        sections: 0,
+    };
+    for &p in order {
+        for (base, pages) in [(BASE, IMAGE), (far, SHOWN)] {
+            if p < pages {
+                a.handle_fault_flushed_in(&mut acc, base + p * PAGE, Access::Exec, &mut |_| {})
+                    .unwrap();
+            }
+        }
+    }
+    let sections = acc.sections;
+    drop(acc);
+    let mut seen = Vec::new();
+    for (base, pages) in [(BASE, IMAGE), (far, SHOWN)] {
+        for p in 0..pages {
+            let t = a.table().translate(&mm, base + p * PAGE);
+            seen.push(t.map(|t| {
+                // (each entry holds a reference, beside the index's and the image's pin)
+                assert!(mm.db.refs(t.pfn).unwrap() >= 2);
+                // (PIN1: a frame of the image is never a write-out's to take)
+                assert_eq!(mm.db.pins(t.pfn), Some(u32::from(freeze)));
+                mm.mem.read_u64(t.pfn << 12) & 0xff
+            }));
+        }
+    }
+    a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
+    a.unmap_region(&mut mm, &mut vmos, &mut jobs, far).unwrap();
+    vmos.release(&mut mm, &mut jobs, child.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, root.id).unwrap();
+    vmos.drain_all(&mut mm, &mut jobs);
+    assert!(
+        vmos.frozen_image().is_none(),
+        "the image goes with its root"
+    );
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(mm.db.free_count(), total, "every frame back, no pin left");
+    (seen, sections)
+}
+
+/// DL10: a fault on a frozen image, through the root or through a child that shows part of it, opens no family section, and maps what the
+/// locked path maps, neighbours and all.
+#[test]
+fn a_fault_on_a_frozen_image_opens_no_section_and_maps_what_the_locked_path_maps() {
+    for order in [&[0u64][..], &[17, 2], &[29, 39, 0, 16], &[35, 31, 5]] {
+        let (want, locked) = faults_of(false, order);
+        let (got, free) = faults_of(true, order);
+        assert_eq!(got, want, "faults at {order:?}");
+        assert!(locked > 0, "the locked path takes the family's section");
+        assert_eq!(free, 0, "no section for a fault on the image: {order:?}");
     }
 }

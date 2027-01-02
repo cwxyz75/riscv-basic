@@ -20,6 +20,8 @@ use crate::vmofam::Sec;
 use crate::Mm;
 use falloc::Reserved;
 
+mod frozen;
+pub use frozen::{FrozenImage, FrozenView};
 mod file;
 mod payer;
 pub use file::{FileAt, FileRec, Hold, Look, Put, StreamRemoved};
@@ -2654,6 +2656,8 @@ pub(crate) static HOST_UIDS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 /// All memory objects, by id.
 #[derive(Default)]
 pub struct Vmos {
+    /// The frames of the family's frozen root, if it has one (DL10, `frozen.rs`): the boot image's.
+    image: Option<crate::fbox::FBox<FrozenImage>>,
     /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is not valid again until its generation wraps (a store of every VMO: 2^32 reuses of one slot; a family's: VID2), and no holder takes it for another VMO (the uid). A slab, not a `BTreeMap`,
     /// because creating a VMO must be able to report that it has no memory (KT9): `reserve_one` makes the room, and `create` then cannot fail.
     slots: SlotTable,
@@ -5734,18 +5738,25 @@ impl Vmos {
         let (mask, _) = Self::root_frames(p, at, out);
         // (STR3, STR24, as `found_past_end` judges the climb's answer for a fault-around, which is always through a File: the end of the file is that of
         // the pager's node, else of the child if a File was made from it, else of the parent's File)
-        let end = if p.has_pager() {
-            p.file_end().saturating_sub(at)
-        } else if v.fbits & FB_FILED != 0 {
-            v.file_end().saturating_sub(first)
-        } else if p.fbits & FB_FILED != 0 {
-            p.file_end().saturating_sub(at)
-        } else {
-            u64::MAX
-        };
+        let end = Self::shown_clip(v, p, offset).saturating_sub(first);
         // (past what the child inherits its pages read as zeros: no frame of the parent's)
         let room = end.min(v.inherit.saturating_sub(first));
         Some((mask & Self::low_pages(room), 0))
+    }
+
+    /// (STR3, STR24, as `found_past_end` judges the climb's answer for a fault-around, which is always through a File) The first page of a child `v`
+    /// that only shows `p` from its page `offset` that is past the end of the file: that of the pager's node, else of the child if a File was made
+    /// from it, else of the parent's File; `u64::MAX` with no file.
+    fn shown_clip(v: &Vmo, p: &Vmo, offset: u64) -> u64 {
+        if p.has_pager() {
+            p.file_end().saturating_sub(offset)
+        } else if v.fbits & FB_FILED != 0 {
+            v.file_end()
+        } else if p.fbits & FB_FILED != 0 {
+            p.file_end().saturating_sub(offset)
+        } else {
+            u64::MAX
+        }
     }
 
     /// Are the bytes VMO `id` shows fixed for good, in frames `window_lookup` can name: its own, sealed against writes and shrinking, with no parent and no
@@ -9392,6 +9403,7 @@ impl Vmos {
         }
         self.pager_vmo_left(slot_i);
         self.file_released(slot_i);
+        self.image_released(mm, cur);
         if self.live == 0 {
             self.free_zero(mm);
         }
@@ -12626,8 +12638,8 @@ pub const REGION_ENTRIES_BYTES: u64 =
         crate::fmap::entry_bytes(core::mem::size_of::<((u64, u64), MapRef)>()),
     );
 
-/// A region's permissions in a byte (read 1, write 2, execute 4, user 8): two of them and the region's flags are what keeps a `Region` from growing a word (it is 64 bytes since VID1: the VMO is a `VmoRef`, 16, where it was a
-/// bare id, so `REGION_ENTRIES_BYTES` is 664, where it was 408: measured, the size class of a chunk of its map moved).
+/// A region's permissions in a byte (read 1, write 2, execute 4, user 8): two of them and the region's flags are what keeps a `Region` from growing a word (it is 72 bytes: since VID1 the VMO is a `VmoRef`, 16, where it was a
+/// bare id, and since DL10 it keeps its `FrozenView`, 8; `REGION_ENTRIES_BYTES` is 664: measured, the size class of a chunk of its map is VID1's).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PermBits(u8);
 
@@ -12650,8 +12662,8 @@ impl PermBits {
     }
 }
 
-// (a region holds its VMO's `VmoRef`, id and uid (OD415), so it is 64 bytes, not the 56 it was, and `REGION_RECORD_BYTES` follows from the types: 408 to 664, the size class of a chunk of its map moved)
-const _: () = assert!(core::mem::size_of::<Region>() <= 64);
+// (a region holds its VMO's `VmoRef`, id and uid (OD415), and its view of a frozen image (DL10), so it is 72 bytes, not the 56 it was, and `REGION_RECORD_BYTES` follows from the types)
+const _: () = assert!(core::mem::size_of::<Region>() <= 72);
 // (a VMO is 384 bytes since STR18, 376 before: every VMO has a content size (`content`, `modified_ns`, `content_gen`, the FILE flag), which used to live in the file record that most VMOs never had; `leaf_floor` and the two `hidden_*_paid` counts are four bytes each (`Cnt`) to pay for most of it, so that the slot the table builds in a frame of its own stays under the stack-frame bound (KT13: 512 bytes, 504 before); `out_file` and the `Option<Link>` niche made room for the file a private copy is counted in, T390; `record_bytes` holds the charge, which the slot does not change: `VMO_RECORD_BYTES` is the same)
 const _: () = assert!(core::mem::size_of::<Vmo>() <= 384);
 
@@ -12687,6 +12699,8 @@ struct Region {
     held: u32,
     /// What kind of mapping this is (`Shape`): a LARGE VMO's (T318), a grow-down one (KLIM4). In a byte of its own so that the record does not grow a word.
     shape: Shape,
+    /// Where the mapping lies in its family's frozen image, if it maps one (DL10): what its faults read with no family lock.
+    frozen: FrozenView,
 }
 
 impl Region {
@@ -13394,6 +13408,35 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         // (the region holds a reference on its VMO until it goes: L15)
         vmos.retain(vmo.id).map_err(|_| RegionError::NoSuchVmo)?;
+        self.insert_new(
+            vmos,
+            start,
+            pages,
+            (vmo, koid, vmo_page),
+            (perms, max_perms),
+        );
+        self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
+                                                         // (the room is there: `maps_reserve` above made it, and `vmos` is `&mut` to here, with nothing between that touches this VMO's list)
+        vmos.maps_insert(
+            vmo.id,
+            (self.owner, start),
+            MapRef::of(pages, vmo_page, perms.write, perms.exec),
+            self.meter,
+        )
+        .reserved();
+        Ok(())
+    }
+
+    /// `map_region_obj`'s entry in the map of regions, whose room is reserved. A frame of its own (KT13).
+    #[inline(never)]
+    fn insert_new(
+        &mut self,
+        vmos: &Vmos,
+        start: u64,
+        pages: u64,
+        (vmo, koid, vmo_page): (VmoRef, u64, u64),
+        (perms, max_perms): (Perms, Perms),
+    ) {
         self.regions
             .insert_reserved(
                 start,
@@ -13409,19 +13452,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     fam: vmos.family_key(),
                     held: 0,
                     shape: Shape::of(vmos.is_large(vmo.id), false, perms.write),
+                    frozen: vmos.frozen_view(vmo.id),
                 },
             )
             .reserved();
-        self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
-                                                         // (the room is there: `maps_reserve` above made it, and `vmos` is `&mut` to here, with nothing between that touches this VMO's list)
-        vmos.maps_insert(
-            vmo.id,
-            (self.owner, start),
-            MapRef::of(pages, vmo_page, perms.write, perms.exec),
-            self.meter,
-        )
-        .reserved();
-        Ok(())
     }
 
     /// The checks of `map_region_obj` that look at the space: a range a live REPLACE reserves is not mapped into (NR6: the caller waits for the REPLACE's end and is
@@ -14027,6 +14061,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let mut growsdown = false;
         let mut written = false;
         let mut viewed = false;
+        let mut frozen = FrozenView::NONE;
         if let Some(low) = self.regions.get_mut(&start) {
             low.pages = lower_pages;
             low.gen = lower_gen;
@@ -14034,6 +14069,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             growsdown = low.shape.grows(); // (and grows as the lower half does)
             written = low.shape.written(); // (and has been written as the lower half has)
             viewed = low.shape.viewed(); // (and was made from a view as the lower half was: STR7, counted by its own entry)
+            frozen = low.frozen; // (and reads the image where the lower half does)
         }
         self.regions
             .insert_reserved(
@@ -14052,6 +14088,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     shape: Shape::new(vmos.is_large(vmo.id), growsdown)
                         .with_written(written)
                         .with_viewed(viewed),
+                    frozen,
                 },
             )
             .reserved();
@@ -15010,6 +15047,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 x.pages += y.pages;
                 x.gen = gen;
                 x.shape = x.shape.with_written(y.shape.written());
+                x.frozen = x.frozen.joined(y.frozen);
                 s.vmos.maps_set_pages(y.vmo.id, (self.owner, cur), x.pages);
             }
             s.vmos.maps_remove(y.vmo.id, (self.owner, next));
@@ -15629,6 +15667,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     fam,
                     held: 0,
                     shape: Shape::of(large, false, perms.write),
+                    frozen: vmos.frozen_view(vmo.id),
                 },
             )
             .reserved();
@@ -15945,6 +15984,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<MappedPages, FaultError> {
         // (a grow-down plan is kept between the rounds of one fault only)
         self.grow_plan.clear();
+        // (DL10: a fault on a frozen image needs no family's section)
+        if let Some(r) = self.fault_frozen(mem, va, access, around) {
+            return r;
+        }
         self.look_before_lock(mem, va, around);
         loop {
             match self.flushed_round(mem, va, access, flush, (&mut *rs, &mut *around)) {

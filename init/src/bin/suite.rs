@@ -74525,6 +74525,13 @@ fn boot_family_takes_per_spawn() -> Outcome {
             }
         }
         ensure!(sum > 0, "no take of the boot image's family was counted");
+        // (a program's text and read-only data are the boot image's frozen frames: a fault on them takes no lock of its family)
+        let limit = rt::abi::syscall::LIMIT as u64;
+        ensure_eq!(
+            stat(479, limit + 2) + stat(479, limit + 3),
+            0,
+            "page faults took the boot image's family's lock"
+        );
     }
     // (four threads at once: how often the lock is found held)
     for (i, (name, image, _)) in programs.iter().enumerate() {
