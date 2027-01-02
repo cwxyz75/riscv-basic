@@ -46,49 +46,27 @@ const HELP: &str =
 enum Obj {
     PipeR(u64),
     PipeW(u64),
-    FileR {
-        data: Vec<u8>,
-        pos: usize,
-    },
-    FileW {
-        path: String,
-        /// The working directory `path` was given in, at the open: a `cd` afterwards does not move the file.
-        dir: Vec<u8>,
-        buf: Vec<u8>,
-        append: bool,
-        /// A program writes it through a socket the shell drains (`pumps_out`): the file is stored when that ends.
-        piped: bool,
-    },
+    File(OpenFile),
 }
 
-/// A program's standard output redirected to a file: the shell holds the read end of a socket the program writes to and stores
-/// what arrives when the program (every writer) is gone (UV8 follow-up, T126 item 2).
-struct PumpOut {
-    rd: u64,
-    path: String,
-    /// The working directory `path` was given in.
-    dir: Vec<u8>,
+/// A redirection's file, open (OT4, OD498; S4-SPEC, amendment 2026-12-30 (seventh), item 2). A program started with it gets a connection of its own and the same
+/// stream; the shell's own code reads and writes it here.
+struct OpenFile {
+    f: Fs,
+    /// The absolute path it was opened by.
+    path: Vec<u8>,
+    read: bool,
+    write: bool,
     append: bool,
-    /// Part of it is in the file: what follows is added to it.
-    stored: bool,
-    buf: Vec<u8>,
-}
-
-/// A program's standard input from a file: the shell feeds the write end of a socket and closes it at the end of the data.
-struct PumpIn {
-    wr: u64,
-    data: Vec<u8>,
-    pos: usize,
+    /// The offset of a file with no stream (a file with one has the stream's).
+    pos: u64,
 }
 
 /// The machine, as `ish` sees it.
 struct Os {
-    /// The one port the shell waits on for its whole life (QDEF1): every spawn channel, signal channel, descendant, started program and pump is bound to it
+    /// The one port the shell waits on for its whole life (QDEF1): every spawn channel, signal channel, descendant and started program is bound to it
     /// once, under its own key.
     port: u64,
-    pumps_out: BTreeMap<u32, PumpOut>,
-    pumps_in: BTreeMap<u32, PumpIn>,
-    next_pump: u32,
     /// The buffer a spawn request is read into (`proto::spawn::MAX_BYTES`, made once).
     broker_buf: Vec<u8>,
     tty: u64,
@@ -246,7 +224,7 @@ fn drop_stdio(stdio: Stdio) {
     }
 }
 
-/// The keys of what the shell watches on its one port (QDEF1): the top four bits say what, the low 32 are the pid (or the pump's number). Each object is bound
+/// The keys of what the shell watches on its one port (QDEF1): the top four bits say what, the low 32 are the pid. Each object is bound
 /// once, when it is made, and unbound when it goes; `KEY_WAIT` is the one-shot binding of what a caller waits for.
 const KEY_SHIFT: u32 = 60;
 const KEY_WAIT: u64 = 1 << KEY_SHIFT;
@@ -260,9 +238,6 @@ const KEY_SIG: u64 = 3 << KEY_SHIFT;
 const KEY_DESC: u64 = 4 << KEY_SHIFT;
 /// A program the shell started (TERMINATED, once): what it leaves running is its chain's no more.
 const KEY_PROC: u64 = 5 << KEY_SHIFT;
-/// An output pump's socket (READABLE, PEER_CLOSED), and an input pump's (WRITABLE, PEER_CLOSED).
-const KEY_PUMP_OUT: u64 = 6 << KEY_SHIFT;
-const KEY_PUMP_IN: u64 = 7 << KEY_SHIFT;
 /// The read request that reads a pending spawn request's strings (READABLE, `ONESHOT`): `advance` the broker's `PendingSpawn` (AVR5).
 const KEY_TASK: u64 = 8 << KEY_SHIFT;
 /// The terminal's control channel, bound for the shell's life: its news (`ctl::owner`) and its events wake whatever the shell waits in.
@@ -622,6 +597,15 @@ fn close_all(hs: &[u64]) {
 /// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
 const ABI_MISMATCH_MSG: &str =
     "program was built for another ABI than this system's, or has no ABI note";
+
+/// A read or a write of a redirection's file failed, for the shell's own code.
+fn file_failed(path: &[u8], e: rt::fs::FsError) -> HostError {
+    HostError::Other(format!(
+        "{}: error {}",
+        String::from_utf8_lossy(path),
+        e.status()
+    ))
+}
 
 fn host_err(e: impl Into<i32>) -> HostError {
     let e = e.into();
@@ -1531,8 +1515,6 @@ impl Os {
                 }
             }
             KEY_CTL => self.collect_ctl(),
-            KEY_PUMP_OUT => self.service_pump_out(id),
-            KEY_PUMP_IN => self.service_pump_in(id),
             _ => {}
         }
     }
@@ -2000,8 +1982,8 @@ impl Os {
         }
     }
 
-    /// Sleep until something the shell serves happens: one of `extra`, a program's end, stop or going on, a spawn request, a pump's
-    /// stream, the terminal's news, or `deadline`; what is ready is served.
+    /// Sleep until something the shell serves happens: one of `extra`, a program's end, stop or going on, a spawn request, the
+    /// terminal's news, or `deadline`; what is ready is served.
     fn idle(&mut self, extra: &[(u64, u32)], deadline: u64) {
         let mut bound = 0;
         for (i, &(h, mask)) in extra.iter().enumerate() {
@@ -2062,8 +2044,6 @@ impl Os {
                     *h,
                     Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
                 ),
-                Obj::FileW { .. } if !input => return self.pump_out(s.0),
-                Obj::FileR { .. } if input => return self.pump_in(s.0),
                 _ => return None,
             },
         };
@@ -2071,9 +2051,9 @@ impl Os {
     }
 
     /// What a program the shell starts itself is given (OT3, OD498; S4-SPEC, amendment 2026-12-30 (seventh)): a descriptor bundle of its
-    /// standard streams, the terminal marked as the terminal, and the working directory (its path from the root, and a duplicate of the
-    /// connection `cwd`). One stream at both 1 and 2 (`>[2=1]`) is one description. Each stream is also given by its role, beside the
-    /// bundle, until the roles are withdrawn (OT6). What is pushed to `forward` is the caller's to close; on an error the rest is closed here.
+    /// standard streams, the terminal marked as the terminal, a redirection as the open file itself, and the working directory (its path from the root, and a duplicate of the
+    /// connection `cwd`). One stream at both 1 and 2 (`>[2=1]`) is one description. Each pipe's end or terminal is also given by its
+    /// role, beside the bundle, until the roles are withdrawn (OT6); no role can carry a file. What is pushed to `forward` is the caller's to close; on an error the rest is closed here.
     fn hand_over(
         &mut self,
         io: ProcIo,
@@ -2082,61 +2062,63 @@ impl Os {
         forward: &mut Vec<u64>,
     ) -> Result<(), HostError> {
         let streams = [io.stdin, io.stdout, io.stderr];
-        let mut std: [Option<rt::bundle::Stream>; 3] = [None; 3];
-        let close_std = |std: &[Option<rt::bundle::Stream>; 3]| {
-            // (one handle at two places is closed once)
-            for (i, s) in std.iter().enumerate() {
-                if let Some(s) = s {
-                    if !std[..i].iter().flatten().any(|e| e.handle == s.handle) {
-                        sys::handle_close(s.handle);
-                    }
-                }
-            }
-        };
+        // (the paths the file records name: the records borrow them)
+        let paths = streams.map(|s| match self.objs.get(&s.0) {
+            Some(Obj::File(o)) => o.path.clone(),
+            _ => Vec::new(),
+        });
+        let mut std: [Option<rt::bundle::Std<'_>>; 3] = [None; 3];
         for i in 0..3 {
             let s = streams[i];
-            let one = if i == 2 && s == streams[1] {
-                std[1]
-            } else {
+            let file = matches!(self.objs.get(&s.0), Some(Obj::File(_)));
+            // (one file at several places is one description; a pipe or the terminal only at 1 and 2)
+            let one = match (0..i).find(|&j| streams[j] == s && (file || (i == 2 && j == 1))) {
+                Some(j) => Ok(std[j]),
+                None if file => self.file_for_program(s.0, &paths[i]).map(Some),
                 // (0 to 2 are the shell's own streams, which are its terminal)
-                self.forward_stream(s, i == 0)
-                    .map(|handle| rt::bundle::Stream {
+                None => match self.forward_stream(s, i == 0) {
+                    Some(handle) => Ok(Some(rt::bundle::Std::Stream(rt::bundle::Stream {
                         handle,
                         tty: s.0 < 3,
-                    })
+                    }))),
+                    None => {
+                        let which = if i == 0 { "input" } else { "output" };
+                        Err(HostError::Other(format!(
+                            "this {which} cannot be given to a program"
+                        )))
+                    }
+                },
             };
-            let Some(one) = one else {
-                close_std(&std);
-                let which = if i == 0 { "input" } else { "output" };
-                return Err(HostError::Other(format!(
-                    "this {which} cannot be given to a program"
-                )));
-            };
-            std[i] = Some(one);
+            match one {
+                Ok(one) => std[i] = one,
+                Err(e) => {
+                    rt::bundle::close_std(&std);
+                    return Err(e);
+                }
+            }
         }
         let no_room = |what: &str| refused(what, Status::NoMemory.code());
-        for (s, role) in std
-            .iter()
-            .flatten()
-            .zip([Role::Stdin, Role::Stdout, Role::Stderr])
-        {
+        for (s, role) in std.iter().zip([Role::Stdin, Role::Stdout, Role::Stderr]) {
+            let Some(rt::bundle::Std::Stream(s)) = s else {
+                continue;
+            };
             let Some(h) = dup(s.handle, Rights::SAME.0) else {
-                close_std(&std);
+                rt::bundle::close_std(&std);
                 return Err(no_room("the program's standard streams"));
             };
             let at = forward.len() as u32;
             forward.push(h);
             if startup.push_role(role, at).is_err() {
-                close_std(&std);
+                rt::bundle::close_std(&std);
                 return Err(no_room("the program's roles"));
             }
         }
         let Some(cwd) = dup(cwd, Rights::SAME.0) else {
-            close_std(&std);
+            rt::bundle::close_std(&std);
             return Err(no_room("the working directory for the program"));
         };
         // (the handles are the bundle's from here: closed there on an error)
-        let b = rt::bundle::standard(std, Some((path, cwd)))
+        let b = rt::bundle::given(std, Some((path, cwd)))
             .map_err(|_| no_room("the program's descriptors"))?;
         let at = forward.len() as u32;
         forward.push(b);
@@ -2146,204 +2128,131 @@ impl Os {
         Ok(())
     }
 
-    /// A redirected output file for a program: a socket pair, the write end for the program, the read end drained by the shell.
-    fn pump_out(&mut self, id: u32) -> Option<u64> {
-        let s = sys::socket_create();
-        if s.status != 0 {
-            return None;
+    /// What a program is given of the open file `id`: a connection of its own (what it asks of the server is answered to it) and the stream, whose offset and
+    /// append mode the two share.
+    fn file_for_program<'a>(
+        &mut self,
+        id: u32,
+        path: &'a [u8],
+    ) -> Result<rt::bundle::Std<'a>, HostError> {
+        let what = "the redirected file for the program";
+        let Some(Obj::File(o)) = self.objs.get_mut(&id) else {
+            return Err(no_memory());
+        };
+        let want = if o.read { rights::READ } else { 0 } | if o.write { rights::WRITE } else { 0 };
+        let conn =
+            o.f.clone_conn_bare(want)
+                .map_err(|e| refused(what, e.status()))?;
+        let mut stream = 0;
+        if o.f.stream != 0 {
+            let Some(h) = dup(o.f.stream, Rights::SAME.0) else {
+                conn.close();
+                return Err(refused(what, Status::NoMemory.code()));
+            };
+            stream = h;
         }
-        let (rd, wr) = (s.a1 as u64, s.a2 as u64);
-        let fwd = dup(
-            wr,
-            Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
-        );
-        let mine = dup(rd, Rights::READ.0 | Rights::WAIT.0);
-        close_all(&[rd, wr]);
-        let (fwd, mine) = (fwd?, mine?);
-        let n = self.next_pump;
-        let Some(Obj::FileW {
+        Ok(rt::bundle::Std::File(fdbundle::FileEnd {
+            conn: conn.ch,
+            stream,
+            read: o.read,
+            write: o.write,
+            append: o.append,
+            off: o.pos,
             path,
-            dir,
+        }))
+    }
+
+    /// Open `path` for a redirection: where the shell may open it by name, and in a file server's own answer. `/tmp` is the shell's own scratch directory (the parent
+    /// of the programs' private ones) and `/dev` the device server's, not parts of the image. **A file opened for writing is in the programs' account** (the
+    /// connection the programs' are made from), `/tmp` included: a program writes through it, and nothing a program does may take the shell's own room (OD191).
+    /// OD495: wherever the file system lets it be written, as for a program; the server refuses a read-only place.
+    fn open_file(&mut self, path: &str, mode: OpenMode) -> Result<OpenFile, HostError> {
+        let write = !matches!(mode, OpenMode::Read);
+        let append = matches!(mode, OpenMode::Append);
+        self.reached(path, write)?;
+        let rel = self.rel_path(path)?;
+        let device = rel.strip_prefix(b"dev/");
+        let fl = match mode {
+            OpenMode::Read => 0,
+            OpenMode::Write => flags::CREATE | flags::TRUNCATE,
+            // (`>>` is the stream's APPEND mode: each write lands at the end)
+            OpenMode::Append => flags::CREATE | flags::APPEND,
+        };
+        let scratch = rel.strip_prefix(b"tmp/");
+        let (dir, under) = match (device, scratch) {
+            (Some(under), _) => (self.dev.as_mut(), under),
+            (None, _) if write && self.full_root.is_some() => (self.full_root.as_mut(), &rel[..]),
+            (None, Some(under)) => (self.tmp.as_mut(), under),
+            (None, None) if write => (None, &rel[..]),
+            (None, None) => (Some(&mut self.root), &rel[..]),
+        };
+        let Some(dir) = dir else {
+            return Err(HostError::Denied);
+        };
+        let want = if write { rights::WRITE } else { rights::READ };
+        let mut f = dir.open(under, fl, want).map_err(|e| {
+            if e.status() == Status::AccessDenied.code() {
+                HostError::Denied
+            } else {
+                host_err(e)
+            }
+        })?;
+        // (a directory opens for reading and has no stream: it is no input)
+        if f.stream == 0 && !write && f.fstat().is_ok_and(|s| s.is_dir) {
+            f.close();
+            return Err(HostError::Other(String::from("is a directory")));
+        }
+        Ok(OpenFile {
+            f,
+            path: [&b"/"[..], &rel].concat(),
+            read: !write,
+            write,
             append,
-            piped,
-            ..
-        }) = self.objs.get_mut(&id)
-        else {
-            close_all(&[fwd, mine]);
-            return None;
-        };
-        let out = PumpOut {
-            rd: mine,
-            path: path.clone(),
-            dir: dir.clone(),
-            append: *append,
-            stored: false,
-            buf: Vec::new(),
-        };
-        // (no room to watch the pump: the file is not redirected)
-        if sys::port_bind(
-            self.port,
-            mine,
-            signals::READABLE | signals::PEER_CLOSED,
-            KEY_PUMP_OUT | u64::from(n),
-        )
-        .status
-            != 0
-        {
-            close_all(&[fwd, mine]);
-            return None;
-        }
-        *piped = true;
-        self.next_pump += 1;
-        self.pumps_out.insert(n, out);
-        Some(fwd)
+            pos: 0,
+        })
     }
 
-    /// A redirected input file for a program: a socket pair, the read end for the program, the write end fed by the shell.
-    fn pump_in(&mut self, id: u32) -> Option<u64> {
-        let s = sys::socket_create();
-        if s.status != 0 {
-            return None;
+    /// The shell's own code reads the open file `id` (a builtin, a shell function or a stream stage with `<`).
+    fn file_read(&mut self, id: u32, buf: &mut [u8]) -> Result<usize, HostError> {
+        // (a device may answer for ever: a Ctrl-C between two reads ends the input)
+        self.poll_ctl();
+        if self.interrupt {
+            return Ok(0);
         }
-        let (rd, wr) = (s.a1 as u64, s.a2 as u64);
-        let fwd = dup(
-            rd,
-            Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
-        );
-        let mine = dup(wr, Rights::WRITE.0 | Rights::WAIT.0);
-        close_all(&[rd, wr]);
-        let (fwd, mine) = (fwd?, mine?);
-        let Some(Obj::FileR { data, pos }) = self.objs.get_mut(&id) else {
-            close_all(&[fwd, mine]);
-            return None;
+        let Some(Obj::File(o)) = self.objs.get_mut(&id) else {
+            return Err(HostError::Other(String::from("not readable")));
         };
-        let n = self.next_pump;
-        if sys::port_bind(
-            self.port,
-            mine,
-            signals::WRITABLE | signals::PEER_CLOSED,
-            KEY_PUMP_IN | u64::from(n),
-        )
-        .status
-            != 0
-        {
-            close_all(&[fwd, mine]);
-            return None;
-        }
-        let rest = data[(*pos).min(data.len())..].to_vec();
-        *pos = data.len();
-        self.next_pump += 1;
-        self.pumps_in.insert(
-            n,
-            PumpIn {
-                wr: mine,
-                data: rest,
-                pos: 0,
-            },
-        );
-        Some(fwd)
-    }
-
-    /// Move what a program has written to its redirected file, and store the file when its writers are all gone. Never blocks.
-    fn service_pump_out(&mut self, n: u32) {
-        let Some(p) = self.pumps_out.get_mut(&n) else {
-            return;
-        };
-        let mut ended = false;
-        loop {
-            let mut buf = [0u8; 4096];
-            let r = sys::socket_read(p.rd, buf.as_mut_ptr(), buf.len());
-            match r.status() {
-                Some(Status::Ok) if r.a1 > 0 => p.buf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) => break,
-                _ => {
-                    ended = true;
-                    break;
-                }
-            }
-        }
-        if ended {
-            if let Some(mut p) = self.pumps_out.remove(&n) {
-                sys::handle_close(p.rd);
-                self.store_pump(&mut p);
-            }
-        }
-    }
-
-    /// A program has ended: what has arrived of the redirected output is stored now, and what a writer it left behind sends later
-    /// is added when that one closes (or the shell ends). Nothing is waited for.
-    fn settle_pumps(&mut self) {
-        self.service_pumps();
-        for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
-            if let Some(mut p) = self.pumps_out.remove(&n) {
-                if self.store_pump(&mut p) {
-                    self.pumps_out.insert(n, p);
-                } else {
-                    // (said once: what writes on finds nobody reading)
-                    sys::handle_close(p.rd);
-                }
-            }
-        }
-    }
-
-    /// Put what a pump holds into its file. `false`: it could not be, which has been said; nothing is tried again (part of it may
-    /// be in).
-    fn store_pump(&mut self, p: &mut PumpOut) -> bool {
-        // (nothing to add: a file removed since is not made again)
-        if p.stored && p.buf.is_empty() {
-            return true;
-        }
-        core::mem::swap(&mut self.cwd_path, &mut p.dir);
-        let done = self.store(&p.path, &p.buf, p.append);
-        core::mem::swap(&mut self.cwd_path, &mut p.dir);
-        if let Err(e) = &done {
-            self.say(format!("sh: {}: {}\r\n", p.path, e.message()).as_bytes());
+        let r = if o.f.stream != 0 {
+            o.f.read_next(buf)
         } else {
-            (p.stored, p.append) = (true, true);
-            p.buf.clear();
-        }
-        done.is_ok()
-    }
-
-    /// Feed the program that reads a file; the pump ends with the data (or the reader).
-    fn service_pump_in(&mut self, n: u32) {
-        let Some(p) = self.pumps_in.get_mut(&n) else {
-            return;
+            o.f.read(o.pos, buf.len()).map(|v| {
+                let n = v.len().min(buf.len());
+                buf[..n].copy_from_slice(&v[..n]);
+                o.pos += n as u64;
+                n
+            })
         };
-        let mut done = false;
-        while p.pos < p.data.len() {
-            let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
-            match r.status() {
-                Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
-                Some(Status::ShouldWait) => break,
-                _ => {
-                    done = true; // the program stopped reading
-                    break;
-                }
-            }
-        }
-        if done || p.pos >= p.data.len() {
-            if let Some(p) = self.pumps_in.remove(&n) {
-                sys::handle_close(p.wr);
-            }
-        }
+        r.map_err(|e| file_failed(&o.path, e))
     }
 
-    /// Every pump once (a program has ended and its output is wanted now, not when the pump's own packet comes round).
-    fn service_pumps(&mut self) {
-        for n in self.pumps_out.keys().copied().collect::<Vec<_>>() {
-            self.service_pump_out(n);
-        }
-        for n in self.pumps_in.keys().copied().collect::<Vec<_>>() {
-            self.service_pump_in(n);
-        }
-    }
-
-    /// Store a redirected file; a failure is said on the terminal (the command has already run).
-    fn store_reporting(&mut self, path: &str, bytes: &[u8], append: bool) {
-        if let Err(e) = self.store(path, bytes, append) {
-            self.say(format!("sh: {path}: {}\r\n", e.message()).as_bytes());
-        }
+    /// And writes it: what the server refuses is the command's error, here and now.
+    fn file_write(&mut self, id: u32, bytes: &[u8]) -> Result<(), HostError> {
+        let Some(Obj::File(o)) = self.objs.get_mut(&id) else {
+            return Err(HostError::Other(String::from("not writable")));
+        };
+        let r = if o.f.stream != 0 {
+            o.f.write_next(bytes)
+        } else {
+            // (no stream: the end is what the server says it is)
+            let at = if o.append {
+                o.f.size().unwrap_or(o.pos)
+            } else {
+                o.pos
+            };
+            o.f.write_all(at, bytes)
+                .map(|()| o.pos = at + bytes.len() as u64)
+        };
+        r.map_err(|e| file_failed(&o.path, e))
     }
 
     /// The path as a root-relative path (no leading slash), resolved lexically against the working directory.
@@ -3425,7 +3334,6 @@ impl Host for Os {
             };
             self.idle_on_job(now);
         };
-        self.settle_pumps();
         self.procs.remove(&pid.0);
         self.forget_stop(pid.0);
         self.reap(pid.0, h)
@@ -3435,7 +3343,6 @@ impl Host for Os {
         self.serve();
         self.poll_ctl();
         let h = self.ended(pid.0)?;
-        self.settle_pumps();
         self.procs.remove(&pid.0);
         self.forget_stop(pid.0);
         Some(self.reap(pid.0, h))
@@ -3485,7 +3392,6 @@ impl Host for Os {
                 return WaitOutcome::Done(-1);
             }
             if let Some(h) = self.ended(pid.0) {
-                self.settle_pumps();
                 self.procs.remove(&pid.0);
                 self.forget_stop(pid.0);
                 let code = self.reap(pid.0, h);
@@ -3562,12 +3468,7 @@ impl Host for Os {
             0 => self.tty,
             _ => match self.objs.get_mut(&s.0) {
                 Some(Obj::PipeR(h)) => *h,
-                Some(Obj::FileR { data, pos }) => {
-                    let n = buf.len().min(data.len() - *pos);
-                    buf[..n].copy_from_slice(&data[*pos..*pos + n]);
-                    *pos += n;
-                    return Ok(n);
-                }
+                Some(Obj::File(_)) => return self.file_read(s.0, buf),
                 _ => return Err(HostError::Other(String::from("not readable"))),
             },
         };
@@ -3673,10 +3574,7 @@ impl Host for Os {
             1 | 2 => self.tty,
             _ => match self.objs.get_mut(&s.0) {
                 Some(Obj::PipeW(h)) => *h,
-                Some(Obj::FileW { buf, .. }) => {
-                    buf.extend_from_slice(bytes);
-                    return Ok(());
-                }
+                Some(Obj::File(_)) => return self.file_write(s.0, bytes),
                 _ => return Err(HostError::Other(String::from("not writable"))),
             },
         };
@@ -3712,40 +3610,14 @@ impl Host for Os {
             Some(Obj::PipeR(h) | Obj::PipeW(h)) => {
                 sys::handle_close(h);
             }
-            // (a file a program writes is stored when its pump ends, not here)
-            Some(Obj::FileW {
-                path,
-                mut dir,
-                buf,
-                append,
-                piped: false,
-            }) => {
-                core::mem::swap(&mut self.cwd_path, &mut dir);
-                self.store_reporting(&path, &buf, append);
-                core::mem::swap(&mut self.cwd_path, &mut dir);
-            }
-            _ => {}
+            Some(Obj::File(o)) => o.f.close(),
+            None => {}
         }
     }
 
     fn open(&mut self, path: &str, mode: OpenMode) -> Result<Stream, HostError> {
-        match mode {
-            OpenMode::Read => {
-                let data = self.read_file(path)?;
-                Ok(self.add_obj(Obj::FileR { data, pos: 0 }))
-            }
-            // (checked at the open: the bytes are stored later, perhaps when the block has ended)
-            OpenMode::Write | OpenMode::Append => {
-                self.reached(path, true)?;
-                Ok(self.add_obj(Obj::FileW {
-                    path: String::from(path),
-                    dir: self.cwd_path.clone(),
-                    buf: Vec::new(),
-                    append: matches!(mode, OpenMode::Append),
-                    piped: false,
-                }))
-            }
-        }
+        let o = self.open_file(path, mode)?;
+        Ok(self.add_obj(Obj::File(o)))
     }
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
@@ -3765,8 +3637,15 @@ impl Host for Os {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), HostError> {
-        self.reached(path, true)?;
-        self.store(path, bytes, false)
+        let mut o = self.open_file(path, OpenMode::Write)?;
+        // (a file with no stream is written by message)
+        let r = if o.f.stream != 0 {
+            o.f.write_next(bytes)
+        } else {
+            o.f.write_all(0, bytes)
+        };
+        o.f.close();
+        r.map_err(host_err)
     }
 
     fn glob(&mut self, pattern: &str) -> Vec<String> {
@@ -4128,7 +4007,6 @@ impl Host for Os {
     }
 
     fn halt(&mut self) {
-        self.settle_pumps();
         // ask init to end the session, then wait to be stopped
         if sys::channel_write(self.init_ch, b"halt".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
             // (the session is stopped, this shell with it, or whoever was asked lets go of the channel)
@@ -4347,43 +4225,6 @@ impl Os {
         }
         self.mem_conn(accts, rel, want).map_err(map)
     }
-
-    /// Write a file (create or truncate; or append).
-    fn store(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), HostError> {
-        let rel = self.rel_path(path)?;
-        // (`>>`: the stream a server that stores by stream sends has APPEND from the open, so the end is found by the write that lands there, in one call; a server that
-        // sends none is asked for the length and written to)
-        let fl = if append {
-            flags::CREATE | flags::APPEND
-        } else {
-            flags::CREATE | flags::TRUNCATE
-        };
-        // (OD495: wherever the file system lets it be written, as for a program. `/tmp` is written through the shell's own connection, in
-        // its own account; the rest through the one the programs' connections are made from. The server refuses a read-only place)
-        let (dir, under) = match rel.strip_prefix(b"tmp/") {
-            Some(under) => (self.tmp.as_mut(), under),
-            None => (self.full_root.as_mut(), &rel[..]),
-        };
-        let Some(dir) = dir else {
-            return Err(HostError::Denied);
-        };
-        let mut f = dir.open(under, fl, rights::WRITE).map_err(|e| {
-            if e.status() == Status::AccessDenied.code() {
-                HostError::Denied
-            } else {
-                host_err(e)
-            }
-        })?;
-        // (a stream with APPEND ignores the offset)
-        let r = if append && f.stream == 0 {
-            // (no stream: the end is the server's size now)
-            f.size().and_then(|end| f.write_all(end, bytes))
-        } else {
-            f.write_all(0, bytes)
-        };
-        f.close();
-        r.map_err(host_err)
-    }
 }
 
 #[no_mangle]
@@ -4451,9 +4292,6 @@ pub fn app_main() -> i32 {
     }
     let os = Os {
         port,
-        pumps_out: BTreeMap::new(),
-        pumps_in: BTreeMap::new(),
-        next_pump: 0,
         broker_buf: Vec::new(),
         tty,
         root,
@@ -4531,9 +4369,7 @@ pub fn app_main() -> i32 {
     sh.name = String::from("sh");
     if !sh.host.interactive {
         // not on a terminal: the standard messages, no prompt, no echo
-        let code = ish::repl::run_batch(&mut sh);
-        sh.host.settle_pumps();
-        return code;
+        return ish::repl::run_batch(&mut sh);
     }
     sh.legacy = true;
     sh.help = String::from(HELP);
@@ -4541,7 +4377,5 @@ pub fn app_main() -> i32 {
     // it, and the switch to raw mode discards what that editor holds: the first characters of the first command were lost, `sh: o: not found` for `echo release`)
     sh.host.go_raw();
     sh.host.say(BANNER);
-    let code = ish::repl::run_interactive(&mut sh);
-    sh.host.settle_pumps();
-    code
+    ish::repl::run_interactive(&mut sh)
 }

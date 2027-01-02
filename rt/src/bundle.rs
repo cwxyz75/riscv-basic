@@ -3,7 +3,7 @@
 //! the records from its descriptor table) and for a program without that table; [`standard`] is that program's common case.
 
 use abi::rights::Rights;
-use fdbundle::{End, Message, Way, Writer};
+use fdbundle::{End, FileEnd, Given, Message, Way, Writer};
 
 use crate::sys;
 
@@ -93,32 +93,66 @@ fn way(s: Stream) -> Way {
     }
 }
 
+/// What [`given`] is given at one of descriptors 0, 1 and 2: a pipe's end or the terminal, or an open file.
+#[derive(Clone, Copy, Debug)]
+pub enum Std<'a> {
+    Stream(Stream),
+    /// See [`fdbundle::FileEnd`].
+    File(FileEnd<'a>),
+}
+
+impl Std<'_> {
+    fn handles(&self) -> [u64; 2] {
+        match self {
+            Std::Stream(s) => [s.handle, 0],
+            Std::File(f) => [f.conn, f.stream],
+        }
+    }
+}
+
 /// A bundle of descriptors 0, 1 and 2 (`None`: nothing there, and the program started has a dead end) and the working directory (its path from the root and its
 /// connection). Streams that name the same handle are one description at each of their numbers (`2>&1`). **Every handle given is this function's**: the bundle's on
 /// `Ok`, closed on an error.
 pub fn standard(std: [Option<Stream>; 3], cwd: Option<(&[u8], u64)>) -> Result<u64, Error> {
+    given(std.map(|s| s.map(Std::Stream)), cwd)
+}
+
+/// [`standard`], where a descriptor may also be an open file (a redirection).
+pub fn given(std: [Option<Std<'_>>; 3], cwd: Option<(&[u8], u64)>) -> Result<u64, Error> {
     let ends = std.map(|s| {
-        s.map(|s| End {
-            handle: s.handle,
-            way: way(s),
-            tty: s.tty,
+        s.map(|s| match s {
+            Std::Stream(s) => Given::End(End {
+                handle: s.handle,
+                way: way(s),
+                tty: s.tty,
+            }),
+            Std::File(f) => Given::File(f),
         })
     });
     let mut w = Writer::new();
-    match w.standard(&ends, cwd).and_then(|()| w.finish()) {
+    match w.given(&ends, cwd).and_then(|()| w.finish()) {
         Ok(msgs) => seal(&msgs),
         Err(_) => {
-            for (i, s) in std.iter().enumerate() {
-                if let Some(s) = s {
-                    if !std[..i].iter().flatten().any(|e| e.handle == s.handle) {
-                        sys::handle_close(s.handle);
-                    }
-                }
-            }
+            close_std(&std);
             if let Some((_, h)) = cwd {
                 sys::handle_close(h);
             }
             Err(Error::Records)
+        }
+    }
+}
+
+/// Close what `std` holds, once for a description at more than one place.
+pub fn close_std(std: &[Option<Std<'_>>; 3]) {
+    for (i, s) in std.iter().enumerate() {
+        let Some(s) = s else { continue };
+        let mine = s.handles();
+        if !std[..i].iter().flatten().any(|e| e.handles() == mine) {
+            for h in mine {
+                if h != 0 {
+                    sys::handle_close(h);
+                }
+            }
         }
     }
 }

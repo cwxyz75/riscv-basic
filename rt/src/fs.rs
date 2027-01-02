@@ -915,6 +915,45 @@ impl Fs {
         }
     }
 
+    /// Read at the stream's own offset, which every holder of the stream shares, and move it: how much (0: the end). Only for a file with a stream.
+    pub fn read_next(&mut self, out: &mut [u8]) -> Result<usize, FsError> {
+        let n = counted(rpc::stream_xfer(
+            self.stream,
+            false,
+            out.as_mut_ptr(),
+            out.len(),
+            abi::stream::AT_SEEK,
+        ))?;
+        Ok(n.min(out.len()))
+    }
+
+    /// Write all of `data` at the stream's own offset (at the end, if the stream has APPEND) and move it. Only for a file with a stream.
+    pub fn write_next(&mut self, mut data: &[u8]) -> Result<(), FsError> {
+        let mut room = Room::new();
+        while !data.is_empty() {
+            let r = rpc::stream_xfer(
+                self.stream,
+                true,
+                data.as_ptr() as *mut u8,
+                data.len(),
+                abi::stream::AT_SEEK,
+            );
+            if r.status == 0 {
+                if r.a1 == 0 || r.a1 > data.len() {
+                    return Err(FsError::Status(file::status::IO_ERROR));
+                }
+                data = &data[r.a1..];
+                room = Room::new();
+                continue;
+            }
+            let at = abi::stream::AT_SEEK;
+            if !room.after(self.ch, self.stream, r.status, r.a2, at, data.len())? {
+                return Err(FsError::Status(r.status));
+            }
+        }
+        Ok(())
+    }
+
     pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if self.stream != 0 {
             if data.is_empty() {

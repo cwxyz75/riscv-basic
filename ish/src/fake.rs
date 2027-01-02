@@ -179,6 +179,12 @@ impl FakeHost {
         self.objs.len() - 3
     }
 
+    /// Redirections' files still open (the shell closes them once the command has started).
+    pub fn open_files(&self) -> usize {
+        let file = |o: &&Obj| matches!(o, Obj::FileRead { .. } | Obj::FileWrite(_) | Obj::Null);
+        self.objs.values().filter(file).count()
+    }
+
     fn alloc(&mut self, o: Obj) -> Stream {
         let id = self.next;
         self.next += 1;
