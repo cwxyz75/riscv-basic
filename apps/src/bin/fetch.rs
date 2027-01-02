@@ -10,28 +10,18 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
 use alloc::format;
 use alloc::vec::Vec;
 use http1::{parse_response_head, ResponseError};
-use resolve::{resolve, ResolveError};
+use os::LookupError;
 use rngcore::sha256::Sha256;
-use rt::fs::Fs;
-use rt::net::{Net, NetError};
-use rt::sys;
 
-fn parse_addr_port(s: &[u8]) -> Option<([u8; 4], u16)> {
-    let t = core::str::from_utf8(s).ok()?;
-    let (a, p) = t.rsplit_once(':')?;
-    let mut out = [0u8; 4];
-    let mut parts = a.split('.');
-    for o in &mut out {
-        *o = parts.next()?.parse().ok()?;
-    }
-    parts.next().is_none().then_some((out, p.parse().ok()?))
-}
+const EAGAIN: i32 = 11;
+const EACCES: i32 = 13;
+const ENETDOWN: i32 = 100;
 
 fn hex(d: &[u8; 32]) -> Vec<u8> {
     d.iter()
@@ -44,17 +34,23 @@ fn hex(d: &[u8; 32]) -> Vec<u8> {
         .collect()
 }
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
+/// What is left until `overall`, in ms.
+fn left(overall: u64) -> u64 {
+    overall.saturating_sub(os::millis())
+}
+
+/// The network is not in the program's view, or is down.
+fn no_network(e: os::Error) -> bool {
+    matches!(e.0, EACCES | ENETDOWN)
+}
+
+fn run(argv: os::Args) -> i32 {
     let (mut want_sha, mut secs, mut dns, mut url) = (false, 30u64, None, None);
-    let mut args = p.args().iter();
+    let mut args = common::operands(argv).into_iter();
     while let Some(a) = args.next() {
-        match a.as_slice() {
+        match a {
             b"--sha256" => want_sha = true,
             b"-m" => {
                 secs = args
@@ -63,19 +59,20 @@ fn run() -> i32 {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(30)
             }
-            b"--dns" => dns = args.next().and_then(|a| parse_addr_port(a)),
+            b"--dns" => dns = args.next(),
             _ => url = Some(a),
         }
     }
     let Some(url) = url else {
-        let _ = p.complain(
+        let _ = common::complain(
+            argv,
             b"",
             "usage: fetch [--sha256] [-m SECONDS] [--dns ADDR:PORT] http://host[:port]/path",
         );
         return 2;
     };
     let Some(rest) = url.strip_prefix(b"http://") else {
-        let _ = p.complain(url, "only http:// URLs are supported");
+        let _ = common::complain(argv, url, "only http:// URLs are supported");
         return 2;
     };
     let (hostport, path) = match rest.iter().position(|&c| c == b'/') {
@@ -93,40 +90,42 @@ fn run() -> i32 {
         None => (hostport, 80),
     };
     if host.is_empty() || port == 0 {
-        let _ = p.complain(url, "bad URL");
+        let _ = common::complain(argv, url, "bad URL");
         return 2;
     }
-    let overall = sys::clock_get() + secs * 1000;
-    let Some(svc) = p.env.namespace(b"/svc") else {
-        let _ = p.complain(b"", "no /svc in this program's view");
-        return 9;
+    let overall = os::millis().saturating_add(secs.saturating_mul(1000));
+    // the library's resolver: the server of `--dns`, and a name's lookup bounded as the whole fetch is, at 10 s at most
+    let options = format!("timeout:{} attempts:1", secs.clamp(1, 10));
+    if os::set_var(b"RES_OPTIONS", options.as_bytes()).is_err()
+        || dns.is_some_and(|d| os::set_var(b"RESOLVER", d).is_err())
+    {
+        let _ = common::out(b"fetch: no memory\n");
+        return 3;
+    }
+    let unreachable = || {
+        let _ = common::complain(argv, b"", "cannot reach the network service");
+        9
     };
-    let mut fs = Fs::new(svc);
-    let net = match Net::connect(&mut fs, b"net") {
-        Ok(n) => n,
-        Err(_) => {
-            let _ = p.complain(b"", "cannot reach the network service");
-            return 9;
-        }
-    };
-    let addr = match resolve(&net, host, dns, overall.min(sys::clock_get() + 10_000)) {
+    let addr = match os::lookup(host, port) {
         Ok(a) => a,
+        Err(LookupError::System(e)) if no_network(e) => return unreachable(),
         Err(e) => {
-            let _ = p.out(
+            let _ = common::out(
                 format!(
                     "fetch: cannot resolve {}: {e:?}\n",
                     core::str::from_utf8(host).unwrap_or("?")
                 )
                 .as_bytes(),
             );
-            return if e == ResolveError::Timeout { 7 } else { 3 };
+            return if e == LookupError::TimedOut { 7 } else { 3 };
         }
     };
-    let s = match net.connect_stream(addr, port, 0, 0, 0, overall) {
+    let s = match os::Socket::connect_to(addr, Some(left(overall))) {
         Ok(s) => s,
+        Err(e) if no_network(e) => return unreachable(),
         Err(e) => {
-            let _ = p.out(format!("fetch: cannot connect: {e:?}\n").as_bytes());
-            return if e == NetError::TimedOut { 7 } else { 4 };
+            let _ = common::out(format!("fetch: cannot connect: {e}\n").as_bytes());
+            return if e.0 == EAGAIN { 7 } else { 4 };
         }
     };
     let mut req = Vec::new();
@@ -135,10 +134,14 @@ fn run() -> i32 {
     req.extend_from_slice(b" HTTP/1.0\r\nHost: ");
     req.extend_from_slice(hostport);
     req.extend_from_slice(b"\r\nUser-Agent: riscv-os-fetch\r\nAccept: */*\r\n\r\n");
-    if s.write_all(&req, overall).is_err() {
-        let _ = p.out(b"fetch: the request could not be sent\n");
+    if s.set_write_timeout(left(overall)).is_err() || s.send_all(&req).is_err() {
+        let _ = common::out(b"fetch: the request could not be sent\n");
         return 6;
     }
+    let read = |tmp: &mut [u8]| {
+        s.set_read_timeout(left(overall))?;
+        s.stream().read(tmp)
+    };
     // the head
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -146,20 +149,20 @@ fn run() -> i32 {
         match parse_response_head(&buf) {
             Ok(h) => break h,
             Err(ResponseError::Bad) => {
-                let _ = p.out(b"fetch: a bad response head\n");
+                let _ = common::out(b"fetch: a bad response head\n");
                 return 8;
             }
             Err(ResponseError::Incomplete) => {}
         }
-        match s.read(&mut tmp, overall) {
+        match read(&mut tmp) {
             Ok(0) => {
-                let _ = p.out(b"fetch: the connection ended before the response head\n");
+                let _ = common::out(b"fetch: the connection ended before the response head\n");
                 return 6;
             }
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(NetError::TimedOut) => return 7,
+            Err(os::Error(EAGAIN)) => return 7,
             Err(_) => {
-                let _ = p.out(b"fetch: the connection was reset\n");
+                let _ = common::out(b"fetch: the connection was reset\n");
                 return 6;
             }
         }
@@ -180,7 +183,7 @@ fn run() -> i32 {
                 break;
             }
         }
-        match s.read(&mut tmp, overall) {
+        match read(&mut tmp) {
             Ok(0) => {
                 if head.content_length.is_some() {
                     exit = 6; // fewer bytes than announced
@@ -188,7 +191,7 @@ fn run() -> i32 {
                 break;
             }
             Ok(n) => take(&tmp[..n], &mut bytes, &mut sha),
-            Err(NetError::TimedOut) => {
+            Err(os::Error(EAGAIN)) => {
                 exit = 7;
                 break;
             }
@@ -217,7 +220,7 @@ fn run() -> i32 {
         });
     }
     line.push(b'\n');
-    let _ = p.out(&line);
+    let _ = common::out(&line);
     if exit != 0 {
         return exit;
     }

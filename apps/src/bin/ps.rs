@@ -5,37 +5,33 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
 use alloc::vec::Vec;
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
-    let Ok(entries) = p.read_dir(b"/proc") else {
-        return match p.complain(b"/proc", "not found") {
+fn run(args: os::Args) -> i32 {
+    let Ok(entries) = common::read_dir(b"/proc") else {
+        return match common::complain(args, b"/proc", "not found") {
             Ok(()) => 1,
             Err(c) => c,
         };
     };
     let mut pids: Vec<u32> = entries
         .iter()
-        .filter(|(_, is_dir, ..)| *is_dir)
+        .filter(|(_, is_dir, _)| *is_dir)
         .filter_map(|(name, ..)| core::str::from_utf8(name).ok()?.parse().ok())
         .collect();
     pids.sort_unstable();
     let mut out: Vec<u8> = b"PID STATE COMMAND\n".to_vec();
     for pid in pids {
         // (a process that went away between the listing and the read is not shown)
-        let Ok(stat) = p.read_file(alloc::format!("/proc/{pid}/stat").as_bytes()) else {
+        let Ok(stat) = common::read_file(alloc::format!("/proc/{pid}/stat").as_bytes()) else {
             continue;
         };
-        let Ok(cmd) = p.read_file(alloc::format!("/proc/{pid}/cmdline").as_bytes()) else {
+        let Ok(cmd) = common::read_file(alloc::format!("/proc/{pid}/cmdline").as_bytes()) else {
             continue;
         };
         let state = stat
@@ -64,7 +60,7 @@ fn run() -> i32 {
         }
         out.push(b'\n');
     }
-    match p.out(&out) {
+    match common::out(&out) {
         Ok(()) => 0,
         Err(c) => c,
     }

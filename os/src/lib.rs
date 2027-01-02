@@ -12,7 +12,11 @@ pub mod pure;
 #[cfg(target_os = "riscv-os")]
 pub mod ffi;
 #[cfg(target_os = "riscv-os")]
+mod net;
+#[cfg(target_os = "riscv-os")]
 mod sys;
+#[cfg(target_os = "riscv-os")]
+pub use net::*;
 #[cfg(target_os = "riscv-os")]
 pub use sys::*;
 

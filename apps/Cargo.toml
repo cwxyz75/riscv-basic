@@ -2,10 +2,16 @@
 name = "apps"
 version = "0.1.0"
 edition = "2021"
-description = "OS track (DL6): the programs written on the `os` crate, which depend on it alone"
+description = "OS track (DL6, DL8): the programs written on the `os` crate, which depend on it and on pure crates"
 
+# (`scripts/check_os.py`: none of these reaches `rt`, `proto`, `svc`, `oslibc` or `libsys`)
 [dependencies]
 os = { path = "../os" }
+falloc = { path = "../falloc" }
+http1 = { path = "../http1" }
+rngcore = { path = "../rngcore" }
+basic = { path = "../home/basic" }
+basic-script = { path = "../home/basic-script" }
 
 [features]
 # Every program is static until DL8; a build with `--no-default-features` is dynamic (`libos.so` its interpreter).

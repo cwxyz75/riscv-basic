@@ -70,6 +70,11 @@ pub static SVC: AtomicU64 = AtomicU64::new(0);
 /// The process's connection to the stack (null: not open). A call reads it with no lock; a published `Net` is never freed, so the
 /// reference stays good, and a dead one only has its handle closed (a restart of the stack costs a process a few bytes).
 static NET: AtomicPtr<Net> = AtomicPtr::new(core::ptr::null_mut());
+/// The connection to `/svc/net-priv`, the authority to bind a port below 1024 (S9-SPEC 7.1): opened at the first such bind, by a program whose view has the name.
+static NET_PRIV: AtomicPtr<Net> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The first port that is not privileged.
+const PRIVILEGED_BELOW: u16 = 1024;
 
 const NEVER: u64 = u64::MAX;
 
@@ -89,8 +94,8 @@ fn failn(e: c_int) -> isize {
 
 /// The process's connection to `/svc/net`, opened on first use. `EACCES` if the program has no such name. Threads that find
 /// none open one each, the first to publish wins and the others close theirs.
-fn net_connection() -> Result<&'static Net, c_int> {
-    let p = NET.load(Ordering::Acquire);
+fn net_connection(slot: &'static AtomicPtr<Net>, name: &[u8]) -> Result<&'static Net, c_int> {
+    let p = slot.load(Ordering::Acquire);
     if !p.is_null() {
         // SAFETY: a published `Net` is never freed (`NET`).
         return Ok(unsafe { &*p });
@@ -100,10 +105,10 @@ fn net_connection() -> Result<&'static Net, c_int> {
         return Err(EACCES);
     }
     let mut svc = Fs::new(h);
-    match Net::connect(&mut svc, b"net") {
+    match Net::connect(&mut svc, name) {
         Ok(n) => {
             let n = Box::into_raw(Box::new(n));
-            match NET.compare_exchange(
+            match slot.compare_exchange(
                 core::ptr::null_mut(),
                 n,
                 Ordering::AcqRel,
@@ -126,14 +131,32 @@ fn net_connection() -> Result<&'static Net, c_int> {
 
 /// Run `f` with the process's connection to the stack.
 fn with_net<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> {
-    let net = net_connection()?;
+    call_on(&NET, net_connection(&NET, b"net")?, f)
+}
+
+/// [`with_net`] for a call that opens `port`: a port below 1024 is asked of `/svc/net-priv` if the view has it (the stack refuses it on `/svc/net`,
+/// `EACCES`).
+fn with_net_for<R>(port: u16, f: impl FnOnce(&Net) -> Result<R, NetError>) -> Result<R, c_int> {
+    if port != 0 && port < PRIVILEGED_BELOW {
+        if let Ok(net) = net_connection(&NET_PRIV, b"net-priv") {
+            return call_on(&NET_PRIV, net, f);
+        }
+    }
+    with_net(f)
+}
+
+fn call_on<R>(
+    slot: &'static AtomicPtr<Net>,
+    net: &'static Net,
+    f: impl FnOnce(&Net) -> Result<R, NetError>,
+) -> Result<R, c_int> {
     match f(net) {
         Ok(r) => Ok(r),
         Err(e) => {
             // the stack died: the next call opens a new connection (one thread of those that saw it closes this one)
             if e == NetError::Closed
                 && net.is_gone()
-                && NET
+                && slot
                     .compare_exchange(
                         core::ptr::from_ref(net).cast_mut(),
                         core::ptr::null_mut(),
@@ -157,10 +180,12 @@ pub(crate) fn with_net_pub<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Re
 /// An `exec` that waits for the program it started has let go of its descriptors (the sockets are closed, with the stack told as a close tells it):
 /// the connection to the stack goes too, closed and not freed (a call another thread is inside holds a reference; a later socket opens a new one).
 pub(crate) fn release_for_exec() {
-    let net = NET.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !net.is_null() {
-        // SAFETY: a published `Net` is never freed.
-        unsafe { &*net }.hang_up();
+    for slot in [&NET, &NET_PRIV] {
+        let net = slot.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !net.is_null() {
+            // SAFETY: a published `Net` is never freed.
+            unsafe { &*net }.hang_up();
+        }
     }
 }
 
@@ -771,7 +796,7 @@ pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int
     }
     if !sock.stream {
         // a UDP socket opens its endpoint now
-        match with_net(|n| n.open_udp(port, 0, NEVER)) {
+        match with_net_for(port, |n| n.open_udp(port, 0, NEVER)) {
             Ok(ep) => {
                 sock.shared.lock().bound = Some((a, ep.port));
                 sock.publish(Some(Arc::new(Ep::Udp(ep))));
@@ -1008,7 +1033,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     // Linux: a backlog of 0 or less is 1, and a larger one than `net.core.somaxconn` is clamped to it. The connections wait in the
     // stack's accept queue, and `accept` is a call that takes one.
     let n = (backlog.max(1) as usize).min(proto::net::limits::SOMAXCONN as usize);
-    let made = with_net(|net| {
+    let made = with_net_for(port, |net| {
         net.listen_stream_with(
             port,
             n,

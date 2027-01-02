@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use falloc::FVec;
 
 use crate::ffi;
-use crate::pure::{c_string, no_memory, port_string, ExitStatus};
+use crate::pure::{c_string, no_memory, ExitStatus};
 
 const EINTR: i32 = 4;
 const EIO: i32 = 5;
@@ -16,16 +16,17 @@ const O_RDWR: c_int = 2;
 const O_CREAT: c_int = 0x40;
 const O_TRUNC: c_int = 0x200;
 const O_CLOEXEC: c_int = 0o2000000;
-const SOCK_CLOEXEC: c_int = 0o2000000;
 const F_DUPFD_CLOEXEC: c_int = 1030;
-const EAGAIN: i32 = 11;
-const ENOMEM: i32 = 12;
-const EAI_AGAIN: c_int = -3;
-const EAI_MEMORY: c_int = -10;
-const EAI_SYSTEM: c_int = -11;
+const O_NONBLOCK: c_int = 0o4000;
+const O_NOFOLLOW_ANY: c_int = 0x20000000;
+const CLOCK_MONOTONIC: c_int = 1;
+const RLIMIT_NOFILE: c_int = 7;
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFSOCK: u32 = 0o140000;
 const SEEK_SET: c_int = 0;
-const AF_UNIX: c_int = 1;
-const SOCK_STREAM: c_int = 1;
 
 /// A failed call: its `errno`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +40,12 @@ impl fmt::Display for Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-fn errno() -> Error {
+pub(crate) fn errno() -> Error {
     // SAFETY: the calling thread's `errno`, which lives as long as the thread.
     Error(unsafe { *ffi::__errno_location() })
 }
 
-fn check(n: c_int) -> Result<c_int> {
+pub(crate) fn check(n: c_int) -> Result<c_int> {
     if n < 0 {
         Err(errno())
     } else {
@@ -52,11 +53,11 @@ fn check(n: c_int) -> Result<c_int> {
     }
 }
 
-fn path(p: &[u8]) -> Result<FVec<u8>> {
+pub(crate) fn path(p: &[u8]) -> Result<FVec<u8>> {
     c_string(p).map_err(Error)
 }
 
-fn nomem(e: falloc::NoMemory) -> Error {
+pub(crate) fn nomem(e: falloc::NoMemory) -> Error {
     Error(no_memory(e))
 }
 
@@ -112,7 +113,7 @@ pub fn var(name: &[u8]) -> Result<Option<FVec<u8>>> {
 
 /// A descriptor of the program's one table, not closed by this type; one borrowed from a [`File`] or a [`Socket`] lives no longer than it.
 #[derive(Debug, Clone, Copy)]
-pub struct Stream<'a>(c_int, PhantomData<&'a ()>);
+pub struct Stream<'a>(pub(crate) c_int, pub(crate) PhantomData<&'a ()>);
 
 /// Descriptor 0.
 pub fn stdin() -> Stream<'static> {
@@ -191,7 +192,7 @@ impl fmt::Write for Stream<'_> {
 
 /// A descriptor this value owns, closed when dropped.
 #[derive(Debug)]
-struct Owned(c_int);
+pub(crate) struct Owned(pub(crate) c_int);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -232,6 +233,29 @@ impl File {
         Stream((self.0).0, PhantomData)
     }
 
+    /// For reading, refusing a symbolic link **anywhere** in the path (`ELOOP`), and never waiting for the other end of a FIFO: a server's open of a file below
+    /// a directory it serves, which a link cannot lead out of.
+    pub fn open_confined(name: &[u8]) -> Result<File> {
+        Self::open_with(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY)
+    }
+
+    /// `fstat(2)`.
+    pub fn metadata(&self) -> Result<Metadata> {
+        // SAFETY: an all-zero `struct stat` is valid, and there is room for one.
+        let mut st: ffi::Stat = unsafe { core::mem::zeroed() };
+        // SAFETY: as above.
+        check(unsafe { ffi::fstat((self.0).0, &mut st) })?;
+        Ok(Metadata::from(&st))
+    }
+
+    /// `pread(2)`: from offset `off`; 0 is the end of the file.
+    pub fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
+        let off = c_long::try_from(off).map_err(|_| Error(crate::pure::EINVAL))?;
+        // SAFETY: `buf` is writable for its length.
+        let n = unsafe { ffi::pread((self.0).0, buf.as_mut_ptr().cast(), buf.len(), off) };
+        usize::try_from(n).map_err(|_| errno())
+    }
+
     /// Set the offset from the start.
     pub fn seek(&self, to: u64) -> Result<()> {
         let to = c_long::try_from(to).map_err(|_| Error(crate::pure::EINVAL))?;
@@ -243,88 +267,160 @@ impl File {
     }
 }
 
+/// What `stat` says of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    /// The type and the permission bits (`st_mode`).
+    pub mode: u32,
+    pub size: u64,
+}
+
+impl Metadata {
+    fn from(st: &ffi::Stat) -> Metadata {
+        Metadata {
+            mode: st.st_mode,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.mode & S_IFMT == S_IFDIR
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode & S_IFMT == S_IFREG
+    }
+
+    pub fn is_link(&self) -> bool {
+        self.mode & S_IFMT == S_IFLNK
+    }
+
+    pub fn is_socket(&self) -> bool {
+        self.mode & S_IFMT == S_IFSOCK
+    }
+}
+
+/// `lstat(2)`: a link is described itself.
+pub fn symlink_metadata(name: &[u8]) -> Result<Metadata> {
+    let p = path(name)?;
+    // SAFETY: an all-zero `struct stat` is valid.
+    let mut st: ffi::Stat = unsafe { core::mem::zeroed() };
+    // SAFETY: `p` is a NUL-terminated string and there is room for the answer.
+    check(unsafe { ffi::lstat(p.as_ptr().cast::<c_char>(), &mut st) })?;
+    Ok(Metadata::from(&st))
+}
+
+/// `readlink(2)`: the target of the link.
+pub fn read_link(name: &[u8]) -> Result<FVec<u8>> {
+    let p = path(name)?;
+    let mut buf = FVec::new();
+    buf.try_resize(PATH_MAX, 0).map_err(nomem)?;
+    // SAFETY: `p` is a NUL-terminated string, `buf` writable for its length.
+    let n = unsafe {
+        ffi::readlink(
+            p.as_ptr().cast::<c_char>(),
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+        )
+    };
+    buf.truncate(usize::try_from(n).map_err(|_| errno())?);
+    Ok(buf)
+}
+
+const PATH_MAX: usize = 4096;
+
+/// A directory being read (`opendir`, `readdir`, `closedir`).
+#[derive(Debug)]
+pub struct Dir(core::ptr::NonNull<c_void>);
+
+/// One entry of a [`Dir`]. `.` and `..` are not among them.
+#[derive(Debug)]
+pub struct DirEntry<'a> {
+    pub name: &'a [u8],
+    pub is_dir: bool,
+    pub is_link: bool,
+}
+
+const DT_DIR: u8 = 4;
+const DT_LNK: u8 = 10;
+
+impl Dir {
+    pub fn open(name: &[u8]) -> Result<Dir> {
+        let p = path(name)?;
+        // SAFETY: `p` is a NUL-terminated string.
+        let d = unsafe { ffi::opendir(p.as_ptr().cast::<c_char>()) };
+        core::ptr::NonNull::new(d).map(Dir).ok_or_else(errno)
+    }
+
+    /// The next entry; `None` at the end.
+    pub fn next_entry(&mut self) -> Option<DirEntry<'_>> {
+        loop {
+            // SAFETY: this value's own open directory.
+            let e = unsafe { ffi::readdir(self.0.as_ptr()).as_ref() }?;
+            let n = e
+                .d_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(e.d_name.len());
+            let name = &e.d_name[..n];
+            if name != b"." && name != b".." {
+                return Some(DirEntry {
+                    name,
+                    is_dir: e.d_type == DT_DIR,
+                    is_link: e.d_type == DT_LNK,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // SAFETY: this value's own directory, closed once.
+        unsafe { ffi::closedir(self.0.as_ptr()) };
+    }
+}
+
+/// Sleep for `ms` milliseconds (`usleep`). A signal ends it early.
+pub fn sleep_ms(ms: u32) {
+    // SAFETY: a call on a number.
+    unsafe { ffi::usleep(ms.saturating_mul(1000)) };
+}
+
+/// Milliseconds on the monotonic clock.
+pub fn millis() -> u64 {
+    let mut ts = ffi::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: room for the time.
+    unsafe { ffi::clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1000
+        + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1_000_000
+}
+
+/// `setenv(name, value, 1)`.
+pub fn set_var(name: &[u8], value: &[u8]) -> Result<()> {
+    let (name, value) = (path(name)?, path(value)?);
+    // SAFETY: two NUL-terminated strings, copied by the call.
+    check(unsafe { ffi::setenv(name.as_ptr().cast(), value.as_ptr().cast(), 1) }).map(drop)
+}
+
+/// Raise the soft limit of the descriptor table to the hard one, as a server that holds many connections does.
+pub fn raise_descriptor_limit() -> Result<()> {
+    let mut lim = [0u64; 2];
+    // SAFETY: room for the two limits.
+    check(unsafe { ffi::getrlimit(RLIMIT_NOFILE, &mut lim) })?;
+    lim[0] = lim[1];
+    // SAFETY: the two limits.
+    check(unsafe { ffi::setrlimit(RLIMIT_NOFILE, &lim) }).map(drop)
+}
+
 /// `unlink(2)`.
 pub fn remove_file(name: &[u8]) -> Result<()> {
     let p = path(name)?;
     // SAFETY: `p` is a NUL-terminated string.
     check(unsafe { ffi::unlink(p.as_ptr().cast::<c_char>()) }).map(drop)
-}
-
-/// A stream socket, close-on-exec as a [`File`] is.
-#[derive(Debug)]
-pub struct Socket(Owned);
-
-impl Socket {
-    /// Two connected sockets (`socketpair`, `AF_UNIX`).
-    pub fn pair() -> Result<(Socket, Socket)> {
-        let mut fds = [0 as c_int; 2];
-        // SAFETY: room for the two numbers.
-        check(unsafe {
-            ffi::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.as_mut_ptr())
-        })?;
-        Ok((Socket(Owned(fds[0])), Socket(Owned(fds[1]))))
-    }
-
-    /// Resolve `host` and connect to `port` over TCP: the first address that takes the connection. A name that does not resolve is `EINVAL` (`EAGAIN`,
-    /// `ENOMEM` or the resolver's `errno` where that is why).
-    pub fn connect(host: &[u8], port: u16) -> Result<Socket> {
-        let host = path(host)?;
-        let service = port_string(port);
-        let hints = ffi::AddrInfo {
-            ai_flags: 0,
-            ai_family: 0,
-            ai_socktype: SOCK_STREAM,
-            ai_protocol: 0,
-            ai_addrlen: 0,
-            ai_addr: core::ptr::null_mut(),
-            ai_canonname: core::ptr::null_mut(),
-            ai_next: core::ptr::null_mut(),
-        };
-        let mut list: *mut ffi::AddrInfo = core::ptr::null_mut();
-        // SAFETY: NUL-terminated strings, hints and room for the list.
-        let failed = unsafe {
-            ffi::getaddrinfo(
-                host.as_ptr().cast(),
-                service.as_ptr().cast(),
-                &hints,
-                &mut list,
-            )
-        };
-        match failed {
-            0 => {}
-            EAI_AGAIN => return Err(Error(EAGAIN)),
-            EAI_MEMORY => return Err(Error(ENOMEM)),
-            EAI_SYSTEM => return Err(errno()),
-            _ => return Err(Error(crate::pure::EINVAL)),
-        }
-        let mut result = Err(Error(crate::pure::EINVAL));
-        let mut at = list;
-        // SAFETY: the list `getaddrinfo` made, until it is freed below.
-        while let Some(a) = unsafe { at.as_ref() } {
-            // SAFETY: a call on numbers.
-            result = check(unsafe {
-                ffi::socket(a.ai_family, a.ai_socktype | SOCK_CLOEXEC, a.ai_protocol)
-            })
-            .and_then(|fd| {
-                let s = Socket(Owned(fd));
-                // SAFETY: the entry's address, of the entry's length.
-                check(unsafe { ffi::connect(fd, a.ai_addr, a.ai_addrlen) })?;
-                Ok(s)
-            });
-            if result.is_ok() {
-                break;
-            }
-            at = a.ai_next;
-        }
-        // SAFETY: the list, freed once.
-        unsafe { ffi::freeaddrinfo(list) };
-        result
-    }
-
-    /// What reads and writes the socket.
-    pub fn stream(&self) -> Stream<'_> {
-        Stream((self.0).0, PhantomData)
-    }
 }
 
 /// A program this one started.

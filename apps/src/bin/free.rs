@@ -5,8 +5,8 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
 fn field(text: &str, name: &str) -> Option<u64> {
     text.lines().find_map(|l| {
@@ -20,15 +20,11 @@ fn field(text: &str, name: &str) -> Option<u64> {
     })
 }
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
-    let Ok(data) = p.read_file(b"/proc/meminfo") else {
-        return match p.complain(b"/proc/meminfo", "not found") {
+fn run(args: os::Args) -> i32 {
+    let Ok(data) = common::read_file(b"/proc/meminfo") else {
+        return match common::complain(args, b"/proc/meminfo", "not found") {
             Ok(()) => 1,
             Err(c) => c,
         };
@@ -48,7 +44,7 @@ fn run() -> i32 {
         get("SwapTotal"),
         get("SwapFree"),
     );
-    match p.out(line.as_bytes()) {
+    match common::out(line.as_bytes()) {
         Ok(()) => 0,
         Err(c) => c,
     }

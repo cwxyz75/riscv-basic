@@ -16,14 +16,13 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use basic::{Interpreter, Io, Line};
-use oslibc::native;
 
 /// The console behind the program's stdin and stdout.
 struct StdioIo {
@@ -35,8 +34,8 @@ struct StdioIo {
 
 impl Io for StdioIo {
     fn write_str(&mut self, s: &str) {
-        if native::write_all(prog::STDOUT, s.as_bytes()).is_err() {
-            rt::sys::exit(1); // (a reader that is gone is `SIGPIPE`: this is every other failure, and the signal ignored)
+        if os::stdout().write_all(s.as_bytes()).is_err() {
+            os::exit(1); // (a reader that is gone is `SIGPIPE`: this is every other failure, and the signal ignored)
         }
     }
 
@@ -55,7 +54,7 @@ impl Io for StdioIo {
             }
             // (end of input is a read of nothing: on a terminal the library makes it of a `^D`, on a pipe `0x04` is data)
             let mut buf = [0u8; 256];
-            match native::read(prog::STDIN, &mut buf) {
+            match os::stdin().read(&mut buf) {
                 Ok(0) | Err(_) => {
                     self.eof = true;
                     if self.pending.is_empty() {
@@ -75,11 +74,11 @@ impl Io for StdioIo {
     }
 
     fn millis(&mut self) -> u64 {
-        rt::sys::clock_get()
+        os::millis()
     }
 
     fn reboot(&mut self) {
-        rt::sys::exit(0)
+        os::exit(0)
     }
 
     fn peek(&mut self, addr: u64) -> u8 {
@@ -92,59 +91,55 @@ impl Io for StdioIo {
 }
 
 /// Read a file under `/etc/basic`; `None` if it cannot be read.
-fn read_under_home(p: &prog::Prog, path: &str) -> Option<String> {
+fn read_under_home(path: &str) -> Option<String> {
     let mut full = String::from("/etc/basic/");
     full.push_str(path);
-    String::from_utf8(p.read_file(full.as_bytes()).ok()?).ok()
+    String::from_utf8(common::read_file(full.as_bytes()).ok()?).ok()
 }
 
-fn golden(p: &prog::Prog, name: &[u8]) -> Result<(), i32> {
-    if p.env.namespace(b"/").is_none() {
-        p.complain(b"--golden", "no root namespace")?;
+fn golden(args: os::Args, name: &[u8]) -> Result<(), i32> {
+    if os::symlink_metadata(b"/").is_err() {
+        common::complain(args, b"--golden", "no root namespace")?;
         return Err(1);
     }
     let Ok(name) = core::str::from_utf8(name) else {
-        p.complain(name, "bad name")?;
+        common::complain(args, name, "bad name")?;
         return Err(1);
     };
     let mut script = String::from("golden/");
     script.push_str(name);
     script.push_str(".bas");
-    let Some(source) = read_under_home(p, &script) else {
-        p.complain(script.as_bytes(), "not found")?;
+    let Some(source) = read_under_home(&script) else {
+        common::complain(args, script.as_bytes(), "not found")?;
         return Err(1);
     };
-    match basic_script::transcript(&source, &mut |path| read_under_home(p, path)) {
-        Ok(out) => p.out(out.as_bytes()),
+    match basic_script::transcript(&source, &mut read_under_home) {
+        Ok(out) => common::out(out.as_bytes()),
         Err(e) => {
-            p.complain(name.as_bytes(), &e)?;
+            common::complain(args, name.as_bytes(), &e)?;
             Err(1)
         }
     }
 }
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
-    let args = p.args();
-    if args.first().map(|a| &a[..]) == Some(&b"--golden"[..]) {
+fn run(argv: os::Args) -> i32 {
+    let args = common::operands(argv);
+    if args.first() == Some(&&b"--golden"[..]) {
         return match args.get(1) {
-            Some(name) if args.len() == 2 => match golden(&p, name) {
+            Some(name) if args.len() == 2 => match golden(argv, name) {
                 Ok(()) => 0,
                 Err(c) => c,
             },
             _ => {
-                let _ = p.complain(b"", "usage: basic [--golden NAME]");
+                let _ = common::complain(argv, b"", "usage: basic [--golden NAME]");
                 2
             }
         };
     }
     if !args.is_empty() {
-        let _ = p.complain(b"", "usage: basic [--golden NAME]");
+        let _ = common::complain(argv, b"", "usage: basic [--golden NAME]");
         return 2;
     }
     let mut io = StdioIo {

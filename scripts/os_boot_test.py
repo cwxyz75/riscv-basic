@@ -817,10 +817,10 @@ def live_emit(line):
 
 
 def host_httpd_client(tcp_port, emit):
-    """S9 step 7b, NLIM3: the host's own HTTP client against the guest's `httpd` through hostfwd=tcp: 44 connections (a download whose
-    digest is checked, the index, 404, HEAD, 405, three kinds of 400, 414, 431, 505, a hang-up in mid-head, and 32 downloads
+    """S9 step 7b, NLIM3: the host's own HTTP client against the guest's `httpd` through hostfwd=tcp: 45 connections (a download whose
+    digest is checked, the index, 404, a symbolic link in the web root, HEAD, 405, three kinds of 400, 414, 431, 505, a hang-up in mid-head, and 32 downloads
     at once, all with the right digest within the exchange time). Every answer is checked; the server must then quit on its own after
-    the 44th. The client starts once the guest has checked that `httpd` is idle when it has nothing to do."""
+    the 45th. The client starts once the guest has checked that `httpd` is idle when it has nothing to do."""
     import hashlib, socket, threading, time
     want_sha = hashlib.sha256(tcp_pattern(13, 200_000)).hexdigest()
     bad = []
@@ -885,6 +885,9 @@ def host_httpd_client(tcp_port, emit):
     check("GET /: index.html", status(line) == 200 and body.endswith(b"<html>hello from the OS</html>") and b"text/html" in body)
     line, _ = get(b"/nosuch")
     check("404", status(line) == 404)
+    # (DL8: a link in the web root, to a file that is there, is not served)
+    line, _ = get(b"/link")
+    check("404 for a symbolic link", status(line) == 404)
     line, body = get(b"/file.bin", method=b"HEAD")
     check("HEAD: head only", status(line) == 200 and body.endswith(b"\r\n\r\n") and b"Content-Length: 200000" in body)
     line, body = get(b"/", method=b"POST")
@@ -902,7 +905,7 @@ def host_httpd_client(tcp_port, emit):
     line, _ = get(b"/", version=b"HTTP/2.0")
     check("505", status(line) == 505)
     raw(b"GET / HT", hangup=True)
-    print("host net (live): httpd client: the 12 sequential exchanges are done, starting 32 downloads; failures so far: %s" % bad, flush=True)
+    print("host net (live): httpd client: the 13 sequential exchanges are done, starting 32 downloads; failures so far: %s" % bad, flush=True)
     results = []
 
     notes = [["", 0] for _ in range(32)]

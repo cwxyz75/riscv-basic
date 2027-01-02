@@ -60,7 +60,7 @@ def find_march(clang):
 def build_rust(out, work, argv):
     # (`apps/build.rs` links against `LIBOS_SO`; the binary lands under the static one's name, which the static build that follows takes back)
     build_libos.run(
-        [os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "apps", "build", "--no-default-features", *argv],
+        [os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "apps", "build", "--bin", "oshello", "--no-default-features", *argv],
         env={**os.environ, "LIBOS_SO": os.path.join(out, "libos.so")},
     )
     shutil.copy(os.path.join(out, "oshello"), os.path.join(work, "oshello-dyn"))

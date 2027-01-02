@@ -7,31 +7,27 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
 
 use alloc::vec::Vec;
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
+fn run(_args: os::Args) -> i32 {
     let mut held: Vec<Vec<u8>> = Vec::new();
     loop {
         let mut chunk: Vec<u8> = Vec::new();
         if chunk.try_reserve_exact(1 << 20).is_err() {
             let line = alloc::format!("hog: refused at {} MiB\n", held.len());
-            let _ = p.out(line.as_bytes());
+            let _ = common::out(line.as_bytes());
             return 7;
         }
         // (filled, so every page is really committed)
         chunk.resize(1 << 20, 0xa5);
         held.push(chunk);
         let line = alloc::format!("hog: {} MiB\n", held.len());
-        if let Err(c) = p.out(line.as_bytes()) {
+        if let Err(c) = common::out(line.as_bytes()) {
             return c;
         }
     }

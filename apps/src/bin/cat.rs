@@ -5,60 +5,54 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
+#[path = "../common.rs"]
+mod common;
+os::entry!(run);
 
-use oslibc::native::{self, File};
-
-fn copy_stdin(p: &prog::Prog) -> Result<(), i32> {
+fn copy_stdin() -> Result<(), i32> {
     let mut buf = [0u8; 8192];
     loop {
-        match native::read(prog::STDIN, &mut buf) {
+        match os::stdin().read(&mut buf) {
             Ok(0) => return Ok(()),
-            Ok(n) => p.out(&buf[..n])?,
+            Ok(n) => common::out(&buf[..n])?,
             Err(_) => return Err(1),
         }
     }
 }
 
 /// Copy one file; `Ok(false)` means it could not be read (already reported).
-fn copy_file(p: &prog::Prog, path: &[u8]) -> Result<bool, i32> {
-    let file = match File::open(path) {
+fn copy_file(args: os::Args, path: &[u8]) -> Result<bool, i32> {
+    let file = match os::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            p.complain(path, prog::why(e))?;
+            common::complain(args, path, common::why(e))?;
             return Ok(false);
         }
     };
     let mut buf = [0u8; 8192];
     loop {
-        match file.read(&mut buf) {
+        match file.stream().read(&mut buf) {
             Ok(0) => return Ok(true),
-            Ok(n) => p.out(&buf[..n])?,
+            Ok(n) => common::out(&buf[..n])?,
             Err(e) => {
-                p.complain(path, prog::why(e))?;
+                common::complain(args, path, common::why(e))?;
                 return Ok(false);
             }
         }
     }
 }
 
-prog::entry!(run);
-
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
-    if p.args().is_empty() {
-        return match copy_stdin(&p) {
+fn run(args: os::Args) -> i32 {
+    let files = common::operands(args);
+    if files.is_empty() {
+        return match copy_stdin() {
             Ok(()) => 0,
             Err(c) => c,
         };
     }
     let mut code = 0;
-    for path in p.args() {
-        match copy_file(&p, path) {
+    for path in files {
+        match copy_file(args, path) {
             Ok(true) => {}
             Ok(false) => code = 1,
             Err(c) => return c,

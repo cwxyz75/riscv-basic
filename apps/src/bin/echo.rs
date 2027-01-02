@@ -4,27 +4,22 @@
 
 extern crate alloc;
 
-#[path = "../prog.rs"]
-mod prog;
-
+#[path = "../common.rs"]
+mod common;
 use alloc::vec::Vec;
 
-prog::entry!(run);
+os::entry!(run);
 
-fn run() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
-    };
+fn run(args: os::Args) -> i32 {
     let mut line: Vec<u8> = Vec::new();
-    for (i, a) in p.args().iter().enumerate() {
+    for (i, a) in common::operands(args).iter().enumerate() {
         if i > 0 {
             line.push(b' ');
         }
         line.extend_from_slice(a);
     }
     line.push(b'\n');
-    match p.out(&line) {
+    match common::out(&line) {
         Ok(()) => 0,
         Err(c) => c,
     }
