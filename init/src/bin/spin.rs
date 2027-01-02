@@ -21,9 +21,6 @@ fn run() -> i32 {
         Ok(p) => p,
         Err(c) => return c,
     };
-    if p.args().first().map(|a| a.as_slice()) == Some(b"children") {
-        return child(p.args());
-    }
     let _ = p.out(b"spinning\n");
     if p.args().first().map(|a| a.as_slice()) == Some(b"tick") {
         loop {
@@ -36,30 +33,5 @@ fn run() -> i32 {
     }
     loop {
         rt::io::nap(100);
-    }
-}
-
-/// `echo` sends back what it reads until the end; `exit` ends with `code` once it has read a byte; `stay` ends with `code` at the end of
-/// its input.
-fn child(args: &[falloc::FVec<u8>]) -> i32 {
-    let mode = args.get(1).map_or(&b""[..], |a| a.as_slice());
-    let code: i32 = args
-        .get(2)
-        .and_then(|a| core::str::from_utf8(a).ok())
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(0);
-    let mut c = [0u8; 1];
-    if mode == b"echo" {
-        while let Ok(1) = native::read(prog::STDIN, &mut c) {
-            if native::write_all(prog::STDOUT, &c).is_err() {
-                return 125;
-            }
-        }
-        return 0;
-    }
-    let want = usize::from(mode.starts_with(b"exit"));
-    match native::read(prog::STDIN, &mut c) {
-        Ok(n) if n == want => code,
-        _ => 124,
     }
 }

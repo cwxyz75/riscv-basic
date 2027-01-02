@@ -97,7 +97,7 @@ class Session(base.Session):
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
 LINES_HEAD2 = [b"one", b"two"]
-BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr"]
+BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"forkbomb", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"pidd", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"unixd", b"volmgr", b"waitkid"]
 
 
 UUID = "6673642d73756974652d766f6c756d65"  # the volume etc/mounts calls `store`
@@ -1524,6 +1524,9 @@ def sec_streams(s):
     run("ctest inherit nativefd /tmp", "ok: a native program writes to descriptor 3 (posix_spawn, adddup2)", what="and posix_spawn's adddup2")
     run("busybox sh -c 'seq 100000 > big; (/bin/cat big; echo $? > st) | head -n 1; cat st; rm big st'", "1", "141",
         what="a native program whose reader has gone ends as a C program does")
+    run("busybox sh -c 'seq 100000 > big'", what="a long file")
+    run("cat big | busybox head -n 1", "1", what="and in the shell's own pipeline it is no failure")
+    run("busybox rm big", what="removed")
     # T18: the starter's directory as it is now, not the one the starter was started in
     run("busybox sh -c 'cd sub; echo in > in; /bin/probe; /bin/cat in'", *probe(0), "in", what="after cd: a native program makes and reads files there")
     run("busybox ls -1 sub", "deep", "f", "in", what="what it made is in the subdirectory")
