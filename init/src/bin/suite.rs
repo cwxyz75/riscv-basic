@@ -9741,6 +9741,8 @@ fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome
         );
     }
     // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    // (an earlier test's dead job may still wait for its burial, which the root's count follows with no event: let it be done before the two readings)
+    usage_quiet(job, R::Jobs, 20_000)?;
     let (jobs_before, _) = job_use(job, R::Jobs)?;
     let (procs, _) = job_use(job, R::Processes)?;
     ensure!(
@@ -20808,18 +20810,23 @@ fn swap_rig_once<F: FnOnce(&SwapRig) -> Outcome>(small: bool, body: &mut Option<
     let mut held = CloseOnDrop(Vec::new());
     let mut procs = KillProcsOnDrop(Vec::new());
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
-    // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
-    // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
-    let _ = boot_image_vmo()?;
     // (the deferred work of the tests before, by its events, as `av_rig_once`: a level that has not changed for a few naps may be a destruction waiting for its next slice)
     av_quiet();
     reclaim_settle();
     // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
     // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
-    let until = sys::clock_get() + 20_000;
-    while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
-        rt::io::nap(2);
-    }
+    let wait_for_room = || {
+        let until = sys::clock_get() + 20_000;
+        while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+    };
+    wait_for_room();
+    // (the boot image's copy, about 8,400 frames (33 MiB), is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room,
+    // which the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room
+    // is measured, and after the wait above, since while the last test's pad is still being given back the machine has no room for the copy)
+    let _ = boot_image_vmo()?;
+    wait_for_room();
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
@@ -43448,8 +43455,8 @@ use proto::bootimg;
 use proto::launch;
 
 /// A read-only VMO of the boot image, from the kernel-side helper.
-/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about a
-/// thousand pages) for every request, so asking in every test left a dozen copies behind and
+/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about
+/// 8,400 pages, 33 MiB) for every request, so asking in every test left a dozen copies behind and
 /// the suite ran the machine out of memory on a runner whose image was a little larger.
 /// 32-bit FNV-1a of a test's name: which slice of a run it belongs to (`scripts/os_boot_test.py` has the same function).
 fn slice_hash(name: &str) -> u64 {
@@ -51237,17 +51244,19 @@ fn the_file_can_be_written_when_the_last_instance_ends() -> Outcome {
     })
 }
 
-/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a thousand times over, and never
-/// TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What is written is
-/// four bytes after the program's last.)
-fn a_program_written_closed_and_run_a_thousand_times_is_never_busy() -> Outcome {
+/// OD426: a writer's close, and an instance's end, are taken before the next request is answered: write, close, run, end, a hundred times over on each file
+/// server, and never TEXT_BUSY. The connection that asks for the exec form is open all along, so that no request stands between the writer's close and it. (What
+/// is written is four bytes after the program's last. No round's result hangs on timing: the server takes its ended writers before it reads the count
+/// (`fileserver`'s `reap_writers`), and an instance's count drops before TERMINATED is raised. A round is a program start, tens of milliseconds under QEMU: a
+/// thousand were over a third of a kernel-only boot's 300 s.)
+fn a_program_written_closed_and_run_over_and_over_is_never_busy() -> Outcome {
     on_both_file_servers("fsdbusyk", |dir, run| {
         write_file(dir, b"p", &run.hello)?;
         let end = run.hello.len() as u64;
         let mut x = dir
             .open(b"p", 0, prt::READ | prt::EXECUTE)
             .map_err(|e| msg_e(e, line!()))?;
-        for i in 0..1000u32 {
+        for i in 0..100u32 {
             let mut w = dir
                 .open(b"p", 0, prt::READ | prt::WRITE)
                 .map_err(|e| msg_e(e, line!()))?;
@@ -74227,13 +74236,18 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (off, len) = image_entry(rig.bi, b"bin/hello")?;
     // (a start of the same size first, on the other connection, so that the launcher's heap has grown to what a start needs: what the heap's pages cost is the
     // launcher's own, once, and is not what is measured)
-    {
+    // (its job's handle is **kept** to the end: a job is counted until its record's last use goes, which its processes' teardown may drop after NO_PROCESSES,
+    // with no event, so a job let go here may or may not be counted below. Held, it is counted, whenever that is)
+    let warm_job = {
         let (bytes, hs, in_w, out_r) = split_hello_request()?;
-        let (status, proc) = ask_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs)?;
+        send_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs, 0)?;
+        let (status, got) = launcher_reply_job(rig.ch2, 9, 10_000)?;
         ensure_eq!(status, 0, "the warm-up start");
-        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+        let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
+        hello_took_every_argument(in_w, out_r, proc)?;
         job_settled(rig.programs, R::Processes, 0)?;
-    }
+        pjob
+    };
     let own_before = ledger_of(rig.own)?;
     let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
@@ -74260,8 +74274,8 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     );
     ensure_eq!(
         job_use(rig.programs, R::Jobs)?.0,
-        1,
-        "the program's job is made"
+        2,
+        "the program's job is made, beside the warm-up's"
     );
     let below = ledger_of(rig.programs)?;
     ensure!(
@@ -74289,11 +74303,11 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 2)?;
     job_settled(rig.programs, R::Processes, 0)?;
     job_settled(rig.programs, R::Pages, 0)?;
-    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    usage_settles(rig.programs, R::Jobs, 1, 20_000)?;
     ensure_eq!(
         ledger_of(rig.programs)?,
         below_before,
-        "the program's job is gone and nothing is left below `programs`"
+        "the program's job is gone and nothing is left below `programs` but the warm-up's"
     );
     // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
     let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
@@ -74318,6 +74332,9 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         0,
         "the launcher ended with its clients"
     );
+    // (and the warm-up's job goes when its handle does: its burial is the collector's, with no event)
+    sys::handle_close(warm_job);
+    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
     for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
         sys::handle_close(h);
     }
@@ -74770,6 +74787,8 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
 /// pad held by the suite for the rest of the boot: every swap test after it found 6,300 pages of room, waited its three times 20 s and failed, and the job was cut at its 10
 /// minutes). Both rigs are made to fail their check of the room the pad left (`RIG_FORCE_PRECOND`), each ends in an error, and the room the machine has is what it was.
 fn a_rig_that_ends_before_its_body_gives_back_what_it_made() -> Outcome {
+    // (the swap rig keeps the boot image's copy, 33 MiB: fetched before `before` is measured, or it counts as not given back)
+    let _ = boot_image_vmo()?;
     let room = || {
         av_quiet();
         reclaim_settle();
@@ -81218,7 +81237,8 @@ fn jobs_do_not_leak() -> Outcome {
     }
     job_settled(top, R::Processes, 0)?;
     job_is(top, R::Pages, 0)?;
-    job_is(top, R::Jobs, 0)?;
+    // (a job is counted until its burial, which on another hart may still be under way: no event)
+    usage_settles(top, R::Jobs, 0, 5000)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -83577,11 +83597,12 @@ extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
 }
 
 /// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
-/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 2,000 threads asleep on an
-/// event make such a section about 26 KiB; 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
-/// each.
+/// hart's section back before the sleep (`CallCx::park`). A held section is about 12.5 KiB (`THREAD_SECTION_BYTES`), 3 frames, whatever the thread count
+/// (HR1), 1.5 times the two-frame allowance; the sleepers are there so that a section that grows with the threads again would show too (at 8 bytes a
+/// thread, over 3 frames). 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames each.
+/// 1,500 sleepers, not 2,000: with 2,000 the threads took all but 2.5 MiB of the 256 MiB machine's free memory, and a slower runner's spawns ran out.
 fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
-    const SLEEPERS: u64 = 2000;
+    const SLEEPERS: u64 = 1500;
     const BLOCKED: u64 = 128;
     const STACK: u64 = 4 * 4096;
     const ALL: u64 = SLEEPERS + 2 * BLOCKED;
@@ -88125,7 +88146,7 @@ pub fn app_main() -> i32 {
         ("a_file_open_for_writing_refuses_to_run", a_file_open_for_writing_refuses_to_run),
         ("a_running_program_can_be_replaced_by_rename", a_running_program_can_be_replaced_by_rename),
         ("the_file_can_be_written_when_the_last_instance_ends", the_file_can_be_written_when_the_last_instance_ends),
-        ("a_program_written_closed_and_run_a_thousand_times_is_never_busy", a_program_written_closed_and_run_a_thousand_times_is_never_busy),
+        ("a_program_written_closed_and_run_over_and_over_is_never_busy", a_program_written_closed_and_run_over_and_over_is_never_busy),
         (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
@@ -91340,7 +91361,7 @@ pub fn app_main() -> i32 {
         "a_file_open_for_writing_refuses_to_run",
         "a_running_program_can_be_replaced_by_rename",
         "the_file_can_be_written_when_the_last_instance_ends",
-        "a_program_written_closed_and_run_a_thousand_times_is_never_busy",
+        "a_program_written_closed_and_run_over_and_over_is_never_busy",
         "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
         "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
         "an_unlinked_mapped_file_keeps_its_data",
