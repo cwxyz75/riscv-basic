@@ -326,3 +326,24 @@ fn the_object_cap_refuses_a_maker_and_makes_nothing() {
     assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
     assert_eq!(t.len(), 0, "and no handle either");
 }
+
+/// CLK1: `clock_create` at the object cap is refused NO_MEMORY and makes nothing: no handle, and the cell it took is free for the next.
+#[test]
+fn the_object_cap_refuses_a_clock_and_makes_nothing() {
+    use kcore::ipc::{clock_create_in, KObj};
+    let mut own_reg = kcore::ipc::KOwned::new();
+    own_reg.reg.timers.set_harts(1).unwrap();
+    let mut reg = own_reg.cx();
+    for i in 0..abi::limits::MAX_OBJECTS as u64 {
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
+    }
+    let mut t = HandleTable::new(8);
+    let mut jobs = Jobs::new();
+    let mut q = Quota::uncharged(&mut jobs);
+    assert_eq!(
+        clock_create_in(&mut reg, &mut t, &mut q),
+        Err(Status::NoMemory)
+    );
+    assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
+    assert_eq!(t.len(), 0, "and no handle either");
+}

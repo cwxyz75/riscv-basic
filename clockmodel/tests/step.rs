@@ -1,5 +1,5 @@
 //! The conversion of absolute times over a step, as a pure function.
-use clockmodel::page::{reconvert, Page, Params};
+use clockmodel::page::{Page, Params};
 
 const S: u64 = 1_000_000_000;
 
@@ -21,15 +21,12 @@ fn an_unset_page_is_the_monotonic_clock() {
 
 #[test]
 fn a_step_forward_brings_a_deadline_near_and_back_puts_it_off() {
-    let old = at(100 * S as i64, 0);
-    // due at wall 110 s: monotonic 10 s
-    let due = old.mono_of(110 * S);
-    assert_eq!(due, 10 * S);
-    assert_eq!(reconvert(due, &old, &at(105 * S as i64, 0)), 5 * S);
-    assert_eq!(reconvert(due, &old, &at(70 * S as i64, 0)), 40 * S);
+    // due at wall 110 s, under an offset of 100 s: monotonic 10 s
+    assert_eq!(at(100 * S as i64, 0).mono_of(110 * S), 10 * S);
+    assert_eq!(at(105 * S as i64, 0).mono_of(110 * S), 5 * S);
+    assert_eq!(at(70 * S as i64, 0).mono_of(110 * S), 40 * S);
     // past it: due at once
-    assert_eq!(reconvert(due, &old, &at(200 * S as i64, 0)), 0);
-    assert_eq!(reconvert(u64::MAX, &old, &at(0, 0)), u64::MAX);
+    assert_eq!(at(200 * S as i64, 0).mono_of(110 * S), 0);
 }
 
 #[test]

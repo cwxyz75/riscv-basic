@@ -265,7 +265,6 @@ impl Drop for Special {
         match &self.kind {
             Kind::Event(_) => {}
             Kind::Timer(h) => {
-                crate::ptimer::fd_closed(*h);
                 sys::handle_close(*h);
             }
             Kind::Signal(s) => crate::sig::unwatch_signals(s),
@@ -494,10 +493,12 @@ impl Special {
             let got = match &self.kind {
                 Kind::Event(c) => evcount::take(c, c.semaphore),
                 Kind::Timer(h) => {
-                    if crate::ptimer::fd_cancelled(*h) {
+                    let r = sys::timer_take(*h);
+                    // (`TFD_TIMER_CANCEL_ON_SET`: the clock stepped since this setting last said; told once, to whoever reads next)
+                    if r.a2 != 0 {
                         return fail(ECANCELED);
                     }
-                    Some(sys::timer_take(*h).a1 as u64).filter(|&k| k != 0)
+                    Some(r.a1 as u64).filter(|&k| k != 0)
                 }
                 Kind::Signal(_) => return fail(EBADF),
                 Kind::Pid(_) => return fail(EINVAL), // (a pidfd is not read: Linux's answer)
@@ -882,28 +883,20 @@ fn timer_of(fd: c_int) -> Result<(Arc<Special>, u64), c_int> {
     }
 }
 
-/// The handle of the timer of a timerfd.
-pub(crate) fn timer_handle(f: &Special) -> Option<u64> {
-    match f.kind {
-        Kind::Timer(h) => Some(h),
-        _ => None,
-    }
-}
-
 /// What is left of the timer and its period.
 fn setting(h: u64) -> Itimerspec {
     let mut s = Itimerspec {
         interval: timespec(0),
         value: timespec(0),
     };
-    if let Some((left, period)) = crate::ptimer::fd_left(h) {
-        s.value = timespec(left);
-        s.interval = timespec(period);
-        return s;
-    }
     if let Ok(i) = sys::timer_record(h) {
         if i.armed != 0 {
-            let now = sys::clock_ns();
+            // (a timer armed on the clock object shows its wall deadline)
+            let now = if i.clock == rt::abi::timer::CLOCK_WALL {
+                crate::wallclock::real_ns()
+            } else {
+                sys::clock_ns()
+            };
             let left = if i.deadline > now {
                 i.deadline - now
             } else if i.period != 0 {
@@ -958,27 +951,43 @@ pub unsafe extern "C" fn timerfd_settime(
         return fail(EINVAL) as c_int;
     };
     let was = setting(h);
-    // (an absolute time on the wall clock is armed on the monotonic one, and turned again at each step; `TFD_TIMER_CANCEL_ON_SET`, which is for
-    // such a time alone, has the step cancel it instead, as Linux)
-    let real = (f.clock == CLOCK_REALTIME && flags & TFD_TIMER_ABSTIME != 0 && value_ns != 0)
-        .then_some((value_ns, period, flags & TFD_TIMER_CANCEL_ON_SET != 0));
-    if let Err(e) = crate::ptimer::fd_arm(h, real) {
-        return fail(e) as c_int;
-    }
-    if real.is_none() {
-        let r = if value_ns == 0 {
-            sys::timer_cancel(h)
+    // (an absolute time on the wall clock is armed on the clock object, which the kernel turns at each step; `TFD_TIMER_CANCEL_ON_SET`, which is for
+    // such a time alone, has the step told to the next reader, as Linux. A program with no clock object has the monotonic clock for its wall clock)
+    let clock = crate::wallclock::clock();
+    let r = if value_ns == 0 {
+        sys::timer_cancel(h)
+    } else if f.clock == CLOCK_REALTIME && flags & TFD_TIMER_ABSTIME != 0 && clock != 0 {
+        let cancel = if flags & TFD_TIMER_CANCEL_ON_SET != 0 {
+            rt::abi::timer::CANCEL_ON_SET
         } else {
-            let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
-                value_ns
-            } else {
-                sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)
-            };
-            sys::timer_set(h, deadline, period, rt::abi::timer::SLACK_KEEP)
+            0
         };
-        if r.status != 0 {
-            return fail(ENOMEM) as c_int;
-        }
+        sys::timer_set_wall(
+            h,
+            clock,
+            value_ns,
+            period,
+            rt::abi::timer::SLACK_KEEP,
+            cancel,
+        )
+    } else {
+        let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
+            value_ns
+        } else {
+            sys::clock_ns().saturating_add(value_ns).min(u64::MAX - 1)
+        };
+        sys::timer_set(h, deadline, period, rt::abi::timer::SLACK_KEEP)
+    };
+    if r.status != 0 {
+        return fail(ENOMEM) as c_int;
+    }
+    // (set again with the flag before anyone read the step: the new setting is armed and the call says so, with nothing written to `old`, as Linux)
+    if value_ns != 0
+        && f.clock == CLOCK_REALTIME
+        && r.a2 == 1
+        && flags & TFD_TIMER_CANCEL_ON_SET != 0
+    {
+        return fail(ECANCELED) as c_int;
     }
     if !old.is_null() {
         // SAFETY: the caller's `itimerspec`.

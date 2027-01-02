@@ -144,6 +144,8 @@ pub mod rights {
         pub enum Domain {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Timer {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Clock {}
     }
 
     /// A set of per-kind rights (bits 16 to 30) of the kind `K`. Only the constants of the kind's own `impl` make one.
@@ -156,6 +158,7 @@ pub mod rights {
     pub type JobRights = KindRights<kind::Job>;
     pub type DomainRights = KindRights<kind::Domain>;
     pub type TimerRights = KindRights<kind::Timer>;
+    pub type ClockRights = KindRights<kind::Clock>;
 
     impl<K> KindRights<K> {
         const fn bit(n: u32) -> KindRights<K> {
@@ -248,6 +251,14 @@ pub mod rights {
         pub const SET: TimerRights = Self::bit(0);
         /// Every timer right.
         pub const MASK: TimerRights = Self::SET;
+    }
+
+    impl ClockRights {
+        /// Say how wall time follows from the monotonic clock (`clock_set`, CLK1). The one right that changes a clock object: a handle without it arms
+        /// timers on the clock, waits for a step and inspects it.
+        pub const SET: ClockRights = Self::bit(0);
+        /// Every clock right.
+        pub const MASK: ClockRights = Self::SET;
     }
 
     impl DomainRights {
@@ -486,6 +497,14 @@ pub mod rights {
                 | Self::INSPECT.0
                 | Self::SET_NAME.0
                 | TimerRights::MASK.bits(),
+        );
+        /// A clock object (`clock_create`, CLK1): arm timers on it (INSPECT), wait for its step (WAIT), set it (SET).
+        pub const CLOCK: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::WAIT.0
+                | Self::INSPECT.0
+                | ClockRights::MASK.bits(),
         );
         /// A read request (AVR2, OD416): wait for it (WAIT), take its bytes and look at it (READ). **Neither DUPLICATE nor TRANSFER**: the one handle's close is the cancel.
         pub const READ_REQUEST: Rights = Rights(Self::WAIT.0 | Self::READ.0);
@@ -836,6 +855,8 @@ pub mod info {
         pub const STREAM: u64 = 19;
         /// A File (STR20, ABI 32.0): what a file server lets others hold of a file's VMO, and any private copy of one.
         pub const FILE: u64 = 20;
+        /// A clock object (CLK1).
+        pub const CLOCK: u64 = 21;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -1369,6 +1390,9 @@ pub mod signals {
     /// A thread is parked at its return to user code by `thread_suspend` (SGN1, ABI 41.1; level: up from the park, down when the thread leaves it; never set
     /// with TERMINATED). `thread_write_state` works on a thread that shows it. Signal bits are per object kind: this one is a thread's.
     pub const STOPPED_AT_USER: u32 = 1 << 16;
+    /// A clock object has stepped (CLK1): wall time jumped (`clock_set` with STEP). Asserted at **every** step, which an EDGE binding hears, and a level that
+    /// stays up from the first one. Signal bits are per object kind: this one is a clock's.
+    pub const STEPPED: u32 = 1 << 17;
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1388,6 +1412,7 @@ pub mod signals {
         | NO_HOLDERS
         | WRITE_SHUT
         | STOPPED_AT_USER
+        | STEPPED
         | USER_MASK;
 }
 
@@ -1502,6 +1527,8 @@ pub mod deny {
     pub const MAKE_EXEC: u64 = 1 << 14;
     /// `stream_create` (STR1, ABI 27.2).
     pub const STREAM: u64 = 1 << 15;
+    /// `clock_create` (CLK1).
+    pub const CLOCK: u64 = 1 << 16;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -1518,7 +1545,8 @@ pub mod deny {
         | TIMER
         | READ_REQUEST
         | MAKE_EXEC
-        | STREAM;
+        | STREAM
+        | CLOCK;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -1640,8 +1668,27 @@ pub mod timer {
     pub const BYTES: usize = V2_WORDS * 8;
     /// `slack` word: keep the slack the timer has (the creating thread's, until a set gives another).
     pub const SLACK_KEEP: u64 = u64::MAX;
-    /// Every bit of the `flags` word the kernel knows (none yet: any bit is INVALID_ARGS).
-    pub const FLAGS_KNOWN: u64 = 0;
+    /// A time of day (CLK1): `subject` is a clock object (a handle with INSPECT) and `deadline` and `period` are wall times on it, in nanoseconds
+    /// since 1970.
+    pub const CLOCK_WALL: u64 = 3;
+    /// `flags` (CLK1), on [`CLOCK_WALL`] only: a step of the clock is told to the next taker (`timer_take`'s second result), once.
+    pub const CANCEL_ON_SET: u64 = 1 << 0;
+    /// Every bit of the `flags` word the kernel knows.
+    pub const FLAGS_KNOWN: u64 = CANCEL_ON_SET;
+}
+
+/// The clock object (CLK1, SYSCALLS.md `clock_set`): the record `clock_set` reads, a versioned `(ptr, size)` record of little-endian `u64` words.
+pub mod clock {
+    /// The words: `offset` (nanoseconds, `i64`: wall time minus monotonic time), `ppb` (the frequency correction, `i64`, parts per billion), `flags`.
+    pub const V1_WORDS: usize = 3;
+    /// The size of the first version: the smallest record the call accepts.
+    pub const MIN_BYTES: usize = V1_WORDS * 8;
+    /// The size of the current version: the largest the kernel knows (a longer record needs a zero tail).
+    pub const BYTES: usize = V1_WORDS * 8;
+    /// `flags`: the time jumped (a step), so the clock's `STEPPED` signal is raised and timers armed with `CANCEL_ON_SET` answer it.
+    pub const STEP: u64 = 1 << 0;
+    /// Every bit of the `flags` word the kernel knows.
+    pub const FLAGS_KNOWN: u64 = STEP;
 }
 
 /// Time (SYSCALLS.md, "Time"): `clock_get` returns nanoseconds since boot and every deadline argument is an absolute time in
@@ -1696,7 +1743,7 @@ pub mod syscall {
     /// AB8: the number a call has in this build. Normally the number written in the table; when `ABI_SHUFFLE_SEED` is set in the environment at build time,
     /// every number below [`LIMIT`] is mapped by a bijection (`n * mult + add` modulo `LIMIT`, `mult` odd) chosen by the seed, so that code that
     /// writes a number of its own instead of using the table (or the library) fails the whole suite. Numbers at or above `LIMIT` are not calls and stay.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < bytes.len(); n < LIMIT = 128 and mult, add < 128, so the sum is small
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < bytes.len(); n < LIMIT = 256 and mult, add < 256, so the sum is small
     pub const fn number(n: usize) -> usize {
         match option_env!("ABI_SHUFFLE_SEED") {
             Some(seed) if n < LIMIT => {
@@ -1735,6 +1782,8 @@ pub mod syscall {
         /// A kernel counter by index (a measuring aid for the boot-time suite, like `DEBUG_WRITE`).
         /// `debug_stat(debug, which)`: needs a debug resource handle with INSPECT (HD4).
         DEBUG_STAT = 4,
+        /// `clock_create(job) -> clock` (CLK1): a clock object, charged to `job` (0: the caller's own).
+        CLOCK_CREATE = 7,
         /// `thread_self() -> handle` (SGN1, ABI 41.1): a handle to the calling thread ([`crate::Rights::THREAD_SELF`]).
         THREAD_SELF = 6,
         HANDLE_CLOSE = 10,
@@ -1965,9 +2014,12 @@ pub mod syscall {
         IODOMAIN_GRANT_VECTOR = 126,
         /// `interrupt_deliver_here(interrupt)` (8.5): move the interrupt's delivery to the calling hart.
         INTERRUPT_DELIVER_HERE = 127,
+        /// `clock_set(clock, ptr, size)` (CLK1): say how wall time follows from the monotonic clock ([`crate::clock`]); needs SET. Every timer armed on the
+        /// clock fires by the new setting once the call has returned.
+        CLOCK_SET = 128,
     }
     /// One more than the largest number in the table.
-    pub const LIMIT: usize = 128;
+    pub const LIMIT: usize = 256;
 
     /// The name of the call numbered `n` in this build (the constant's name, upper case: `HANDLE_DUPLICATE`), if there is one (the lock census's path names, LA1).
     pub fn name(n: usize) -> Option<&'static str> {

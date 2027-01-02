@@ -173,7 +173,8 @@ pub enum Role {
     ServicePid = 66,
     /// SGN5: a read-only view of `clockd`'s clock page (`clockmodel::page`); `clockd`'s own, writable.
     Clock = 67,
-    /// SGN5: the event `clockd` signals at each step of the clock (`proto::clock::STEP_SIGNAL`).
+    /// SGN5, CLK1: the clock object `clockd` sets (`clock_set`); its `STEPPED` signal says the clock jumped, and a wall-clock timer is armed on it.
+    /// `clockd` alone gets SET.
     ClockStep = 68,
     /// A `Process` connection of a program that an `exec` started (SGN9): `rt::startup` makes the `HELLO` on it, which is answered when
     /// the exec is committed, before anything else is done with the program, and then knows it as [`Role::Process`].

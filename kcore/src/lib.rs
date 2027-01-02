@@ -135,6 +135,7 @@ pub mod timer;
 pub mod unmapbatch;
 pub mod usercopy;
 pub mod vmofam;
+pub mod wallclock;
 pub mod watchdog;
 
 use frame::FrameDb;

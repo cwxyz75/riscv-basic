@@ -10378,7 +10378,7 @@ fn timer_set_errors() -> Outcome {
             "a word past the known ones"
         );
         let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
-        let (clock1, flags1) = ([3u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
+        let (clock1, flags1) = ([4u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
         ensure_eq!(
             st(set(t, &clock1, 40)),
             Some(S::InvalidArgs),
@@ -10479,6 +10479,128 @@ fn timer_set_errors() -> Outcome {
             u64::MAX - 1,
             "the largest slack a timer can be given"
         );
+        // CLK1: a clock object, `clock_set`, and a timer armed on it (`CLOCK_WALL`, 3)
+        let c = ok(sys::clock_create(), "clock_create")?.a1 as u64;
+        let no_memory_for_it = job_kb(root_job()?, u64::MAX, u64::MAX, u64::MAX, 1)?;
+        ensure_eq!(
+            st(sys::clock_create_in(no_memory_for_it)),
+            Some(S::Quota),
+            "clock_create at the job's kernel-byte limit"
+        );
+        sys::handle_close(no_memory_for_it);
+        ensure_eq!(
+            st(sys::clock_set(stale, 0, 0, false)),
+            Some(S::BadHandle),
+            "clock_set, stale"
+        );
+        ensure_eq!(
+            st(sys::clock_set(e, 0, 0, false)),
+            Some(S::WrongType),
+            "clock_set, an event"
+        );
+        let c_rights = sys::handle_basic(c)
+            .map_err(|r| detail_of("HANDLE_BASIC", r))?
+            .rights as u32;
+        let no_set = weaker(c, c_rights & !rt::abi::rights::ClockRights::SET.bits())?;
+        ensure_eq!(
+            st(sys::clock_set(no_set, 0, 0, false)),
+            Some(S::AccessDenied),
+            "clock_set without SET"
+        );
+        let words = [0u64, 0, 0, 1];
+        let record = words.as_ptr() as usize;
+        ensure_eq!(
+            st(sys::clock_set_raw(c, record, 23)),
+            Some(S::InvalidArgs),
+            "a record of 23 bytes"
+        );
+        ensure_eq!(
+            st(sys::clock_set_raw(c, 8, 24)),
+            Some(S::InvalidArgs),
+            "a bad record pointer"
+        );
+        ensure_eq!(
+            st(sys::clock_set_raw(c, record, 32)),
+            Some(S::NotSupported),
+            "a word past the known ones"
+        );
+        let flag = [0u64, 0, 2];
+        ensure_eq!(
+            st(sys::clock_set_raw(c, flag.as_ptr() as usize, 24)),
+            Some(S::InvalidArgs),
+            "a flag the kernel does not know"
+        );
+        ensure_eq!(
+            st(sys::clock_set(c, 0, i64::MAX, false)),
+            Some(S::InvalidArgs),
+            "a rate correction out of range"
+        );
+        let wall = |clock: u64, at: u64, flags: u64| sys::timer_set_wall(t, clock, at, 0, 0, flags);
+        ensure_eq!(
+            st(wall(stale, 1 << 60, 0)),
+            Some(S::BadHandle),
+            "a stale clock"
+        );
+        ensure_eq!(
+            st(wall(e, 1 << 60, 0)),
+            Some(S::WrongType),
+            "an event is no clock"
+        );
+        let blind = weaker(c, Rights::DUPLICATE.0)?;
+        ensure_eq!(
+            st(wall(blind, 1 << 60, 0)),
+            Some(S::AccessDenied),
+            "a clock handle without INSPECT"
+        );
+        ensure_eq!(
+            st(wall(c, 1 << 60, 2)),
+            Some(S::InvalidArgs),
+            "a flag of timer_set not known"
+        );
+        // an hour ahead of the monotonic clock; a step past it fires the timer in the call, and the take is told of the step once first
+        ensure_eq!(
+            st(wall(
+                no_set,
+                3_600_000_000_000,
+                rt::abi::timer::CANCEL_ON_SET
+            )),
+            Some(S::Ok),
+            "a timer on the clock"
+        );
+        ensure_eq!(
+            ok(sys::object_signals(t), "object_signals")?.a1 as u32 & rt::abi::signals::SIGNALED,
+            0,
+            "armed, not due"
+        );
+        ok(sys::clock_set(c, 7_200_000_000_000, 0, true), "clock_set")?;
+        ensure!(
+            ok(sys::object_signals(t), "object_signals")?.a1 as u32 & rt::abi::signals::SIGNALED
+                != 0,
+            "fired by the time clock_set returned"
+        );
+        ensure!(
+            ok(sys::object_signals(c), "object_signals")?.a1 as u32 & rt::abi::signals::STEPPED
+                != 0,
+            "the clock says it stepped"
+        );
+        let told = ok(sys::timer_take(t), "timer_take")?;
+        ensure_eq!((told.a1, told.a2), (0, 1), "the cancelled answer");
+        let after = ok(sys::timer_take(t), "timer_take")?;
+        ensure_eq!((after.a1, after.a2), (1, 0), "then the expiry");
+        // the clock's end: a timer holds no reference to it, and fires when it last said
+        ok(
+            sys::timer_set_wall(t, c, 1 << 62, 0, 0, 0),
+            "a timer on the clock",
+        )?;
+        for h in [c, no_set, blind] {
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            ok(sys::object_signals(t), "object_signals")?.a1 as u32 & rt::abi::signals::SIGNALED,
+            0,
+            "still armed"
+        );
+        ok(sys::timer_cancel(t), "timer_cancel")?;
         Ok(())
     })();
     sys::handle_close(t);
@@ -11185,7 +11307,8 @@ fn every_creating_call_names_its_payer() -> Outcome {
             "a job handle without MANAGE",
         )?
         .a1 as u64;
-        let calls: [(&str, &dyn Fn(u64) -> Ret); 14] = [
+        let calls: [(&str, &dyn Fn(u64) -> Ret); 15] = [
+            ("clock_create", &|j| sys::clock_create_in(j)),
             ("channel_create", &|j| sys::channel_create_in(j)),
             ("socket_create", &|j| sys::socket_create_in(j)),
             ("event_create", &|j| sys::event_create_in(j)),
@@ -11974,7 +12097,7 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
     use rt::abi::deny as d;
     let root = root_job()?;
     let r = (|| {
-        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD | d::TIMER;
+        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD | d::TIMER | d::CLOCK;
         let p = job_denying(root, policy)?;
         let g = job(p, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild: its own mask is empty
         let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -11995,6 +12118,11 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
                 st(sys::event_create_in(j)),
                 Some(S::AccessDenied),
                 "event_create"
+            );
+            ensure_eq!(
+                st(sys::clock_create_in(j)),
+                Some(S::AccessDenied),
+                "clock_create"
             );
             ensure_eq!(
                 st(sys::timer_create_in(j)),
@@ -13351,7 +13479,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 17, 0)),
+        st(sys::object_wait(e, 1 << 18, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -37859,7 +37987,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 17, 1)),
+        st(sys::port_bind(p, e, 1 << 18, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -59179,7 +59307,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
     start_clockd_with(bi, job_h, devmgr_ch, None, prt::READ)
 }
 
-/// [`start_clockd`], with the clock page and the step event the service keeps, and a view with `rights` (`WRITE`: it may set the clock).
+/// [`start_clockd`], with the clock page and the clock object the service keeps, and a view with `rights` (`WRITE`: it may set the clock).
 fn start_clockd_with(
     bi: u64,
     job_h: u64,
@@ -59235,7 +59363,7 @@ fn start_clockd_with(
 }
 
 /// SGN5: `ctest timers <case>` with a clock of its own: a device manager, a clock service that reads the RTC and keeps the clock page, and
-/// the program with the read-only page, the step event and `/svc/clock` (which it may set the clock through only if `may_set`).
+/// the program with the read-only page, the clock object and `/svc/clock` (which it may set the clock through only if `may_set`).
 fn timers_with_a_clock(case: &[u8], may_set: bool) -> Result<(i64, Vec<u8>), Detail> {
     ctest_with_a_clock(&[b"ctest", b"timers", case], may_set, 60_000)
 }
@@ -59247,7 +59375,7 @@ fn ctest_with_a_clock(args: &[&[u8]], may_set: bool, ms: u64) -> Result<(i64, Ve
         .ok_or_else(|| msg_at(line!()))
 }
 
-/// Several `ctest` commands at once, each `(arguments, clock)`: a clock is a page, a step event and a clock service of its own, numbered from 0,
+/// Several `ctest` commands at once, each `(arguments, clock)`: a clock is a page, a clock object and a clock service of its own, numbered from 0,
 /// all with one device manager. What each ended with and printed, in order; a `pts` command runs under a process server shared by them.
 fn ctests_with_clocks(
     programs: &[(&[&[u8]], usize)],
@@ -59286,8 +59414,8 @@ fn ctests_with_clocks(
             "the reply",
         )?;
         let page = vmo(1)?;
-        let step = ok(sys::event_create(), "event_create")?.a1 as u64;
-        let (mut view, started) = start_clockd_with(bi, mj, cd_mine, Some((page, step)), rights)?;
+        let object = ok(sys::clock_create(), "clock_create")?.a1 as u64;
+        let (mut view, started) = start_clockd_with(bi, mj, cd_mine, Some((page, object)), rights)?;
         procs.extend(started);
         // (the clock service has read the RTC and written the page once it answers)
         let mut probe = view.clone_conn(rights).map_err(|e| msg_e(e, line!()))?;
@@ -59295,7 +59423,7 @@ fn ctests_with_clocks(
         c.now(sys::clock_get() + 8000)
             .map_err(|_| msg_at(line!()))?;
         drop(c);
-        clocks.push((view, page, step));
+        clocks.push((view, page, object));
     }
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -59307,7 +59435,10 @@ fn ctests_with_clocks(
     procs.push(fsd);
     // (the Open POSIX cases signal the children they fork: by a process server of the test's own, SGN7. `timers stepexec` execs as a program
     // of a session does: it has a process server and a spawn channel, and what is started for it is given the clock as a launcher gives it)
-    let execs = programs.first().and_then(|p| p.0.get(2)) == Some(&&b"stepexec"[..]);
+    let execs = matches!(
+        programs.first().and_then(|p| p.0.get(2)),
+        Some(&b"stepexec" | &b"holders")
+    );
     let pids = match programs.first().and_then(|p| p.0.get(1)) {
         Some(&b"pts") => Some(PidRig::start()?),
         _ if execs => Some(PidRig::start()?),
@@ -59336,9 +59467,9 @@ fn ctests_with_clocks(
         let step_view = ok(
             sys::handle_duplicate(
                 step,
-                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0,
             ),
-            "the event",
+            "the clock object",
         )?
         .a1 as u64;
         let (out_mine, out_theirs) = socket()?;
@@ -59386,7 +59517,7 @@ fn ctests_with_clocks(
             (
                 Role::ClockStep,
                 step,
-                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+                Rights::WAIT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0,
             ),
         ];
         let served = serve_spawns(mine, image, pj, pids.as_ref().map(|r| r.conn), &clock);
@@ -59537,7 +59668,8 @@ fn alarm_stops_a_loop() -> Outcome {
     )
 }
 
-/// SGN5: a step of the wall clock wakes what sleeps until an absolute time, forwards and back.
+/// SGN5: a step of the wall clock wakes what sleeps until an absolute time, forwards and back; CLK1: and fires a timer armed for a time of day,
+/// whoever holds it.
 fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
     timers_check(
         timers_with_a_clock(b"step", true)?,
@@ -59556,6 +59688,16 @@ fn a_step_of_the_clock_wakes_an_absolute_sleeper_on_time() -> Outcome {
         0,
         "a step after exec fires the inherited realtime timerfd\n\
          a step after exec cancels the inherited timerfd that asked\n",
+    )?;
+    // CLK1: nobody turns it: shared by `fork`, by a program started and over a socket, its arming process ended
+    timers_check(
+        timers_with_a_clock(b"holders", true)?,
+        0,
+        "a step backwards holds a shared timerfd whose arming process has ended\n\
+         the step is told to the next reader, once\n\
+         a step forwards fires a shared timerfd whose arming process has ended\n\
+         a timerfd set again by another holder is not moved by the old setting\n\
+         the next step is told once more\n",
     )
 }
 

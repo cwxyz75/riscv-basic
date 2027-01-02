@@ -413,7 +413,10 @@ where
 }
 
 /// The host tests' timer queues (OSP4): one standard (or, under loom and shuttle, the checker's) mutex per hart, each the hart's `TIMERQ`.
-pub struct StdQueues(Vec<Mutex<crate::timer::HartQueue>>);
+pub struct StdQueues(
+    Vec<Mutex<crate::timer::HartQueue>>,
+    alloc::boxed::Box<[std::sync::OnceLock<crate::wallclock::ClockChunk>]>,
+);
 
 impl StdQueues {
     /// Queues for `harts` harts (at least one).
@@ -421,6 +424,9 @@ impl StdQueues {
         StdQueues(
             (0..harts.max(1))
                 .map(|_| Mutex::new(crate::timer::HartQueue::new()))
+                .collect(),
+            (0..crate::wallclock::CHUNKS)
+                .map(|_| std::sync::OnceLock::new())
                 .collect(),
         )
     }
@@ -440,6 +446,20 @@ impl crate::timer::QueueLocks for StdQueues {
             let mut g = m.lock().unwrap();
             f(&mut g);
         }
+    }
+
+    fn clock_chunk(&self, i: usize) -> Option<&crate::wallclock::ClockChunk> {
+        self.1.get(i)?.get()
+    }
+
+    fn clock_chunk_or_make(&self, i: usize) -> Option<&crate::wallclock::ClockChunk> {
+        let cell = self.1.get(i)?;
+        if cell.get().is_none() {
+            let chunk = crate::wallclock::ClockChunk::try_new().ok()?;
+            // (a caller that made it meanwhile keeps theirs: this one is dropped)
+            let _ = cell.set(chunk);
+        }
+        cell.get()
     }
 }
 

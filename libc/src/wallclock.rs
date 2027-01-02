@@ -1,6 +1,6 @@
 //! The wall clock (SGN5; FS-SPEC, the amendment of 2026-12-20 (second), section 7): the read-only clock page the launcher gave the program
-//! (`clockmodel::page`), read with no system call, and the step event `clockd` signals when the clock jumps. A program with neither has the
-//! monotonic clock for its wall clock.
+//! (`clockmodel::page`), read with no system call, and the clock object `clockd` sets (CLK1): its `STEPPED` signal says the clock jumped, and an
+//! absolute wall-clock timer is armed on it. A program with neither has the monotonic clock for its wall clock.
 //!
 //! **An absolute `CLOCK_REALTIME` deadline** of the library's millisecond waits carries the tag [`REAL`]; each place that sleeps turns it into a
 //! monotonic one there ([`watch`]), and the signal thread, told of a step, interrupts the threads that are asleep on one (`sig::stepped`), which
@@ -20,12 +20,12 @@ const NS_PER_MS: u64 = 1_000_000;
 
 /// The page, mapped (0: none).
 static PAGE: AtomicUsize = AtomicUsize::new(0);
-/// The step event (0: none).
-static STEP: AtomicU64 = AtomicU64::new(0);
+/// The clock object (0: none).
+static CLOCK: AtomicU64 = AtomicU64::new(0);
 
-/// Take the two roles the program was started with (start-up; 0: not given). The event's handle stays; the page's VMO is mapped and let go (a
+/// Take the two roles the program was started with (start-up; 0: not given). The clock object's handle stays; the page's VMO is mapped and let go (a
 /// `fork` child has the mapping and the handle).
-pub(crate) fn init(vmo: u64, step: u64) {
+pub(crate) fn init(vmo: u64, clock: u64) {
     if vmo != 0 {
         if let Some(me) = crate::compat::my_process() {
             let r = sys::process_map(me, vmo, 0, 0, 4096, 1 | rt::abi::map_flags::ANYWHERE);
@@ -35,11 +35,12 @@ pub(crate) fn init(vmo: u64, step: u64) {
         }
         sys::handle_close(vmo);
     }
-    STEP.store(step, Ordering::Release);
+    CLOCK.store(clock, Ordering::Release);
 }
 
-pub(crate) fn step_event() -> u64 {
-    STEP.load(Ordering::Acquire)
+/// The clock object's handle (0: none).
+pub(crate) fn clock() -> u64 {
+    CLOCK.load(Ordering::Acquire)
 }
 
 /// The page as it is; with no page, the unset clock. The library keeps nothing of it: a `fork` or a jump out of a reader leaves nothing behind,
@@ -78,7 +79,7 @@ pub(crate) struct Watch {
 
 pub(crate) fn watch(deadline: u64) -> Watch {
     let real = deadline != u64::MAX && deadline & REAL != 0;
-    let marked = real && step_event() != 0;
+    let marked = real && clock() != 0;
     if marked {
         // (the signal thread hears the step; a program with none starts it here. A refusal leaves the sleep to end at the old time)
         if !crate::sigthread::running() {

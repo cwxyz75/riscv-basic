@@ -29,6 +29,7 @@ pub fn entry(n: usize, _a: &[u64; 6]) -> Entry {
         | nr::OBJECT_SIGNAL
         | nr::OBJECT_SIGNAL_PEER
         | nr::TIMER_CANCEL
+        | nr::CLOCK_SET
         | nr::SOCKET_READ
         | nr::SOCKET_READV
         | nr::SOCKET_SHUTDOWN

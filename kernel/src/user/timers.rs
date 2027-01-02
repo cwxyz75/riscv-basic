@@ -4,6 +4,7 @@
 //! or to pop: its hart's `TIMERQ` alone, let go before any timer's `OBJ` is taken to raise its signal.
 
 use super::*;
+use kcore::wallclock::ClockChunk;
 
 /// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::lockcheck::Machine`): after a timer's `OBJ`,
 /// before the ledger's gate (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
@@ -25,8 +26,11 @@ impl kcore::timer::CpuLocks for KCpuLocks {
     }
 }
 
-/// The machine's timer queues, one per started hart.
-struct KQueues(alloc::boxed::Box<[KQueue]>);
+/// The machine's timer queues, one per started hart, and the chunks of the clocks' cells (CLK1, `kcore::wallclock`).
+struct KQueues(
+    alloc::boxed::Box<[KQueue]>,
+    alloc::boxed::Box<[core::sync::atomic::AtomicPtr<ClockChunk>]>,
+);
 
 impl kcore::timer::QueueLocks for KQueues {
     fn harts(&self) -> usize {
@@ -38,6 +42,34 @@ impl kcore::timer::QueueLocks for KQueues {
             let mut g = q.lock();
             f(&mut g);
         }
+    }
+
+    fn clock_chunk(&self, i: usize) -> Option<&ClockChunk> {
+        let p = self.1.get(i)?.load(Ordering::Acquire);
+        // SAFETY: null, or a chunk `clock_chunk_or_make` leaked into this slot, which is never changed or freed after it (the queues live for good).
+        unsafe { p.as_ref() }
+    }
+
+    fn clock_chunk_or_make(&self, i: usize) -> Option<&ClockChunk> {
+        if let Some(c) = self.clock_chunk(i) {
+            return Some(c);
+        }
+        let slot = self.1.get(i)?;
+        let made = falloc::FBox::try_new(ClockChunk::try_new().ok()?).ok()?;
+        let made = alloc::boxed::Box::into_raw(made.into_box());
+        if slot
+            .compare_exchange(
+                core::ptr::null_mut(),
+                made.cast::<ClockChunk>(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: `made` came from `Box::into_raw` above and was not published (another made the chunk first), so it is still this caller's alone.
+            drop(unsafe { alloc::boxed::Box::from_raw(made) });
+        }
+        self.clock_chunk(i)
     }
 }
 
@@ -64,8 +96,11 @@ pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
             )
         })
         .collect();
+    let chunks = (0..kcore::wallclock::CHUNKS)
+        .map(|_| core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
+        .collect();
     let qs = alloc::sync::Arc::new(kcore::timer::Queues::new(alloc::boxed::Box::new(KQueues(
-        locks,
+        locks, chunks,
     ))));
     let buckets: alloc::boxed::Box<[KCpuBucket]> = (0..kcore::timer::CPU_BUCKETS)
         .map(|b| {
