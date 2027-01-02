@@ -24,6 +24,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_models
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 ENV_KEYS = ("OS_SHARD", "OS_KPART", "OS_KSLICE", "OS_KFAST", "OS_SMP", "OS_RAM", "OS_RELEASE_SUITE")
 
@@ -343,7 +346,7 @@ def main():
     ci = open(os.path.join(ROOT, ".github/workflows/ci.yml")).read()
     action = open(os.path.join(ROOT, ".github/actions/prebuilt-kernels/action.yml")).read()
     prebuilt_self_test(ci, makefile, action)
-    bad = kcore_test_files() + compile_test_parts(makefile) + prebuilt_jobs(ci, makefile, action)
+    bad = check_models.unrun_problems(ci, makefile) + kcore_test_files() + compile_test_parts(makefile) + prebuilt_jobs(ci, makefile, action)
     who = {n: [] for n in suite}
     for job, _, _, _, tests in runs:
         for n in tests:

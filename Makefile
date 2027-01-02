@@ -408,6 +408,8 @@ os-models-loom-core:
 	@scripts/neg_control.sh 'fault-backstop-no-drain was not caught by backstop_model' cargo test -p kcore --features fault-backstop-no-drain --test backstop_model --target-dir target/neg-backstop
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-spawn-unlocked was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-spawn-unlocked --test proc_state_model --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-teardown-pushed-twice was not caught by proc_state_model (loom)' cargo test -p kcore --release --features fault-teardown-pushed-twice --test proc_state_model --target-dir target/neg-loom
+	# OD519: the correct-code runs no target had: a held-off call's join against the operation's end (NR5), the count of destroyed peers (KSC4) and the per-call dying list (ORG1)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test spaceop_loom --test closed_log --test dying_list_concurrency --target-dir target/loom
 	# ODV2: a vector's notice and acknowledgement as one take of the object's lock each (D5), and its negative control (the three steps of a notice in three takes)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test iovec_notice_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-notice-split-takes was not caught by iovec_notice_loom (loom)' cargo test -p kcore --release --features fault-notice-split-takes --test iovec_notice_loom --target-dir target/neg-loom
@@ -862,6 +864,8 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --test cpu_list_model --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
+	# OD519: the shuttle runs no target had (the first three have their loom runs in `models`, the rest in `models` and `models (loom, waits)`)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test spaceop_loom --test closed_log --test dying_list_concurrency --test backstop_concurrency --test proc_state_model --test suspend_concurrency --test thread_flags_concurrency --target-dir target/shuttle
 
 # The second part of the shuttle runs (OF2's CPU clocks onward: the page, VMO and IOMMU models, OF3's port, the hot lists and OSP5's creation, with their controls),
 # split from `os-models-shuttle-runs` on 2026-12-09 (it ran 9 minutes 13 seconds on the pull request gate of #957): the CI job `models (shuttle, runs, hot)`.

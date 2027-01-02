@@ -111,6 +111,9 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
    behaviour: the QEMU suite (`init/src/bin/suite.rs`). Only what the machine itself shows (traps, the MMU and TLB, SMP
    races, the interrupt controller, FP state, boot, real drivers) must be in QEMU at all. Long, exhaustive or
    seed-heavy things go to tier 2 or 3, not into smoke.
+   A **model test** (loom or shuttle) goes in a models job under each checker its `cfg` names: the epic gate runs every one
+   whole, and `scripts/check_models.py` refuses one that is only compiled, or only run as a negative control (OD519). A
+   long search goes to tier 2, with a short bounded run of the same model in smoke.
 9. **Negative controls and mutation checks** guard a specific mechanism. A mutation check is run once per new test, by
    hand; the standing negative controls are tier 2 (`os-netd-oom-neg`, the
    out-of-memory test of `netd`, among them: OD472).
