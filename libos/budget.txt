@@ -1,0 +1,5 @@
+# The private pages of `libos.so`, by build profile (DL6): the pages of its writable segments (RELRO, data, bss), which every process that runs the library
+# pays whether it touches them or not (DL4 charges them whole). `scripts/check_libos.py` fails a build that goes over. A rise needs the line changed in the
+# same pull request, with the reason; a fall should be taken.
+debug 37
+release 19

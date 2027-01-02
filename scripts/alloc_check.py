@@ -636,9 +636,10 @@ def check(root, report=False, registry=None, strict=False):
     errs += bad
     rel = lambda p: os.path.relpath(p, root)
 
-    pins = [os.path.join(root, d, "rust-toolchain.toml") for d in ("init", PACKAGE)]
-    if all(os.path.exists(x) for x in pins) and read(pins[0]) != read(pins[1]):
-        errs.append("daemons/rust-toolchain.toml differs from init/rust-toolchain.toml: `scripts/user_cargo.sh` installs init's pin, so the two must be the same file")
+    for d in (PACKAGE, "libos"):  # (DL6: `libos/` is user space's third package)
+        pins = [os.path.join(root, x, "rust-toolchain.toml") for x in ("init", d)]
+        if all(os.path.exists(x) for x in pins) and read(pins[0]) != read(pins[1]):
+            errs.append("%s/rust-toolchain.toml differs from init/rust-toolchain.toml: `scripts/user_cargo.sh` installs init's pin, so the two must be the same file" % d)
 
     # 1. the workspace crates in the closure
     want, third = ws.closure(PACKAGE)
