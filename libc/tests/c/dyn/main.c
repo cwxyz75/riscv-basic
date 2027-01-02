@@ -1,0 +1,57 @@
+/* `cdyn` (DL1): a dynamically linked C program with two libraries of its own (`dyn.h`). It is built for the OS with `libc/crt/crt1.S` against `libos.so`
+ * (`scripts/build_dynamic.py`) and for a host with its own C library and loader, and both print `cdyn.expected`: data of another module reached through the
+ * GOT (no copy relocation: `environ` and `stdout` are one variable each), calls through the PLT, relocated pointers, thread-locals of the program and of a
+ * library in two threads, and constructors and destructors in dependency order. Nothing is ordered by time. */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dyn.h"
+
+extern char **environ;
+
+static _Thread_local int own = 5;
+static int *words[] = {&a_data};        /* a word of the program relocated against a library */
+static const char *const names[] = {"one", "two"}; /* and against itself */
+
+__attribute__((constructor)) static void main_init(void) {
+    printf("main init\n");
+    fflush(stdout);
+    a_note('m');
+}
+__attribute__((destructor)) static void main_fini(void) {
+    printf("main fini\n");
+    fflush(stdout);
+}
+
+static void at_exit(void) { printf("atexit\n"); }
+
+static void *run(void *arg) {
+    (void)arg;
+    own += 1;
+    int bumped = a_bump();
+    printf("thread: own=%d lib=%d same=%d\n", own, bumped, b_tls_address() == &a_tls);
+    return NULL;
+}
+
+int main(void) {
+    printf("init order: %s\n", a_order());
+    printf("data: %d self=%d word=%d\n", a_data, a_self == &a_data, words[0] == &a_data);
+    printf("sum: %d\n", b_sum());
+    printf("strlen: %zu same=%d\n", b_len(names[1]), b_len == strlen);
+    char set[] = "DYN_MARK=here";
+    int added = putenv(set) == 0, seen = 0;
+    for (char **e = environ; *e; e++)
+        if (strcmp(*e, "DYN_MARK=here") == 0) seen = 1;
+    printf("environ: put=%d seen=%d\n", added, seen);
+    fprintf(stdout, "stdout: one stream\n");
+    pthread_t t;
+    if (pthread_create(&t, NULL, run, NULL) != 0 || pthread_join(t, NULL) != 0) {
+        printf("no thread\n");
+        return 1;
+    }
+    printf("main: own=%d lib=%d same=%d\n", own, a_bump(), b_tls_address() == &a_tls);
+    atexit(at_exit);
+    return 0;
+}

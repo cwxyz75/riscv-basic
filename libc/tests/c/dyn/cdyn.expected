@@ -1,0 +1,15 @@
+liba init
+libb init
+main init
+init order: abm
+data: 7 self=1 word=1
+sum: 48
+strlen: 3 same=1
+environ: put=1 seen=1
+stdout: one stream
+thread: own=6 lib=41 same=1
+main: own=5 lib=42 same=1
+atexit
+main fini
+libb fini
+liba fini
