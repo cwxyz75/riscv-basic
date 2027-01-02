@@ -602,6 +602,7 @@ dependencies = [
  "oslibc",
  "proto",
  "rt",
+ "rtcore",
 ]
 
 [[package]]
@@ -992,6 +993,13 @@ dependencies = [
  "proto",
  "sigwords",
  "svc",
+]
+
+[[package]]
+name = "rtcore"
+version = "0.1.0"
+dependencies = [
+ "rt",
 ]
 
 [[package]]

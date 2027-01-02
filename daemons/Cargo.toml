@@ -12,6 +12,9 @@ description = "OS track: the system's daemons (init, pidd, sessiond, registryd, 
 # mutant beside it aborts on the refusal of a reservation. Never in a shipped image.
 fault-alloc-refuse-every = ["rt/fault-alloc-refuse-every"]
 fault-netd-abort-on-refusal = []
+# DL8: a dynamic program (`libos.so` its interpreter): `rt` takes the process's singletons from the library (`LIBOS_SYSTEM`). A daemon that is dynamic requires
+# it, and `scripts/build_dynamic.py` builds it; 8E makes every daemon so.
+system = ["rt/system"]
 
 [dependencies]
 abi = { path = "../abi" }
@@ -38,3 +41,11 @@ netcore = { path = "../netcore" }
 dhcp = { path = "../dhcp" }
 supervise = { path = "../supervise" }
 rngcore = { path = "../rngcore" }
+
+[[bin]]
+name = "clockd"
+required-features = ["system"]
+
+# (the daemons that are dynamic are skipped by the static build, `required-features`, so what they alone use looks unused to it)
+[lints.cargo]
+unused_dependencies = "allow"

@@ -47526,80 +47526,124 @@ fn a_large_request_is_read_with_no_memory(
 }
 
 fn clockd_and_rngd_out_of_memory() -> Outcome {
-    let requests = [
-        (
-            &b"clockd"[..],
-            proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?,
-        ),
-        (
-            b"rngd",
-            proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?,
-        ),
-    ];
-    for (name, probe) in requests {
-        let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
-        let j = server_job()?;
-        // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
-        let (dm, dm_theirs) = channel()?;
-        sys::handle_close(dm);
-        // the test is the registry: it takes the listener the server publishes
-        let (reg, reg_theirs) = channel()?;
-        let s = Startup::with(
-            &[name],
-            &[],
-            &[],
-            &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        )
-        .unwrap();
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
-        let mut procs = KillProcsOnDrop(vec![p]);
-        ensure_eq!(
-            st(sys::object_wait(
-                reg,
-                sig::READABLE,
-                sys::clock_get() + 10_000
-            )),
-            Some(S::Ok),
-            "the server publishes its name"
-        );
-        let mut buf = [0u8; 256];
-        let mut hs = [0u64; 1];
-        let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
-        ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
-        let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
-        let reply = proto::file::Reply {
-            txid: req.txid,
-            status: 0,
-            a: 0,
-            payload: &[],
-        }
-        .encode()
-        .map_err(|_| msg_at(line!()))?;
-        // (a publish is a call: it is answered by the reply id the read gave)
-        ensure_eq!(
-            st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
-            Some(S::Ok),
-            "the publish is answered"
-        );
-        let want = if name == b"clockd" {
-            proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
-                .map_err(|_| msg_at(line!()))?
-                .to_vec()
-        } else {
-            proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
-                .map_err(|_| msg_at(line!()))?
-                .to_vec()
-        };
-        a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
-        fill_a_listener(what, p, j, hs[0], &probe)?;
-        procs.done(p);
-        kill_process_and_wait(p, -1);
-        sys::handle_close(p);
-        for h in [hs[0], reg, j] {
-            sys::handle_close(h);
-        }
+    server_with_no_device_out_of_memory(b"clockd")?;
+    server_with_no_device_out_of_memory(b"rngd")
+}
+
+/// `name` (`clockd` or `rngd`), started with no device, in a job whose pages are capped: it serves, refuses for memory and serves again.
+fn server_with_no_device_out_of_memory(name: &[u8]) -> Outcome {
+    let probe = if name == b"clockd" {
+        proto::clock::encode_now(1).map_err(|_| msg_at(line!()))?
+    } else {
+        proto::random::encode_read(1, 8).map_err(|_| msg_at(line!()))?
+    };
+    let what = core::str::from_utf8(name).map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    // (no device manager: our end is closed, so the claim fails at once and the server serves without its device)
+    let (dm, dm_theirs) = channel()?;
+    sys::handle_close(dm);
+    // the test is the registry: it takes the listener the server publishes
+    let (reg, reg_theirs) = channel()?;
+    let s = Startup::with(
+        &[name],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = spawn_in_job(name, &bytes, &[dm_theirs, reg_theirs], j)?;
+    let mut procs = KillProcsOnDrop(vec![p]);
+    ensure_eq!(
+        st(sys::object_wait(
+            reg,
+            sig::READABLE,
+            sys::clock_get() + 10_000
+        )),
+        Some(S::Ok),
+        "the server publishes its name"
+    );
+    let mut buf = [0u8; 256];
+    let mut hs = [0u64; 1];
+    let r = sys::channel_read(reg, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
+    ensure!(r.status == 0 && r.a2 == 1, "a publish with the listener");
+    let req = proto::file::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    let reply = proto::file::Reply {
+        txid: req.txid,
+        status: 0,
+        a: 0,
+        payload: &[],
     }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    // (a publish is a call: it is answered by the reply id the read gave)
+    ensure_eq!(
+        st(rt::service::answer(reg, r.a3 as u64, &reply, &[])),
+        Some(S::Ok),
+        "the publish is answered"
+    );
+    let want = if name == b"clockd" {
+        proto::clock::encode_reply(LARGE_TXID, proto::clock::status::BAD_REQUEST, 0, 0)
+            .map_err(|_| msg_at(line!()))?
+            .to_vec()
+    } else {
+        proto::random::encode_reply(LARGE_TXID, proto::random::status::BAD_REQUEST, &[])
+            .map_err(|_| msg_at(line!()))?
+            .to_vec()
+    };
+    if name == b"clockd" {
+        let c = MemdRig::client(hs[0])?;
+        let got = answer_of(c, &probe)?.ok_or_else(|| msg_at(line!()))?;
+        sys::handle_close(c);
+        ensure_eq!(
+            proto::clock::decode_reply(&got).map(|(txid, status, ..)| (txid, status)),
+            Some((1, proto::clock::status::OK)),
+            "clockd answers Now"
+        );
+    }
+    a_large_request_is_read_with_no_memory(what, j, hs[0], &probe, &want)?;
+    fill_a_listener(what, p, j, hs[0], &probe)?;
+    procs.done(p);
+    kill_process_and_wait(p, -1);
+    sys::handle_close(p);
+    for h in [hs[0], reg, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DL8 8C: `clockd` is a dynamic program (its interpreter is `libos.so`, whose system surface, `LIBOS_SYSTEM`, is its heap, its startup message and its
+/// panic), and as one it answers `Now`, refuses for memory in a capped job and serves again.
+fn a_daemon_linked_dynamically_serves_and_refuses_for_memory() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/clockd")?;
+    let program = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    ensure!(
+        matches!(
+            kshared::elf::interpreter_source(program.as_slice(), b"libos.so"),
+            Ok(kshared::elf::Interpreter::Named)
+        ),
+        "bin/clockd does not name libos.so as its interpreter"
+    );
+    server_with_no_device_out_of_memory(b"clockd")?;
+    // (and it ends on a panic as every dynamic program does: `scripts/os_boot_test.py` holds the `##TRACE` line to name `clockd`'s own `app_main`)
+    let s = startup_of_vecs(
+        vec![b"clockd".to_vec()],
+        vec![b"FAULT=panic".to_vec()],
+        vec![],
+        vec![],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    let p = spawn_in_job(b"clockd", &bytes, &[], j)?;
+    wait_ended(p, 10_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit status"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -87404,6 +87448,10 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_starts_from_every_starter",
             a_dynamic_program_starts_from_every_starter,
+        ),
+        (
+            "a_daemon_linked_dynamically_serves_and_refuses_for_memory",
+            a_daemon_linked_dynamically_serves_and_refuses_for_memory,
         ),
         (
             "a_dynamic_program_with_two_libraries_runs",

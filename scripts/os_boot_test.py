@@ -1083,6 +1083,9 @@ TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_
 DYN_TRACE_TEST = "a_dynamic_programs_trace_names_its_modules"
 DYN_TRACE_CHAIN = re.compile(
     r"^user: ##TRACE .*dyntest\+0x[0-9a-f]+ <trace_leaf> libdyna\.so\+0x[0-9a-f]+ <a_call> dyntest\+0x[0-9a-f]+ <trace_mid> dyntest\+0x[0-9a-f]+ <main>")
+# DL8: the dynamic daemon that panics on purpose (`FAULT=panic`), whose end is `libos.so`'s (`LIBOS_SYSTEM`): the walk names the daemon's own frames as its module
+SYS_TRACE_TEST = "a_daemon_linked_dynamically_serves_and_refuses_for_memory"
+SYS_TRACE_CHAIN = re.compile(r"^user: ##TRACE .* clockd\+0x[0-9a-f]+ <app_main>")
 LOAD_LINES = {
     "a_missing_library_ends_the_load_with_its_name": re.compile(r"^user: ##LOAD libgone\.so: not found$"),
     "a_missing_symbol_version_ends_the_load_with_its_name": re.compile(r"^user: ##LOAD dynversion: no symbol a_extra@VERS_2$"),
@@ -1096,7 +1099,8 @@ def trace_problems(lines, tests):
     ran = {n for n, _, _ in tests}
     bad = [f"{test}: no ##LOAD line {want.pattern!r}" for test, want in LOAD_LINES.items() if test in ran and not any(want.match(l) for l in lines)]
     for test, chain, want in ((TRACE_TEST, TRACE_CHAIN, "trace_three, trace_two, trace_one and main"),
-                              (DYN_TRACE_TEST, DYN_TRACE_CHAIN, "trace_leaf, a_call, trace_mid and main, each in its module")):
+                              (DYN_TRACE_TEST, DYN_TRACE_CHAIN, "trace_leaf, a_call, trace_mid and main, each in its module"),
+                              (SYS_TRACE_TEST, SYS_TRACE_CHAIN, "clockd's app_main in its module")):
         if test in ran and not any(chain.match(l) for l in lines):
             bad.append(f"{test}: no ##TRACE line names {want}: {[l for l in lines if '##TRACE ' in l]}")
     return bad

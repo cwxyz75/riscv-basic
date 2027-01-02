@@ -5,7 +5,9 @@
 
 use crate::rpc;
 use crate::sys;
-use falloc::{FBox, FVec, NoMemory};
+#[cfg(not(feature = "system"))]
+use falloc::FBox;
+use falloc::{FVec, NoMemory};
 use proto::file::{self, lock, Reply, Request};
 
 /// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
@@ -112,7 +114,88 @@ pub struct QueryHit {
     pub path: FVec<u8>,
 }
 
-/// The message buffers of one call. They are the calling thread's own and are kept from call to call (`heap::take_buffers`), so that a
+/// The buffers a call works in: the calling thread's kept ones.
+#[cfg(not(feature = "system"))]
+type Taken = FBox<Buffers>;
+
+#[cfg(not(feature = "system"))]
+fn take_buffers() -> Result<Taken, NoMemory> {
+    match crate::heap::take_buffers() {
+        Some(b) => Ok(b),
+        None => FBox::try_new(Buffers::default()),
+    }
+}
+
+#[cfg(not(feature = "system"))]
+use crate::heap::put_buffers;
+
+// (a dynamic program of the system set has no thread blocks of its own: one set is kept for the life of the process, which a call that comes while it is in
+// use, from another thread or from inside a call, does without and makes its own, freed after it)
+#[cfg(feature = "system")]
+static KEPT: core::sync::atomic::AtomicPtr<Buffers> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+#[cfg(feature = "system")]
+static KEPT_MADE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "system")]
+enum Taken {
+    Kept(&'static mut Buffers),
+    /// A vector of the one value, which can be leaked into the slot.
+    Own(FVec<Buffers>),
+}
+
+#[cfg(feature = "system")]
+impl core::ops::Deref for Taken {
+    type Target = Buffers;
+    fn deref(&self) -> &Buffers {
+        match self {
+            Taken::Kept(b) => b,
+            Taken::Own(v) => &v[0],
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl core::ops::DerefMut for Taken {
+    fn deref_mut(&mut self) -> &mut Buffers {
+        match self {
+            Taken::Kept(b) => b,
+            Taken::Own(v) => &mut v[0],
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+fn take_buffers() -> Result<Taken, NoMemory> {
+    let p = KEPT.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is `put_buffers`', of a value leaked for the life of the process, and the swap took it out of the slot for this caller alone.
+    match unsafe { p.as_mut() } {
+        Some(b) => Ok(Taken::Kept(b)),
+        None => {
+            let mut v = FVec::try_with_capacity(1)?;
+            v.try_push(Buffers::default())?;
+            Ok(Taken::Own(v))
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+fn put_buffers(buffers: Taken) {
+    use core::sync::atomic::Ordering::{Relaxed, Release};
+    match buffers {
+        // (there is one such value, and its holder puts it back)
+        Taken::Kept(b) => KEPT.store(b, Release),
+        Taken::Own(v) => {
+            if !KEPT_MADE.swap(true, Relaxed) {
+                if let Some(b) = v.leak().first_mut() {
+                    KEPT.store(b, Release);
+                }
+            }
+        }
+    }
+}
+
+/// The message buffers of one call. They are the calling thread's own and are kept from call to call (`take_buffers`), so that a
 /// file read or write allocates nothing and so takes no lock the process shares in the allocator (LSC2): both are of a size the
 /// allocator serves under its central lock.
 #[derive(Default)]
@@ -124,6 +207,7 @@ pub(crate) struct Buffers {
 }
 
 /// Where a thread keeps its [`Buffers`] between calls.
+#[cfg(not(feature = "system"))]
 pub(crate) type BufferSlot = Option<FBox<Buffers>>;
 
 /// Run `f` with the calling thread's buffers (fresh ones for a thread that has none to keep, or for a call inside `f`).
@@ -136,18 +220,15 @@ fn with_buffers_or<R>(
     refused: impl FnOnce(),
     f: impl FnOnce(&mut Buffers) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    let mut b = match crate::heap::take_buffers() {
-        Some(b) => b,
-        None => match FBox::try_new(Buffers::default()) {
-            Ok(b) => b,
-            Err(e) => {
-                refused();
-                return Err(e.into());
-            }
-        },
+    let mut b = match take_buffers() {
+        Ok(b) => b,
+        Err(e) => {
+            refused();
+            return Err(e.into());
+        }
     };
     let r = f(&mut b);
-    crate::heap::put_buffers(b);
+    put_buffers(b);
     r
 }
 
