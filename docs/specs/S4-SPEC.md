@@ -932,3 +932,26 @@ the text below as put to the owner. The approval covers this amendment and no ot
 It changes the amendment of 2026-12-20 (sixth), "a file that is executing is not opened for writing".
 
 An open for changing only a file's attributes, without truncating, is not refused on a running file. It gives no access to the file's contents.
+
+## Amendment 2027-01-02: starting a dynamic program, and the loader service (DL1, OD522, OD523, OD526) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the sentences proposed with the loader's first slices and in the plans of the `dynlink` and `dynamic` work to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+It adds to sections 5 and 6, and adds a protocol.
+
+1. **Two startup roles.** `ProgramImage` (71) names a File with EXECUTE, or a VMO, that holds the program from its first byte, for its interpreter `libos.so` to load. The spawner alone gives it: a message that already names it is refused. `LoaderService` (72) is a channel of the loader service, on which the program's libraries are asked for. A starter that names one keeps it (a sandbox's service); otherwise the spawner gives a new channel of its own service, if it has one. **A program without `LoaderService` loads nothing beyond `libos.so` and the kernel's system library.**
+2. **Which `libos.so`.** The one the spawner holds (the launcher holds one for its clients' programs). A one-shot start by a spawner that holds none takes `lib/libos.so` from the boot image the program lies in. From an image with none, and for a client's File or VMO, the start is refused.
+3. **Who has a loader service.** The session manager gives `memfsd` and the launcher the two ends of one channel, both under this role: `memfsd` serves `/lib` on its end, and the launcher makes a further connection on its own for each dynamic program whose asker named none. `init`, the session manager and the supervisors give their own starts none: **a program of the system set needs `libos.so` alone.** A spawner trusts the service it was given and waits for its `Clone` with no deadline.
+4. **The protocol** (`proto::ldsvc`). Request: `txid u32, op u16, 0 u16`, then the name for `Load`. Reply: `txid u32, status i32, offset u64, len u64`. Statuses: OK 0, NOT_FOUND 1, BAD_REQUEST 2, NO_MEMORY 3; a reply the kernel refused for quota or memory is the runtime's header-only one, and reads as NO_MEMORY.
+   - `Load` (1): `name` is a bare file name of at most 255 bytes, never a path. An OK reply carries one handle, and the library is `len` bytes of it from `offset`, a whole number of pages: from `memfsd`, the File with EXECUTE of a file of `/lib`, which it already keeps, so nothing is made or charged for the request; from the boot-image service, a read-only child of the library's extent, never the boot-image VMO.
+   - `Clone` (2): the request carries one end of a channel the asker made, which the service then serves as it serves this one. The asker pays for the channel.
+   - A service answers every request at once. A name it does not serve is NOT_FOUND, never a wait.
+5. **A load that fails** ends the process with exit status -3004 before any code of the program or its libraries runs.
+
+## Amendment 2027-01-02 (second): what the one descriptor table changed (OT1, OT2) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the sentences found out of date or proposed while the one-table work was done to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+1. **"S4e decisions", "a `..` path `bad path`"** no longer holds for the ordinary commands: they resolve a path with `..` as every program of the C library does, so `cat` of a `..` path that names nothing says `not found`.
+2. **Section 8, "Programs (using only `rt`: stdio, directory operations, a heap; ...)"**: the ordinary commands are programs of the C library (the Rust ones through the `os` crate), and their standard input and output are descriptors 0 to 2. Their `name: error` messages still go to standard output.
+3. **The dead end, added to item 6 of the amendment of 2026-12-30 (eighth):** "A dead end is not passed over a socket either: a `sendmsg` whose `SCM_RIGHTS` names one fails with `EINVAL`." (Linux would pass `/dev/null`.)

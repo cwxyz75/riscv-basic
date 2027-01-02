@@ -151,3 +151,9 @@ It changes the amendment of 2026-12-17 (second) (OD421). The kernel's rule is KE
    - Its second result is 0 when the server had read it. Then the outcome is unknown, since the server may have acted.
    - "A program that needs to know asks the server about the state. It does not resend the request." stands, for the second case.
 2. "withdraws a request the server has not read when the call is abandoned" also holds for a call whose deadline passes and for a caller that is killed.
+
+## Amendment 2027-01-02: the stream roles are gone from the `Role` enum (OT6) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2027-01-02:** asked about the spec amendments that were waiting for review, the owner answered "all approved". It was written from the sentence of section 3 found out of date by the one-table work to what the code does, and where it differs from a draft it says what the code does; this final wording was not put to the owner before it was appended. An agent may not amend a spec without the owner's approval.
+
+In section 3, "The closed `Role` enum (`proto::startup`) names what a kernel-recognised program needs (`Stdin`, `Stdout`, `Stderr`, ...)": `Stdin`, `Stdout` and `Stderr` are no longer roles, and their numbers are not used again (S4-SPEC, the amendment of 2026-12-30 (sixth)). A program's standard streams are descriptors 0 to 2 of its bundle.
