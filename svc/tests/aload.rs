@@ -56,6 +56,9 @@ struct Fake {
     ender: bool,
     /// The interpreter's image (DL1), if the spawner holds one.
     interp: Option<Vec<u8>>,
+    /// The interpreter in the program's own image (DL8), and the refusal the look for it meets.
+    beside: Option<Vec<u8>>,
+    beside_refused: bool,
     has_service: bool,
     /// The program views made (handle, offset, len) and the loader-service channels given.
     views: Vec<(u64, u64, u64)>,
@@ -137,6 +140,13 @@ impl Env for Fake {
     type Interpreter = Interp;
     fn interpreter(&mut self) -> Option<Interp> {
         self.interp.clone().map(Interp)
+    }
+    fn interpreter_beside(&mut self, program: Origin) -> Result<Option<Interp>, i32> {
+        assert_eq!(program.vmo, PROGRAM_VMO);
+        if self.beside_refused {
+            return Err(FAIL);
+        }
+        Ok(self.beside.clone().map(Interp))
     }
     fn program_view(&mut self, program: Origin, _job: u64) -> Result<u64, i32> {
         assert_eq!(program.vmo, PROGRAM_VMO);
@@ -1785,4 +1795,33 @@ fn a_dynamic_program_that_cannot_be_started_leaves_nothing() {
     let r = spawn_sync(&mut env, program.as_slice(), &startup, &hs, 7);
     assert_eq!(r, Err(SpawnError::BadElf));
     assert!(env.is_clean());
+}
+
+/// DL8: a trusted image's start by a spawner that holds no interpreter takes the one beside the program; the one held comes first; a client's image
+/// ([`Machine`]) is never a source of one; and a look that is refused is that refusal, with nothing left.
+#[test]
+fn a_one_shot_start_takes_the_interpreter_beside_the_program() {
+    let program = dynamic_image(b"libos.so");
+    let (alone, r) = one_shot(&exec_or_pie_interpreter(), None);
+    let alone = outcome(&alone, r);
+    let d = spawn_dynamic(&program, false, &[], |e| {
+        e.interp = None;
+        e.beside = Some(exec_or_pie_interpreter());
+    });
+    assert_eq!(outcome(&d.env, d.result).mappings, alone.mappings);
+    // (the held one wins: the one beside is no ELF at all)
+    let d = spawn_dynamic(&program, false, &[], |e| e.beside = Some(vec![0; 64]));
+    assert_eq!(outcome(&d.env, d.result).mappings, alone.mappings);
+    let d = spawn_dynamic(&program, true, &[], |e| {
+        e.interp = None;
+        e.beside = Some(exec_or_pie_interpreter());
+    });
+    assert_eq!(d.result, Err(SpawnError::BadElf));
+    assert!(d.env.is_clean(), "{:?}", d.env.open);
+    let d = spawn_dynamic(&program, false, &[], |e| {
+        e.interp = None;
+        e.beside_refused = true;
+    });
+    assert_eq!(d.result, Err(SpawnError::Sys(FAIL)));
+    assert!(d.env.is_clean(), "{:?}", d.env.open);
 }

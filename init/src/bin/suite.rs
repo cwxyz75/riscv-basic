@@ -15279,6 +15279,71 @@ fn a_dynamic_program_with_two_libraries_runs() -> Outcome {
     )
 }
 
+/// DL8: a process that was given no interpreter, only the boot image it starts programs from (as `pidd`'s starter, `sessiond`, `netsup`, `volmgr` and
+/// `devmgr` are), starts a dynamic program of it with either one-shot call: the interpreter is that image's `lib/libos.so`. From an image that has none
+/// the start is refused, as before. The starter is `probe start`, a fresh process (the suite's own has an interpreter once a test has set one).
+fn a_dynamic_program_starts_from_every_starter() -> Outcome {
+    const RAN: &str =
+        "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\nexit 0\n";
+    let bi = boot_image_vmo()?;
+    let loader = loader_for_children(bi)?;
+    starter_case(loader.0, bi, &[RAN, RAN].concat())?;
+    let (off, len) = image_entry(bi, b"bin/dyntest")?;
+    let program = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let bare = proto::bootimg::build(&[(&b"bin/dyntest"[..], &program[..])])
+        .map_err(|_| msg_at(line!()))?;
+    let v = ok(sys::vmo_create((bare.len() as u64).div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write(v, 0, bare.as_ptr(), bare.len()).status,
+        0,
+        "the image with no library"
+    );
+    starter_case(loader.0, v, "refused\nrefused\n")?;
+    sys::handle_close(v);
+    loader_done(loader)
+}
+
+/// `probe start` with `image` as its boot image and a channel of the loader service on `ld`, held to print `want`.
+fn starter_case(ld: u64, image: u64, want: &str) -> Outcome {
+    let (out_mine, out_theirs) = socket()?;
+    let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
+    let dup = ok(sys::handle_duplicate(image, Rights::SAME.0), "dup")?.a1 as u64;
+    let service = rt::ldsvc::clone_of(ld, 0).map_err(|_| msg_at(line!()))?;
+    let (off, len) = image_entry(boot_image_vmo()?, b"bin/probe")?;
+    let probe = rt::spawn::ImageRef {
+        vmo: boot_image_vmo()?,
+        offset: off,
+        len,
+    };
+    let s = Startup::with(
+        &[b"probe", b"start"],
+        &[],
+        &[],
+        &[
+            (Role::Descriptors, 0),
+            (Role::BootImage, 1),
+            (Role::LoaderService, 2),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = probe
+        .spawn(&bytes, &[bundle, dup, service])
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_theirs);
+    let out = read_to_end(out_mine)?;
+    sys::handle_close(out_mine);
+    if code != 0 || out != want.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the starter's exit status");
+    ensure!(out == want.as_bytes(), "the transcript");
+    Ok(())
+}
+
 /// A dynamic program's start with `service` as its loader service and `pages` as its job's page limit; `None`: it was not started. Its exit status
 /// and what it printed.
 fn dynamic_start(
@@ -86741,6 +86806,10 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_hello_runs",
             a_dynamic_hello_runs,
+        ),
+        (
+            "a_dynamic_program_starts_from_every_starter",
+            a_dynamic_program_starts_from_every_starter,
         ),
         (
             "a_dynamic_program_with_two_libraries_runs",

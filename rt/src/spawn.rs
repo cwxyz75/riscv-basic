@@ -7,7 +7,9 @@
 //! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
 //! `svc::aload`, tested on the host.
 //!
-//! **A dynamic program** (DL1: its `PT_INTERP` names `libos.so`) is started as this process's image of `libos.so` ([`set_interpreter`]), which is given the
+//! **A dynamic program** (DL1: its `PT_INTERP` names `libos.so`) is started as this process's image of `libos.so` ([`set_interpreter`]; DL8: a one-shot
+//! start by a spawner that holds none takes the `lib/libos.so` of the boot image the program itself lies in, so every starter from the boot image starts
+//! one), which is given the
 //! program and the loader service in the startup message: the channel its asker named, else a new one of this process's loader service ([`set_loader_service`]).
 //!
 //! **What is shared** (DL4, `svc::aload::segment_plan`): text and plain read-only data of the boot image, and of a File of the file protocol's exec form given to [`Load`], are
@@ -80,7 +82,8 @@ static INTERPRETER_AT: AtomicU64 = AtomicU64::new(0);
 static INTERPRETER_LEN: AtomicU64 = AtomicU64::new(0);
 
 /// Give this process's spawns their interpreter: `lib/libos.so` of the boot image held in `image` (READ, MAP, EXECUTE, DUPLICATE, INSPECT: the
-/// handle is taken, and kept for as long as the process runs). Without it a dynamic program is refused (`BadElf`). `false`, with the handle closed: the
+/// handle is taken, and kept for as long as the process runs). It is for a spawner whose programs are not entries of a boot image that has one (a
+/// client's File or VMO: [`Load`]); without it such a dynamic program is refused (`BadElf`). `false`, with the handle closed: the
 /// image has no such entry, or an interpreter is held already.
 pub fn set_interpreter(image: u64) -> bool {
     // (TRANSFER was for getting the handle here: it is not kept)
@@ -513,6 +516,12 @@ impl aload::Env for SysEnv {
     fn interpreter(&mut self) -> Option<VmoSource> {
         interpreter().and_then(|i| VmoSource::new(i.vmo, i.offset, i.len))
     }
+    fn interpreter_beside(&mut self, program: Origin) -> Result<Option<VmoSource>, i32> {
+        let Some(i) = try_boot_entry(program.vmo, INTERPRETER_ENTRY)? else {
+            return Ok(None);
+        };
+        Ok(VmoSource::new(i.vmo, i.offset, i.len))
+    }
     fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32> {
         program_view(program, job)
     }
@@ -934,34 +943,65 @@ impl ImageRef {
 /// The boot image's entry `name`, from the VMO `bi` that holds the image: the table is read (its first 128 KiB, or the whole image if it is smaller) and
 /// parsed, and the entry's extent is returned; nothing of the entry itself is read.
 pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
-    let table = boot_entries(bi)?;
-    let entries = table.entries()?;
-    let e = entries.iter().find(|e| e.name == name)?;
-    Some(ImageRef {
+    try_boot_entry(bi, name).ok().flatten()
+}
+
+/// [`boot_entry`] that says a refusal for room apart from an absence: `Err(NO_MEMORY)` if the table could not be held, `Ok(None)` if `bi` is no boot
+/// image or has no such entry.
+fn try_boot_entry(bi: u64, name: &[u8]) -> Result<Option<ImageRef>, i32> {
+    let Some(table) = try_boot_entries(bi)? else {
+        return Ok(None);
+    };
+    let entries = table
+        .parsed()
+        .map_err(|_| abi::status::Status::NoMemory.code())?;
+    Ok(entries.iter().find(|e| e.name == name).map(|e| ImageRef {
         vmo: bi,
         offset: u64::from(e.offset),
         len: u64::from(e.size),
-    })
+    }))
 }
 
 /// The table of the boot image in the VMO `bi`: a prefix of 64 KiB is read and parsed, and the prefix doubles while the table does not fit in it (the image has
 /// no cap on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
 pub fn boot_entries(bi: u64) -> Option<BootTable> {
-    let total = sys::vmo_size(bi).a1 as u64;
+    try_boot_entries(bi).ok().flatten()
+}
+
+fn try_boot_entries(bi: u64) -> Result<Option<BootTable>, i32> {
+    let no_room = abi::status::Status::NoMemory.code();
+    // (a File tells its size by another call than a VMO, and holds no boot image: `vmo_size` refuses it and its size reads as nothing)
+    let size = sys::vmo_size(bi);
+    if size.status != 0 {
+        return Ok(None);
+    }
+    let total = size.a1 as u64;
     let mut take = total.min(64 * 1024);
     loop {
-        let prefix = read_bytes(bi, 0, take)?;
+        if take == 0 {
+            return Ok(None);
+        }
+        let len = usize::try_from(take).map_err(|_| no_room)?;
+        let mut prefix = falloc::FVec::try_with_capacity(len).map_err(|_| no_room)?;
+        prefix.try_resize(len, 0).map_err(|_| no_room)?;
+        let Some(src) = VmoSource::new(bi, 0, take) else {
+            return Ok(None);
+        };
+        if !src.read(0, &mut prefix) {
+            return Ok(None);
+        }
         match proto::bootimg::parse_prefix(&prefix, total as usize) {
             Ok(_) => {
-                return Some(BootTable {
+                return Ok(Some(BootTable {
                     prefix,
                     total: total as usize,
-                })
+                }))
             }
             Err(proto::bootimg::BootImageError::Truncated) if take < total => {
                 take = take.saturating_mul(2).min(total);
             }
-            Err(_) => return None,
+            Err(proto::bootimg::BootImageError::NoMemory) => return Err(no_room),
+            Err(_) => return Ok(None),
         }
     }
 }
@@ -975,7 +1015,13 @@ pub struct BootTable {
 impl BootTable {
     /// The entries of the table (checked when the table was read; `None` only if the heap refuses the list).
     pub fn entries(&self) -> Option<falloc::FVec<proto::bootimg::Entry<'_>>> {
-        proto::bootimg::parse_prefix(&self.prefix, self.total).ok()
+        self.parsed().ok()
+    }
+
+    fn parsed(
+        &self,
+    ) -> Result<falloc::FVec<proto::bootimg::Entry<'_>>, proto::bootimg::BootImageError> {
+        proto::bootimg::parse_prefix(&self.prefix, self.total)
     }
 }
 
