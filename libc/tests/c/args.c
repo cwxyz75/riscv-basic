@@ -30,8 +30,8 @@ extern char **environ;
 /* ---- the child: what it was given ---- */
 
 static int is_ours(const char *e) {
-    /* (the library's own entries: what a shell adds to say which streams are the terminal, and the descriptor limit a parent passes on) */
-    return strncmp(e, "STDIN=", 6) == 0 || strncmp(e, "STDOUT=", 7) == 0 || strncmp(e, "STDERR=", 7) == 0 || strncmp(e, "__OS_RLIMIT_NOFILE=", 19) == 0;
+    /* (the library's own entry: the descriptor limit a parent passes on) */
+    return strncmp(e, "__OS_RLIMIT_NOFILE=", 19) == 0;
 }
 
 static uint32_t fnv_string(uint32_t h, const char *s, unsigned long *bytes) {

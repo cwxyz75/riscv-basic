@@ -1,15 +1,16 @@
 //! The spawn protocol (UV8, OD118): how a program asks the shell that started it to start another program.
 //!
 //! One request, one reply, on the channel a program holds as `Role::ServiceSpawn` (it exists only if the starter granted it).
-//! The request carries the argument vector, the extra environment and three handles: the new program's standard input,
-//! output and error (the requester passes duplicates; what it does not hold it cannot give), then **the descriptor bundle** if
-//! `flags` bit 1 is set (DSC2, OD428: one channel end holding the starter's open descriptions, files and their streams included, `fdbundle`; the shell passes it on unread as `Role::Descriptors`), and before the strings' VMO. The reply carries the status and,
+//! The request carries the argument vector, the extra environment and, if `flags` bit 1 is set, **the descriptor bundle** (DSC2, OD428: one channel end
+//! holding the starter's open descriptions, descriptors 0, 1 and 2, files and their streams included, `fdbundle`; the shell passes it on unread as
+//! `Role::Descriptors`; what the requester does not hold it cannot give). There are no handles for the standard streams (OT6). Its handles, in order: the
+//! bundle, the registration, the strings' VMO, each only as its flag says. The reply carries the status and,
 //! on success, a process handle (WAIT, INSPECT, KILL, TRANSFER) the requester waits on and reads the exit code from.
 //!
 //! Request (version 2, LLIM3, OD408): `txid:u32, op:u16 (1), reserved:u16 (0), nargs:u32, nenv:u32, strings_len:u32, flags:u32`, then the
 //! program's name (`len:u32` and bytes), then `nargs` argument strings (`argv`, whose first is what the program sees as its own name: an
 //! applet name for `busybox`, say) and `nenv` environment strings, each `len:u32` and that many bytes: inline (`strings_len` bytes) or, with
-//! `flags` bit 0, in a VMO the request carries as its fourth handle. The arguments are held to Linux's `ARG_MAX` (2 MiB, counted as `execve`
+//! `flags` bit 0, in a VMO the request carries as its last handle. The arguments are held to Linux's `ARG_MAX` (2 MiB, counted as `execve`
 //! counts) and `MAX_ARG_STRLEN`. Reply: `txid:u32, status:i32` (the launcher's reply shape).
 
 use crate::{rd_u16, rd_u32, startup, Enc};
@@ -26,9 +27,9 @@ pub const TERM_GET_SIZE: u16 = 2;
 pub const TERM_SET_MODE: u16 = 3;
 /// Bytes of a request before the program name: `txid:u32, op:u16, reserved:u16, nargs:u32, nenv:u32, strings_len:u32, flags:u32`.
 pub const HEADER: usize = 24;
-/// The handles a request carries at least: stdin, stdout, stderr.
-pub const HANDLES: usize = 3;
-/// `flags` bit 1: the request carries the descriptor bundle (DSC2), one handle after the three standard ones and before the strings' VMO.
+/// The handles every request carries: none. Each is there only as a flag says.
+pub const HANDLES: usize = 0;
+/// `flags` bit 1: the request carries the descriptor bundle (DSC2), its first handle.
 pub const FLAG_BUNDLE: u32 = 2;
 /// `flags` bit 2 (SGN6): the request carries the new program's registration with the process server, two handles after the bundle and before
 /// the strings' VMO: its connection to `pidd` and the bind token, both from the requester's own `RESERVE`. A shell with a process server starts
@@ -37,14 +38,14 @@ pub const FLAG_PID: u32 = 4;
 /// `flags` bit 3 (SGN9): the program is the new image of an `exec` by the requester: one handle where the registration's two would be, its
 /// connection to `pidd`, from the requester's `EXEC_PREPARE`. It is started in the requester's job and bound to no PID; not with [`FLAG_PID`].
 pub const FLAG_EXEC: u32 = 8;
-/// The most handles a request carries: the three, the bundle, the registration's two and the strings' VMO.
+/// The most handles a request carries: the bundle, the registration's two and the strings' VMO.
 pub const MAX_HANDLES: usize = HANDLES + 1 + 2 + 1;
 
-/// How many handles a request carries: the three, the bundle if `bundle`, the registration's two if `pid`, and the strings' VMO if `in_vmo`.
+/// How many handles a request carries: the bundle if `bundle`, the registration's two if `pid`, and the strings' VMO if `in_vmo`.
 pub const fn handle_count(bundle: bool, pid: bool, in_vmo: bool) -> usize {
     HANDLES + bundle as usize + 2 * pid as usize + in_vmo as usize
 }
-/// `flags` bit 0: the strings are in a VMO, the request's fourth handle (read with `vmo_read`, `strings_len` bytes), not inline.
+/// `flags` bit 0: the strings are in a VMO, the request's last handle (read with `vmo_read`, `strings_len` bytes), not inline.
 pub const FLAG_STRINGS_VMO: u32 = 1;
 /// The most bytes of a request that carries its strings inline: one channel message.
 pub const MAX_BYTES: usize = abi::limits::MAX_MSG_BYTES;
@@ -106,7 +107,7 @@ impl<'a> Iterator for Strings<'a> {
 impl ExactSizeIterator for Strings<'_> {}
 
 /// A request whose strings may not have been read yet: [`decode_head`]'s answer. The strings are `inline` (all of them) or, when `in_vmo`, the
-/// first `strings_len` bytes of the request's fourth handle.
+/// first `strings_len` bytes of the request's last handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head<'a> {
     pub txid: u32,
@@ -146,7 +147,7 @@ impl From<NoMemory> for SpawnError {
     }
 }
 
-/// An encoded request: inline, or a head and the strings for the VMO (the request's fourth handle).
+/// An encoded request: inline, or a head and the strings for the VMO (the request's last handle).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Encoded {
     Inline(FVec<u8>),
@@ -489,7 +490,7 @@ pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, u32)> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message<'a> {
     Spawn(Request<'a>),
-    /// A spawn request whose strings are in the VMO it carries as its fourth handle (read them, then [`Head::with_strings`]).
+    /// A spawn request whose strings are in the VMO it carries as its last handle (read them, then [`Head::with_strings`]).
     SpawnSplit(Head<'a>),
     Term {
         txid: u32,
@@ -573,20 +574,21 @@ mod tests {
 
     #[test]
     fn the_bundle_is_one_more_handle() {
-        // no bundle: the three handles, as ever
+        // no bundle: no handle at all (OT6: a request has no standard-stream handles)
         let plain = inline(encode(7, b"ls", &[b"ls"], &[]).unwrap());
         assert_eq!(
             plain,
             inline(encode_with(7, b"ls", &[b"ls"], &[], false).unwrap())
         );
-        assert_eq!(decode(&plain).unwrap().handle_count(), 3);
+        assert_eq!(HANDLES, 0);
+        assert_eq!(decode(&plain).unwrap().handle_count(), 0);
         assert!(!decode(&plain).unwrap().bundle);
-        // the bundle: golden flags word, one more handle
+        // the bundle: golden flags word, one handle
         let b = inline(encode_with(7, b"ls", &[b"ls"], &[], true).unwrap());
         assert_eq!(b[20..24], 2u32.to_le_bytes());
         let r = decode(&b).unwrap();
         assert!(r.bundle);
-        assert_eq!(r.handle_count(), 4);
+        assert_eq!(r.handle_count(), 1);
         assert_eq!(handle_count(false, false, true), HANDLES_WITH_VMO);
         assert_eq!(handle_count(true, true, true), MAX_HANDLES);
         // a registration: the flag, and two more handles
@@ -597,7 +599,7 @@ mod tests {
         assert_eq!(p[20..24], 6u32.to_le_bytes());
         let r = decode(&p).unwrap();
         assert!(r.pid);
-        assert_eq!(r.handle_count(), 6);
+        assert_eq!(r.handle_count(), 3);
         // with the strings in a VMO both the bundle bit and the VMO flag are in the head
         let big: Vec<Vec<u8>> = (0..5000u32)
             .map(|i| std::format!("argument-{i}").into_bytes())
@@ -609,7 +611,7 @@ mod tests {
         let Ok(Message::SpawnSplit(h)) = decode_message(&head) else {
             panic!("not split")
         };
-        assert_eq!((h.bundle, h.in_vmo, h.handle_count()), (true, true, 5));
+        assert_eq!((h.bundle, h.in_vmo, h.handle_count()), (true, true, 2));
         // an `exec` (SGN9): the flag, and one handle where a registration's two would be; never with a registration
         let Encoded::Inline(e) = encode_exec(7, b"ls", &[b"ls"], &[], true).unwrap() else {
             panic!("split")
@@ -617,7 +619,7 @@ mod tests {
         assert_eq!(e[20..24], 10u32.to_le_bytes());
         let r = decode(&e).unwrap();
         assert!(r.exec && !r.pid && r.bundle);
-        assert_eq!(r.handle_count(), 5);
+        assert_eq!(r.handle_count(), 2);
         let mut both = e.to_vec();
         both[20] |= FLAG_PID as u8;
         assert_eq!(decode(&both), Err(SpawnError::BadOp));

@@ -43378,6 +43378,14 @@ fn open_of_a_socket_node_is_enxio() -> Outcome {
 /// SKT6: run `script` in a shell on a fresh memfsd (the shell's `/run` is that server's), as the launcher rig starts programs; what the shell and its programs said, up to
 /// the line `DONE`, and the names `run` of the server holds when the script has ended.
 fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail> {
+    shell_script_output_dev(script, None)
+}
+
+/// [`shell_script_output`], the shell given the connection `dev` as its `/dev` (`Role::DevDir`).
+fn shell_script_output_dev(
+    script: &[u8],
+    dev: Option<u64>,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail> {
     let rig = start_launcher_rig()?;
     let (_mp, mut root, bi) = start_memfsd()?;
     // (the shell's own `/tmp`, which a new scope's `/run` is made in, and the server's own connection that outlives the shell's)
@@ -43398,33 +43406,25 @@ fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail>
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
     let mut registered = rig.shell_pid()?;
-    let s = Startup::with(
-        &[b"sh"],
-        &[],
-        &[],
-        &[
-            (Role::Tty, 0),
-            (Role::ServiceFs, 1),
-            (Role::ServiceLaunch, 2),
-            (Role::TmpDir, 3),
-            (Role::Process, 4),
-        ],
-    )
-    .unwrap();
+    let mut roles = vec![
+        (Role::Tty, 0),
+        (Role::ServiceFs, 1),
+        (Role::ServiceLaunch, 2),
+        (Role::TmpDir, 3),
+        (Role::Process, 4),
+    ];
+    let mut give = vec![tty_theirs, root.ch, rig.ch, tmp.ch, registered.take_conn()];
+    if let Some(d) = dev {
+        roles.push((Role::DevDir, give.len() as u32));
+        give.push(d);
+    }
+    let s = startup_of_vecs(vec![b"sh".to_vec()], vec![], vec![], roles);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let root_ch = root.ch;
-    let shell = image
-        .spawn_in(
-            &bytes,
-            &[tty_theirs, root_ch, rig.ch, tmp.ch, registered.take_conn()],
-            sj,
-        )
-        .map(track)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
-            d
-        })?;
+    let shell = image.spawn_in(&bytes, &give, sj).map(track).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+        d
+    })?;
     rig.bind(registered, shell)?;
     ensure_eq!(
         sys::socket_write(tty, script.as_ptr(), script.len()).status,
@@ -47513,7 +47513,7 @@ fn a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2() -> Outcome {
     r
 }
 
-/// OT1: and one started with no bundle (and no stream in its startup message) has them at 0, 1 and 2.
+/// OT1: and one started with no bundle has them at 0, 1 and 2.
 fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
     dead_end_case("none", false, None)
 }
@@ -47547,6 +47547,67 @@ fn a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe() -> Outcome {
     sys::handle_close(out_mine);
     ensure_eq!(&got[..], b"bundle\n", "what it printed into the pipe");
     ensure_eq!(code, 0, "echo exits 0");
+    Ok(())
+}
+
+/// OT6 (S4-SPEC, the amendments of 2026-12-30 (sixth) and (seventh)): every starter gives descriptor 1 the same way. From a real shell and from a C program, to a Rust
+/// program and to a C one: the program says whether descriptor 1 is the terminal, its line arrives where descriptor 1 leads, it is the terminal only when it was
+/// given the terminal, and it exits 0. (A shell has no way to name a socket as a program's output and holds none: the socket rows are the C starter's.)
+fn every_starter_gives_descriptor_1_the_same_way() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/devd")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (dev, theirs) = channel()?;
+    let s = Startup::with(&[b"devd"], &[], &[], &[(Role::ServiceFs, 0)]).unwrap();
+    let devd = image
+        .spawn(&s.encode_inline().map_err(|_| msg_at(line!()))?, &[theirs])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    // (the shell's rows, by the program: to the terminal, a pipe, a file and /dev/null, which takes it all and shows nothing)
+    let mut script = Vec::new();
+    let mut want = Vec::new();
+    for (program, label) in [("ctest onetable child", "sc"), ("probe one", "sn")] {
+        let rows = format!(
+            "{program} {label}\n{program} {label} | cat\n{program} {label} > /tmp/f\ncat < /tmp/f\n{program} {label} > /dev/null\n"
+        );
+        script.extend_from_slice(rows.as_bytes());
+        let said = format!("{label} tty=1\n{label} tty=0\n{label} tty=0\n");
+        want.extend_from_slice(said.as_bytes());
+    }
+    // (the C program's rows: terminal, pipe, file, /dev/null, socket)
+    for (program, label) in [("probe", "cn"), ("ctest", "cc")] {
+        script.extend_from_slice(format!("ctest onetable start {program} {label}\n").as_bytes());
+        let said = format!(
+            "{label} tty=1\nterminal: status 0\npipe: status 0, {label} tty=0\nfile: status 0, {label} tty=0\ndevnull: status 0\nsocket: status 0, {label} tty=0\n"
+        );
+        want.extend_from_slice(said.as_bytes());
+    }
+    script.extend_from_slice(b"echo DONE\n");
+    want.extend_from_slice(b"DONE\n");
+    let (said, _) = shell_script_output_dev(&script, Some(dev))?;
+    ensure_eq!(
+        String::from_utf8_lossy(&said),
+        String::from_utf8_lossy(&want),
+        "what the programs said, row by row"
+    );
+    wait_ended(devd, 10_000)?;
+    sys::handle_close(devd);
+    Ok(())
+}
+
+/// OT6 (S7-SPEC, the amendment of 2026-12-30, item 3): a C program whose environment says `STDOUT` is `tty` and whose output is a pipe has `isatty(1)` false; the
+/// string is ordinary environment, which arrives as its starter set it.
+fn a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe() -> Outcome {
+    let (said, _) = shell_script_output(b"ctest onetable env\necho DONE\n")?;
+    ensure_eq!(
+        String::from_utf8_lossy(&said),
+        "env: status 0, marked tty=0\nDONE\n",
+        "what the program started with the strings said"
+    );
     Ok(())
 }
 
@@ -60651,17 +60712,17 @@ fn start_volmgr_rig(res: u64, bi: u64) -> Result<(Fs, u64), Detail> {
 /// connection to the real device manager)
 type VolmgrRig = (Fs, u64, Option<(u64, u64)>);
 
-/// The same; with `stand_in`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
+/// The same; with `own_dm`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
 /// it, a connection to the real device manager): the test answers `OpenBlock` for the volume manager (`DevmgrStandIn`).
-fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig, Detail> {
-    start_volmgr_rig_opts(res, bi, stand_in, None)
+fn start_volmgr_rig_with(res: u64, bi: u64, own_dm: bool) -> Result<VolmgrRig, Detail> {
+    start_volmgr_rig_opts(res, bi, own_dm, None)
 }
 
 /// The same; `own` puts the volume manager in a job of its own (the first handle) and gives it a control channel (the second, its end).
 fn start_volmgr_rig_opts(
     res: u64,
     bi: u64,
-    stand_in: bool,
+    own_dm: bool,
     own: Option<(u64, u64)>,
 ) -> Result<VolmgrRig, Detail> {
     let root_j = root_job()?;
@@ -60733,7 +60794,7 @@ fn start_volmgr_rig_opts(
             mj,
         )
         .map_err(|_| msg_at(line!()))?;
-    let (vol_dm, kept) = if stand_in {
+    let (vol_dm, kept) = if own_dm {
         let (ours, theirs) = channel()?;
         (theirs, Some((ours, dm_mine)))
     } else {
@@ -72335,7 +72396,7 @@ fn serve_spawns(
                 return Err(d);
             }
         }
-        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read it and close it, as the shell does)
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its last handle: read it and close it, as the shell does)
         let block: Vec<u8>;
         let mut split = false;
         let req = match proto::spawn::decode_message(&buf[..r.a1]) {
@@ -72344,7 +72405,7 @@ fn serve_spawns(
                 ensure_eq!(
                     r.a2,
                     head.handle_count(),
-                    "three streams, the bundle and the strings"
+                    "the bundle, the registration and the strings"
                 );
                 split = true;
                 let vmo = hs[head.handle_count() - 1];
@@ -72361,15 +72422,12 @@ fn serve_spawns(
         ensure_eq!(
             r.a2,
             nhs + usize::from(split),
-            "three streams and the bundle"
+            "the bundle and the registration"
         );
-        // (the bundle of descriptors follows the three, then the registration's two, then the strings: passed on unread, DSC2. It is the program's
-        // whole table: the three streams beside it are not given, OT5, and a C starter always sends one)
+        // (the bundle of descriptors, then the registration's two, then the strings: passed on unread, DSC2. It is the program's whole table, and a C starter
+        // always sends one)
         ensure!(req.bundle, "the request carries a bundle");
-        for &h in &hs[..proto::spawn::HANDLES] {
-            sys::handle_close(h);
-        }
-        let mut give: Vec<u64> = hs[proto::spawn::HANDLES..nhs].to_vec();
+        let mut give: Vec<u64> = hs[..nhs].to_vec();
         let mut roles = vec![(Role::Descriptors, 0)];
         let next = 1;
         // (SGN9: an `exec`: the program is started on the connection that came with the request, with a spawn channel of its own, and is not
@@ -78450,7 +78508,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
-    // (a start passes the three standard streams)
+    // (the program's standard streams)
     let (mine, stream) = socket()?;
     let (errs_mine, errs) = socket()?;
     let s = Startup::with(
@@ -87195,6 +87253,14 @@ pub fn app_main() -> i32 {
             a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe,
         ),
         (
+            "every_starter_gives_descriptor_1_the_same_way",
+            every_starter_gives_descriptor_1_the_same_way,
+        ),
+        (
+            "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe",
+            a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe,
+        ),
+        (
             "a_launcher_never_reads_a_bundle",
             a_launcher_never_reads_a_bundle,
         ),
@@ -89697,7 +89763,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 371] = [
+    const SHARD_J: [&str; 373] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -89914,6 +89980,8 @@ pub fn app_main() -> i32 {
         "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2",
         "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
         "a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe",
+        "every_starter_gives_descriptor_1_the_same_way",
+        "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe",
         "a_launcher_never_reads_a_bundle",
         "a_program_that_dies_before_reading_its_bundle_leaks_nothing",
         "a_spawned_childs_output_continues_the_parents_offset",

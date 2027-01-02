@@ -8,7 +8,7 @@
 //! shell and the launcher, which pass the other end on as the role `Descriptors`, never read it. A network socket is a record of its own (SKT3): the handles of its endpoint, duplicated, and the description event of its flags; the program started holds the same objects at the stack.
 //!
 //! **Receiving** ([`receive`]): before `main` the new program reads the channel to its end (the last message and the closed peer) and installs what is in it
-//! at the numbers the records name, **over** the standard streams the startup message gave. A record that is refused (the decoder's rules, or a handle that
+//! at the numbers the records name, 0, 1 and 2 among them. A record that is refused (the decoder's rules, or a handle that
 //! cannot be used) loses its handles and nothing else. Epoll registrations are made last, when the descriptors they name are there; one whose descriptor did
 //! not come is dropped, as its close would have dropped it.
 
@@ -310,7 +310,7 @@ fn describe(
 }
 
 /// Make the bundle for `p`: the end of a channel that holds it, for the request that starts the program to carry (the caller closes it if the request
-/// does not leave), (empty when nothing crosses: the program then has no descriptor at all but the dead ends its start puts at 0 to 2, not even the standard streams the startup message names). Every handle this made is closed again on an error, and `p`'s own connection of the working directory is
+/// does not leave), (empty when nothing crosses: the program then has no descriptor at all but the dead ends its start puts at 0 to 2). Every handle this made is closed again on an error, and `p`'s own connection of the working directory is
 /// taken into the bundle or closed with `p`.
 pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
     let mut groups: Vec<Group> = Vec::new();

@@ -276,7 +276,7 @@ fn the_startup_and_boot_image_builders_are_all_or_nothing() {
         &[b"prog", b"arg"],
         &[b"A=1"],
         &[(b".", 0)],
-        &[(startup::Role::Stdin, 1)],
+        &[(startup::Role::ServiceFs, 1)],
     )
     .unwrap();
     let want = s.encode_inline().unwrap().to_vec();

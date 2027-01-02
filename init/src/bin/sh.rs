@@ -204,20 +204,18 @@ struct Trust {
     processes: Option<u16>,
 }
 
-/// How a program's standard streams are given: shell streams (a command line), or handles a program passed in a spawn request
-/// (which move to the new program).
+/// How a program's descriptors are given: shell streams (a command line), or the bundle a program passed in a spawn request
+/// (which moves to the new program).
 #[derive(Clone, Copy)]
 enum Stdio {
     Streams(ProcIo),
-    /// A spawn request's three handles, stdin, stdout, stderr, and the descriptor bundle (DSC2; 0: none), which the shell never opens: it is passed on as the
-    /// role `Descriptors`.
-    Handles([u64; 3], u64),
+    /// A spawn request's descriptor bundle (DSC2; 0: none), which the shell never opens: it is passed on as the role `Descriptors`.
+    Bundle(u64),
 }
 
-/// A spawn request's handles go away with a start that fails before it uses them.
+/// A spawn request's bundle goes away with a start that fails before it uses it.
 fn drop_stdio(stdio: Stdio) {
-    if let Stdio::Handles(h, bundle) = stdio {
-        close_all(&h);
+    if let Stdio::Bundle(bundle) = stdio {
         if bundle != 0 {
             sys::handle_close(bundle);
         }
@@ -428,7 +426,7 @@ struct PendingSpawn {
     reader: Option<rt::aread::Reader>,
     /// The strings' VMO the program sent (ours, only read), closed after the reader.
     vmo: u64,
-    /// The request's message (the strings' length and the rest of the head are in it) and its three streams.
+    /// The request's message (the strings' length and the rest of the head are in it) and the request's handles (its bundle among them).
     msg: Vec<u8>,
     streams: Vec<u64>,
     /// The reply id of the request's call (`channel_read`'s `a3`, CALL2): the answer goes to it. 0: the program wrote its request and reads the reply.
@@ -1663,7 +1661,7 @@ impl Os {
             Ok(proto::spawn::Message::Spawn(r)) => r,
             Ok(proto::spawn::Message::SpawnSplit(head)) => {
                 match strings {
-                    // (the strings are read, in the thread of a pending request: `hs` are the three streams)
+                    // (the strings are read, in the thread of a pending request: `hs` are the request's handles)
                     Strings::Read(b) => block = b,
                     Strings::Failed(c) => {
                         close_all(hs);
@@ -1808,8 +1806,8 @@ impl Os {
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return false;
         }
-        let mut extra = hs[proto::spawn::HANDLES..].iter().copied();
-        // (DSC2: the bundle follows the three standard handles: one handle the shell never opens)
+        let mut extra = hs.iter().copied();
+        // (DSC2: the bundle is the first handle: one the shell never opens)
         let bundle = if req.bundle {
             extra.next().unwrap_or(0)
         } else {
@@ -1879,7 +1877,7 @@ impl Os {
             &prog,
             &argv,
             &env,
-            Stdio::Handles([hs[0], hs[1], hs[2]], bundle),
+            Stdio::Bundle(bundle),
             Some(&mut b),
             registration,
             exec_of,
@@ -2052,8 +2050,7 @@ impl Os {
 
     /// What a program the shell starts itself is given (OT3, OD498; S4-SPEC, amendment 2026-12-30 (seventh)): a descriptor bundle of its
     /// standard streams, the terminal marked as the terminal, a redirection as the open file itself, and the working directory (its path from the root, and a duplicate of the
-    /// connection `cwd`). One stream at both 1 and 2 (`>[2=1]`) is one description. Each pipe's end or terminal is also given by its
-    /// role, beside the bundle, until the roles are withdrawn (OT6); no role can carry a file. What is pushed to `forward` is the caller's to close; on an error the rest is closed here.
+    /// connection `cwd`). One stream at both 1 and 2 (`>[2=1]`) is one description. What is pushed to `forward` is the caller's to close; on an error the rest is closed here.
     fn hand_over(
         &mut self,
         io: ProcIo,
@@ -2098,21 +2095,6 @@ impl Os {
             }
         }
         let no_room = |what: &str| refused(what, Status::NoMemory.code());
-        for (s, role) in std.iter().zip([Role::Stdin, Role::Stdout, Role::Stderr]) {
-            let Some(rt::bundle::Std::Stream(s)) = s else {
-                continue;
-            };
-            let Some(h) = dup(s.handle, Rights::SAME.0) else {
-                rt::bundle::close_std(&std);
-                return Err(no_room("the program's standard streams"));
-            };
-            let at = forward.len() as u32;
-            forward.push(h);
-            if startup.push_role(role, at).is_err() {
-                rt::bundle::close_std(&std);
-                return Err(no_room("the program's roles"));
-            }
-        }
         let Some(cwd) = dup(cwd, Rights::SAME.0) else {
             rt::bundle::close_std(&std);
             return Err(no_room("the working directory for the program"));
@@ -2621,12 +2603,13 @@ impl Os {
             Some(p) => p.cwd_path.clone(),
             None => self.cwd_path.clone(),
         };
-        // (what a spawn request carries: the three standard streams and, unopened, the descriptor bundle (DSC2). The shell's own programs get theirs
-        // below, once the working directory's connection is open, which goes in their bundle)
-        let (mut forward, bundle) = match stdio {
-            Stdio::Handles(std, b) => (std.to_vec(), b),
-            Stdio::Streams(_) => (Vec::new(), 0),
+        // (what a spawn request carries, unopened: the descriptor bundle (DSC2). The shell's own programs get theirs below, once the working directory's
+        // connection is open, which goes in their bundle)
+        let bundle = match stdio {
+            Stdio::Bundle(b) => b,
+            Stdio::Streams(_) => 0,
         };
+        let mut forward = Vec::new();
         if bundle != 0 {
             forward.push(bundle);
         }
@@ -2642,13 +2625,8 @@ impl Os {
         let mut startup = Startup::default();
         {
             let mut built = true;
-            if let Stdio::Handles(..) = stdio {
-                built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
-                    .iter()
-                    .all(|&(r, i)| startup.push_role(r, i).is_ok());
-                if bundle != 0 {
-                    built = built && startup.push_role(Role::Descriptors, 3).is_ok();
-                }
+            if bundle != 0 {
+                built = startup.push_role(Role::Descriptors, 0).is_ok();
             }
             if argv.is_empty() {
                 built = built && startup.push_arg(prog).is_ok();

@@ -1,5 +1,6 @@
 //! `waitkid`: the program `ctest children` starts two hundred of (LSC5), which the suite serves as the child its C program asks for. It is on `rt`'s start because
-//! two hundred of them live at once: a program on the C library's start has some 26 private pages of image alone, this one about 9. It takes `children <mode>
+//! two hundred of them live at once: on the C library's start it has 24 writable pages of image to this one's 10, and at 256 MiB the 180th start of the 200 was
+//! refused for want of memory (measured at OT6). It takes `children <mode>
 //! <code>` and speaks over descriptors 0 and 1 of the bundle its starter gave (OT5); the C side is `child_main` in `libc/tests/c/children.c`.
 #![no_std]
 #![no_main]

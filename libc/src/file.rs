@@ -539,7 +539,7 @@ fn std_stream(i: usize) -> *mut File {
 }
 
 /// Set the default buffering of the standard streams (once the environment is known).
-pub fn init_std_buffering() {
+pub fn set_std_buffering() {
     // SAFETY: start-up, single thread.
     unsafe {
         File::set_mode(std_stream(1), if fd::is_tty(1) { 1 } else { 0 });

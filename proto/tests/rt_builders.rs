@@ -53,7 +53,7 @@ fn a_refusal_frame_is_all_or_nothing_for_every_protocol() {
 
 /// A startup message with inline strings, a namespace entry and one handle named by it.
 fn inline_msg() -> (FVec<u8>, [u64; 1]) {
-    let mut s = Startup::of(&[b"prog", b"arg"], &[(Role::Stdout, 0)]).unwrap();
+    let mut s = Startup::of(&[b"prog", b"arg"], &[(Role::ServiceLaunch, 0)]).unwrap();
     s.push_env(b"A=1").unwrap();
     (s.encode_with_handles(1).unwrap().inline().unwrap(), [10])
 }
@@ -76,7 +76,7 @@ fn a_startup_message_with_a_role_added_is_all_or_nothing() {
         Some(1),
         "the new role names the new handle"
     );
-    assert_eq!(head.handle_of(Role::Stdout), Some(0));
+    assert_eq!(head.handle_of(Role::ServiceLaunch), Some(0));
 
     // the sweep: a refusal means the handle was never made (nothing to close), and success is the same message
     let mut leaked = 0;
@@ -113,7 +113,8 @@ fn a_startup_message_with_a_role_added_is_all_or_nothing() {
 fn a_message_that_cannot_be_extended_is_copied_as_it_is() {
     let (msg, hs) = inline_msg();
     // the role is already there: plain copies, and no handle is made
-    let (b, h) = with_role_handle(&msg, &hs, Role::Stdout, || panic!("made a handle")).unwrap();
+    let (b, h) =
+        with_role_handle(&msg, &hs, Role::ServiceLaunch, || panic!("made a handle")).unwrap();
     assert_eq!((&b[..], &h[..]), (&msg[..], &hs[..]));
     // a message that does not decode: plain copies
     let (b, h) = with_role_handle(b"junk", &hs, Role::Debug, || panic!("made a handle")).unwrap();
@@ -124,7 +125,7 @@ fn a_message_that_cannot_be_extended_is_copied_as_it_is() {
     // and each of those under the sweep
     let s = sweep_eq(
         || (),
-        |_| with_role_handle(&msg, &hs, Role::Stdout, || None).map(|_| ()),
+        |_| with_role_handle(&msg, &hs, Role::ServiceLaunch, || None).map(|_| ()),
         |_| (),
     );
     assert!(s.refusals > 0, "{s:?}");
@@ -151,14 +152,14 @@ fn a_required_role_that_cannot_be_added_is_a_refusal() {
         &[b"p"],
         &[],
         &dirs,
-        &[(Role::Stdout, full.len() as u32 - 1)],
+        &[(Role::ServiceLaunch, full.len() as u32 - 1)],
     )
     .unwrap()
     .encode_inline()
     .unwrap();
     assert_eq!(clock(&m, &full, Some(99)).err(), Some(RoleRefused::NoRoom));
     // already named, and a message that does not decode: given back
-    assert!(with_required_role(&msg, &hs, Role::Stdout, || panic!("made a handle")).is_ok());
+    assert!(with_required_role(&msg, &hs, Role::ServiceLaunch, || panic!("made a handle")).is_ok());
     assert!(clock(b"junk", &hs, Some(99)).is_ok());
 }
 
@@ -166,7 +167,7 @@ fn a_required_role_that_cannot_be_added_is_a_refusal() {
 fn a_split_startup_message_with_a_role_added_is_all_or_nothing() {
     // strings over the inline limit travel in a VMO: the head alone is the message, and the strings' handle is the last of the message's
     let big = vec![b'x'; proto::startup::INLINE_STRINGS + 10];
-    let s = Startup::of(&[&big[..]], &[(Role::Stdout, 0)]).unwrap();
+    let s = Startup::of(&[&big[..]], &[(Role::ServiceLaunch, 0)]).unwrap();
     let (head, hs) = match s.encode_with_handles(1).unwrap() {
         proto::startup::Encoded::Split { head, .. } => (head, [10u64, 11]),
         proto::startup::Encoded::Inline(_) => panic!("expected a split message"),

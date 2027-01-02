@@ -9,7 +9,7 @@
 //! call anything but `exec*` and `_exit` (the same rules as POSIX). One `vfork` at a time per process, and the child must be the only thread to call `exec*` or `_exit` meanwhile.
 
 use crate::errno;
-use crate::fd::{Entry, Passing, Spawned};
+use crate::fd::{Passing, Spawned};
 use crate::setjmp::{JmpBuf, JMP_BUF_WORDS};
 use crate::sync::Mutex;
 use crate::thread::PiLock;
@@ -1075,38 +1075,6 @@ fn wait_status(code: i32) -> c_int {
     }
 }
 
-/// A stand-in for a standard stream the child is not given as a socket (an input at its end, an output nobody reads): one end of a new pair, the other closed.
-fn stand_in(input: bool) -> Option<u64> {
-    let s = sys::socket_create();
-    if s.status != 0 {
-        return None;
-    }
-    let (a, b) = (s.a1 as u64, s.a2 as u64);
-    // the end the child holds; ours is closed, so the child sees the end of input or a closed output
-    let (keep, drop_) = if input { (a, b) } else { (b, a) };
-    sys::handle_close(drop_);
-    Some(keep)
-}
-
-/// The handle a child's standard stream `slot` is given in the startup message, for a program that reads the roles and not the bundle (a Rust program): a
-/// duplicate of the socket if descriptor `slot` is one (a terminal, a pipe's end, a `socketpair`'s), with the marker `tty` for the environment if it is
-/// the terminal; else a stand-in. (A C program reads descriptor `slot` from the bundle, which wins; the handle is then closed.)
-fn role_handle(passing: &Passing, slot: usize) -> Option<(u64, Option<&'static str>)> {
-    let found = passing
-        .entries
-        .binary_search_by_key(&slot, |(n, _)| *n)
-        .ok()
-        .map(|i| &passing.entries[i].1);
-    if let Some(Entry::Stream(s)) = found {
-        let d = sys::handle_duplicate(s.h, crate::fd::rights_for_child(s.h, s.kind));
-        if d.status != 0 {
-            return None;
-        }
-        return Some((d.a1 as u64, s.tty.then_some("tty")));
-    }
-    stand_in(slot == 0).map(|h| (h, None))
-}
-
 fn status_errno(st: i32) -> c_int {
     match st {
         s if s == ps::NOT_FOUND => 2,
@@ -1206,7 +1174,6 @@ fn strings_vmo(strings: &[u8]) -> Result<u64, c_int> {
     }
 }
 
-/// Ask the shell to start `argv` with `env` and the three standard streams from `fds`; the process handle, or an `errno`.
 /// Is `v` the environment string that carries the descriptor limits (the library's own, not the program's)?
 pub fn is_limits(v: &[u8]) -> bool {
     v.strip_prefix(crate::fd::LIMITS_ENV.as_bytes())
@@ -1233,8 +1200,8 @@ impl Drop for Unsent {
     }
 }
 
-/// Start `prog` with what `passing` gives it: the three standard streams in the startup message (for a program that reads those) and every descriptor
-/// that crosses in a bundle (for the C library, which reads it before `main`). The process handle and the pid, or an `errno`. `passing` is spent.
+/// Start `prog` with what `passing` gives it: every descriptor that crosses, 0, 1 and 2 among them, in a bundle (which the program's runtime reads before
+/// its own code runs). The process handle and the pid, or an `errno`. `passing` is spent.
 fn start(
     prog: &[u8],
     argv: &[Vec<u8>],
@@ -1269,17 +1236,7 @@ fn start(
         return Err(7);
     }
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
-    // the standard streams: the environment says which are the terminal (the shell passes it on), whatever the caller's own environment said about its own
-    let mut env2: Vec<Vec<u8>> = env
-        .iter()
-        .filter(|v| {
-            !(v.starts_with(b"STDIN=")
-                || v.starts_with(b"STDOUT=")
-                || v.starts_with(b"STDERR=")
-                || is_limits(v))
-        })
-        .cloned()
-        .collect();
+    let mut env2: Vec<Vec<u8>> = env.iter().filter(|v| !is_limits(v)).cloned().collect();
     env2.extend(crate::fd::limits_env());
     let mut hs: Vec<u64> = Vec::new();
     let close_made = |hs: &[u64]| {
@@ -1287,35 +1244,8 @@ fn start(
             sys::handle_close(h);
         }
     };
-    for i in 0..3 {
-        match role_handle(&passing, i) {
-            Some((h, marker)) => {
-                if let Some(m) = marker {
-                    env2.push(
-                        [b"STDIN=" as &[u8], b"STDOUT=", b"STDERR="][i]
-                            .iter()
-                            .chain(m.as_bytes())
-                            .copied()
-                            .collect(),
-                    );
-                }
-                hs.push(h);
-            }
-            None => {
-                close_made(&hs);
-                return Err(24);
-            }
-        }
-    }
     // every descriptor that crosses, in one channel the shell and the launcher pass on unread (DSC2)
-    let bundle = match crate::bundle::send(&mut passing) {
-        Ok(b) => b,
-        Err(e) => {
-            close_made(&hs);
-            return Err(e);
-        }
-    };
-    hs.push(bundle);
+    hs.push(crate::bundle::send(&mut passing)?);
     // (SGN6: the program's PID and its connection to the process server, which the shell's launcher binds before the program starts. It
     // inherits the signal sets the server has of this process)
     let pidd = crate::pids::conn();

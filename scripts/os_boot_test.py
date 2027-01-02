@@ -1671,7 +1671,7 @@ SHARD_J_TESTS = [
     "a_c_program_uses_memfd_and_its_seals_as_linux_does", "a_nonblocking_pipe_write_is_all_or_eagain",
     "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record", "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
     "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2", "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2", "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
-    "a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe", "a_launcher_never_reads_a_bundle", "a_program_that_dies_before_reading_its_bundle_leaks_nothing", "a_spawned_childs_output_continues_the_parents_offset",
+    "a_program_given_a_bundle_and_no_stream_role_prints_to_its_pipe", "every_starter_gives_descriptor_1_the_same_way", "a_c_program_with_tty_in_its_environment_has_no_terminal_on_a_pipe", "a_launcher_never_reads_a_bundle", "a_program_that_dies_before_reading_its_bundle_leaks_nothing", "a_spawned_childs_output_continues_the_parents_offset",
     "a_process_killed_while_writing_leaks_no_shared_offset", "a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone",
     "a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection", "socket_set_watermark_gates_readable_and_checks_its_arguments",
     "object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count", "a_resume_raises_resumed_and_an_edge_binding_hears_it_once",
