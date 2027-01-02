@@ -394,8 +394,8 @@ const WBB_RESCUE_TICKS: u64 = 2_000;
 /// its timer interrupt on a halted hart can be any amount late when the host does not run that hart's thread, and one hart alone
 /// being late is not a pause the detector excuses (T284: 3 ms asleep took 13 to 78 ms under load, hart 0 alone late). The same
 /// host can stop the woken hart alone between the wake call and the run (seen on CI: 11.5 ms), so the bound is on the
-/// second-worst of `WBB_SAMPLES` blocks: one late wake passes (and is said, `##SLOW`), a scheduler that delays every wake, or two of
-/// them, does not.
+/// second-worst of `WBB_SAMPLES` blocks: one late wake in whose window the detector saw a hart late passes (and is said, `##SLOW`);
+/// two do not, nor does one with every hart on time.
 const WBB_RESUME_NS: u64 = (9 + LATE_TICKS) * MS;
 /// How many blocks the second half takes.
 const WBB_SAMPLES: usize = 5;
@@ -492,14 +492,14 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
     // (a pause of the host before our `block`) does not count and is not remembered, so the waker repeats it each tick until one
     // counts (one refused although it saw us blocked is recorded as lost); after a counted wake it waits for us to say we are awake, and if we do not within `WBB_RESCUE_TICKS` it records the wake
     // as lost and wakes us again (a failure, not a hang). Judged, for each of `WBB_SAMPLES` blocks: a wake counted (`block` did not
-    // return by itself) and none was lost; and over them all: at most one ran later than `WBB_RESUME_NS` after the call that made it.
+    // return by itself) and none was lost; none ran later than `WBB_RESUME_NS` after the call that made it with no hart seen late; and
+    // over them all at most one ran later than that.
     // A window that a pause of the host covered (T284: two harts' timer interrupts more than `WBB_PAUSE_US` late inside it) is taken
     // again, at most three in a row.
     crate::pause::watch(10_000 * 1_000_000);
-    let mut rs = kcore::pause::Resampler::new();
     let mut resumed = [0u64; WBB_SAMPLES];
     let taken = resumed.iter_mut().try_for_each(|sample| {
-        *sample = wbb_block_once(me, &mut rs)?;
+        *sample = wbb_block_once(me)?;
         Ok::<(), String>(())
     });
     crate::pause::watch(0);
@@ -509,8 +509,9 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
 
 /// One block of the second half, taken again while a pause of the host covers it: how long after the wake that counted the thread ran.
 #[inline(never)]
-fn wbb_block_once(me: kcore::sched::Tid, rs: &mut kcore::pause::Resampler) -> Result<u64, String> {
+fn wbb_block_once(me: kcore::sched::Tid) -> Result<u64, String> {
     WBB_LOST.store(false, SeqCst);
+    let mut rs = kcore::pause::Resampler::new();
     loop {
         WBB_WOKEN.store(false, SeqCst);
         WBB_COUNTED.store(false, SeqCst);
@@ -572,21 +573,39 @@ fn wbb_block_once(me: kcore::sched::Tid, rs: &mut kcore::pause::Resampler) -> Re
             }
         }
         if resumed_after > WBB_RESUME_NS {
-            wbb_say_slow(resumed_after, cover);
+            wbb_late(resumed_after, cover)?;
         }
         return Ok(resumed_after);
     }
 }
 
-/// What a late wake of the second half is said with: what the pause detector saw in its window.
+/// A late wake of the second half: said with what the pause detector saw in its window, and a failure at once when that is nothing
+/// (every hart took its timer interrupts, so the delay is the scheduler's).
 #[inline(never)]
-fn wbb_say_slow(resumed_after: u64, cover: kcore::pause::Cover) {
+fn wbb_late(resumed_after: u64, cover: kcore::pause::Cover) -> Outcome {
     use core::fmt::Write as _;
     let _ = writeln!(
         crate::console::Console,
         "##SLOW wake_before_block_is_not_lost ran {} us after the wake that counted; the detector: {cover:?}",
         resumed_after / 1000
     );
+    match cover {
+        kcore::pause::Cover::None => wbb_no_hart_late(resumed_after),
+        kcore::pause::Cover::OneHart { hart, late_us } => {
+            crate::pause::say(hart, late_us); // (`##LATEIRQ`: what the late interrupt interrupted)
+            Ok(())
+        }
+        kcore::pause::Cover::Pause { .. } => Ok(()), // (given up on: said by `report`)
+    }
+}
+
+#[inline(never)]
+fn wbb_no_hart_late(resumed_after: u64) -> Outcome {
+    Err(format!(
+        "the woken thread ran {} us after the wake that counted (at most {} us), with no hart late",
+        resumed_after / 1000,
+        WBB_RESUME_NS / 1000
+    ))
 }
 
 /// Each block's verdict (a frame of its own, as `wbb_judge`).
