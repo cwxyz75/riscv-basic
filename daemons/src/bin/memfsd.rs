@@ -706,6 +706,10 @@ impl Backend for Tree {
         self.vmo_of(node).map_or(0, exec_out)
     }
 
+    fn writers(&mut self, node: NodeId) -> u32 {
+        self.vmo_of(node).map_or(0, write_out)
+    }
+
     fn take_let_go(&mut self) -> Option<NodeId> {
         self.let_go.pop()
     }
@@ -795,11 +799,18 @@ impl Backend for Tree {
 
 /// The kernel's count of what can run the bytes of VMO `v` (Files with EXECUTE and executable mappings).
 fn exec_out(v: u64) -> u32 {
+    holders(v).map_or(u32::MAX, |i| u32::try_from(i.exec_out).unwrap_or(u32::MAX))
+}
+
+/// The kernel's count of what can write the bytes of VMO `v` (Files and streams with WRITE and writable mappings).
+fn write_out(v: u64) -> u32 {
+    holders(v).map_or(u32::MAX, |i| u32::try_from(i.write_out).unwrap_or(u32::MAX))
+}
+
+fn holders(v: u64) -> Option<rt::abi::info::VmoInfo> {
     let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-    if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
-        return u32::MAX;
-    }
-    u32::try_from(rt::abi::info::VmoInfo::from_bytes(&buf).exec_out).unwrap_or(u32::MAX)
+    (sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0)
+        .then(|| rt::abi::info::VmoInfo::from_bytes(&buf))
 }
 
 fn page(n: usize) -> usize {

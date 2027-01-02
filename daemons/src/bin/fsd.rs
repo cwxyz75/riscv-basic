@@ -1086,6 +1086,18 @@ impl Volume {
         Ok(d.a1 as u64)
     }
 
+    /// One of the kernel's counts of the holders of `node`'s VMO (0 for a file that has none).
+    fn holders_of(&self, node: NodeId, count: fn(&rt::abi::info::VmoInfo) -> u64) -> u32 {
+        let Some(&v) = self.kernel.vmos.get(&node) else {
+            return 0;
+        };
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
+            return u32::MAX;
+        }
+        u32::try_from(count(&rt::abi::info::VmoInfo::from_bytes(&buf))).unwrap_or(u32::MAX)
+    }
+
     /// A connection counted at a lender has ended (or its open failed after it was counted): the count falls, and the lender is closed at the last one. The file is looked at for NO_HOLDERS after.
     fn unlend_node(&mut self, node: NodeId, lent: Lent) {
         let write = match lent {
@@ -1795,14 +1807,11 @@ impl FileBackend for Volume {
     }
 
     fn exec_files(&mut self, node: NodeId) -> u32 {
-        let Some(&v) = self.kernel.vmos.get(&node) else {
-            return 0;
-        };
-        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
-            return u32::MAX;
-        }
-        u32::try_from(rt::abi::info::VmoInfo::from_bytes(&buf).exec_out).unwrap_or(u32::MAX)
+        self.holders_of(node, |i| i.exec_out)
+    }
+
+    fn writers(&mut self, node: NodeId) -> u32 {
+        self.holders_of(node, |i| i.write_out)
     }
 
     fn take_let_go(&mut self) -> Option<NodeId> {

@@ -134,3 +134,9 @@ Items 3 and 4 were changed the same day, so that a start waits on no client and 
 - **For slice E:** only a directory opened with `O_DIRECTORY`, and the working directory, ask for EXECUTE in the C library, and a file opened for
   reading does not: `fexecve` and `execveat` of a descriptor open the file again by its path with EXECUTE, or `open` asks for it.
 
+
+**Slice C is written.** `TEXT_BUSY` (-124, `ETXTBSY`) is answered by the shared handler from the kernel's `exec_out` and `write_out` (INVARIANTS FC2).
+An `OPEN_NODE` open (`chmod`) is given no data handle, so that it is no writer.
+- **For slice D:** the five OD426 tests stand an executable mapping of the exec File in for a running program. Once programs are mapped from
+  Files, start real ones in them, and check that an instance that has exited (the wait has answered) no longer counts. A starter must open the program
+  without WRITE: a connection with WRITE is itself a writer, and its exec form is refused.

@@ -41,6 +41,8 @@ pub struct Model {
     /// The waiters a lock grant was written to, in order, and the ends that are gone (a write to one of these fails).
     pub notified: Vec<u64>,
     pub gone: BTreeSet<u64>,
+    /// The connections whose client has closed, the close not yet taken.
+    pub dead: BTreeSet<u64>,
     pub parked_keys: BTreeSet<u64>,
     pub last_key: u64,
     next_key: u64,
@@ -61,6 +63,7 @@ impl Model {
             same_koid: std::collections::BTreeMap::new(),
             notified: Vec::new(),
             gone: BTreeSet::new(),
+            dead: BTreeSet::new(),
             parked_keys: BTreeSet::new(),
             last_key: 0,
             next_key: 1,
@@ -133,6 +136,10 @@ impl Transport<Conn<u32, ()>> for Model {
             exempt(|| self.closed.push(c));
         }
         self.parked_keys.remove(&key);
+    }
+
+    fn peer_closed(&mut self, key: u64) -> bool {
+        self.dead.contains(&key)
     }
 
     fn pop_closed(&mut self) -> Option<Conn<u32, ()>> {
@@ -261,6 +268,8 @@ pub struct MemBackend {
     pub dup_of: BTreeMap<u64, u64>,
     /// The exec Files the kernel would say are held (each exec `get_vmo` adds one; a test takes them away).
     pub exec_live: u32,
+    /// The holders that can write, beyond the connections counted at a write lender (a stream or a mapping that outlived its connection).
+    pub write_live: u32,
     /// The files let go since the handler last asked.
     pub let_go: Vec<u32>,
 }
@@ -297,6 +306,7 @@ impl MemBackend {
             dups: 0,
             dup_of: BTreeMap::new(),
             exec_live: 0,
+            write_live: 0,
             let_go: Vec::new(),
         }
     }
@@ -633,6 +643,10 @@ impl Backend for MemBackend {
 
     fn exec_files(&mut self, _node: u32) -> u32 {
         self.exec_live
+    }
+
+    fn writers(&mut self, node: u32) -> u32 {
+        self.write_live + self.lent_counts(node).1
     }
 
     fn take_let_go(&mut self) -> Option<u32> {
