@@ -73441,6 +73441,10 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
     )
 }
 
+/// The file server's job holds at most this much more after the last start than after the first (measured: no page more). A copy of two pages a start,
+/// paid by it, is 38.
+const OWNER_NOISE_PAGES: u64 = 8;
+
 /// The instances of each program that [`n_instances_share_their_images`] has alive at once.
 const SHARERS: usize = 20;
 
@@ -73476,9 +73480,12 @@ fn sharers(
     let mut alive = Vec::new();
     let root = root_job()?;
     for i in 0..SHARERS {
+        // (read before the File is asked for, so that a copy the file server made in answering is in the fall)
+        let before = commit_room()?;
         let (x, len) = exec_file(dir, name)?.map_err(|s| detail(&format!("the exec form: {s}")))?;
         let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-        let before = commit_room()?;
+        // (a failure below ends every instance started so far: their jobs are killed as `alive` is dropped)
+        let guard = KillOnDrop(j);
         let (in_w, in_r) = socket()?;
         let (out_r, out_w) = socket()?;
         let mut roles = vec![(Role::Descriptors, 0)];
@@ -73505,11 +73512,12 @@ fn sharers(
         seen.own[i] = job_use(j, R::Pages)?.0;
         seen.owner[i] = job_use(owner_job, R::Pages)?.0;
         seen.machine[i] = before.saturating_sub(commit_room()?);
-        alive.push((p, j));
+        alive.push((p, guard));
     }
-    for (p, j) in alive {
+    for (p, mut guard) in alive {
         p.end(false)?;
-        sys::handle_close(j);
+        sys::handle_close(guard.0);
+        guard.0 = 0;
     }
     sys::handle_close(root);
     Ok(seen)
@@ -73545,7 +73553,8 @@ fn private_and_shared_pages(bi: u64, name: &[u8]) -> Result<(u64, u64), Detail> 
 }
 
 /// What a dynamic instance's job is charged beyond its modules' own pages and the committed top of its stack, at most: its first heap, thread blocks and
-/// page tables (64 pages measured). Far under `libos.so`'s text, so that a copy of it does not fit.
+/// page tables (64 pages measured). Far under `libos.so`'s text, so that a copy of it does not fit; a copy of `dyntest`'s or `libdyna.so`'s two text
+/// pages, charged to the instance, would fit.
 const DYNAMIC_OVERHEAD_PAGES: u64 = 96;
 
 /// What a start may move in the machine's commit beside the instance's own job (25 pages measured): this suite's own sockets and job, and the server's
@@ -73559,6 +73568,7 @@ fn copied_instance(bytes: &[u8]) -> Result<u64, Detail> {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root);
+    let mut guard = KillOnDrop(j);
     let (start, input, output, std) = hello_startup(&[b"hello"])?;
     let proc = load_file(copy, bytes.len() as u64, &start, &[std], j)?;
     sys::handle_close(copy);
@@ -73571,6 +73581,7 @@ fn copied_instance(bytes: &[u8]) -> Result<u64, Detail> {
     let own = job_use(j, R::Pages)?.0;
     p.end(false)?;
     sys::handle_close(j);
+    guard.0 = 0;
     Ok(own)
 }
 
@@ -73641,20 +73652,22 @@ fn n_instances_share_their_images() -> Outcome {
     );
     // (`hello` grows its heap, so its private pages are said against an instance of it that shares nothing; a dynamic program cannot be made to share
     // nothing, so its own are said against its modules' writable segments)
-    for (seen, shared, most) in [
+    for (seen, shared, floor, most) in [
         (
             &plain,
             hello_shared,
+            START_NOISE_PAGES,
             copied.saturating_sub(hello_shared) + 8,
         ),
         (
             &linked,
             dyn_shared,
+            START_NOISE_PAGES + DYNAMIC_OVERHEAD_PAGES,
             dyn_private + abi::user::STACK_COMMIT_INITIAL + DYNAMIC_OVERHEAD_PAGES,
         ),
     ] {
         ensure!(
-            shared > START_NOISE_PAGES + DYNAMIC_OVERHEAD_PAGES,
+            shared > floor,
             "there is enough to share to be told apart: {shared} pages"
         );
         for (i, &own) in seen.own.iter().enumerate().skip(1) {
@@ -73672,7 +73685,7 @@ fn n_instances_share_their_images() -> Outcome {
             "a start takes of the machine what its job is charged: {beside:?} beside it"
         );
         ensure!(
-            seen.owner[SHARERS - 1] <= seen.owner[0] + START_NOISE_PAGES,
+            seen.owner[SHARERS - 1] <= seen.owner[0] + OWNER_NOISE_PAGES,
             "the owner of the program's file is charged no more after the first: {:?}",
             seen.owner
         );
