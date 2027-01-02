@@ -9713,6 +9713,8 @@ fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome
         );
     }
     // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    // (an earlier test's dead job may still wait for its burial, which the root's count follows with no event: let it be done before the two readings)
+    usage_quiet(job, R::Jobs, 20_000)?;
     let (jobs_before, _) = job_use(job, R::Jobs)?;
     let (procs, _) = job_use(job, R::Processes)?;
     ensure!(
@@ -73033,17 +73035,10 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         0,
         "the launcher ended with its clients"
     );
-    for h in [
-        in_w,
-        out_r,
-        src,
-        pg,
-        pch,
-        pv,
-        warm_job,
-        rig.programs,
-        rig.own,
-    ] {
+    // (and the warm-up's job goes when its handle does: its burial is the collector's, with no event)
+    sys::handle_close(warm_job);
+    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
         sys::handle_close(h);
     }
     Ok(())
@@ -79757,7 +79752,8 @@ fn jobs_do_not_leak() -> Outcome {
     }
     job_settled(top, R::Processes, 0)?;
     job_is(top, R::Pages, 0)?;
-    job_is(top, R::Jobs, 0)?;
+    // (a job is counted until its burial, which on another hart may still be under way: no event)
+    usage_settles(top, R::Jobs, 0, 5000)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
