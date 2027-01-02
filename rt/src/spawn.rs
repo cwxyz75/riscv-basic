@@ -61,6 +61,15 @@ impl Source for VmoSource {
     }
 }
 
+/// Is `image` a File this process may not run: one without EXECUTE (DL4, OD517)? What a file server hands a client is a File (STR20), and it has EXECUTE only by the
+/// exec form of `GETVMO` on a connection that has the EXECUTE right, so this is how a connection without it cannot run a file it can read. A VMO is not a file
+/// of a server's: it is memory its holder made or was given, and what is in it runs (a holder of READ can always copy bytes into its own).
+fn may_not_run(image: u64) -> bool {
+    sys::handle_basic(image).is_ok_and(|b| {
+        b.kind == abi::info::kind::FILE && b.rights & u64::from(VmoRights::EXECUTE.bits()) == 0
+    })
+}
+
 /// [`Source::backing`] of the image at `at` in `vmo`: what the kernel says of the object and of this handle to it. A kernel call that fails says no (the
 /// image is then copied). Two kinds of image are mapped: a VMO sealed against writes (the boot image, which the kernel holds every holder to), and a **File with
 /// EXECUTE and no WRITE**, the shape of the file protocol's exec form, whose server refuses writers while it is held. **That is the server's promise, not the
@@ -544,6 +553,7 @@ pub struct Load {
 impl Load {
     /// Begin spawning the program in `image` (a VMO extent the caller keeps the handle to) with exactly `startup` and `handles` (no debug resource is added; the
     /// handles are consumed in every case, as [`spawn_exact`]'s), charged to `job` (a job handle with MANAGE; 0: the caller's own). The first read is made.
+    /// An image that is a File without EXECUTE is refused with ACCESS_DENIED before anything is made.
     pub fn start(
         image: ImageRef,
         startup: &[u8],
@@ -566,6 +576,9 @@ impl Load {
                 .is_none_or(|e| e > size.a1 as u64)
         {
             return early(SpawnError::BadElf);
+        }
+        if may_not_run(image.vmo) {
+            return early(SpawnError::Sys(abi::status::Status::AccessDenied.code()));
         }
         let (Ok(st), Ok(hs)) = (
             falloc::FVec::try_from_slice(startup),

@@ -1647,6 +1647,8 @@ SHARD_J_TESTS = [
     "a_relro_page_cannot_be_written",
     "a_start_from_a_silent_pager_stops_nobody",
     "a_program_loaded_from_the_disk_forks",
+    "a_connection_without_execute_cannot_run_what_it_reads",
+    "execve_and_posix_spawn_of_a_file_without_x_are_eacces",
     "a_running_programs_file_refuses_a_writer",
     "a_file_open_for_writing_refuses_to_run",
     "a_running_program_can_be_replaced_by_rename",

@@ -254,3 +254,13 @@ are in the thread's block. What is left:
   library pages as the signal came is moved too.
 * In a `fork` child made from a nested handler, loading the context of a handler further down, taken inside the system library, before that
   handler has returned, goes to the parent's address for the library and ends in `SIGSEGV`: only the returning frame's registers are moved.
+
+## Running programs (DL4, OD517), 2027-01-01
+
+* **`mprotect` that adds write access to a program's own text or read-only data is refused** (`EACCES`). Linux gives the process a private copy; here
+  the pages are the program file's own, shared by every process that runs it and mapped from a handle that cannot write. A program that patches its own
+  code (a software breakpoint set by itself, a self-relocating stub) does not work.
+* **`execve` and `posix_spawn` look at the execute bit of a file named by a path** (`EACCES` without it): a `#!` script and an interpreter that is a
+  path. A bare name or `/bin/name` is a program of the image, all marked, in a directory nothing can change.
+* **No `fexecve` or `execveat`** (not declared). A program is started by its name in `/bin` or as a `#!` script by path.
+
