@@ -127,4 +127,6 @@ compares it. In the boot image a shared object other than `libos.so` carries no 
 programs `dyntest` and `dynmissing` (`libc/tests/c/dyn/`). Closes with the epic's smoke.
 - **For 1E's wiring and DL8:** the suite starts dynamic programs with the boot-image service on a thread of its own and `rt::spawn::set_interpreter`;
   a launcher started by `sessiond` starts them with `memfsd`'s.
+- **Not measured in 1D** (the plan's private-page and risk notes): the shared lock of libos's VMO family, and spawn time of a dynamic program
+  (`spawn_bench.py` times static programs in the interactive session): there are no dynamic programs there until DL8, which measures both.
 - **For DL7:** the loader keeps the module list nowhere: `dlopen` needs it kept (the objects, bases and TLS slots `load` builds).

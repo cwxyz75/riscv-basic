@@ -73,12 +73,14 @@ program (`libos/src/loader.rs`; the pure half is the crate `dynload`).
   its memory is left.
 - **TLS.** The program and its libraries have static TLS, in load order, the program first; each thread is made with every module's initial image.
 - **Init and fini.** The program's `DT_PREINIT_ARRAY`, then each module's `DT_INIT_ARRAY` after those of what it needs, the program last, each called
-  with `argc`, `argv`, `envp`; the fini arrays at `exit` (a return from `main` included), in the reverse order, each from its end, each function once.
-  Not run by `_exit`. `DT_INIT` and `DT_FINI` are refused.
+  with `argc`, `argv`, `envp`; the fini arrays at `exit` (a return from `main` included), in the reverse order, each from its end, each function once,
+  of the modules whose turn to initialise has come. Not run by `_exit`. `DT_INIT` and `DT_FINI` are refused.
 - **A load that fails** (a library not served, a symbol or a version missing, a module the loader refuses, no memory) ends the process with exit
   status -3004 (`rt::EXIT_LOAD_FAILED`; the C library's `wait` shows 127), and `##LOAD <module>: <reason>` on the debug output. For any reason but
-  memory the program's standard error also gets `<program>: cannot load: <module>: <reason>`. No code of the program or its libraries has run.
-- **`##TRACE`** writes a return address in the program or a library of it as `<module>+<link address>`.
+  memory the program's standard error also gets `<program>: cannot load: <module>: <reason>`. No code of the program or its libraries has run. The standard
+  error line needs the library's own start; if that cannot be had (a job with no room left), the status is the start's and only `##LOAD` is said.
+- **`##TRACE`** writes a return address in the program or a library of it as `<module>+<link address>`; the program's name there is the base name of `argv[0]`, so a
+  program started under another name than its file's has its addresses unnamed.
 
 ## What every process pays
 

@@ -166,8 +166,8 @@ pub unsafe extern "C" fn __os_test_mapping_handles(addr: usize, max_perms: *mut 
     fn holding(koid: u64) -> c_int {
         let mut n = 0;
         // (`generation << 24 | slot + 1`)
-        for generation in 0..64u64 {
-            for slot in 1..=512u64 {
+        for generation in 0..256u64 {
+            for slot in 1..=256u64 {
                 if sys::handle_basic(generation << 24 | slot).is_ok_and(|b| b.koid == koid) {
                     n += 1;
                 }

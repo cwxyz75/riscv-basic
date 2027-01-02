@@ -141,6 +141,9 @@ fn map_module(
     offset: u64,
     len: u64,
 ) -> Result<Mapped, Why> {
+    offset
+        .checked_add(len)
+        .ok_or(dynload::Error::Malformed("the image's extent"))?;
     let head_len = len.min(PAGE);
     let head = read(vmo, offset, head_len)?;
     let header = ehdr(&head)?;
@@ -486,6 +489,7 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
     let mut traced: FVec<rt::trace::Module> = FVec::new();
     let mut init: FVec<usize> = FVec::new();
     let mut fini: FVec<usize> = FVec::new();
+    let mut turns: FVec<(usize, usize)> = FVec::new();
     let entry = {
         let program = at(name, modules.first().ok_or(NOT_MAPPED))?;
         if !program
@@ -511,7 +515,7 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
         at(
             m.name,
             traced.try_push(rt::trace::Module {
-                base: m.base.wrapping_add(m.layout.start) as usize,
+                base: m.base as usize,
                 end: m.base.wrapping_add(m.layout.end) as usize,
                 // (the name is in the module's own strings, or the program's copy: both stay)
                 name: m.name,
@@ -565,6 +569,7 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
             module,
             functions(layout, m.base, m.object.preinit_array(), &mut init),
         )?;
+        at(module, turns.try_push((init.len(), 0)))?;
     }
     for &i in init_order.iter() {
         let (m, (module, _, layout)) = at(name, view(i).ok_or(NOT_MAPPED))?;
@@ -576,9 +581,10 @@ fn load(image: u64, service: Option<u64>, name: &'static [u8]) -> Result<u64, Fa
             module,
             functions(layout, m.base, m.object.fini_array(), &mut fini),
         )?;
+        at(module, turns.try_push((init.len(), fini.len())))?;
     }
     // SAFETY: each word is a relocated entry of an init or fini array of a module that stays mapped; the start has not run.
-    unsafe { oslibc::set_module_arrays(init.leak(), fini.leak()) };
+    unsafe { oslibc::set_module_arrays(init.leak(), fini.leak(), turns.leak()) };
     rt::trace::set_modules(traced.leak());
     Ok(entry)
 }
@@ -603,28 +609,38 @@ extern "C" fn say(_: c_int, _: *mut *mut c_char, _: *mut *mut c_char) -> c_int {
     sys::exit(rt::EXIT_LOAD_FAILED)
 }
 
+/// The longest of a program's name that a failed load's message carries.
+const NAME_SAID: usize = 255;
+
+/// A name as text: a module's and a program's are the files' and the starter's bytes.
+fn text(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("?")
+}
+
 /// End a load that failed: a `##LOAD` line on the debug output, and for any reason but memory the same on the program's standard error, if the library
 /// can be started to write it.
 fn fail(program: &[u8], env: rt::startup::Env, (module, why): Failed) -> ! {
-    let mut line = rt::Buf::<600>::new();
-    let text = |b| core::str::from_utf8(b).unwrap_or("?");
-    let _ = write!(line, "{}: cannot load: {}: ", text(program), text(module));
+    let mut reason = rt::Buf::<400>::new();
+    let _ = write!(reason, "{}: ", text(module));
     let _ = match &why {
-        Why::NoMemory => write!(line, "no memory"),
-        Why::NotFound => write!(line, "not found"),
-        Why::Bad(dynload::Error::Missing { symbol, .. }) => {
-            write!(line, "no symbol {}", text(symbol))
+        Why::NoMemory => write!(reason, "no memory"),
+        Why::NotFound => write!(reason, "not found"),
+        Why::Bad(dynload::Error::Missing { symbol, version }) => {
+            let _ = write!(reason, "no symbol {}", text(symbol));
+            match version {
+                Some(v) => write!(reason, "@{}", text(v)),
+                None => Ok(()),
+            }
         }
-        Why::Bad(e) => write!(line, "{e:?}"),
-        Why::Call(what, status) => write!(line, "{what}: status {status}"),
+        Why::Bad(e) => write!(reason, "{e:?}"),
+        Why::Call(what, status) => write!(reason, "{what}: status {status}"),
     };
-    let _ = writeln!(line);
+    let reason = text(reason.as_bytes());
+    println!("##LOAD {reason}");
+    let mut line = rt::Buf::<700>::new();
+    let program = text(program.get(..NAME_SAID).unwrap_or(program));
+    let _ = writeln!(line, "{program}: cannot load: {reason}");
     let said = line.as_bytes();
-    let debug = said
-        .strip_suffix(b"\n")
-        .and_then(|s| s.get(program.len() + b": cannot load: ".len()..))
-        .unwrap_or(said);
-    println!("##LOAD {}", text(debug));
     if !matches!(why, Why::NoMemory) {
         SAY.store(said.as_ptr().cast_mut(), Ordering::Relaxed);
         SAY_LEN.store(said.len(), Ordering::Relaxed);
@@ -652,7 +668,9 @@ pub fn run() -> i32 {
     };
     let service = env.handle(Role::LoaderService);
     let first = env.startup.args.first().map_or(&b""[..], |a| &a[..]);
-    let Ok(name) = keep(first.rsplit(|&c| c == b'/').next().unwrap_or(first)) else {
+    let base = first.rsplit(|&c| c == b'/').next().unwrap_or(first);
+    let Ok(name) = keep(if base.is_empty() { b"program" } else { base }) else {
+        println!("##LOAD program: no memory");
         return rt::EXIT_LOAD_FAILED;
     };
     match load(image, service, name) {

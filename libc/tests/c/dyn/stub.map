@@ -1,0 +1,3 @@
+VERS_2 {
+    global: a_extra;
+};

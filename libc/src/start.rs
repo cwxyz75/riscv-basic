@@ -45,31 +45,45 @@ type Init = extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char);
 /// The functions of the init arrays and of the fini arrays, each list in the order its module's initialisation puts it: the fini list is run from
 /// its end. Set by the loader before the start; none in a static program.
 static INIT: AtomicPtr<usize> = AtomicPtr::new(core::ptr::null_mut());
-static INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FINI: AtomicPtr<usize> = AtomicPtr::new(core::ptr::null_mut());
+/// A module's turn: where its init functions end in `INIT`, and its fini functions in `FINI`.
+static TURNS: AtomicPtr<(usize, usize)> = AtomicPtr::new(core::ptr::null_mut());
+static TURN_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// The fini functions not yet run.
 static FINI_LEFT: AtomicUsize = AtomicUsize::new(0);
 
-/// Give the start the dynamic program's arrays: the start runs `init` in order once the library is set up, before `main`, and `exit` runs `fini` from
-/// its end, after the `atexit` handlers.
+/// Give the start the dynamic program's arrays: the start runs `init` in order once the library is set up, before `main`, and `exit` runs what of
+/// `fini` belongs to a module whose turn has come, from its end, after the `atexit` handlers. `turns` is the modules in their order of
+/// initialisation, each with the end of its functions in `init` and in `fini`.
 ///
 /// # Safety
 /// Every word of both is the address of a function of the program or of a library of it, relocated, which stays; the caller is the loader, before
 /// the start.
-pub unsafe fn set_module_arrays(init: &'static [usize], fini: &'static [usize]) {
+pub unsafe fn set_module_arrays(
+    init: &'static [usize],
+    fini: &'static [usize],
+    turns: &'static [(usize, usize)],
+) {
     INIT.store(init.as_ptr().cast_mut(), Ordering::Release);
-    INIT_COUNT.store(init.len(), Ordering::Release);
     FINI.store(fini.as_ptr().cast_mut(), Ordering::Release);
-    FINI_LEFT.store(fini.len(), Ordering::Release);
+    TURNS.store(turns.as_ptr().cast_mut(), Ordering::Release);
+    TURN_COUNT.store(turns.len(), Ordering::Release);
 }
 
 fn run_init(argc: c_int, argv: *mut *mut c_char) {
-    let n = INIT_COUNT.load(Ordering::Acquire);
-    for i in 0..n {
-        // SAFETY: `set_module_arrays` was given `n` addresses of functions, which stay.
-        let f: Init = unsafe { core::mem::transmute(*INIT.load(Ordering::Acquire).add(i)) };
-        // SAFETY: the environment is set up.
-        f(argc, argv, unsafe { crate::stdlib::ENVIRON });
+    let mut i = 0;
+    for turn in 0..TURN_COUNT.load(Ordering::Acquire) {
+        // SAFETY: `set_module_arrays` was given this many turns, which stay.
+        let (init_end, fini_end) = unsafe { *TURNS.load(Ordering::Acquire).add(turn) };
+        // (from here on an `exit` runs this module's fini functions, as glibc does: also one that its own constructor calls)
+        FINI_LEFT.store(fini_end, Ordering::Release);
+        while i < init_end {
+            // SAFETY: a turn ends within `init`, whose words are addresses of functions, which stay.
+            let f: Init = unsafe { core::mem::transmute(*INIT.load(Ordering::Acquire).add(i)) };
+            // SAFETY: the environment is set up.
+            f(argc, argv, unsafe { crate::stdlib::ENVIRON });
+            i += 1;
+        }
     }
 }
 

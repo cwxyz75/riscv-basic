@@ -15210,6 +15210,7 @@ const DYNAMIC_BINS: &[&[u8]] = &[
     b"bin/cdyn",
     b"bin/dyntest",
     b"bin/dynmissing",
+    b"bin/dynversion",
     b"bin/oshello-dyn",
 ];
 
@@ -15257,7 +15258,7 @@ fn a_dynamic_hello_runs() -> Outcome {
         b"bin/dyntest",
         &[b"/bin/dyntest", b"hello"],
         0,
-        "liba init\nhello from a dynamic C program, data 7\nliba fini\n",
+        "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
     )?;
     dynamic_case(
         b"bin/oshello-dyn",
@@ -15287,9 +15288,27 @@ fn dynamic_start(
     pages: u64,
 ) -> Result<Option<(i64, Vec<u8>)>, Detail> {
     let bi = boot_image_vmo()?;
-    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
-    let _ = rt::spawn::set_interpreter(image);
-    let (off, len) = image_entry(bi, bin)?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (offset, len) = image_entry(bi, bin)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset,
+        len,
+    };
+    let name = bin.get(4..).ok_or_else(|| msg_at(line!()))?;
+    dynamic_start_image(image, name, mode, service, pages)
+}
+
+/// [`dynamic_start`] of the program in `image`, the interpreter's image held already.
+fn dynamic_start_image(
+    image: rt::spawn::ImageRef,
+    name: &[u8],
+    mode: &[&[u8]],
+    service: u64,
+    pages: u64,
+) -> Result<Option<(i64, Vec<u8>)>, Detail> {
     let (out_mine, out_theirs) = socket()?;
     let bundle = std_bundle_in(None, Some(out_theirs), Some(out_theirs), None)?;
     let debug = ok(
@@ -15300,7 +15319,6 @@ fn dynamic_start(
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, pages)?;
     sys::handle_close(root);
-    let name = bin.get(4..).ok_or_else(|| msg_at(line!()))?;
     let mut args = vec![name];
     args.extend_from_slice(mode);
     let s = Startup::with(
@@ -15315,19 +15333,22 @@ fn dynamic_start(
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let image = rt::spawn::ImageRef {
-        vmo: bi,
-        offset: off,
-        len,
+    let handles = [bundle, service, debug];
+    // (a File's image is read by requests, as the launcher reads one; a refusal of it is an error here, never "not started")
+    let basic = sys::handle_basic(image.vmo).map_err(|_| msg_at(line!()))?;
+    let started = if basic.kind == rt::abi::info::kind::FILE {
+        Some(load_file(image.vmo, image.len, &bytes, &handles, j)?)
+    } else {
+        image.spawn_in(&bytes, &handles, j).ok()
     };
-    let ran = match image.spawn_in(&bytes, &[bundle, service, debug], j) {
-        Ok(p) => {
+    let ran = match started {
+        Some(p) => {
             wait_ended(p, 30_000)?;
             let code = sys::process_exit_code(p).a1 as i64;
             sys::handle_close(p);
             Some((code, read_to_end(out_mine)?))
         }
-        Err(_) => None,
+        None => None,
     };
     sys::handle_close(out_mine);
     sys::handle_close(out_theirs);
@@ -15370,6 +15391,60 @@ fn a_missing_library_ends_the_load_with_its_name() -> Outcome {
         dynamic_start_served(b"bin/dynmissing", &[], u64::MAX)?,
         "dynmissing: cannot load: libgone.so: not found\n",
     )
+}
+
+/// DL1: a versioned symbol that no module has ends the load, naming the symbol and the version, before any code of the program runs.
+fn a_missing_symbol_version_ends_the_load_with_its_name() -> Outcome {
+    ensure_load_failed(
+        dynamic_start_served(b"bin/dynversion", &[], u64::MAX)?,
+        "dynversion: cannot load: dynversion: no symbol a_extra@VERS_2\n",
+    )
+}
+
+/// DL1: an `exit` runs the destructors of the modules whose turn to initialise has come and no others (one in a library's constructor leaves the
+/// program's unrun), and one in a destructor goes on with the rest.
+fn a_dynamic_programs_destructors_run_for_what_was_initialised() -> Outcome {
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"early"],
+        3,
+        "liba init\nliba fini\n",
+    )?;
+    dynamic_case(
+        b"bin/dyntest",
+        &[b"/bin/dyntest", b"dtor-exit"],
+        5,
+        "liba init\nprogram fini\nliba fini\n",
+    )
+}
+
+/// DL1: a program and its libraries that are **Files** (`memfsd`'s, as a launcher has them) load: the program's own image, and what the session's
+/// loader service hands out.
+fn a_dynamic_program_loads_from_files() -> Outcome {
+    let (ch, theirs) = channel()?;
+    let (_p, mut root, bi) = start_memfsd_with(None, &[], Some(theirs))?;
+    let interpreter =
+        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    let _ = rt::spawn::set_interpreter(interpreter);
+    let (file, len) = exec_file(&mut root, b"bin/dyntest")?.map_err(|_| msg_at(line!()))?;
+    let basic = sys::handle_basic(file).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(basic.kind, rt::abi::info::kind::FILE, "a File");
+    let image = rt::spawn::ImageRef {
+        vmo: file,
+        offset: 0,
+        len,
+    };
+    let ran = dynamic_start_image(image, b"dyntest", &[b"tls"], ch, u64::MAX)?;
+    let (code, out) = ran.ok_or_else(|| detail("not started"))?;
+    if code != 0 {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "the exit status");
+    ensure!(out == TLS_WANT.as_bytes(), "the transcript");
+    sys::handle_close(file);
+    sys::handle_close(ch);
+    root.close();
+    Ok(())
 }
 
 /// The libraries a sandbox's loader service serves: `libos.so`'s boot image entries but for `libdynb.so`.
@@ -15440,7 +15515,7 @@ fn a_program_loads_only_what_its_loader_service_serves() -> Outcome {
             &b"bin/cdyn"[..],
             "cdyn: cannot load: libdynb.so: not found\n",
         ),
-        (&b"bin/dyntest"[..], "liba init\nliba fini\n"),
+        (&b"bin/dyntest"[..], "liba init\nprogram fini\nliba fini\n"),
     ] {
         let bi = boot_image_vmo()?;
         let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
@@ -15474,18 +15549,16 @@ fn relro_cannot_be_made_writable_after_load() -> Outcome {
         &[b"/bin/dyntest", b"relro"],
         0,
         "liba init\nprogram: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\n\
-         library: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\nliba fini\n",
+         library: writable-at-most=0 handles=0 protect=-1 EACCES=1 store=SIGSEGV\nprogram fini\nliba fini\n",
     )
 }
 
+/// What `dyntest tls` prints.
+const TLS_WANT: &str = "liba init\nmain: 41\nthread 0: 41 then 42\nthread 1: 41 then 43\nthread 2: 41 then 44\nmain: 42\nsame: 1\nprogram fini\nliba fini\n";
+
 /// DL1: a library's thread-local is each thread's own, from its initial value.
 fn a_librarys_thread_local_is_per_thread() -> Outcome {
-    dynamic_case(
-        b"bin/dyntest",
-        &[b"/bin/dyntest", b"tls"],
-        0,
-        "liba init\nmain: 41\nthread 0: 41 then 42\nthread 1: 41 then 43\nthread 2: 41 then 44\nmain: 42\nsame: 1\nliba fini\n",
-    )
+    dynamic_case(b"bin/dyntest", &[b"/bin/dyntest", b"tls"], 0, TLS_WANT)
 }
 
 /// DL1: a dynamic program forks (the child has its own data and TLS) and the child `exec`s a dynamic program, which is loaded anew.
@@ -15494,7 +15567,7 @@ fn a_dynamic_program_forks_and_execs() -> Outcome {
         b"bin/dyntest",
         &[b"/bin/dyntest", b"fork"],
         0,
-        "liba init\nparent: 41\nchild: data=9 tls=42\nliba init\nexeced: data=7 tls=41\nliba fini\nparent: data=8 tls=42 child exited 7\nliba fini\n",
+        "liba init\nparent: 41\nchild: data=9 tls=42\nliba init\nexeced: data=7 tls=41\nprogram fini\nliba fini\nparent: data=8 tls=42 child exited 7\nprogram fini\nliba fini\n",
     )
 }
 
@@ -15513,7 +15586,19 @@ fn a_load_refused_for_memory_ends_with_its_line() -> Outcome {
                 ensure!(out.is_empty(), "no code of the program ran");
                 refused += 1;
             }
-            _ => {}
+            // (the program ran, and was short of memory itself: `cdyn` answers 1 when it has no thread)
+            Some((1, out)) if !out.is_empty() => {}
+            // (short of memory outside the loader: the runtime's start before it, or the library's after it)
+            None => {}
+            Some((101, _)) => {}
+            Some((code, _))
+                if code == i64::from(rt::startup::EXIT_BAD_STARTUP)
+                    || code == i64::from(rt::startup::EXIT_NO_STARTUP) => {}
+            Some((code, out)) => {
+                print_lines(&out);
+                println!("suite: at {pages} pages the exit status is {code}");
+                return Err(detail("an end that is no lack of memory's"));
+            }
         }
     }
     Err(detail("no limit ran the program"))
@@ -44339,6 +44424,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"dhcpc".to_vec(),
             b"dynmissing".to_vec(),
             b"dyntest".to_vec(),
+            b"dynversion".to_vec(),
             b"echo".to_vec(),
             b"fetch".to_vec(),
             b"forkbomb".to_vec(),
@@ -86639,6 +86725,18 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_is_started_as_libos",
             a_dynamic_program_is_started_as_libos,
+        ),
+        (
+            "a_missing_symbol_version_ends_the_load_with_its_name",
+            a_missing_symbol_version_ends_the_load_with_its_name,
+        ),
+        (
+            "a_dynamic_programs_destructors_run_for_what_was_initialised",
+            a_dynamic_programs_destructors_run_for_what_was_initialised,
+        ),
+        (
+            "a_dynamic_program_loads_from_files",
+            a_dynamic_program_loads_from_files,
         ),
         (
             "a_dynamic_hello_runs",

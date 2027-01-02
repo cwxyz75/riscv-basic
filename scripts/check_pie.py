@@ -238,7 +238,8 @@ FIXTURES = {
     "libdyna.so": Fixture([b"libos.so"], tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
     "libdynb.so": Fixture([b"libdyna.so", b"libos.so"], relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_DTPMOD64, R_RISCV_TLS_DTPREL64)),
     # the loader's tests' programs: `dyntest` also binds a test hook of `libos.so`, and `dynmissing` needs a library that is shipped nowhere
-    "dyntest": Fixture([b"libdyna.so", b"libos.so"], program=True, init=False, fini=False, versions=[b"LIBOS_1", b"LIBOS_PRIVATE"]),
+    "dynversion": Fixture([b"libdyna.so", b"libos.so"], program=True, fini=False),
+    "dyntest": Fixture([b"libdyna.so", b"libos.so"], program=True, init=False, versions=[b"LIBOS_1", b"LIBOS_PRIVATE"]),
     "dynmissing": Fixture([b"libgone.so", b"libos.so"], program=True, fini=False),
     "cdyn": Fixture([b"libdynb.so", b"libdyna.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_64, R_RISCV_JUMP_SLOT, R_RISCV_TLS_TPREL64),
                     # (the compiler's builtins are linked in statically, and must not take `mem*` from the library)

@@ -109,6 +109,15 @@ __attribute__((noinline)) static void trace_mid(void) {
     printf("unreached\n");
 }
 
+/* ---- exit: from a library's constructor (`early`, `liba.c`), and from the program's destructor (`dtor-exit`) ---- */
+
+static int exit_in_fini;
+
+__attribute__((destructor)) static void program_fini(void) {
+    printf("program fini\n");
+    if (exit_in_fini) exit(5);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "hello") == 0) {
@@ -123,5 +132,9 @@ int main(int argc, char **argv) {
         return 7;
     }
     if (strcmp(mode, "trace") == 0) trace_mid();
+    if (strcmp(mode, "dtor-exit") == 0) {
+        exit_in_fini = 1;
+        return 0;
+    }
     return 2;
 }

@@ -252,7 +252,7 @@ pub fn layout(phdrs: &[u8], len: u64) -> Result<Layout, Error<'static>> {
             continue;
         }
         // (what is not written, and is all in the file's whole pages, is mapped from the image as it is)
-        let source = if !l.write && l.memsz == l.filesz && up(file_end)? <= up(len)? {
+        let source = if !l.write && l.memsz == l.filesz {
             Source::Image {
                 offset: down(l.offset),
             }

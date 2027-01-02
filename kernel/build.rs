@@ -118,6 +118,7 @@ fn main() {
         // DL1: the dynamic loader's tests' two programs (`libc/tests/c/dyn/`)
         "dyntest",
         "dynmissing",
+        "dynversion",
         "libdyna.so",
         "libdynb.so",
     ] {
@@ -146,7 +147,11 @@ fn main() {
         // dynamic one in the static one's place)
         if !bytes.is_empty()
             && !library
-            && dynamic != matches!(name, "cdyn" | "oshello-dyn" | "dyntest" | "dynmissing")
+            && dynamic
+                != matches!(
+                    name,
+                    "cdyn" | "oshello-dyn" | "dyntest" | "dynmissing" | "dynversion"
+                )
         {
             panic!(
                 "{}: dynamic is {dynamic}, which this program is not meant to be",

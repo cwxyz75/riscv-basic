@@ -17,7 +17,7 @@ import build_libos  # noqa: E402
 import check_pie  # noqa: E402
 
 ROOT = build_libos.ROOT
-C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn", "dyntest", "dynmissing")
+C_OUTPUTS = ("libdyna.so", "libdynb.so", "cdyn", "dyntest", "dynmissing", "dynversion")
 RUST_OUTPUTS = ("oshello-dyn",)
 # the same set as `init/build.rs`'s `probe_march`: the profile by name, else its mandatory extensions
 MARCH = (
@@ -134,6 +134,9 @@ def build_c(out, work):
     # (linked against a library that is shipped nowhere, and that the boot image does not hold: the load of it fails)
     gone = link("libgone.so", ["-shared", "-soname=libgone.so", compile(os.path.join(src, "gone.c"))])
     link("dynmissing", [*program, compile(os.path.join(src, "missing.c")), gone, libos])
+    # (and against a `libdyna.so` that has a versioned symbol the shipped one lacks: the binding of it fails)
+    stub = link("libdynastub.so", ["-shared", "-soname=libdyna.so", "--version-script=" + os.path.join(src, "stub.map"), compile(os.path.join(src, "stub.c"))])
+    link("dynversion", [*program, compile(os.path.join(src, "version.c")), stub, libos])
     return True
 
 
