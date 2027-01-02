@@ -17207,8 +17207,8 @@ fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
 /// 48891454581: the timed form, a sleep of 5 ms and a look at the walker's return, failed at one and two harts). A run in which the walk ended before
 /// both slept, or before `W1` left, is made again, three times at most, each with writers of its own (made first: a writer made after the
 /// mappers would be visited last). Main runs at 31 for the runs, above the walker's lend (20), so its look each millisecond is not kept off the hart.
-/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice), and nearly all
-/// of the walk is still ahead at the kill, so the writer leaves first at every hart count.
+/// At one hart the killed writer and the walker, lent the same 20 until the writer leaves, share the hart round-robin (a 10 ms slice): the debug
+/// kernel's walk (some 300 ms there) is far longer than a slice, so the writer leaves first.
 fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     const PAGES: u64 = 8192;
     const RUNS: usize = 3;
@@ -17243,9 +17243,11 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
             );
             // (each run needs the long walk: the last run's walk left every mapper's translations read-only, so they are written again. With them left so,
             // the walk of a later run was over in a few ms, less than the writers need to fall asleep or the killed one to leave: T387)
+            // (a wait longer than `call`'s: after a walk each page is a write fault, 8192 a mapper, seconds in the debug kernel on a slow host)
             for m in &mappers {
+                m.send(b'M', 0, [0, 0, 0, 0, 0])?;
                 ensure_eq!(
-                    m.call(b'M', 0, [0, 0, 0, 0, 0])?.1 as u64,
+                    m.reply(30_000)?.1 as u64,
                     PAGES,
                     "a mapper writes every page"
                 );
