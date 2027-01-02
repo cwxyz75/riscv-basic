@@ -7,9 +7,13 @@
 //! - **a timer's expiry**, which the caller keeps with the timer and offers by its number;
 //! - **a bare instance**: raised with no record (a group's `kill`, or a `kill` that could not be queued); one at most.
 //!
-//! Nothing here allocates but [`Queue::push_local`], so the signal thread, which must not, may call the rest.
+//! Nothing here allocates but [`Queue::reserve`] and [`Queue::push_local`], so the signal thread, which must not, may call the rest.
+//!
+//! The server's batches are most of the queue's bytes, and are kept on the heap: [`Queue::reserve`] makes their room, written, once at a program's start
+//! (DL6: a static of this type is then small in `libos.so`'s writable data, which every process pays).
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 /// The first real-time signal and the last.
 pub const FIRST: i32 = 34;
@@ -85,7 +89,8 @@ struct Local {
 }
 
 pub struct Queue {
-    batch: [Batch; COUNT],
+    /// A batch a signal; empty until [`Queue::reserve`].
+    batch: Vec<Batch>,
     local: [VecDeque<Local>; COUNT],
     bare: u64,
 }
@@ -103,10 +108,22 @@ fn bit(sig: i32) -> u64 {
 impl Queue {
     pub const fn new() -> Queue {
         Queue {
-            batch: [Batch::EMPTY; COUNT],
+            batch: Vec::new(),
             local: [const { VecDeque::new() }; COUNT],
             bare: 0,
         }
+    }
+
+    /// Make room for the server's batches. False: no memory. Until it has succeeded the queue holds none of the server's.
+    #[must_use]
+    pub fn reserve(&mut self) -> bool {
+        if self.batch.is_empty() {
+            if self.batch.try_reserve_exact(COUNT).is_err() {
+                return false;
+            }
+            self.batch.resize(COUNT, Batch::EMPTY); // (room: no allocation)
+        }
+        true
     }
 
     /// The server's batch of `sig` arrived as arrival `seq`, `more` of the signal queued behind it. One that follows a batch with
@@ -122,7 +139,9 @@ impl Queue {
         let Some(i) = index(sig) else {
             return false;
         };
-        let b = &mut self.batch[i];
+        let Some(b) = self.batch.get_mut(i) else {
+            return false;
+        };
         let seq = if b.more { b.seq } else { seq };
         (b.next, b.len, b.seq, b.more, b.held) = (0, 0, seq, more, false);
         for (to, r) in b.records.iter_mut().zip(records) {
@@ -163,13 +182,19 @@ impl Queue {
         let Some(i) = index(sig) else {
             return Taken::Nothing;
         };
-        let batch = (to == 0 && self.batch[i].holds()).then_some(self.batch[i].seq);
+        let batch = self
+            .batch
+            .get(i)
+            .filter(|b| to == 0 && b.holds())
+            .map(|b| b.seq);
         let at = self.local[i].iter().position(|l| l.to == to && !l.held);
         let local = at.and_then(|p| self.local[i].get(p)).map(|l| l.seq);
         let oldest = [batch, local, timer].into_iter().flatten().min();
         match oldest {
             Some(s) if batch == Some(s) => {
-                let b = &mut self.batch[i];
+                let Some(b) = self.batch.get_mut(i) else {
+                    return Taken::Nothing;
+                };
                 let record = b.records[usize::from(b.next)];
                 b.next += 1;
                 Taken::Record {
@@ -200,7 +225,7 @@ impl Queue {
         let Some(i) = index(sig) else {
             return false;
         };
-        to == 0 && (self.batch[i].holds() || self.bare & bit(sig) != 0)
+        to == 0 && (self.batch.get(i).is_some_and(Batch::holds) || self.bare & bit(sig) != 0)
             || self.local[i].iter().any(|l| l.to == to && !l.held)
     }
 
@@ -212,7 +237,9 @@ impl Queue {
         };
         self.local[i].clear();
         self.bare &= !bit(sig);
-        let b = &mut self.batch[i];
+        let Some(b) = self.batch.get_mut(i) else {
+            return false;
+        };
         let held = b.holds();
         if !b.held {
             (b.next, b.len, b.more) = (0, 0, false);
@@ -233,7 +260,7 @@ impl Queue {
 
     /// The batch of `sig` held back is the server's again (`gone`), or is still the program's.
     pub fn given(&mut self, sig: i32, gone: bool) {
-        if let Some(b) = index(sig).map(|i| &mut self.batch[i]) {
+        if let Some(b) = index(sig).and_then(|i| self.batch.get_mut(i)) {
             if b.held && gone {
                 (b.next, b.len, b.more) = (0, 0, false);
             }
@@ -317,6 +344,12 @@ mod tests {
         }
     }
 
+    fn queue() -> Queue {
+        let mut q = Queue::new();
+        assert!(q.reserve());
+        q
+    }
+
     fn values(q: &mut Queue, sig: i32, to: u64) -> Vec<u64> {
         let mut v = Vec::new();
         while let Taken::Record { record, .. } = q.take(sig, to, None) {
@@ -327,7 +360,7 @@ mod tests {
 
     #[test]
     fn the_sources_merge_by_arrival_within_a_number_and_a_thread() {
-        let mut q = Queue::new();
+        let mut q = queue();
         assert!(q.push_local(34, 0, rec(1), 1));
         assert!(q.set_batch(34, [rec(2), rec(3)].into_iter(), 2, false));
         assert!(q.push_local(34, 0, rec(4), 3));
@@ -341,7 +374,7 @@ mod tests {
 
     #[test]
     fn the_last_of_a_batch_says_so() {
-        let mut q = Queue::new();
+        let mut q = queue();
         assert!(q.set_batch(40, [rec(1), rec(2)].into_iter(), 1, false));
         for (value, done) in [(1, false), (2, true)] {
             assert_eq!(
@@ -361,7 +394,7 @@ mod tests {
 
     #[test]
     fn a_timer_is_taken_in_its_turn_and_a_bare_instance_last() {
-        let mut q = Queue::new();
+        let mut q = queue();
         q.raise_bare(34);
         q.raise_bare(34);
         assert!(q.push_local(34, 0, rec(1), 5));
@@ -375,7 +408,7 @@ mod tests {
 
     #[test]
     fn discarding_and_a_threads_end_leave_the_others() {
-        let mut q = Queue::new();
+        let mut q = queue();
         assert!(q.set_batch(34, [rec(1)].into_iter(), 1, false));
         assert!(q.push_local(34, 0x10u64, rec(2), 2));
         assert!(q.push_local(35, 0x10u64, rec(3), 3));
@@ -391,7 +424,7 @@ mod tests {
 
     #[test]
     fn what_follows_a_batch_keeps_its_place_and_a_held_back_batch_returns() {
-        let mut q = Queue::new();
+        let mut q = queue();
         assert!(q.set_batch(34, [rec(1)].into_iter(), 1, true));
         assert!(q.push_local(34, 0, rec(9), 2));
         assert!(matches!(
@@ -420,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_held_local_is_not_taken_and_what_is_removed_is_that_one() {
-        let mut q = Queue::new();
+        let mut q = queue();
         assert!(q.push_local(34, 0, rec(1), 1));
         assert!(q.push_local(34, 0, rec(2), 2));
         let (sig, to, record) = q.hold_local(0x10).unwrap();
@@ -440,10 +473,21 @@ mod tests {
 
     #[test]
     fn a_standard_signal_is_not_queued() {
-        let mut q = Queue::new();
+        let mut q = queue();
         assert!(!q.push_local(10, 0, rec(1), 1));
         assert!(!q.set_batch(33, [rec(1)].into_iter(), 1, false));
         q.raise_bare(10);
         assert_eq!(q.take(10, 0, None), Taken::Nothing);
+    }
+
+    #[test]
+    fn a_queue_with_no_room_holds_none_of_the_servers() {
+        let mut q = Queue::new();
+        assert!(!q.set_batch(34, [rec(1)].into_iter(), 1, false));
+        assert_eq!(q.take(34, 0, None), Taken::Nothing);
+        assert!(!q.more(34, 0) && !q.discard(34));
+        assert!(q.reserve() && q.reserve());
+        assert!(q.set_batch(34, [rec(1)].into_iter(), 1, false));
+        assert_eq!(values(&mut q, 34, 0), [1]);
     }
 }

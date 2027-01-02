@@ -1,0 +1,29 @@
+# The programs on the `os` crate (DL6) are built the way `init/`'s are (see `init/.cargo/config.toml`): the same pin (`apps/rust-toolchain.toml`), our own
+# target, `-Z build-std`, the same target directory and the same profiles of the standard library, so that the crates both link are compiled once.
+[build]
+target = "../targets/riscv64gc-unknown-riscv-os.json"
+target-dir = "../target/user"
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+[profile.dev.package.core]
+opt-level = 2
+debug = 0
+[profile.dev.package.alloc]
+opt-level = 2
+debug = 0
+[profile.dev.package.compiler_builtins]
+opt-level = 2
+debug = 0
+[profile.release.package.core]
+opt-level = 2
+debug = 0
+[profile.release.package.alloc]
+opt-level = 2
+debug = 0
+[profile.release.package.compiler_builtins]
+opt-level = 2
+debug = 0

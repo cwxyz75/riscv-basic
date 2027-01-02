@@ -771,7 +771,11 @@ fn bit(sig: c_int) -> u64 {
 }
 
 /// Start-up, on the initial thread.
-pub fn init() {
+pub fn init() -> bool {
+    // (room for the real-time batches the signal thread is to store: it must not allocate)
+    if !TABLE.lock().state.rt.reserve() {
+        return false;
+    }
     rt::rpc::set_blocking(block_on);
     rt::rpc::set_interrupted(|| {
         deliver();
@@ -779,6 +783,7 @@ pub fn init() {
     });
     rt::heap::set_poked(flush_if_outside);
     initial_is_me();
+    true
 }
 
 /// What the heap calls as it lets go of a thread that was poked while it was in it.

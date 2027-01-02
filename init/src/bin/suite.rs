@@ -47871,6 +47871,27 @@ fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
     dead_end_case("none", false, Given::Nothing)
 }
 
+/// DL6: `oshello` (`apps/`) depends on the `os` crate alone: its entry, arguments and environment, a file written and read back in the working directory, a
+/// socket pair, and a child it starts with `posix_spawn` and waits for, all through the C ABI of the library.
+fn a_program_built_on_os_alone_runs() -> Outcome {
+    let (code, out) = image_case(
+        b"bin/oshello",
+        &[b"/bin/oshello", b"one", b"two"],
+        u64::MAX,
+        None,
+        true,
+        true,
+        Given::Harness,
+    )?;
+    const WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
+    if code != 0 || out != WANT.as_bytes() {
+        print_lines(&out);
+    }
+    ensure_eq!(code, 0, "oshello");
+    ensure!(out == WANT.as_bytes(), "the transcript");
+    Ok(())
+}
+
 /// OT1: the fill happens once, at start: a running program that closes 0 or 1 gets that number from its next `open` or `dup`; what it starts (`posix_spawn`, with descriptors
 /// closed by a file action or with a dead end `dup`ed to 5, and `exec` with 1 closed) has dead ends of its own at 0 to 2 and nothing else.
 fn a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on() -> Outcome {
@@ -75563,8 +75584,29 @@ fn ctest_case_bundle(
     capture: bool,
     given: Given,
 ) -> Result<(i64, Vec<u8>), Detail> {
+    image_case(
+        b"bin/ctest",
+        args,
+        extra_pages,
+        ipc_bytes,
+        spawns,
+        capture,
+        given,
+    )
+}
+
+/// [`ctest_case_bundle`] for the program `bin` of the boot image.
+fn image_case(
+    bin: &[u8],
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+    capture: bool,
+    given: Given,
+) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let (off, len) = image_entry(bi, bin)?;
     let image = rt::spawn::ImageRef {
         vmo: bi,
         offset: off,
@@ -87143,6 +87185,10 @@ pub fn app_main() -> i32 {
         (
             "cat_of_an_image_file_sends_no_read_message",
             cat_of_an_image_file_sends_no_read_message,
+        ),
+        (
+            "a_program_built_on_os_alone_runs",
+            a_program_built_on_os_alone_runs,
         ),
         (
             "a_boot_image_file_is_streamed_without_a_copy",
