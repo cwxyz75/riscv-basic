@@ -21,8 +21,6 @@ rt = { path = "../rt", features = ["bundle"] }
 libsys = { path = "../libsys", default-features = false }
 abi = { path = "../abi" }
 kfuzz-gen = { path = "../kfuzz-gen" }
-shell-core = { path = "../shell-core" }
-ish = { path = "../ish" }
 profile = { path = "../profile" }
 # `initdemo` compiles the session manager's code (`daemons/src/session.rs`)
 auth = { path = "../auth" }

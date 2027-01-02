@@ -31,3 +31,7 @@ system = ["heap"]
 # FA13 (D20), a negative control only: `rt::heap::fault_refuse(true)` makes the heap refuse every allocation until it is turned off. The daemon that is
 # built with it calls it (netd, on a datagram of its test); nothing else is changed.
 fault-alloc-refuse-every = ["heap"]
+
+# (the `system` feature leaves the modules of the process's singletons out, so what they alone use looks unused to a build with it)
+[lints.cargo]
+unused_dependencies = "allow"

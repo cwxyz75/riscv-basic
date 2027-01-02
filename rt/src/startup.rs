@@ -117,6 +117,19 @@ pub fn take_held() -> Option<Env> {
     HELD.lock().take()
 }
 
+/// The handle of the namespace entry `prefix` of the message [`hold`] left, which stays held (`rtcore`: a program of the system set that starts as a C
+/// program asks before the start takes the message).
+#[cfg(not(feature = "system"))]
+pub fn held_namespace(prefix: &[u8]) -> Option<u64> {
+    HELD.lock().as_ref().and_then(|env| env.namespace(prefix))
+}
+
+/// [`held_namespace`], asked of the library: for a program of the system set that starts as a C program.
+#[cfg(feature = "system")]
+pub fn namespace(prefix: &[u8]) -> Option<u64> {
+    crate::system::namespace(prefix)
+}
+
 /// The startup message of a dynamic program of the system set, which the library's loader read: it is there once.
 #[cfg(feature = "system")]
 pub fn read() -> Result<Env, EnvError> {

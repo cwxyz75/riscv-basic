@@ -697,6 +697,7 @@ __os_word_gap@LIBOS_PRIVATE
 __libos_sys_alloc@LIBOS_SYSTEM
 __libos_sys_free@LIBOS_SYSTEM
 __libos_sys_libsys_base@LIBOS_SYSTEM
+__libos_sys_namespace@LIBOS_SYSTEM
 __libos_sys_panic@LIBOS_SYSTEM
 __libos_sys_realloc@LIBOS_SYSTEM
 __libos_sys_startup@LIBOS_SYSTEM

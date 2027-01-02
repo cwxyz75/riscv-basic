@@ -62,6 +62,15 @@ pub unsafe extern "C" fn __libos_sys_startup(env: *mut u8, size: usize) -> i32 {
     }
 }
 
+/// # Safety
+/// `prefix` is readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __libos_sys_namespace(prefix: *const u8, len: usize) -> u64 {
+    // SAFETY: the caller's contract.
+    let prefix = unsafe { core::slice::from_raw_parts(prefix, len) };
+    rt::startup::held_namespace(prefix).unwrap_or(0)
+}
+
 #[no_mangle]
 pub extern "C" fn __libos_sys_libsys_base() -> usize {
     rt::library::base()

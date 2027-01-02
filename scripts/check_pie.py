@@ -211,9 +211,17 @@ def dynamic_tags(data, phs):
     return tags, needed
 
 
-# DL8: the programs of the system set that are dynamic. Each uses `libos.so` as its system surface alone (`LIBOS_SYSTEM`, version-locked to the boot image,
-# no interface): it never enters the C library, which holds no state for it. 8E adds the other daemons.
-SYSTEM_PROGRAMS = ("clockd",)
+# DL8: the system set's dynamic programs: every daemon (`daemons/src/bin/`; `init` is `sysinit/`'s, and static) and the tools of `systools/src/bin/`
+# (`scripts/check_os.py` holds those to their list). Each links `rt` and `proto` statically and takes the process's singletons from `libos.so`'s system
+# surface (`LIBOS_SYSTEM`, version-locked to the boot image, no interface). A daemon and `sh` never enter the C library, which holds no state for them;
+# the tools of `C_START` start as C programs do, and use it for their standard streams.
+def _bins(package):
+    at = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), package, "src", "bin")
+    return [f[:-3] for f in os.listdir(at) if f.endswith(".rs")]
+
+
+C_START = ("netinfo", "ping")
+SYSTEM_PROGRAMS = tuple(sorted(_bins("daemons") + _bins("systools")))
 # what the compiler itself emits calls of, which `libos.so` exports at `LIBOS_1` as every C library does
 MEM_NAMES = (b"memcpy", b"memmove", b"memset", b"memcmp", b"bcmp")
 SHT_DYNSYM, SHT_VERNEED, SHT_VERSYM = 11, 0x6FFFFFFE, 0x6FFFFFFF
@@ -255,7 +263,8 @@ def undefined_symbols(data):
 
 def system_problems(name, data):
     """A program of the system set (`SYSTEM_PROGRAMS`) that is not a dynamic program needing `libos.so` alone and binding `LIBOS_SYSTEM` alone (`mem*` apart),
-    or that has constructors or destructors, which only the C start runs and it has none. Any other module that binds `LIBOS_SYSTEM`."""
+    or that has constructors or destructors, which only the C start runs and it has none. One of `C_START` may bind `LIBOS_1` too and have them. Any other
+    module that binds `LIBOS_SYSTEM`."""
     parsed = parse(data)
     if name not in SYSTEM_PROGRAMS:
         tags = dynamic_tags(data, parsed[1])[0] if parsed else {}
@@ -267,14 +276,15 @@ def system_problems(name, data):
     tags, needed = dynamic_tags(data, parsed[1])
     needed = [string_at(data, parsed[1], tags, n) for n in needed]
     bad = [] if needed == [b"libos.so"] else [f"a program of the system set needs {needed}, not libos.so alone"]
+    c_start = name in C_START
     for tag, what in ((DT_INIT_ARRAY, "DT_INIT_ARRAY"), (DT_FINI_ARRAY, "DT_FINI_ARRAY"), (DT_PREINIT_ARRAY, "DT_PREINIT_ARRAY")):
-        if tag in tags:
+        if tag in tags and not c_start:
             bad.append(f"{what}, which nothing runs in a program of the system set (it does not call the C start)")
     symbols = undefined_symbols(data)
     if symbols is None:
         return bad + ["no .dynsym to read its imports from"]
     for symbol, node in symbols:
-        if node != b"LIBOS_SYSTEM" and not (symbol in MEM_NAMES and node == b"LIBOS_1"):
+        if node != b"LIBOS_SYSTEM" and not ((symbol in MEM_NAMES or c_start) and node == b"LIBOS_1"):
             bad.append(f"it binds {symbol.decode()}@{node.decode() or '(no version)'}: a program of the system set binds LIBOS_SYSTEM (and mem*) alone")
     return bad
 
@@ -572,7 +582,15 @@ def self_test():
     assert any("binds open@" in m for m in of_system((b"open", b"LIBOS_PRIVATE")))
     assert any("not libos.so alone" in m for m in of_system(needed=(b"liba.so", b"libos.so")))
     assert any("not dynamic" in m for m in system_problems("clockd", image()))
-    assert system_problems("sh", dynamic(imports=((b"malloc", b"LIBOS_1"),))) == []
+    # (every daemon and tool of the system set, and not `init`, which is static)
+    assert {"clockd", "launcher", "memfsd", "netd", "sh", "ping", "netinfo"} <= set(SYSTEM_PROGRAMS) and "init" not in SYSTEM_PROGRAMS, SYSTEM_PROGRAMS
+    assert any("binds malloc@LIBOS_1" in m for m in system_problems("sh", dynamic(imports=((b"malloc", b"LIBOS_1"),))))
+    assert any("not dynamic" in m for m in system_problems("sh", image()))
+    # (a tool that starts as a C program binds the C calls and the surface, no test hook)
+    of_ping = lambda *imports, **kw: system_problems("ping", dynamic(version=b"LIBOS_SYSTEM", imports=imports, **kw))
+    assert of_ping((b"write", b"LIBOS_1"), (b"__libos_sys_namespace", b"LIBOS_SYSTEM"), init=True) == []
+    assert any("binds open@LIBOS_PRIVATE" in m for m in of_ping((b"open", b"LIBOS_PRIVATE")))
+    assert system_problems("spin", dynamic(imports=((b"malloc", b"LIBOS_1"),))) == []
     assert any("needs LIBOS_SYSTEM" in m for m in system_problems("lua-dyn", dynamic(version=b"LIBOS_SYSTEM")))
     assert any("DT_INIT_ARRAY" in m for m in of_system(*ok_imports, init=True))
 
