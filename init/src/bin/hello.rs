@@ -667,7 +667,7 @@ fn run() -> i32 {
         let ours = |e: &[u8]| {
             [
                 &b"__OS_RLIMIT_NOFILE="[..],
-                // (the shell says the working directory of every program it starts)
+                // (the shell says where each program it starts itself is; a program's own program has what its starter put there)
                 b"PWD=",
             ]
             .iter()

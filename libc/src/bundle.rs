@@ -557,13 +557,11 @@ impl Timers {
     }
 }
 
-/// Read the bundle `h` to its end and make what it holds the program's descriptors. Closes `h`. Returns whether the bundle gave the working directory (which
-/// the startup message's own, if any, is then not), and the timers it gave.
-pub(crate) fn receive(h: u64) -> (bool, Timers) {
+/// Read the bundle `h` to its end and make what it holds the program's descriptors and its working directory. Closes `h`. Returns the timers it gave.
+pub(crate) fn receive(h: u64) -> Timers {
     let mut later: Vec<Later> = Vec::new();
     let mut have_cwd = false;
     drain(h, false, &mut Inherit, &mut later, &mut have_cwd);
-    let mut cwd = false;
     let mut timers = Timers::default();
     for l in later {
         match l {
@@ -579,10 +577,7 @@ pub(crate) fn receive(h: u64) -> (bool, Timers) {
                     let _ = crate::poll::restore(&s, r.fd as c_int, target, r.events, r.data);
                 }
             }
-            Later::Cwd(path, h) => {
-                fd::adopt_cwd(h, &path);
-                cwd = true;
-            }
+            Later::Cwd(path, h) => fd::adopt_cwd(h, &path),
             // (with no room to keep it, it is not armed: as when its arming is refused)
             t @ Later::Alarm(..) => {
                 if timers.0.try_reserve(1).is_ok() {
@@ -597,7 +592,7 @@ pub(crate) fn receive(h: u64) -> (bool, Timers) {
             },
         }
     }
-    (cwd, timers)
+    timers
 }
 
 /// The descriptors of a bundle that came over a socket (`SCM_RIGHTS`, SKT8), installed at the lowest free numbers in the order they were sent, close-on-exec if `cloexec`

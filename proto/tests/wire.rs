@@ -49,7 +49,7 @@ fn sample_startup() -> Startup {
     Startup::with(
         &[b"ls", b"-l"],
         &[],
-        &[(b".", 0)],
+        &[(b"/", 0)],
         &[(Role::ServiceFs, 1), (Role::ServiceLaunch, 2)],
     )
     .unwrap()
@@ -58,7 +58,7 @@ fn sample_startup() -> Startup {
 const STARTUP_HEX: &str =
     "52 41 54 53  02 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
      0c 00 00 00  ff ff ff ff \
-     01 00 00 00 2e  00 00 00 00 \
+     01 00 00 00 2f  00 00 00 00 \
      03 00 00 00 01 00 00 00  04 00 00 00 02 00 00 00 \
      02 00 00 00 6c 73  02 00 00 00 2d 6c";
 
@@ -66,7 +66,7 @@ const STARTUP_HEX: &str =
 const STARTUP_SPLIT_HEAD_HEX: &str =
     "52 41 54 53  02 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
      0c 00 00 00  03 00 00 00 \
-     01 00 00 00 2e  00 00 00 00 \
+     01 00 00 00 2f  00 00 00 00 \
      03 00 00 00 01 00 00 00  04 00 00 00 02 00 00 00";
 const STARTUP_SPLIT_STRINGS_HEX: &str = "02 00 00 00 6c 73  02 00 00 00 2d 6c";
 
@@ -217,7 +217,7 @@ fn startup_v2_split_golden_bytes() {
     // and the encoder produces exactly this head for strings over the inline limit
     let big = Startup {
         args: fvv(vec![vec![b'a'; 40_000]]),
-        namespace: fvn(vec![(b".".to_vec(), 0)]),
+        namespace: fvn(vec![(b"/".to_vec(), 0)]),
         roles: fvr(vec![(Role::ServiceFs, 1), (Role::ServiceLaunch, 2)]),
         ..Startup::default()
     };
@@ -302,7 +302,7 @@ fn startup_carries_100000_arguments() {
     let s = Startup {
         args: fvv(args),
         env: fvv(env),
-        namespace: fvn(vec![(b".".to_vec(), 0)]),
+        namespace: fvn(vec![(b"/".to_vec(), 0)]),
         roles: fvr(vec![(Role::ServiceFs, 1), (Role::ServiceLaunch, 2)]),
     };
     let total: usize = s.args.iter().chain(&s.env).map(|x| x.len()).sum();
@@ -437,7 +437,7 @@ fn startup_seeded_random_round_trips_and_mutations_never_panic() {
         let mut s = Startup::default();
         for i in 0..nns {
             let prefix = if i == 0 {
-                b".".to_vec()
+                b"/".to_vec()
             } else {
                 format!("/p{i}").into_bytes()
             };

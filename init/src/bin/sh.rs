@@ -386,7 +386,6 @@ struct Broker {
     /// How many processes the program's job may hold (OD247): the profile's count for it, no more than its asker's; none is no limit of its own. What it
     /// starts gets no more.
     processes: Option<u16>,
-    cwd_path: Vec<u8>,
     /// What the program holds in the file servers' accounts; its children's accounts are made under these.
     accts: Accts,
     /// Each mount in the program's namespace, whether it is writable and what it is made from.
@@ -2280,7 +2279,7 @@ impl Os {
     }
 
     /// Start a program. `parent` is the broker of the program that asked (a spawn request, OD118): the new program gets
-    /// only what that program also holds, at no wider rights, and its working directory.
+    /// only what that program also holds, at no wider rights. Its working directory is the one in the bundle the asker sent.
     #[allow(clippy::too_many_arguments)]
     fn start_with(
         &mut self,
@@ -2385,24 +2384,17 @@ impl Os {
         r
     }
 
-    /// The working directory `rel` for a program (OD495), and whether it may write there: writable where `ask_write` (its starter may write
-    /// there, and no `confine` grant names it read-only) unless the server says the place is read-only, which it says with `AccessDenied`.
-    /// Any other failure is the start's.
-    fn cwd_conn(
-        &mut self,
-        accts: &mut Accts,
-        rel: &[u8],
-        ask_write: bool,
-    ) -> Result<(Fs, bool), i32> {
+    /// The working directory `rel` for a program the shell starts (OD495): writable where `ask_write` (no `confine` grant names it read-only)
+    /// unless the server says the place is read-only, which it says with `AccessDenied`. Any other failure is the start's.
+    fn cwd_conn(&mut self, accts: &mut Accts, rel: &[u8], ask_write: bool) -> Result<Fs, i32> {
         if ask_write {
             match self.mem_conn(accts, rel, CWD_WRITE) {
-                Ok(c) => return Ok((c, true)),
+                Ok(c) => return Ok(c),
                 Err(e) if e == Status::AccessDenied.code() => {}
                 Err(e) => return Err(e),
             }
         }
-        let c = self.mem_conn(accts, rel, PROGRAM_READ)?;
-        Ok((c, false))
+        self.mem_conn(accts, rel, PROGRAM_READ)
     }
 
     /// Would a program of the shell's be given `rel` writable: the server's answer to the connection [`Os::cwd_conn`] asks for.
@@ -2599,10 +2591,11 @@ impl Os {
         let want = PROGRAM_READ;
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
-        // (the working directory is always a path from the memory filesystem's root: `chdir` opens it that way)
-        let cwd_path = match parent.as_deref() {
-            Some(p) => p.cwd_path.clone(),
-            None => self.cwd_path.clone(),
+        // (the working directory of a program the shell starts itself, a path from the memory filesystem's root: `chdir` opens it that way. A program started by a
+        // program brings its own, in its bundle, which the shell does not open: OT7)
+        let own_cwd = match stdio {
+            Stdio::Streams(_) => Some(self.cwd_path.clone()),
+            Stdio::Bundle(_) => None,
         };
         // (what a spawn request carries, unopened: the descriptor bundle (DSC2). The shell's own programs get theirs below, once the working directory's
         // connection is open, which goes in their bundle)
@@ -2642,71 +2635,46 @@ impl Os {
                 refuse_room!("the program's startup message", Status::NoMemory.code());
             }
         }
-        // the environment the shell passes (its `$env` binding, A2), then the working directory as a path: the libc's
-        // `getcwd`, and `..` that climbs, start from it
+        // the environment the shell passes (its `$env` binding, A2); for a program of the shell's own, `PWD` then says where it was started (an ordinary variable:
+        // the working directory itself is the bundle's record)
         for (k, v) in env {
-            // (the working directory is added below: the startup message holds few strings, and one said twice costs one)
-            if k != b"PWD" && startup.push_var(k, v).is_err() {
+            // (the shell's own is added below: the startup message holds few strings, and one said twice costs one)
+            if !(own_cwd.is_some() && k == b"PWD") && startup.push_var(k, v).is_err() {
                 refuse_room!("the program's environment", Status::NoMemory.code());
             }
         }
-        if startup.push_var(b"PWD", &cwd_path).is_err() {
-            refuse_room!("the program's environment", Status::NoMemory.code());
+        if let Some(path) = &own_cwd {
+            if startup.push_var(b"PWD", path).is_err() {
+                refuse_room!("the program's environment", Status::NoMemory.code());
+            }
         }
-        // (OD495: a program's program may write where its starter may; one of the shell's, where no `confine` block says otherwise)
-        let ask_write = match allow.as_deref() {
-            Some(held) => held.iter().any(|m| m.name[..] == *b"." && m.writable),
-            None => self.reach(&cwd_path) == Some(true),
-        };
-        let cwd = self.cwd_conn(accts, &cwd_path[1..], ask_write);
         let root = if trusted {
             Some(self.mem_conn(accts, b"", want))
         } else {
             None
         };
-        match cwd {
-            Ok((c, writable)) => {
-                if let Stdio::Streams(io) = stdio {
-                    if let Err(e) =
-                        self.hand_over(io, (&cwd_path, c.ch), &mut startup, &mut forward)
-                    {
-                        sys::handle_close(vmo);
-                        close_all(&forward);
-                        c.close();
-                        if let Some(Ok(r)) = root {
-                            r.close();
-                        }
-                        return Err(e);
-                    }
+        if let (Stdio::Streams(io), Some(path)) = (stdio, &own_cwd) {
+            // (OD495: one of the shell's may write where no `confine` block says otherwise)
+            let ask_write = self.reach(path) == Some(true);
+            let opened = match self.cwd_conn(accts, &path[1..], ask_write) {
+                Ok(c) => {
+                    let given = self.hand_over(io, (path, c.ch), &mut startup, &mut forward);
+                    c.close();
+                    given
                 }
-                if ns_push(
-                    &mut startup,
-                    &mut forward,
-                    &mut mounts,
-                    None,
-                    (b".", b""),
-                    c.ch,
-                    writable,
-                )
-                .is_err()
-                {
-                    if let Some(Ok(r)) = root {
-                        r.close();
-                    }
-                    refuse_room!("a namespace entry", Status::NoMemory.code());
-                }
-            }
-            Err(e) => {
+                Err(e) => Err(if shell_core::out_of_room(e) {
+                    refused("opening the working directory", e)
+                } else {
+                    HostError::Other(String::from("could not open the working directory"))
+                }),
+            };
+            if let Err(e) = opened {
                 sys::handle_close(vmo);
                 close_all(&forward);
                 if let Some(Ok(r)) = root {
                     r.close();
                 }
-                return Err(if shell_core::out_of_room(e) {
-                    refused("opening the working directory", e)
-                } else {
-                    HostError::Other(String::from("could not open the working directory"))
-                });
+                return Err(e);
             }
         }
         let confined = match parent.as_ref() {
@@ -2960,8 +2928,8 @@ impl Os {
             // `confine`: exactly the grants, opened now, each as narrow as asked
             for (path, rw) in grants {
                 let writable = rw.contains('w');
-                // (`.` is the working directory's mount, made above with the rights this grant leaves it. A grant that names the working
-                // directory as `/tmp`, `/dev` or `/proc` is that mount alone: the program's own is at the name already. A program's
+                // (`.` is the working directory, given above with the rights this grant leaves it. A grant that names the working
+                // directory as `/tmp`, `/dev` or `/proc` is that directory alone: the program's own is at the name already. A program's
                 // program has its chain's `/tmp`; an `rw` grant of `/tmp` was accepted as the working directory and may be met after a
                 // `cd`, when the program's own `/tmp` answers for it. `/run` is never a grant's: the scope's own is made above, and the session's
                 // is not the scope's to be granted)
@@ -2969,7 +2937,10 @@ impl Os {
                 if path == "."
                     || path == "/run"
                     || (path == "/tmp" && (parent.is_some() || writable))
-                    || (own && shell_core::names_cwd(path.as_bytes(), &cwd_path))
+                    || (own
+                        && own_cwd
+                            .as_deref()
+                            .is_some_and(|c| shell_core::names_cwd(path.as_bytes(), c)))
                 {
                     continue;
                 }
@@ -3062,6 +3033,17 @@ impl Os {
             let Some(held) = held_copy(&mounts) else {
                 refuse_room!("the program's spawn grant", Status::NoMemory.code());
             };
+            // (what the program's own programs are confined to. A grant that names its working directory as `/tmp`, `/dev` or `/proc` is left out, as it was for the
+            // program: the shell does not know where a program's program starts)
+            let passed_on = confined.clone().map(|mut g| {
+                g.retain(|(p, _)| {
+                    !(matches!(p.as_str(), "/tmp" | "/dev" | "/proc")
+                        && own_cwd
+                            .as_deref()
+                            .is_some_and(|c| shell_core::names_cwd(p.as_bytes(), c)))
+                });
+                g
+            });
             let c = sys::channel_create();
             if c.status != 0 {
                 // (a program that is owed a spawn channel is not started without one)
@@ -3082,9 +3064,8 @@ impl Os {
                 ch: mine,
                 processes,
                 accts: Accts::none(),
-                cwd_path: cwd_path.clone(),
                 mounts: held,
-                confined: confined.clone(),
+                confined: passed_on,
                 tmp: chain_tmp.clone(),
                 pending: None,
                 job: Rc::new(Job::default()),

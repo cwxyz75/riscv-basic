@@ -8,6 +8,8 @@
  *   inherit nomem <dir>    (the OS's only: the job's IPC quota is too small for the bundle) a start refused after the handles were made leaves none of them behind
  *   inherit nativefd <dir> (the OS's only: posix_spawn of the native `probe` with a file at 3)
  *   inherit report         (the OS's only: prints the descriptors it was given, then waits for a byte on 60: the suite's hostile bundles)
+ *   inherit nocwd <dir>    (the OS's only, OT7: `PWD` but no working directory in the bundle)
+ *   inherit rocwd <dir>    (the OS's only, OT7: a read-only working directory, and a program started from there)
  *   inherit child <dir>    (the program `run` starts: checks what it was given and says so)
  *   inherit achild <dir>   (the program `actions` starts) */
 #ifndef _GNU_SOURCE
@@ -368,6 +370,40 @@ static int nativefd_main(const char *dir) {
     return failures != 0;
 }
 
+/* ---- OT7 (the OS's only): the working directory is the bundle's record and nothing else ---- */
+
+/* `nocwd`: started with `PWD` set and `/` and `/tmp` in its namespace, but no working directory in its bundle. */
+static int nocwd_test(const char *dir) {
+    const char *pwd = getenv("PWD");
+    CHECK(pwd && strcmp(pwd, dir) == 0, "PWD is an ordinary variable");
+    char cwd[256];
+    errno = 0;
+    CHECK(getcwd(cwd, sizeof cwd) == NULL && errno == ENOENT, "no working directory: getcwd is ENOENT");
+    errno = 0;
+    CHECK(open("nocwd.rel", O_CREAT | O_WRONLY, 0600) < 0 && errno == ENOENT, "a relative open is ENOENT");
+    char path[256];
+    path_in(path, sizeof path, dir, "nocwd.abs");
+    int f = open(path, O_CREAT | O_WRONLY, 0600);
+    CHECK(f >= 0, "an absolute one works");
+    close(f);
+    unlink(path);
+    return failures != 0;
+}
+
+/* `rocwd`: a working directory the starter holds read-only; `rochild` is the program it starts itself, which holds no more. */
+static int rocwd_test(const char *mode, const char *dir) {
+    char cwd[256];
+    CHECK(getcwd(cwd, sizeof cwd) && strcmp(cwd, dir) == 0, "getcwd says the bundle's path");
+    struct stat st;
+    CHECK(stat(".", &st) == 0 && S_ISDIR(st.st_mode), "the working directory is there to read");
+    CHECK(open("rocwd.rel", O_CREAT | O_WRONLY, 0600) < 0, "and nothing can be made in it");
+    if (strcmp(mode, "rocwd") == 0) {
+        pid_t p = -1;
+        CHECK(spawn_self(&p, "rochild", dir, NULL) == 0 && wait_ok(p), "nor by a program it starts");
+    }
+    return failures != 0;
+}
+
 int inherit_test(int argc, char **argv) {
     self_path = argv[0];
     const char *mode = argc > 2 ? argv[2] : "run";
@@ -378,6 +414,8 @@ int inherit_test(int argc, char **argv) {
     if (strcmp(mode, "nomem") == 0) return nomem_test(dir);
     if (strcmp(mode, "nativefd") == 0) return nativefd_main(dir);
     if (strcmp(mode, "actions") == 0) return actions_test(dir);
+    if (strcmp(mode, "nocwd") == 0) return nocwd_test(dir);
+    if (strcmp(mode, "rocwd") == 0 || strcmp(mode, "rochild") == 0) return rocwd_test(mode, dir);
     return run_test(dir);
 }
 

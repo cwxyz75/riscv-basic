@@ -3665,13 +3665,14 @@ pub fn net_epoll_is_the_hosts_in_a_c_program() -> Outcome {
         let tmp = root
             .open(b"tmp", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
-        let (code, got) = run_with_svc(
+        let (p, out_mine) = spawn_with_svc_in(
             &mut f,
             b"bin/ctest",
             &[b"ctest", b"epoll"],
-            vec![(b".".to_vec(), tmp.ch)],
-            40_000,
+            vec![],
+            Some((b"/tmp", tmp.ch)),
         )?;
+        let (code, got) = finish_with_svc(p, out_mine, 40_000)?;
         ensure!(
             code != 99,
             "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
@@ -4109,6 +4110,17 @@ fn spawn_with_svc(
     args: &[&[u8]],
     extra_ns: Vec<(Vec<u8>, u64)>,
 ) -> Result<(u64, u64), Detail> {
+    spawn_with_svc_in(f, name, args, extra_ns, None)
+}
+
+/// [`spawn_with_svc`], and a working directory in the program's bundle (its path from the root and its connection).
+fn spawn_with_svc_in(
+    f: &mut Full,
+    name: &[u8],
+    args: &[&[u8]],
+    extra_ns: Vec<(Vec<u8>, u64)>,
+    cwd: Option<(&[u8], u64)>,
+) -> Result<(u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, name)?;
     let image = rt::spawn::ImageRef {
@@ -4118,7 +4130,10 @@ fn spawn_with_svc(
     };
     let (out_mine, out_theirs) = socket()?;
     let svc_view = f.view(b"net")?;
-    let mut handles = vec![crate::stdio_bundle(None, out_theirs)?, svc_view.ch];
+    let mut handles = vec![
+        crate::std_bundle_in(None, Some(out_theirs), Some(out_theirs), cwd)?,
+        svc_view.ch,
+    ];
     let mut namespace = vec![(b"/svc".to_vec(), 1u32)];
     for (i, (n, h)) in extra_ns.into_iter().enumerate() {
         namespace.push((n, 2 + i as u32));

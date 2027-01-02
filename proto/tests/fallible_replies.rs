@@ -275,7 +275,7 @@ fn the_startup_and_boot_image_builders_are_all_or_nothing() {
     let s = startup::Startup::with(
         &[b"prog", b"arg"],
         &[b"A=1"],
-        &[(b".", 0)],
+        &[(b"/", 0)],
         &[(startup::Role::ServiceFs, 1)],
     )
     .unwrap();
