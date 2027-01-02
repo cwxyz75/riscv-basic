@@ -60,6 +60,8 @@ struct Fake {
     /// The program views made (handle, offset, len) and the loader-service channels given.
     views: Vec<(u64, u64, u64)>,
     services: Vec<u64>,
+    /// The job each was charged to.
+    service_jobs: Vec<u64>,
 }
 
 /// A program's image held by a handle.
@@ -145,7 +147,7 @@ impl Env for Fake {
         self.views.push((h, program.offset, program.len));
         Ok(h)
     }
-    fn loader_service(&mut self) -> Result<Option<u64>, i32> {
+    fn loader_service(&mut self, job: u64) -> Result<Option<u64>, i32> {
         if !self.has_service {
             return Ok(None);
         }
@@ -154,6 +156,7 @@ impl Env for Fake {
         }
         let h = self.handle("ldsvc");
         self.services.push(h);
+        self.service_jobs.push(job);
         Ok(Some(h))
     }
     fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool {
@@ -1687,6 +1690,7 @@ fn a_program_with_an_interpreter_starts_the_interpreter_with_two_more_roles() {
             vec![(at(Role::ProgramImage), 0x3000, program.len() as u64)]
         );
         assert_eq!(d.env.services, vec![at(Role::LoaderService)]);
+        assert_eq!(d.env.service_jobs, vec![7], "the program's job pays");
         assert_eq!(moved.len(), 3, "machine {machine}");
         assert_eq!(
             d.env.open.len(),

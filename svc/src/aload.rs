@@ -72,8 +72,8 @@ pub trait Env {
     /// A new handle, for the interpreter, holding `program` from its first byte: the handle the program is read through, narrowed, or a read-only view of
     /// the extent. Charged to `job` if it makes an object.
     fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32>;
-    /// A new channel of the loader service this spawner gives a program whose asker named none; `None`: it has none.
-    fn loader_service(&mut self) -> Result<Option<u64>, i32> {
+    /// A new channel of the loader service this spawner gives a program whose asker named none, charged to `job` (the program's); `None`: it has none.
+    fn loader_service(&mut self, _job: u64) -> Result<Option<u64>, i32> {
         Ok(None)
     }
     /// Whether the startup message `startup`, which arrives with `handles` handles, names `role`.
@@ -427,7 +427,7 @@ fn dynamic_startup<E: Env>(
     if env.names_role(startup, handles.len(), LoaderRole::LoaderService) {
         return Ok(with_view);
     }
-    let service = match env.loader_service() {
+    let service = match env.loader_service(job) {
         Ok(Some(h)) => h,
         Ok(None) => return Ok(with_view),
         Err(s) => {

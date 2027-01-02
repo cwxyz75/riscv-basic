@@ -15092,17 +15092,240 @@ fn exit_code_of(p: u64, ticks: u64) -> Result<i64, Detail> {
     Ok(sys::process_exit_code(p).a1 as i64)
 }
 
-/// DL1 (slice 1B): a program whose `PT_INTERP` names `libos.so` is started as `libos.so`, given the program, by the spawner's two routes: the one-shot
-/// loader, for a program at its VMO's start (the handle is narrowed) and part way in (a read-only child of the extent), and the resumable one (`Load`, the
-/// launcher's). The library has no loader yet: it ends at once with the status of a start it cannot use, which only a process that reached its entry can.
-fn a_dynamic_program_is_started_as_libos() -> Outcome {
+// --- The loader services (DL1 slice 1E) ------------------------------------------------------
+
+/// `Load(name)` on the loader channel `ch`: the status, and for an `OK` the image's handle, offset and length.
+fn ld_load(ch: u64, name: &[u8]) -> Result<(i32, u64, u64, u64), Detail> {
+    // (a call with a deadline of the test's own, so that a service that does not answer fails the test and does not hang the boot)
+    let request = proto::ldsvc::Request::Load(name);
+    let mut msg = falloc::FVec::new();
+    request
+        .encode_into(&mut msg, 1)
+        .map_err(|_| msg_at(line!()))?;
+    let mut rep = [0u8; proto::ldsvc::REPLY_LEN];
+    let mut got = [0u64; 1];
+    let deadline = sys::clock_get() + 5000;
+    let (n, handles) = rt::rpc::call(ch, &msg, &[], &mut rep, &mut got, deadline)
+        .map_err(|e| detail(&format!("ask the loader service: {e:?}")))?;
+    let r = proto::ldsvc::decode_reply(&rep[..n], 1, request, handles)
+        .ok_or_else(|| msg_at(line!()))?;
+    let h = if handles == 0 { 0 } else { got[0] };
+    Ok((r.status, h, r.offset, r.len))
+}
+
+/// What both services answer: `libos.so` with its length and no right that changes it, and NOT_FOUND at once for a name they do not serve; and the same on a
+/// cloned channel, which outlives the one it was cloned from. The handle the library came as, and the clone.
+fn serves_libos(ch: u64, bi: u64) -> Result<(u64, u64), Detail> {
+    use proto::ldsvc::status;
+    let (_, len) = image_entry(bi, b"lib/libos.so")?;
+    let (st, h, offset, got) = ld_load(ch, b"libos.so")?;
+    ensure_eq!((st, offset, got), (status::OK, 0, len), "the library");
+    let rights = sys::handle_basic(h).map_err(|_| msg_at(line!()))?.rights as u32;
+    let runs = Rights::READ.0 | VmoRights::MAP.bits() | VmoRights::EXECUTE.bits();
+    ensure_eq!(rights & runs, runs, "read, map and execute");
+    ensure_eq!(rights & Rights::WRITE.0, 0, "no write");
+    // (names that are no library of the service: one of `bin`, the boot image's own spelling, and nothing at all)
+    for name in [&b"memfsd"[..], b"launcher", b"nope.so"] {
+        let (st, none, ..) = ld_load(ch, name)?;
+        ensure_eq!((st, none), (status::NOT_FOUND, 0), "not served");
+    }
+    let second = rt::ldsvc::clone_of(ch, 0).map_err(|s| detail(&format!("clone: {s}")))?;
+    Ok((h, second))
+}
+
+/// The clone still serves once the channel it came from is closed.
+fn clone_outlives(ch: u64, second: u64) -> Result<(), Detail> {
+    sys::handle_close(ch);
+    let (st, h, ..) = ld_load(second, b"libos.so")?;
+    ensure_eq!(st, proto::ldsvc::status::OK, "the clone");
+    sys::handle_close(h);
+    Ok(())
+}
+
+fn loader_service_of_memfsd_serves_its_lib() -> Outcome {
+    let (ch, theirs) = channel()?;
+    let (_p, root, bi) = start_memfsd_with(None, &[], Some(theirs))?;
+    let (h, second) = serves_libos(ch, bi)?;
+    let basic = sys::handle_basic(h).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(basic.kind, rt::abi::info::kind::FILE, "a File");
+    let (_, len) = image_entry(bi, b"lib/libos.so")?;
+    ensure_eq!(sys::bytes_held(h).a1 as u64 >= len, true, "its size");
+    sys::handle_close(h);
+    clone_outlives(ch, second)?;
+    sys::handle_close(second);
+    root.close();
+    Ok(())
+}
+
+static LD_BOOT_IMAGE: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn ld_boot_service(ch: usize) {
+    rt::ldsvc::serve_boot_image(LD_BOOT_IMAGE.load(Ordering::SeqCst), ch as u64);
+}
+
+fn loader_service_of_the_boot_image_serves_by_offset() -> Outcome {
     let bi = boot_image_vmo()?;
-    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
-    // (a second run finds it held already, and closes the handle)
-    let _ = rt::spawn::set_interpreter(image);
-    // the header, a loadable segment and PT_INTERP: all that a spawner reads of a dynamic program
+    let (ch, theirs) = channel()?;
+    let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    LD_BOOT_IMAGE.store(image, Ordering::SeqCst);
+    let thread = rt::tls::spawn(ld_boot_service, theirs as usize).map_err(|_| msg_at(line!()))?;
+    let (h, second) = serves_libos(ch, bi)?;
+    // it can be passed on, mapped and read, and nothing that would change it, whatever the image's handle may do
+    let allowed = Rights::READ.0
+        | VmoRights::MAP.bits()
+        | VmoRights::EXECUTE.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
+        | Rights::INSPECT.0;
+    let rights = sys::handle_basic(h).map_err(|_| msg_at(line!()))?.rights as u32;
+    ensure_eq!(rights & !allowed, 0, "no other right");
+    // it is that library's pages and no more of the image, byte for byte
+    let (off, len) = image_entry(bi, b"lib/libos.so")?;
+    let basic = sys::handle_basic(h).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(basic.kind, rt::abi::info::kind::VMO, "a VMO");
+    ensure_eq!(
+        sys::vmo_size(h).a1 as u64,
+        len.next_multiple_of(4096),
+        "the library's extent alone"
+    );
+    let want = rt::spawn::read_bytes(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let got = rt::spawn::read_bytes(h, 0, len).ok_or_else(|| msg_at(line!()))?;
+    ensure!(want[..] == got[..], "the library's bytes");
+    sys::handle_close(h);
+    clone_outlives(ch, second)?;
+    sys::handle_close(second);
+    // its last channel closed, the service ends
+    ok(
+        sys::object_wait(thread, sig::TERMINATED, sys::clock_get() + 5000),
+        "the service ended",
+    )?;
+    sys::handle_close(thread);
+    Ok(())
+}
+
+/// The launcher, given a loader service (this test plays it) and the boot image, asks a new channel of it for each dynamic program it starts, and none for a
+/// static one; the end it makes goes with the program, and a service that refuses ends the start.
+fn loader_service_channel_is_cloned_by_the_launcher_for_each_child() -> Outcome {
+    use proto::ldsvc::{decode_request, reply_bytes, status, Request};
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/launcher")?;
+    let launcher = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (ch, theirs) = channel()?;
+    let (service, launchers) = channel()?;
+    let root = root_job()?;
+    let programs = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let image = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    let s = Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::BootImage, 2),
+            (Role::LoaderService, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    launcher
+        .spawn(&bytes, &[theirs, programs, image, launchers])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    let elf = dynamic_program();
+    let v = ok(sys::vmo_create(1), "the program's VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write(v, 0, elf.as_ptr(), elf.len()).status,
+        0,
+        "write"
+    );
+    let startup = Startup::of(&[b"dyn"], &[])
+        .ok()
+        .and_then(|s| s.encode_inline().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    for (txid, refuse) in [(1u32, false), (2, false), (3, true)] {
+        send_launcher(ch, v, txid, 0, elf.len() as u64, &startup, &[], 0)?;
+        // the launcher's `Clone`, a call with the end it made
+        let w = sys::object_wait(
+            service,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 5000,
+        );
+        ensure_eq!(w.status, 0, "the launcher asked");
+        let mut msg = [0u8; 64];
+        let mut got = [0u64; 2];
+        let r = sys::channel_read(service, msg.as_mut_ptr(), msg.len(), got.as_mut_ptr(), 2);
+        ensure_eq!((r.status, r.a2), (0, 1), "a request with one handle");
+        let (ld_txid, request) = decode_request(&msg[..r.a1]).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(request, Request::Clone, "a Clone");
+        let st = if refuse {
+            status::NO_MEMORY
+        } else {
+            status::OK
+        };
+        let rep = reply_bytes(ld_txid, st, 0, 0);
+        ensure_eq!(
+            sys::channel_reply(
+                service,
+                r.a3 as u64,
+                rep.as_ptr(),
+                rep.len(),
+                core::ptr::null(),
+                0
+            )
+            .status,
+            0,
+            "answer it"
+        );
+        let (status, proc) = launcher_reply(ch, txid, 10_000)?;
+        if refuse {
+            // (the kernel's status for the service's refusal of memory, which is negative; the reply's own codes are not)
+            ensure!(status < 0 && proc.is_none(), "the start is refused");
+        } else {
+            ensure_eq!(status, 0, "started");
+            let p = proc.ok_or_else(|| msg_at(line!()))?;
+            wait_ended(p, 5000)?;
+            sys::handle_close(p);
+            // nothing holds the other end of what the launcher sent once the program is gone
+            ok(
+                sys::object_wait(got[0], sig::PEER_CLOSED, sys::clock_get() + 5000),
+                "the other end closed with the program",
+            )?;
+        }
+        sys::handle_close(got[0]);
+    }
+    // a static program needs no loader
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (bytes, in_w, out_r, std) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 4, off, len, &bytes, &[std])?;
+    ensure_eq!(status, 0, "the static program started");
+    ensure!(
+        sys::object_wait(service, sig::READABLE, 0).status != 0,
+        "no request for it"
+    );
+    sys::handle_close(in_w);
+    sys::handle_close(out_r);
+    if let Some(p) = proc {
+        sys::handle_close(p);
+    }
+    sys::handle_close(v);
+    sys::handle_close(ch);
+    sys::handle_close(service);
+    Ok(())
+}
+
+/// The bytes of a [`dynamic_program`].
+const DYNAMIC_PROGRAM_LEN: usize = 64 + 2 * 56 + b"libos.so\0".len();
+
+/// The header, a loadable segment and `PT_INTERP`: all that a spawner reads of a dynamic program.
+fn dynamic_program() -> [u8; DYNAMIC_PROGRAM_LEN] {
     const NAME: &[u8] = b"libos.so\0";
-    let mut elf = [0u8; 64 + 2 * 56 + NAME.len()];
+    let mut elf = [0u8; DYNAMIC_PROGRAM_LEN];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[16] = 3; // ET_DYN
     elf[18] = 243;
@@ -15128,6 +15351,18 @@ fn a_dynamic_program_is_started_as_libos() -> Outcome {
         elf[ph + 40..ph + 48].copy_from_slice(&len.to_le_bytes());
     }
     elf[name_at as usize..].copy_from_slice(NAME);
+    elf
+}
+
+/// DL1 (slice 1B): a program whose `PT_INTERP` names `libos.so` is started as `libos.so`, given the program, by the spawner's two routes: the one-shot
+/// loader, for a program at its VMO's start (the handle is narrowed) and part way in (a read-only child of the extent), and the resumable one (`Load`, the
+/// launcher's). The library has no loader yet: it ends at once with the status of a start it cannot use, which only a process that reached its entry can.
+fn a_dynamic_program_is_started_as_libos() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let image = rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
+    // (a second run finds it held already, and closes the handle)
+    let _ = rt::spawn::set_interpreter(image);
+    let elf = dynamic_program();
     let v = ok(sys::vmo_create(2), "the programs' VMO")?.a1 as u64;
     for at in [0, 4096] {
         ensure_eq!(
@@ -43225,6 +43460,15 @@ fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
 
 /// `start_memfsd_in` with `env` in the startup message: none is the server as a boot starts it, with its ceilings from the machine's RAM.
 fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
+    start_memfsd_with(job, env, None)
+}
+
+/// [`start_memfsd_env`], giving the server `loader` to serve the loader service of its `/lib` on (DL1), as a session does.
+fn start_memfsd_with(
+    job: Option<u64>,
+    env: &[&str],
+    loader: Option<u64>,
+) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/memfsd")?;
     let image = rt::spawn::ImageRef {
@@ -43234,16 +43478,22 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
     };
     let (mine, theirs) = channel()?;
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
+    let mut roles = vec![(Role::ServiceFs, 0), (Role::BootImage, 1)];
+    let mut handles = vec![theirs, image_dup];
+    if let Some(l) = loader {
+        roles.push((Role::LoaderService, 2));
+        handles.push(l);
+    }
     let s = startup_of_vecs(
         vec![b"memfsd".to_vec()],
         env.iter().map(|e| e.as_bytes().to_vec()).collect(),
         vec![],
-        vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
+        roles,
     );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
-        Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
-        None => image.spawn(&bytes, &[theirs, image_dup]),
+        Some(j) => image.spawn_in(&bytes, &handles, j),
+        None => image.spawn(&bytes, &handles),
     };
     let p = spawned.map(track).map_err(|e| {
         let mut d = Detail::new();
@@ -86022,6 +86272,18 @@ pub fn app_main() -> i32 {
         (
             "a_dynamic_program_is_started_as_libos",
             a_dynamic_program_is_started_as_libos,
+        ),
+        (
+            "loader_service_of_memfsd_serves_its_lib",
+            loader_service_of_memfsd_serves_its_lib,
+        ),
+        (
+            "loader_service_of_the_boot_image_serves_by_offset",
+            loader_service_of_the_boot_image_serves_by_offset,
+        ),
+        (
+            "loader_service_channel_is_cloned_by_the_launcher_for_each_child",
+            loader_service_channel_is_cloned_by_the_launcher_for_each_child,
         ),
         (
             "debug_calls_need_a_debug_resource",

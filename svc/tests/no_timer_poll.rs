@@ -90,3 +90,17 @@ fn no_service_polls_on_a_timer_for_writable() {
         }
     }
 }
+
+/// DL1: the loader services answer at once. Neither the protocol's dispatch nor the boot image's service reads a clock or sleeps (the runtime's hold timeout,
+/// for a client that does not read its reply, is every service's).
+#[test]
+fn the_loader_services_wait_for_no_time() {
+    for (name, source) in [
+        ("proto::ldsvc", include_str!("../../proto/src/ldsvc.rs")),
+        ("rt::ldsvc", include_str!("../../rt/src/ldsvc.rs")),
+    ] {
+        for word in ["clock_get", "clock_ns", "sleep", "next_deadline"] {
+            assert!(!source.contains(word), "{name} has `{word}`");
+        }
+    }
+}

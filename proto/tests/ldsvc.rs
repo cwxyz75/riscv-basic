@@ -97,8 +97,92 @@ fn a_reply_is_taken_only_whole_and_with_its_handle() {
         None
     );
     let cloned = reply_bytes(3, status::OK, 0, 0);
-    assert!(decode_reply(&cloned, 3, Request::Clone, 1).is_some());
-    assert_eq!(decode_reply(&ok, 3, Request::Clone, 1), None);
+    assert!(decode_reply(&cloned, 3, Request::Clone, 0).is_some());
+    assert_eq!(decode_reply(&cloned, 3, Request::Clone, 1), None);
+    assert_eq!(decode_reply(&ok, 3, Request::Clone, 0), None);
+    // the runtime's header-only reply of a refusal (its status is the kernel's or the file protocol's: negative)
+    let mut short = cloned[..20].to_vec();
+    short[4..8].copy_from_slice(&(-5i32).to_le_bytes());
+    assert_eq!(
+        decode_reply(&short, 3, load, 0).map(|r| r.status),
+        Some(status::NO_MEMORY)
+    );
+    assert_eq!(decode_reply(&cloned[..20], 3, Request::Clone, 0), None);
+}
+
+/// A service that serves `libm.so` alone, and notes what it is given.
+#[derive(Default)]
+struct Fake {
+    connected: Vec<u64>,
+    closed: Vec<u64>,
+    full: bool,
+}
+
+impl Libraries for Fake {
+    fn load(&mut self, name: &[u8]) -> Result<Image, i32> {
+        if name != b"libm.so" {
+            return Err(status::NOT_FOUND);
+        }
+        Ok(Image {
+            handle: 42,
+            offset: 0x2000,
+            len: 99,
+        })
+    }
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        if self.full {
+            self.closed.push(end);
+            return Err(status::NO_MEMORY);
+        }
+        self.connected.push(end);
+        Ok(())
+    }
+    fn close(&mut self, handle: u64) {
+        self.closed.push(handle);
+    }
+}
+
+fn answered(f: &mut Fake, r: Request<'_>, handle: Option<u64>) -> (Reply, Option<u64>) {
+    let a = answer(f, &encoded(r, 7), handle).expect("an answer");
+    let n = usize::from(a.handle.is_some());
+    (decode_reply(&a.bytes, 7, r, n).expect("a reply"), a.handle)
+}
+
+#[test]
+fn a_service_answers_at_once_and_takes_every_handle() {
+    let mut f = Fake::default();
+    let (r, h) = answered(&mut f, Request::Load(b"libm.so"), None);
+    assert_eq!(
+        (r.status, r.offset, r.len, h),
+        (status::OK, 0x2000, 99, Some(42))
+    );
+    // a name that is not served is NOT_FOUND, never a wait: `answer` has no way to wait
+    let (r, h) = answered(&mut f, Request::Load(b"libz.so"), None);
+    assert_eq!((r.status, h), (status::NOT_FOUND, None));
+    assert_eq!(
+        answered(&mut f, Request::Clone, Some(5)).0.status,
+        status::OK
+    );
+    assert_eq!(f.connected, [5]);
+    f.full = true;
+    assert_eq!(
+        answered(&mut f, Request::Clone, Some(6)).0.status,
+        status::NO_MEMORY
+    );
+    assert_eq!(f.closed, [6]);
+    // the wrong count of handles, and a malformed request
+    for (msg, handle) in [
+        (encoded(Request::Load(b"libm.so"), 7), Some(8)),
+        (encoded(Request::Clone, 7), None),
+        (encoded(Request::Clone, 7)[..7].to_vec(), Some(9)),
+    ] {
+        let a = answer(&mut f, &msg, handle).expect("an answer");
+        assert_eq!(a.bytes, reply_bytes(7, status::BAD_REQUEST, 0, 0));
+        assert_eq!(a.handle, None);
+    }
+    assert_eq!(f.closed, [6, 8, 9]);
+    assert_eq!(answer(&mut f, b"ab", Some(10)), None);
+    assert_eq!(f.closed, [6, 8, 9, 10]);
 }
 
 #[test]

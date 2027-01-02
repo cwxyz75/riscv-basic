@@ -8,7 +8,7 @@
 //! `svc::aload`, tested on the host.
 //!
 //! **A dynamic program** (DL1: its `PT_INTERP` names `libos.so`) is started as this process's image of `libos.so` ([`set_interpreter`]), which is given the
-//! program and the loader service in the startup message.
+//! program and the loader service in the startup message: the channel its asker named, else a new one of this process's loader service ([`set_loader_service`]).
 //!
 //! **What is shared** (DL4, `svc::aload::segment_plan`): text and plain read-only data of the boot image, and of a File of the file protocol's exec form given to [`Load`], are
 //! mapped from it into the new process; the rest is copied into ordinary memory of the process's job.
@@ -104,6 +104,23 @@ pub fn set_interpreter(image: u64) -> bool {
     });
     if !set {
         sys::handle_close(image);
+    }
+    set
+}
+
+/// This process's channel of the loader service its spawns' dynamic programs are served by (0: none). Set once, at a program's start.
+static LOADER_SERVICE: AtomicU64 = AtomicU64::new(0);
+
+/// Give this process's spawns their loader service: a new channel of the one on `ch` is made for each dynamic program whose asker named none
+/// (`proto::ldsvc::Request::Clone`, a call the service answers at once; the service is **trusted**, as whoever gave this process the role is: it is waited on
+/// with no deadline). The handle is taken, and kept for as long as the process runs. `false`, with it
+/// closed: one is held already.
+pub fn set_loader_service(ch: u64) -> bool {
+    let set = LOADER_SERVICE
+        .compare_exchange(0, ch, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if !set {
+        sys::handle_close(ch);
     }
     set
 }
@@ -498,6 +515,12 @@ impl aload::Env for SysEnv {
     }
     fn program_view(&mut self, program: Origin, job: u64) -> Result<u64, i32> {
         program_view(program, job)
+    }
+    fn loader_service(&mut self, job: u64) -> Result<Option<u64>, i32> {
+        match LOADER_SERVICE.load(Ordering::Acquire) {
+            0 => Ok(None),
+            ch => crate::ldsvc::clone_of(ch, job).map(Some),
+        }
     }
     fn names_role(&mut self, startup: &[u8], handles: usize, role: LoaderRole) -> bool {
         proto::startup::Startup::decode_head(startup, handles)

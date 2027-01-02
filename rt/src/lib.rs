@@ -28,6 +28,8 @@ pub mod heap;
 pub mod io;
 #[cfg(feature = "heap")]
 pub mod launch;
+#[cfg(feature = "heap")]
+pub mod ldsvc;
 pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;

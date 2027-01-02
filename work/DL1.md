@@ -95,7 +95,7 @@ know about) is DL9.
 **2027-01-02: the slices** (`docs/records/dynlink-plan.md`, which also says what of this ticket's text is out of date).
 - **1A, the crate `dynload`**: pure and host-tested: the dynamic section, GNU hash (and `DT_HASH` for libsys), versions, the relocations, load and init
   order, static TLS offsets.
-- **1B, `proto::ldsvc`, the two roles and the spawner's half: done** (OD521; this ticket stays open). `svc::aload` starts a program that names `libos.so` as
+- **1B, `proto::ldsvc`, the two roles and the spawner's half: done** (OD522; this ticket stays open). `svc::aload` starts a program that names `libos.so` as
   the spawner's image of it (`rt::spawn::set_interpreter`; the launcher has it from `sessiond`) with `Role::ProgramImage` and `Role::LoaderService`;
   `Env::loader_service` answers none until 1E. The boot image holds `lib/libos.so`, memfsd shows `/lib/*` as 0755, and `check_pie.py` has the dynamic rule.
   The library has no loader yet: a dynamic program ends at once (1D).
@@ -106,7 +106,12 @@ know about) is DL9.
     `set_interpreter`, and a dynamic program is `BadElf` from them.
 - **1C, dynamic programs exist**: `crt1`, the build rules and the fixtures, `check_pie.py`'s dynamic rule (needs 6A).
 - **1D, the loader in libos** (needs 1A, 1B, 1C and DL6's 6C): its own pull request and Fable review.
-- **1E, the loader services** (needs 1B).
+- **1E, the loader services: done** (OD523; needs 1B). `memfsd` serves `/lib` on its `LoaderService` channel (from `sessiond`), the launcher holds the other end and
+  clones it for each dynamic program (`rt::spawn::set_loader_service`), and `rt::ldsvc` has the client (`ask`, `clone_of`) and the boot-image service (`serve_boot_image`).
+  `Clone` carries the new channel's end.
+  - **For 1D:** `Load` answers `len` bytes of the handle from `offset`: a File with EXECUTE (`memfsd`), or a read-only child of the boot image's extent (offset 0). The
+    sandbox test's refusing service is a `proto::ldsvc::Libraries` of the suite's.
+  - **For DL8:** nothing runs `serve_boot_image` yet: the daemons are static, and `init` starts it when one of them is not.
 
 **2027-01-02 (slice 1A, `dynload`).** The pure half is the crate `dynload` (parse, lookup, binding, relocation, load and init order, static TLS).
 RISC-V has no `R_RISCV_GLOB_DAT`: a GOT word is `R_RISCV_64`. "A reference to `name@V` binds only to that version" is taken to the letter: an
