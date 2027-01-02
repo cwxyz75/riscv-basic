@@ -410,7 +410,7 @@ fn waiter(w: Arc<World>) {
             hot::wait_register(&mut view, &w.rtable, w.r, w.rec, ObsKind::Mask(MASK)).unwrap()
         };
         if w.v == Race::PrepareAfterTheRegistration {
-            // (the control's window, opened and not left to the scheduler: a changer has made its wake before the word is prepared. Left to the random search this
+            // (the control's window, opened and not left to the scheduler: a changer has finished, nearly always having made its wake, before the word is prepared. Left to the random search this
             // came about in no schedule of 5,000 once the wakes moved to the answer's chain, and the schedules known to show it had moved too)
             while registered && w.done.load(Ordering::SeqCst) == 0 {
                 thread::yield_now();
@@ -1243,29 +1243,9 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     shuttle::check_random(f, 3000);
 }
 
-/// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).
-fn explore_known(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
-    #[cfg(shuttle)]
-    {
-        let f = Arc::new(f);
-        for &seed in seeds {
-            let f = f.clone();
-            shuttle::check_random_with_seed(move || f(), seed, 1);
-        }
-        explore(move || f());
-    }
-    #[cfg(loom)]
-    {
-        let _ = seeds;
-        explore(f);
-    }
-}
-
-/// The variant is caught for the reason claimed: the panic's message has `why` in it. `seeds`: known schedules to try first ([`explore_known`]).
-fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str, seeds: &'static [u64]) -> bool {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        explore_known(f, seeds)
-    })) {
+/// The variant is caught for the reason claimed: the panic's message has `why` in it.
+fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || explore(f))) {
         Ok(()) => false,
         Err(payload) => {
             let msg = payload
@@ -1285,16 +1265,12 @@ fn two_pairs_on_two_harts_never_contend() {
 
 #[test]
 fn a_shared_answer_is_caught() {
-    assert!(is_caught(
-        || pairs_model(Pairs::SharedAnswer),
-        "contend",
-        &[]
-    ));
+    assert!(is_caught(|| pairs_model(Pairs::SharedAnswer), "contend"));
 }
 
 #[test]
 fn a_registry_wide_lock_is_caught() {
-    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend", &[]));
+    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend"));
 }
 
 #[test]
@@ -1306,8 +1282,7 @@ fn a_write_races_a_peer_close_with_no_lost_wake() {
 fn preparing_after_the_registration_is_caught() {
     assert!(is_caught(
         || race_model(Race::PrepareAfterTheRegistration),
-        "PK1",
-        &[]
+        "PK1"
     ));
 }
 
@@ -1315,8 +1290,7 @@ fn preparing_after_the_registration_is_caught() {
 fn waking_from_the_lists_after_the_section_is_caught() {
     assert!(is_caught(
         || race_model(Race::WakeFromTheListsAfterTheSection),
-        "PK1",
-        &[]
+        "PK1"
     ));
 }
 
