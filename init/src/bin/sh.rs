@@ -35,6 +35,9 @@ use rt::sys;
 use shell_core::keys::EarlyKeys;
 use shell_core::{may_pass_on, Held};
 
+/// The exit code of a process the C library ended by `SIGPIPE`: `-(2000 + 13)` (`libc/src/sig.rs`, `terminate`).
+const ENDED_BY_SIGPIPE: i32 = -2013;
+
 const BANNER: &[u8] = b"riscv-os S4 ready\n";
 const HELP: &str =
     "builtins: cd pwd exit help halt\nprograms: ls cat echo probe spin hog bomb ipchog\n";
@@ -1205,6 +1208,8 @@ impl Os {
         } else {
             -1
         };
+        // (a program on the C library's start ends by `SIGPIPE` as the signal it is: to the shell that is status 141, S4-SPEC section 8)
+        let code = if code == ENDED_BY_SIGPIPE { 141 } else { code };
         let koid = sys::koids(h).a1 as u64;
         sys::handle_close(h);
         self.orphan_chain(pid);
@@ -2167,16 +2172,12 @@ impl Os {
         self.reached(path, write)?;
         let rel = self.rel_path(path)?;
         let device = rel.strip_prefix(b"dev/");
-        let mut fl = match mode {
+        let fl = match mode {
             OpenMode::Read => 0,
             OpenMode::Write => flags::CREATE | flags::TRUNCATE,
             // (`>>` is the stream's APPEND mode: each write lands at the end)
             OpenMode::Append => flags::CREATE | flags::APPEND,
         };
-        // (nothing under `/dev` is made or cut, and `devd` refuses the asking)
-        if device.is_some() {
-            fl &= flags::APPEND;
-        }
         let scratch = rel.strip_prefix(b"tmp/");
         let (dir, under) = match (device, scratch) {
             (Some(under), _) => (self.dev.as_mut(), under),

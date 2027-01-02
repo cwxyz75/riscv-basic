@@ -109,7 +109,7 @@ def self_test():
         ("a status the crate lacks", DOC, "## Notes", "| -150 | `GHOST` | x. | `EIO` 5 | fsd |\n\n## Notes", "no such status"),
         ("an errno name that is not its number", DOC, "`ENOSPC` 28", "`ENOENT` 28", "is not number"),
         ("a wrong errno", DOC, "`ENOSPC` 28", "`ENOMEM` 12", "errno 12"),
-        ("a wrong server list", DOC, "| `EEXIST` 17 | fsd, memfsd, registryd |", "| `EEXIST` 17 | fsd, memfsd |", "lists the servers"),
+        ("a wrong server list", DOC, "| `EEXIST` 17 | devd, fsd, memfsd, registryd |", "| `EEXIST` 17 | devd, fsd, memfsd |", "lists the servers"),
         ("a libc mapping that moved", LIBC, "ps::NO_SPACE => 28", "ps::NO_SPACE => 27", "libc's errno_of gives 27"),
         ("a new constant", PROTO, "pub const NO_SPACE: i32 = -117;", "pub const NO_SPACE: i32 = -117;\n    pub const NEW_ONE: i32 = -118;", "NEW_ONE"),
     ]

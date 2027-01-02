@@ -1068,14 +1068,14 @@ def name_trace(raw, kernel):
 
 # The suite test whose program panics on purpose, and what its `##TRACE` line must name, in order.
 TRACE_TEST = "a_panic_prints_a_backtrace"
-TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_two>.*<hello::trace_one>.*<app_main>")
+TRACE_CHAIN = re.compile(r"^user: ##TRACE .*<hello::trace_three>.*<hello::trace_two>.*<hello::trace_one>.*<main>")
 
 
 def trace_problems(lines, tests):
     """The program that panics on purpose (`TRACE_TEST`): the walk in its `##TRACE` line names the three calls down to the panic."""
     if not any(n == TRACE_TEST for n, _, _ in tests) or any(TRACE_CHAIN.match(l) for l in lines):
         return []
-    return [f"{TRACE_TEST}: no ##TRACE line names trace_three, trace_two, trace_one and app_main: {[l for l in lines if '##TRACE ' in l]}"]
+    return [f"{TRACE_TEST}: no ##TRACE line names trace_three, trace_two, trace_one and main: {[l for l in lines if '##TRACE ' in l]}"]
 
 
 def symbolizer(kernel):

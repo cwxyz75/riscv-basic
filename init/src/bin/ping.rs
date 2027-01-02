@@ -23,8 +23,9 @@ fn parse_ip(s: &[u8]) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(out)
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
+prog::entry!(run);
+
+fn run() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,

@@ -1368,6 +1368,19 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     }
 }
 
+/// The working directory's connection, if the program has one ([`crate::native::cwd`]).
+pub(crate) fn cwd_handle() -> Option<u64> {
+    TABLE.lock().cwd_handle
+}
+
+/// The socket behind `fd`, if it is a stream ([`crate::native::socket_handle`]).
+pub(crate) fn stream_handle(fd: c_int) -> Option<u64> {
+    match lookup(fd) {
+        Some(Entry::Stream(s)) => Some(s.h),
+        _ => None,
+    }
+}
+
 /// A started program's working directory (DSC2): the connection `h` the bundle gave and its path from the root. `chdir` closes it when it replaces it.
 pub(crate) fn adopt_cwd(h: u64, path: &[u8]) {
     let old = OWN_CWD.swap(h, Ordering::Relaxed);

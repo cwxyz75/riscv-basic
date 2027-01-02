@@ -1,5 +1,5 @@
-//! A small program that uses the S4a runtime: it reads its startup message, grows the heap,
-//! prints its arguments to STDOUT and copies STDIN to STDOUT until end of stream. The exit
+//! A small program that uses the runtime: it starts as the other commands do, grows the heap,
+//! prints its arguments to standard output and copies standard input to it until the end. The exit
 //! code is the number of arguments (or a negative code for a bad or missing startup message).
 #![no_std]
 #![no_main]
@@ -9,9 +9,24 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use oslibc::native;
 use proto::startup::Role;
 use rt::io;
-use rt::startup::{self, EnvError, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
+
+#[path = "../prog.rs"]
+mod prog;
+
+prog::entry!(run);
+
+/// Write to standard output; false: it could not be written.
+fn say(bytes: &[u8]) -> bool {
+    native::write_all(prog::STDOUT, bytes).is_ok()
+}
+
+/// Read from standard input.
+fn hear(buf: &mut [u8]) -> Result<usize, i32> {
+    native::read(prog::STDIN, buf)
+}
 
 /// This program's connection to the process server (0: none), for [`send_spawn`].
 static PROCESS: AtomicU64 = AtomicU64::new(0);
@@ -99,7 +114,7 @@ static RELRO_WORD: &u8 = &RELRO_TARGET;
 
 /// DL4 `hello relro`: this program tries to make its own RELRO page writable and stores to it. It is meant to be refused the first and to fault at the
 /// second; a protection that is allowed and a store that returns are said.
-fn relro(stdout: u64) -> i32 {
+fn relro() -> i32 {
     // (the optimiser is not to know what is there)
     let at = core::hint::black_box(core::ptr::addr_of!(RELRO_WORD)) as u64;
     let me = rt::sys::process_self();
@@ -110,11 +125,11 @@ fn relro(stdout: u64) -> i32 {
     } else {
         b"relro: protect not refused\n"
     };
-    let _ = io::write_all(stdout, said);
+    say(said);
     // SAFETY: a store the program means to be a fault: the page is read-only, and if it were not, the word is this program's own static, which nothing
     // reads again.
     unsafe { core::ptr::write_volatile(at as *mut usize, 0) };
-    let _ = io::write_all(stdout, b"relro: stored\n");
+    say(b"relro: stored\n");
     0
 }
 
@@ -440,16 +455,16 @@ fn shell_pager_many(spawn: u64, stdin: u64, stdout: u64) -> i32 {
 /// AVR5 `hello aread`: a read request (`rt::aread::Reader`) on a VMO of this program's own pager that nobody supplies, charged to this program's own job. It says `start`
 /// (before the request, and waits for a byte: the parent has read the job's figures), `ready` (once the pager has been asked: the request is pending), and then does what its input says: `c` drops the reader (the cancel: the request is
 /// closed, and says `cancelled`), `x` ends the program with the request still pending (the kernel cancels it with the process). No thread is made.
-fn aread_request(stdin: u64, stdout: u64) -> i32 {
+fn aread_request() -> i32 {
     let pg = rt::sys::pager_create();
     let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
     let vmo = rt::sys::pager_create_vmo(pager, 7, 65536, 0).a1 as u64;
     // (the heap has grown to hold the reader's buffer before the figures are read)
     drop(alloc::vec![0u8; 65536]);
-    let _ = io::write_all(stdout, b"start\n");
+    say(b"start\n");
     // (the parent reads the job's figures now, and sends a byte when it has)
     let mut c = [0u8; 1];
-    if !matches!(io::read(stdin, &mut c), Ok(1)) {
+    if !matches!(hear(&mut c), Ok(1)) {
         return 74;
     }
     let Ok(sink) = rt::aread::Sink::to_vec(65536) else {
@@ -461,8 +476,8 @@ fn aread_request(stdin: u64, stdout: u64) -> i32 {
     if !wait_pager_asked(pch) {
         return 72;
     }
-    let _ = io::write_all(stdout, b"ready\n");
-    if !matches!(io::read(stdin, &mut c), Ok(1)) {
+    say(b"ready\n");
+    if !matches!(hear(&mut c), Ok(1)) {
         return 73;
     }
     if c[0] == b'x' {
@@ -470,9 +485,9 @@ fn aread_request(stdin: u64, stdout: u64) -> i32 {
         return 0;
     }
     drop(reader);
-    let _ = io::write_all(stdout, b"cancelled\n");
+    say(b"cancelled\n");
     // (the parent reads the job's figures now; the end of this input ends the program)
-    let _ = io::read(stdin, &mut c);
+    let _ = hear(&mut c);
     0
 }
 
@@ -547,20 +562,15 @@ fn trace_three(n: usize) -> i32 {
     0
 }
 
-#[no_mangle]
-pub fn app_main() -> i32 {
-    let env = match startup::read() {
-        Ok(e) => e,
-        Err(EnvError::NoMessage) => return EXIT_NO_STARTUP,
-        Err(_) => return EXIT_BAD_STARTUP,
+fn run() -> i32 {
+    let env = match prog::start() {
+        Ok(p) => p.env,
+        Err(c) => return c,
     };
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"trace") {
         return trace_one(env.startup.args.len());
     }
     PROCESS.store(env.handle(Role::Process).unwrap_or(0), Ordering::Relaxed);
-    let (Some(stdin), Some(stdout)) = (env.handle(Role::Stdin), env.handle(Role::Stdout)) else {
-        return 3;
-    };
     // (LLIM3) `hello args child <case> ...`: what `libc/tests/c/args.c`'s `child_main` does, for the suite, which starts this program for the C test's
     // children: it says what it was given (the count, the bytes and an FNV-1a of every string) in the same line
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"args")
@@ -606,24 +616,27 @@ pub fn app_main() -> i32 {
             String::from_utf8_lossy(case),
             env.startup.args.len()
         );
-        return if io::write_all(stdout, line.as_bytes()).is_ok() {
-            0
-        } else {
-            91
-        };
+        return if say(line.as_bytes()) { 0 } else { 91 };
     }
     // (DL4) `hello relro`: see `relro`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"relro") {
-        return relro(stdout);
+        return relro();
     }
     // (AVR5) `hello aread`: see `aread_request`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"aread") {
-        return aread_request(stdin, stdout);
+        return aread_request();
     }
     // (T377, AVR5) `hello shellpager [peer|hold|many|gone]`: see `shell_pager`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"shellpager") {
         let Some(spawn) = env.handle(Role::ServiceSpawn) else {
             return 80;
+        };
+        // (these give and wait on the kernel objects themselves: the program's input and output are the sockets behind descriptors 0 and 1)
+        let (Some(stdin), Some(stdout)) = (
+            native::socket_handle(prog::STDIN),
+            native::socket_handle(prog::STDOUT),
+        ) else {
+            return 3;
         };
         let mode = env.startup.args.get(2).map(|a| a.as_slice());
         return if mode == Some(b"peer") {
@@ -671,7 +684,7 @@ pub fn app_main() -> i32 {
             }
         }
         let line = alloc::format!("committed {got}\n");
-        let _ = io::write_all(stdout, line.as_bytes());
+        say(line.as_bytes());
         loop {
             io::nap(50);
         }
@@ -716,15 +729,15 @@ pub fn app_main() -> i32 {
         line.push_str(&String::from_utf8_lossy(a));
     }
     line.push('\n');
-    if io::write_all(stdout, line.as_bytes()).is_err() {
+    if !say(line.as_bytes()) {
         return 91;
     }
     let mut buf = [0u8; 256];
     loop {
-        match io::read(stdin, &mut buf) {
+        match hear(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if io::write_all(stdout, &buf[..n]).is_err() {
+                if !say(&buf[..n]) {
                     return 92;
                 }
             }
