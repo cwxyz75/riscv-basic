@@ -410,7 +410,11 @@ fn waiter(w: Arc<World>) {
             hot::wait_register(&mut view, &w.rtable, w.r, w.rec, ObsKind::Mask(MASK)).unwrap()
         };
         if w.v == Race::PrepareAfterTheRegistration {
-            thread::yield_now();
+            // (the control's window, opened and not left to the scheduler: a changer has finished, nearly always having made its wake, before the word is prepared. Left to the random search this
+            // came about in no schedule of 5,000 once the wakes moved to the answer's chain, and the schedules known to show it had moved too)
+            while registered && w.done.load(Ordering::SeqCst) == 0 {
+                thread::yield_now();
+            }
             w.park.prepare();
         }
         if !registered {
@@ -1239,51 +1243,9 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     shuttle::check_random(f, 3000);
 }
 
-/// The schedules of shuttle's random scheduler (the "failing seed" a run that caught the fault printed, replayed with
-/// `check_random_with_seed(.., seed, 1)`) on which `race_model`'s planted faults are caught, so their controls are caught on every run, not on most
-/// (LGS3's ledger moved the race model's schedules: a random search of 3,000 then missed `PrepareAfterTheRegistration` about one run in four).
-/// (KLIM1 made the writer's `Jobs` cost scheduling points and moved them again: the controls were not caught at all, then in about 24 runs of 25; KLIM15's first writes by the full path before the threads moved them once more, and four seeds were added; the writer's
-/// `Jobs` is made before the threads start, and the seeds are taken anew. The streams epic's kcore changes moved them again: none of the old ones caught either control on `main` or the epic any more, and the controls were caught by the random search
-/// behind them alone, in about 4 runs of 5 (`epic/streams` at 9c61c1d0, 40 runs: 32; `main`, 40 runs: 38); the seeds are taken anew, and each catches one of the two controls, at least four of them each.) Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
-/// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
-const RACE_SEEDS: &[u64] = &[
-    30616509701426554,
-    990912456243239003,
-    2015291656512916799,
-    3116587835075172852,
-    3869061850868593253,
-    5547869795691629131,
-    5674148627952932857,
-    5958200792903552503,
-    6463736750564253639,
-    14844176894180485814,
-    15738802476156547618,
-    16864422615662225592,
-];
-
-/// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).
-fn explore_known(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
-    #[cfg(shuttle)]
-    {
-        let f = Arc::new(f);
-        for &seed in seeds {
-            let f = f.clone();
-            shuttle::check_random_with_seed(move || f(), seed, 1);
-        }
-        explore(move || f());
-    }
-    #[cfg(loom)]
-    {
-        let _ = seeds;
-        explore(f);
-    }
-}
-
-/// The variant is caught for the reason claimed: the panic's message has `why` in it. `seeds`: known schedules to try first ([`explore_known`]).
-fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str, seeds: &'static [u64]) -> bool {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        explore_known(f, seeds)
-    })) {
+/// The variant is caught for the reason claimed: the panic's message has `why` in it.
+fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || explore(f))) {
         Ok(()) => false,
         Err(payload) => {
             let msg = payload
@@ -1303,29 +1265,24 @@ fn two_pairs_on_two_harts_never_contend() {
 
 #[test]
 fn a_shared_answer_is_caught() {
-    assert!(is_caught(
-        || pairs_model(Pairs::SharedAnswer),
-        "contend",
-        &[]
-    ));
+    assert!(is_caught(|| pairs_model(Pairs::SharedAnswer), "contend"));
 }
 
 #[test]
 fn a_registry_wide_lock_is_caught() {
-    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend", &[]));
+    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend"));
 }
 
 #[test]
 fn a_write_races_a_peer_close_with_no_lost_wake() {
-    explore_known(|| race_model(Race::Right), RACE_SEEDS);
+    explore(|| race_model(Race::Right));
 }
 
 #[test]
 fn preparing_after_the_registration_is_caught() {
     assert!(is_caught(
         || race_model(Race::PrepareAfterTheRegistration),
-        "PK1",
-        RACE_SEEDS
+        "PK1"
     ));
 }
 
@@ -1333,8 +1290,7 @@ fn preparing_after_the_registration_is_caught() {
 fn waking_from_the_lists_after_the_section_is_caught() {
     assert!(is_caught(
         || race_model(Race::WakeFromTheListsAfterTheSection),
-        "PK1",
-        RACE_SEEDS
+        "PK1"
     ));
 }
 
