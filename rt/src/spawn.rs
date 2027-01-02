@@ -949,34 +949,44 @@ pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
 /// [`boot_entry`] that says a refusal for room apart from an absence: `Err(NO_MEMORY)` if the table could not be held, `Ok(None)` if `bi` is no boot
 /// image or has no such entry.
 fn try_boot_entry(bi: u64, name: &[u8]) -> Result<Option<ImageRef>, i32> {
-    let Some(table) = try_boot_entries(bi)? else {
-        return Ok(None);
-    };
-    let entries = table
-        .parsed()
-        .map_err(|_| abi::status::Status::NoMemory.code())?;
-    Ok(entries.iter().find(|e| e.name == name).map(|e| ImageRef {
-        vmo: bi,
-        offset: u64::from(e.offset),
-        len: u64::from(e.size),
+    let found = read_table(bi, |entries| {
+        entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| (u64::from(e.offset), u64::from(e.size)))
+    })?;
+    Ok(found.and_then(|(_, at)| {
+        at.map(|(offset, len)| ImageRef {
+            vmo: bi,
+            offset,
+            len,
+        })
     }))
 }
 
-/// The table of the boot image in the VMO `bi`: a prefix of 64 KiB is read and parsed, and the prefix doubles while the table does not fit in it (the image has
-/// no cap on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
+/// The table of the boot image in the VMO `bi`: a prefix is read and parsed, and the prefix doubles while the table does not fit in it (the image has no cap
+/// on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
 pub fn boot_entries(bi: u64) -> Option<BootTable> {
-    try_boot_entries(bi).ok().flatten()
+    let (table, ()) = read_table(bi, |_| ()).ok().flatten()?;
+    Some(table)
 }
 
-fn try_boot_entries(bi: u64) -> Result<Option<BootTable>, i32> {
+/// The first prefix of a boot image that [`read_table`] reads (today's table is about 9 KiB).
+const FIRST_TABLE_BYTES: u64 = 16 * 1024;
+
+/// The table of `bi` and what `look` says of its entries, which are parsed once. `Ok(None)`: no boot image; `Err(NO_MEMORY)`: no room to look.
+fn read_table<T>(
+    bi: u64,
+    look: impl Fn(&[proto::bootimg::Entry<'_>]) -> T,
+) -> Result<Option<(BootTable, T)>, i32> {
     let no_room = abi::status::Status::NoMemory.code();
-    // (a File tells its size by another call than a VMO, and holds no boot image: `vmo_size` refuses it and its size reads as nothing)
+    // (a File tells its size by another call than a VMO's, and holds no boot image)
     let size = sys::vmo_size(bi);
     if size.status != 0 {
         return Ok(None);
     }
     let total = size.a1 as u64;
-    let mut take = total.min(64 * 1024);
+    let mut take = total.min(FIRST_TABLE_BYTES);
     loop {
         if take == 0 {
             return Ok(None);
@@ -984,24 +994,27 @@ fn try_boot_entries(bi: u64) -> Result<Option<BootTable>, i32> {
         let len = usize::try_from(take).map_err(|_| no_room)?;
         let mut prefix = falloc::FVec::try_with_capacity(len).map_err(|_| no_room)?;
         prefix.try_resize(len, 0).map_err(|_| no_room)?;
-        let Some(src) = VmoSource::new(bi, 0, take) else {
-            return Ok(None);
-        };
-        if !src.read(0, &mut prefix) {
-            return Ok(None);
+        // (in the pieces the kernel takes: one `vmo_read` is refused above `MAX_MSG_BYTES`)
+        match sys::vmo_read_all(bi, 0, &mut prefix) {
+            0 => {}
+            st if st == no_room => return Err(no_room),
+            _ => return Ok(None),
         }
-        match proto::bootimg::parse_prefix(&prefix, total as usize) {
-            Ok(_) => {
-                return Ok(Some(BootTable {
-                    prefix,
-                    total: total as usize,
-                }))
-            }
-            Err(proto::bootimg::BootImageError::Truncated) if take < total => {
-                take = take.saturating_mul(2).min(total);
-            }
+        let looked = match proto::bootimg::parse_prefix(&prefix, total as usize) {
+            Ok(entries) => Some(look(&entries)),
+            Err(proto::bootimg::BootImageError::Truncated) if take < total => None,
             Err(proto::bootimg::BootImageError::NoMemory) => return Err(no_room),
             Err(_) => return Ok(None),
+        };
+        match looked {
+            Some(found) => {
+                let table = BootTable {
+                    prefix,
+                    total: total as usize,
+                };
+                return Ok(Some((table, found)));
+            }
+            None => take = take.saturating_mul(2).min(total),
         }
     }
 }
@@ -1015,13 +1028,7 @@ pub struct BootTable {
 impl BootTable {
     /// The entries of the table (checked when the table was read; `None` only if the heap refuses the list).
     pub fn entries(&self) -> Option<falloc::FVec<proto::bootimg::Entry<'_>>> {
-        self.parsed().ok()
-    }
-
-    fn parsed(
-        &self,
-    ) -> Result<falloc::FVec<proto::bootimg::Entry<'_>>, proto::bootimg::BootImageError> {
-        proto::bootimg::parse_prefix(&self.prefix, self.total)
+        proto::bootimg::parse_prefix(&self.prefix, self.total).ok()
     }
 }
 

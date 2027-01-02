@@ -15294,11 +15294,29 @@ fn a_dynamic_program_starts_from_every_starter() -> Outcome {
         .map_err(|_| msg_at(line!()))?;
     let v = ok(sys::vmo_create((bare.len() as u64).div_ceil(4096)), "a VMO")?.a1 as u64;
     ensure_eq!(
-        sys::vmo_write(v, 0, bare.as_ptr(), bare.len()).status,
+        sys::vmo_write_all(v, 0, &bare),
         0,
         "the image with no library"
     );
     starter_case(loader.0, v, "refused\nrefused\n")?;
+    sys::handle_close(v);
+    // (a table longer than one read may take: its last entry is found)
+    let names: Vec<Vec<u8>> = (0..3000)
+        .map(|i| format!("etc/many/entry-{i:05}").into_bytes())
+        .collect();
+    let many: Vec<(&[u8], &[u8])> = names.iter().map(|n| (n.as_slice(), &b"x"[..])).collect();
+    let long = proto::bootimg::build(&many).map_err(|_| msg_at(line!()))?;
+    ensure!(long.len() > 64 * 1024, "a long table: {} bytes", long.len());
+    let v = ok(sys::vmo_create((long.len() as u64).div_ceil(4096)), "a VMO")?.a1 as u64;
+    ensure_eq!(
+        sys::vmo_write_all(v, 0, &long),
+        0,
+        "the image of many entries"
+    );
+    ensure!(
+        rt::spawn::boot_entry(v, &names[2999]).is_some_and(|e| e.len == 1),
+        "the last entry of a long table"
+    );
     sys::handle_close(v);
     loader_done(loader)
 }
