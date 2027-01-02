@@ -1,26 +1,17 @@
-// DL8: with the `system` feature (`scripts/build_dynamic.py`) a daemon is a dynamic program, linked against `libos.so` (`LIBOS_SO` names the built one), with
-// no copy relocation, as `apps/build.rs` links its dynamic programs. Without it (every other daemon, until 8E) it is static.
+// DL8: every daemon is a dynamic program (`libos.so` its interpreter), linked against the built library (`LIBOS_SO` names it, which
+// `scripts/build_dynamic.py` gives), with no copy relocation, as `apps/build.rs` links its dynamic programs. `systools/build.rs` includes this file.
 //
-// The link arguments of every user program (FA2: the same as `init/build.rs`'s, which also builds the C test programs, none of which is a daemon).
-// Every program is a static-PIE (HD2, DL2): lld's default layout with `-pie`, no interpreter, `-z relro -z now`, `-z pack-relative-relocs`, and
-// `-z text`: **the link fails if anything would relocate read-only memory**. `-z separate-code` keeps text and the headers on pages of their own,
-// which the loader (`kshared::elf`: no two segments share a page) needs. See `init/build.rs` for the reasons in full.
+// Every program is position-independent (HD2, DL2): lld's default layout with `-pie`, `-z relro -z now`, `-z pack-relative-relocs`, and `-z text`: **the
+// link fails if anything would relocate read-only memory**. `-z separate-code` keeps text and the headers on pages of their own, which the loader
+// (`kshared::elf`: no two segments share a page) needs. See `init/build.rs` for the reasons in full.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LIBOS_SO");
-    let kind: Vec<String> = if std::env::var_os("CARGO_FEATURE_SYSTEM").is_none() {
-        vec!["--no-dynamic-linker".into()]
-    } else if let Ok(libos) = std::env::var("LIBOS_SO") {
-        println!("cargo:rerun-if-changed={libos}");
-        vec![
-            "--dynamic-linker=libos.so".into(),
-            "-znocopyreloc".into(),
-            "--hash-style=gnu".into(),
-            libos,
-        ]
-    } else {
-        // (no library to link against, as under clippy: nothing to say about the link)
-        Vec::new()
+    // (without the library to link against, as under clippy, there is nothing to say about the link)
+    let Ok(libos) = std::env::var("LIBOS_SO") else {
+        return;
     };
+    println!("cargo:rerun-if-changed={libos}");
     for arg in [
         "-pie",
         "-zrelro",
@@ -28,17 +19,17 @@ fn main() {
         "-ztext",
         "-zseparate-code",
         "-zpack-relative-relocs",
+        "--no-relax",
+        // (the programs are embedded in the boot image: no symbol tables, as `init/build.rs` says)
+        "--strip-all",
+        "--dynamic-linker=libos.so",
+        "-znocopyreloc",
+        "--hash-style=gnu",
+        &libos,
     ] {
         println!("cargo:rustc-link-arg={arg}");
     }
-    for arg in kind {
-        println!("cargo:rustc-link-arg={arg}");
-    }
-    println!("cargo:rustc-link-arg=--no-relax");
-    // (the programs are embedded in the boot image: no symbol tables, as `init/build.rs` says)
-    println!("cargo:rustc-link-arg=--strip-all");
     link_maps();
-    println!("cargo:rerun-if-changed=build.rs");
 }
 
 /// A linker map beside each program (`<profile>/<name>.map`): the programs have no symbol tables, and `kernel/build.rs` takes from the maps the

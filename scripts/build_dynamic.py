@@ -83,18 +83,16 @@ def build_rust(out, argv):
 
 
 def build_system(out, argv):
-    """DL8: the daemons that are dynamic (`check_pie.SYSTEM_PROGRAMS`), built with `daemons/`'s `system` feature, which they require, so the static build of
-    the package that follows leaves them alone. Held to the system set's rule."""
-    names = [a for n in check_pie.SYSTEM_PROGRAMS for a in ("--bin", n)]
-    build_libos.run(
-        [os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "daemons", "build", *names, "--features", "system", *argv],
-        env={**os.environ, "LIBOS_SO": os.path.join(out, "libos.so")},
-    )
+    """DL8: the system set (`check_pie.SYSTEM_PROGRAMS`): the daemons and `sh`, `ping` and `netinfo` (`systools/`), each package built from inside, and
+    held to the system set's rule."""
+    for package in ("daemons", "systools"):
+        build_libos.run(
+            [os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", package, "build", *argv],
+            env={**os.environ, "LIBOS_SO": os.path.join(out, "libos.so")},
+        )
     bad = []
     for name in check_pie.SYSTEM_PROGRAMS:
-        with open(os.path.join(out, name), "rb") as f:
-            data = f.read()
-        bad += [f"{name}: {m}" for m in check_pie.problems_of(data)[0] + check_pie.system_problems(name, data)]
+        bad += [f"{name}: {m}" for m in check_pie.program_problems(os.path.join(out, name), name)]
     if bad:
         sys.exit("build_dynamic:\n" + "\n".join(bad))
 
@@ -106,7 +104,9 @@ def build_variant(out, argv):
     env = {**os.environ, "CARGO_TARGET_DIR": target_dir, "CARGO_PROFILE_RELEASE_OPT_LEVEL": "s"}
     args = ["--release", "--features", "proto/variant"]
     build_libos.run([sys.executable, os.path.join(ROOT, "scripts", "build_libos.py"), *args], env=env)
-    build_libos.run([os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "daemons", "build", "--bin", "memfsd", *args], env=env)
+    # (`memfsd` is dynamic, DL8 8E: linked against the changed library, and speaking the changed protocol with the `proto` linked into it)
+    build_libos.run([os.path.join(ROOT, "scripts", "user_cargo.sh"), "-C", "daemons", "build", "--bin", "memfsd", *args],
+                    env={**env, "LIBOS_SO": os.path.join(target_dir, build_libos.TARGET, "release", "libos.so")})
     at = os.path.join(out, "variant")
     os.makedirs(at, exist_ok=True)
     for name in ("libos.so", "memfsd"):

@@ -8,9 +8,9 @@
 #
 # `apps/` (DL6) holds the programs written on the `os` crate.
 #
-# User space is two packages (FA2): `init/` (the tools, the tests and the ports) and `daemons/` (the 20 daemons, whose dependency closure
-# `scripts/alloc_check.py` keeps free of `alloc`). Both build into `target/user/`, so the boot image's programs keep their names and place.
-# `build` builds both; any other command runs in `init/`, or in the directory `-C` names. User space is built from inside the package, on the pinned nightly of `init/rust-toolchain.toml`, for our own target (`targets/`) with `-Z build-std`
+# The other packages are `init/` (the tests and the C programs), `daemons/` (the 21 daemons) and `sysinit/` (`init`), whose dependency closures
+# `scripts/alloc_check.py` keeps free of `alloc`, and `systools/` (`sh`, `ping`, `netinfo`). All build into `target/user/`, so the boot image's programs
+# keep their names and place. `build` builds them all; any other command runs in `init/`, or in the directory `-C` names. User space is built from inside the package, on the pinned nightly of `init/rust-toolchain.toml`, for our own target (`targets/`) with `-Z build-std`
 # (`init/.cargo/config.toml`). This installs the pin if it is missing (rustup does not install the toolchain a toolchain file names, and CI's jobs install
 # only the root file's), and runs cargo with `--locked`: the nightly cargo must never rewrite `Cargo.lock` into a form the pinned stable cannot read.
 set -eu
@@ -37,7 +37,8 @@ if [ "$cmd" = build ] && [ "$dir" = init ]; then
     # (DL1, DL8: the dynamically linked programs, which are linked against the `libos.so` just built, and checked: `apps/`, the C programs from the
     # archives `init/` just made, and the loader's fixtures)
     python3 "$root/scripts/build_dynamic.py" "$@"
-    (cd "$root/daemons" && cargo build --locked "$@")
+    # (DL8 8E: `init` is the one static program of the system set, a package of its own; the rest is built by `build_dynamic.py`)
+    (cd "$root/sysinit" && cargo build --locked "$@")
     # (DL8: every program is dynamic but the ones `scripts/static_programs.txt` lists)
     profile=debug
     for a in "$@"; do [ "$a" = --release ] && profile=release; done

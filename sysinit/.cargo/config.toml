@@ -1,0 +1,31 @@
+# Applies when cargo is run from inside sysinit/ (`scripts/user_cargo.sh` does this): `init` (DL8 8E) is built the way `init/`'s programs are (see
+# `init/.cargo/config.toml`), into the same target directory.
+[build]
+target = "../targets/riscv64gc-unknown-riscv-os.json"
+target-dir = "../target/user"
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+# A debug-profile `core` at opt-level 0 with debug info would threaten the launcher's 4 MiB image limit (and be slow): the standard
+# library is built optimised and without debug info in every profile.
+[profile.dev.package.core]
+opt-level = 2
+debug = 0
+[profile.dev.package.alloc]
+opt-level = 2
+debug = 0
+[profile.dev.package.compiler_builtins]
+opt-level = 2
+debug = 0
+[profile.release.package.core]
+opt-level = 2
+debug = 0
+[profile.release.package.alloc]
+opt-level = 2
+debug = 0
+[profile.release.package.compiler_builtins]
+opt-level = 2
+debug = 0

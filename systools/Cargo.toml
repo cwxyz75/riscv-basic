@@ -1,0 +1,19 @@
+[package]
+name = "systools"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (DL8 8E): the tools of the system set, `sh`, `ping` and `netinfo`, which speak the services' protocols: dynamic programs under libos.so with `rt` and `proto` linked statically, over the system surface (LIBOS_SYSTEM)"
+
+# (`rt/system`: the process's singletons are the library's. Not with `oslibc`: a C call is the library's own, through `os`.)
+[dependencies]
+abi = { path = "../abi" }
+proto = { path = "../proto" }
+svc = { path = "../svc" }
+rt = { path = "../rt", features = ["heap", "bundle", "system"] }
+falloc = { path = "../falloc" }
+fdbundle = { path = "../fdbundle" }
+ish = { path = "../ish" }
+profile = { path = "../profile" }
+shell-core = { path = "../shell-core" }
+# (`ping` and `netinfo` start as C programs do; `rt` brings the allocator and the panic handler)
+os = { path = "../os", features = ["foreign-runtime"] }
