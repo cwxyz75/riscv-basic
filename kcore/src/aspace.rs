@@ -2171,7 +2171,7 @@ impl core::ops::AddAssign for VmoTotals {
 /// What a region says about its window onto the VMO (a copy kept in the VMO's `maps`; ML1 says it equals the region's own): its pages, the first VMO page it shows
 /// and whether its permissions allow writing now (NR7: kept current by whoever makes or changes the region: map, split, protect, replace; a shared PI futex's
 /// owner is asked of this, not of the owner's space, `Vmos::maps_writable_by`) and whether they allow execution now (DL3: `process_map` under the code-creation policy
-/// refuses to map a VMO writable where it is executable and the other way round, `Vmos::maps_any`). The two bits are the top two bits of the page count, so the entry
+/// refuses to map a VMO writable where it is executable and the other way round, `Vmos::maps_any`). Those and the three bits of a region mapped through a File are the top bits of the page count, so the entry
 /// keeps its 16 bytes (a region's record is charged by its size, `REGION_ENTRIES_BYTES`, and a VMO's slot is held at its own, KT13).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MapRef {
