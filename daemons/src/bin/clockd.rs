@@ -201,6 +201,10 @@ pub fn app_main() -> i32 {
         env.var(b"QUIET") == Some(&b"1"[..]),
         core::sync::atomic::Ordering::Relaxed,
     );
+    // (a test's hook, as `netd`'s `FAULT`: the panic of a dynamic daemon ends in `libos.so`, DL8)
+    if env.var(b"FAULT") == Some(&b"panic"[..]) {
+        panic!("clockd: FAULT=panic");
+    }
     let (Some(devmgr_ch), Some(registry)) = (
         env.handle(Role::ServiceDevmgr),
         env.handle(Role::ServiceRegistry),

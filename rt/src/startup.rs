@@ -15,6 +15,8 @@ use proto::startup::Head;
 use proto::startup::{Encoded, Role, Startup, StartupError};
 
 /// What a program was started with.
+/// (`repr(C)`: a dynamic program of the system set is handed the library's own value, DL8.)
+#[repr(C)]
 #[derive(Debug)]
 pub struct Env {
     pub startup: Startup,

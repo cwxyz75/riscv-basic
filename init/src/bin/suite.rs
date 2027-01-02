@@ -47625,10 +47625,26 @@ fn a_daemon_linked_dynamically_serves_and_refuses_for_memory() -> Outcome {
         ),
         "bin/clockd does not name libos.so as its interpreter"
     );
-    let interpreter =
-        rt::spawn::interpreter_image(bi).map_err(|_| detail("the interpreter's image"))?;
-    let _ = rt::spawn::set_interpreter(interpreter);
-    server_with_no_device_out_of_memory(b"clockd")
+    server_with_no_device_out_of_memory(b"clockd")?;
+    // (and it ends on a panic as every dynamic program does: `scripts/os_boot_test.py` holds the `##TRACE` line to name `clockd`'s own `app_main`)
+    let s = startup_of_vecs(
+        vec![b"clockd".to_vec()],
+        vec![b"FAULT=panic".to_vec()],
+        vec![],
+        vec![],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let j = server_job()?;
+    let p = spawn_in_job(b"clockd", &bytes, &[], j)?;
+    wait_ended(p, 10_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        101,
+        "the panic's exit status"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(())
 }
 
 fn memd_out_of_memory() -> Outcome {

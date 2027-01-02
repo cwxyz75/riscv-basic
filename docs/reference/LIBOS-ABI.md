@@ -110,7 +110,9 @@ thread, descriptor table and working directory are never made for it. What a pro
 The program's own `rt` has no thread registry: a program of the system set makes no thread (`rt::tls` is not in its build, so one that needed to would
 not compile, and the surface would gain the call). It keeps one set of file message buffers for the process, not one per thread.
 
-Held by: `check_pie.py` (`SYSTEM_PROGRAMS`: `libos.so` alone in `DT_NEEDED`, every undefined symbol at `LIBOS_SYSTEM`, `mem*` at `LIBOS_1` apart);
+Held by: `check_pie.py` (`SYSTEM_PROGRAMS`: `libos.so` alone in `DT_NEEDED`, every undefined symbol at `LIBOS_SYSTEM`, `mem*` at `LIBOS_1` apart, and no init or fini array, which nothing would run; and no other module binds
+`LIBOS_SYSTEM`);
+the suite's `a_daemon_linked_dynamically_serves_and_refuses_for_memory` (the panic's `##TRACE` too);
 `check_libos.py` (the names at `LIBOS_SYSTEM` are exactly `rtcore`'s); `alloc_check.py` (`rtcore`'s closure is a root, without the C library).
 
 ## The loader

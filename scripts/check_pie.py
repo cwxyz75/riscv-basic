@@ -23,6 +23,7 @@ DT_RELRSZ, DT_RELR = 35, 36
 DT_NEEDED, DT_PLTRELSZ, DT_STRTAB, DT_STRSZ, DT_JMPREL = 1, 2, 5, 10, 23
 DT_VERNEED, DT_VERNEEDNUM = 0x6FFFFFFE, 0x6FFFFFFF
 DT_INIT, DT_FINI, DT_SONAME, DT_REL, DT_INIT_ARRAY, DT_FINI_ARRAY, DT_GNU_HASH = 12, 13, 14, 17, 25, 26, 0x6FFFFEF5
+DT_PREINIT_ARRAY = 32
 PT_TLS = 7
 R_RISCV_COPY = 4
 # the one interpreter there is (DL1): a bare name, asked of the starter's own source
@@ -249,15 +250,22 @@ def undefined_symbols(data):
 
 
 def system_problems(name, data):
-    """A program of the system set (`SYSTEM_PROGRAMS`) that is not a dynamic program needing `libos.so` alone and binding `LIBOS_SYSTEM` alone (`mem*` apart)."""
-    if name not in SYSTEM_PROGRAMS:
-        return []
+    """A program of the system set (`SYSTEM_PROGRAMS`) that is not a dynamic program needing `libos.so` alone and binding `LIBOS_SYSTEM` alone (`mem*` apart),
+    or that has constructors or destructors, which only the C start runs and it has none. Any other module that binds `LIBOS_SYSTEM`."""
     parsed = parse(data)
+    if name not in SYSTEM_PROGRAMS:
+        tags = dynamic_tags(data, parsed[1])[0] if parsed else {}
+        if parsed and b"LIBOS_SYSTEM" in (version_needs(data, parsed[1], tags) or []):
+            return ["it needs LIBOS_SYSTEM of libos.so, which is for the dynamic programs of the system set alone"]
+        return []
     if not any(p[0] == PT_INTERP for p in parsed[1]):
         return ["a program of the system set that is not dynamic (no PT_INTERP)"]
     tags, needed = dynamic_tags(data, parsed[1])
     needed = [string_at(data, parsed[1], tags, n) for n in needed]
     bad = [] if needed == [b"libos.so"] else [f"a program of the system set needs {needed}, not libos.so alone"]
+    for tag, what in ((DT_INIT_ARRAY, "DT_INIT_ARRAY"), (DT_FINI_ARRAY, "DT_FINI_ARRAY"), (DT_PREINIT_ARRAY, "DT_PREINIT_ARRAY")):
+        if tag in tags:
+            bad.append(f"{what}, which nothing runs in a program of the system set (it does not call the C start)")
     symbols = undefined_symbols(data)
     if symbols is None:
         return bad + ["no .dynsym to read its imports from"]
@@ -416,7 +424,7 @@ def self_test():
             struct.pack_into("<QQ", data, 0x2000 + i * 16, t, v)
         return bytes(data)
 
-    def dynamic(interp=b"libos.so\0", needed=(b"libos.so",), version=b"LIBOS_1", version_of=b"libos.so", copy=False, plt_text=False, imports=()):
+    def dynamic(interp=b"libos.so\0", needed=(b"libos.so",), version=b"LIBOS_1", version_of=b"libos.so", copy=False, plt_text=False, imports=(), init=False):
         # one RW segment holding everything: strings, the dynamic section, the version needs and a relocation table
         strings, at = bytearray(b"\0"), {}
         nodes = [version] + sorted({n for _, n in imports} - {version})
@@ -459,7 +467,7 @@ def self_test():
         struct.pack_into("<QQQ", data, 0x2520, 0x100 if plt_text else 0x2608, 1 << 32 | 5, 0)
         dyn = [(DT_NEEDED, at[n]) for n in needed]
         dyn += [(DT_STRTAB, 0x2200), (DT_STRSZ, len(strings)), (DT_RELA, 0x2500), (DT_RELASZ, 24), (DT_JMPREL, 0x2520), (DT_PLTRELSZ, 24)]
-        dyn += [(DT_VERNEED, 0x2400), (DT_VERNEEDNUM, 1), (DT_FLAGS, DF_BIND_NOW), (DT_NULL, 0)]
+        dyn += [(DT_VERNEED, 0x2400), (DT_VERNEEDNUM, 1), (DT_FLAGS, DF_BIND_NOW)] + ([(DT_INIT_ARRAY, 0x2600)] if init else []) + [(DT_NULL, 0)]
         for i, (t, v) in enumerate(dyn):
             struct.pack_into("<QQ", data, 0x2000 + i * 16, t, v)
         return bytes(data)
@@ -487,6 +495,8 @@ def self_test():
     assert any("not libos.so alone" in m for m in of_system(needed=(b"liba.so", b"libos.so")))
     assert any("not dynamic" in m for m in system_problems("clockd", image()))
     assert system_problems("sh", dynamic(imports=((b"malloc", b"LIBOS_1"),))) == []
+    assert any("needs LIBOS_SYSTEM" in m for m in system_problems("lua-dyn", dynamic(version=b"LIBOS_SYSTEM")))
+    assert any("DT_INIT_ARRAY" in m for m in of_system(*ok_imports, init=True))
 
     # a fixture is held to what it is: the synthetic program has none of the loader's tables, and none is there in an empty directory
     want = Fixture([b"liba.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_TLS_TPREL64,))

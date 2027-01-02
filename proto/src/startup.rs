@@ -358,6 +358,8 @@ pub fn valid_prefix(prefix: &[u8]) -> bool {
 /// A decoded startup message. Handle indices index the message's handle array. Every part is a fallible vector: a message is built with
 /// the `push_*` methods (each reserves, and answers `NoMemory`), or in one go with [`Startup::of`].
 #[derive(Debug, PartialEq, Eq, Default)]
+// (`repr(C)`: it crosses from `libos.so` to a dynamic program of the system set inside `rt::startup::Env`, DL8)
+#[repr(C)]
 pub struct Startup {
     pub args: FVec<FVec<u8>>,
     pub env: FVec<FVec<u8>>,
