@@ -27,10 +27,19 @@ fn code<T, E: Into<i32>>(r: Result<T, E>) -> i32 {
 /// job allows (a program has no connection limit of its own now, QDEF2, so the count is what it asked for).
 const ASKED: usize = 50;
 
+/// The connection of a directory the program has: `.` is the library's working directory, any other name a namespace entry.
+fn directory(entry: &[u8], p: &prog::Prog) -> Option<u64> {
+    if entry == b"." {
+        native::cwd()
+    } else {
+        p.env.namespace(entry)
+    }
+}
+
 /// Clone a namespace entry's connection until the server refuses or `ASKED` are made; how many were made (held in `held`); `usize::MAX` if the
 /// program has no such entry.
 fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<Fs>) -> usize {
-    let Some(h) = p.env.namespace(entry) else {
+    let Some(h) = directory(entry, p) else {
         return usize::MAX; // (an entry that is not there is not an entry that was refused)
     };
     let mut dir = Fs::new(h);
@@ -77,7 +86,7 @@ fn clone_until_refused_n(
     held: &mut alloc::vec::Vec<Fs>,
     n: usize,
 ) -> usize {
-    let Some(h) = p.env.namespace(entry) else {
+    let Some(h) = directory(entry, p) else {
         return 0;
     };
     let mut dir = Fs::new(h);
