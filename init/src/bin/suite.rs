@@ -19793,16 +19793,20 @@ fn swap_rig_once<F: FnOnce(&SwapRig) -> Outcome>(small: bool, body: &mut Option<
     // (the deferred work of the tests before, by its events, as `av_rig_once`: a level that has not changed for a few naps may be a destruction waiting for its next slice)
     av_quiet();
     reclaim_settle();
-    // (the boot image's copy, about 8,400 frames (33 MiB), is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room,
-    // which the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room
-    // is measured, and after the deferred work above, since while the last test's pad is still being given back the machine has no room for the copy)
-    let _ = boot_image_vmo()?;
     // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
     // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
-    let until = sys::clock_get() + 20_000;
-    while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
-        rt::io::nap(2);
-    }
+    let wait_for_room = || {
+        let until = sys::clock_get() + 20_000;
+        while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+    };
+    wait_for_room();
+    // (the boot image's copy, about 8,400 frames (33 MiB), is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room,
+    // which the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room
+    // is measured, and after the wait above, since while the last test's pad is still being given back the machine has no room for the copy)
+    let _ = boot_image_vmo()?;
+    wait_for_room();
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
@@ -42431,8 +42435,8 @@ use proto::bootimg;
 use proto::launch;
 
 /// A read-only VMO of the boot image, from the kernel-side helper.
-/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about a
-/// thousand pages) for every request, so asking in every test left a dozen copies behind and
+/// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about
+/// 8,400 pages, 33 MiB) for every request, so asking in every test left a dozen copies behind and
 /// the suite ran the machine out of memory on a runner whose image was a little larger.
 /// 32-bit FNV-1a of a test's name: which slice of a run it belongs to (`scripts/os_boot_test.py` has the same function).
 fn slice_hash(name: &str) -> u64 {
@@ -73714,6 +73718,8 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
 /// pad held by the suite for the rest of the boot: every swap test after it found 6,300 pages of room, waited its three times 20 s and failed, and the job was cut at its 10
 /// minutes). Both rigs are made to fail their check of the room the pad left (`RIG_FORCE_PRECOND`), each ends in an error, and the room the machine has is what it was.
 fn a_rig_that_ends_before_its_body_gives_back_what_it_made() -> Outcome {
+    // (the swap rig keeps the boot image's copy, 33 MiB: fetched before `before` is measured, or it counts as not given back)
+    let _ = boot_image_vmo()?;
     let room = || {
         av_quiet();
         reclaim_settle();
@@ -82470,10 +82476,10 @@ extern "C" fn blocked_on_own_pager(_arg: u64, _tid: u64) -> ! {
 }
 
 /// A thread asleep in a call on its own pager costs the kernel what a thread asleep in a wait does, however many threads there are: the call gives its
-/// hart's section back before the sleep (`CallCx::park`), and that section has room for a wake of every thread of the machine. 1,500 threads asleep on an
-/// event make such a section about 20 KiB (2.5 times the bound; with 2,000 the threads took all but 2.5 MiB of the 256 MiB machine's free memory, and a
-/// slower runner's spawns ran out); 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames
-/// each.
+/// hart's section back before the sleep (`CallCx::park`). A held section is about 12.5 KiB (`THREAD_SECTION_BYTES`), 3 frames, whatever the thread count
+/// (HR1), 1.5 times the two-frame allowance; the sleepers are there so that a section that grows with the threads again would show too (at 8 bytes a
+/// thread, over 3 frames). 128 writers asleep on a page that never comes may hold no more heap than 128 more sleepers do, but for two frames each.
+/// 1,500 sleepers, not 2,000: with 2,000 the threads took all but 2.5 MiB of the 256 MiB machine's free memory, and a slower runner's spawns ran out.
 fn a_call_asleep_on_its_pager_holds_nothing_that_grows_with_the_threads() -> Outcome {
     const SLEEPERS: u64 = 1500;
     const BLOCKED: u64 = 128;
