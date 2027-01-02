@@ -137,6 +137,13 @@ def compile_test_steps(ci):
                       ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", "run: make compile-models"]]
             if len(models) != 1 or not deny or deny[0] > models[0]:
                 bad.append("ci.yml: job host must run `make compile-models` in one feature-gate step, after ci_deny_warnings.sh (OD518)")
+    # ... and at the epic gate, where `host` skips it: an unconditional step of a job of the models
+    m = re.search(r"^  models-futex-requeue:\n((?:(?:    .*|  #.*)?\n)+)", ci, re.M)
+    body = "\n".join(l for l in (m.group(1) if m else "").split("\n") if not l.lstrip().startswith("#"))
+    if not re.search(r"^      - name: .*\n        run: make compile-models$", body, re.M) or "continue-on-error" in body:
+        bad.append("ci.yml: job models-futex-requeue must run `make compile-models` with no `if:` (the epic gate, OD518)")
+    if not re.search(r"^      - run: python3 -I scripts/check_models\.py --self-test$", ci, re.M):
+        bad.append("ci.yml: `check_models.py --self-test` must run in the docs job (OD518)")
     return bad
 
 
@@ -158,6 +165,9 @@ def compile_test_self_test():
     moved = ci.replace(release, release.replace(step, "")).replace("\n  build:\n", "\n" + step + "\n  build:\n")
     assert compile_test_steps(moved), "not refused: the step in another job"
     assert compile_test_steps(ci.replace("        run: make compile-models\n", "        run: true\n")), "not refused: the model tests not checked"
+    for old in ("        run: make compile-models\n", "      - run: python3 -I scripts/check_models.py --self-test\n"):
+        head, tail = ci.rsplit(old, 1)
+        assert compile_test_steps(head + tail), f"not refused: {old.strip()} removed"
 
 
 def make_rules(makefile):

@@ -701,6 +701,9 @@ jobs:
         run: rustup toolchain install
       - name: The futex requeue negative controls under loom and shuttle, and the scheduler, hart set, port and channel controls on the host
         run: make os-models-futex-requeue
+      # The epic gate's half of the feature gate's `make compile-models` (OD518; `host` has no time for it there): the models no target runs, and warnings.
+      - name: Check the model tests under loom and shuttle without running them (the epic gate)
+        run: make compile-models
 
   # The feature gate's build: everything that is compiled for the target, built and linted but not run (the OS kernel with its user
   # programs, the home computer's kernel), and the optimised system image in a second job. No QEMU.
