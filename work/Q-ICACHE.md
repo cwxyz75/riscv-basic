@@ -8,7 +8,7 @@ refs: [DL8, OD512]
 ---
 
 **The cost.** Every fault that maps an executable page runs `fence.i` and SBI `remote_fence_i` on every other online hart (`smp::icache_sync`, INVARIANTS
-IC1): once for each faulted 16-page window, 20 to 40 times in a dynamic program's start by reading, growing with the hart count. It empties every hart's
+IC1): once for each faulted 16-page window, by reading the code 20 to 40 times in a dynamic program's start, growing with the hart count. It empties every hart's
 instruction cache. QEMU does not show it; hardware does. The fix planned (F4 of the plan for the boot-image family's lock, 2027-01-02)
 is to fence once, when the kernel has written and sealed the boot image, and not at the faults on it.
 
@@ -31,5 +31,5 @@ new address space with no fence, which that sentence does not allow, though what
 - Drop the mark, for good, when a page goes out to swap (`swap_out_page`, `swap_commit`: the boot image is an ordinary root VMO and `swappable`, and a
   swap-in is a new frame written by a device) and when the VMO gets a parent (a SNAPSHOT of it: the hidden node's pages can be swapped and come back).
 - Aim the one fence at every **started** hart, not every online one: a hart that comes online runs `fence.i` and only then says it is online, so a hart
-  doing that beside the fence could be missed.
+  doing that beside the fence could be missed (today's per-fault `smp::icache_sync` aims at online harts and has the same narrow window).
 - A fault path that takes no family lock (DL10 F1) must carry the mark in whatever it reads instead.

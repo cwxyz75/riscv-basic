@@ -140,13 +140,16 @@ fn read_into(vmo: u64, at: u64, len: u64, sink: Sink) -> Result<Reader, Why> {
     }
 }
 
-/// `len` bytes of the image from `at`, and whether it is a File ([`vmo_read_to`]).
-fn read(vmo: u64, at: u64, len: u64) -> Result<(FVec<u8>, bool), Why> {
-    let mut bytes: FVec<u8> = FVec::new();
-    bytes.try_resize(len as usize, 0)?;
-    // SAFETY: the vector's own bytes, and nothing else refers to them.
-    if unsafe { vmo_read_to(vmo, at, len, bytes.as_mut_ptr() as usize as u64)? } {
-        return Ok((bytes, false));
+/// `len` bytes of the image from `at`, and whether it is a File ([`vmo_read_to`]): `file` says so when an earlier read has found it, and no
+/// `vmo_read` is tried. A VMO is read to the end of its last page, past which its content may end (zeros); a File ends at its content.
+fn read(vmo: u64, at: u64, len: u64, file: bool) -> Result<(FVec<u8>, bool), Why> {
+    if !file {
+        let mut bytes: FVec<u8> = FVec::new();
+        bytes.try_resize(len as usize, 0)?;
+        // SAFETY: the vector's own bytes, and nothing else refers to them.
+        if unsafe { vmo_read_to(vmo, at, len, bytes.as_mut_ptr() as usize as u64)? } {
+            return Ok((bytes, false));
+        }
     }
     let sink = Sink::to_vec(len).map_err(|_| Why::NoMemory)?;
     let bytes = read_into(vmo, at, len, sink)?.take();
@@ -182,7 +185,7 @@ pub fn map_module(
         .checked_add(len)
         .ok_or(dynload::Error::Malformed("the image's extent"))?;
     let head_len = len.min(PAGE);
-    let (head, file) = read(vmo, offset, head_len)?;
+    let (head, file) = read(vmo, offset, head_len, false)?;
     let header = ehdr(&head)?;
     let bytes = header.phdr_bytes() as u64;
     let end = header
@@ -195,7 +198,7 @@ pub fn map_module(
         head.get(header.phoff as usize..end as usize)
             .ok_or(NOT_MAPPED)?
     } else {
-        far = read(vmo, offset + header.phoff, bytes)?.0;
+        far = read(vmo, offset + header.phoff, bytes, file)?.0;
         &far[..]
     };
     let layout = layout(phdrs, len)?;
@@ -294,7 +297,7 @@ fn fill_module(
                 if unread {
                     // SAFETY: inside the piece mapped writable just above (`layout` keeps `lead + len` within its pages), which nothing else knows of yet.
                     if !unsafe { vmo_read_to(vmo, offset + from, len, addr + lead)? } {
-                        return Err(NOT_MAPPED);
+                        return Err(refused("reading an image", Status::WrongType.code()));
                     }
                 }
                 if !piece.write {
