@@ -24,7 +24,7 @@ Nothing here was booted or measured by me. Take counts per dynamic spawn below a
 
 - `debug_stat` 248 counts takes **found held** (`FamCell::lock` in `kernel/src/vmofam.rs`: `try_lock` fails, `spins` += 1), not takes. It varies with host load (6,070 vs 8,002 in two runs), so it is a poor acceptance figure.
 - The lock is a plain `klock::Spin`, class `VMO` (lock order row 14), one per family. A family is a VMO plus everything `vmo_create_child` made from it.
-- The boot image is one VMO, so one family holds: every boot-image program's text, `lib/libos.so`, every `ProgramImage` child (OD522), every loader-service child (OD523), and memfsd's per-file children. That is every program in the system.
+- The boot image is one VMO, so one family holds: every boot-image program's text, `lib/libos.so`, every `ProgramImage` child (OD527), every loader-service child (OD528), and memfsd's per-file children. That is every program in the system.
 - The lock census's allow-list does not cover class `VMO` (`scripts/lock_census.py`, `COVERED`), because it counts as per-instance. That is how a de facto single-instance lock on a fault path passes review.
 
 ## Where the takes come from (dynamic start, by reading)

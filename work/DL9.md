@@ -39,4 +39,4 @@ it does not know about". It is what makes `libos.so` the program-facing boundary
 DL9 is in the epic **`dynamic`** with DL8; DL0 (the `dynlink` umbrella) still needs both. Slice 9B (the sharing measurement) needs only DL1; 9A (the
 protocol-change test) needs 8D (`work/DL8.md`).
 
-**9A built (OD529).** The test is `a_stored_program_survives_a_changed_file_protocol`.
+**9A built (OD534).** The test is `a_stored_program_survives_a_changed_file_protocol`.

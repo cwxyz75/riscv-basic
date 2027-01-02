@@ -8,7 +8,7 @@ complexity: H
 change_risk: M
 epic: libc-falloc
 blocked_by: []
-refs: [OD422, DL8]
+refs: [OD422, OD522, OD523, OD524, OD525, OD526, DL8]
 ---
 
 **Purpose.** The C library (`libc/`, which is inside `libos.so`) and `cfmt`, `fdtable`, `fdbundle`, `mapcore`, `pathres`, `pregex`,
@@ -19,8 +19,9 @@ epic converts them, about 400 sites, and enforces it by structure (the OD422 mec
 refused, as an epic to go after `dynamic`. It answers D43 (on `epic/dynlink` and `epic/dynamic`, not yet on `main` when this was
 filed) with its second answer: convert. Close D43 once `main` has it (LF8 at the latest).
 
-**Open questions:** Q-LF1 (a fallible shared pointer), Q-LF2 (the heap hook shipped), Q-LF3 (startup may abort), Q-LF4 (before the
-freeze). The plan's recommendations are not yet the owner's answers.
+**Decided.** The epic runs before the freeze, all of it (OD522). The heap hook is in a test build of `libos.so` only (OD523). No release
+build of `libos.so` holds a strictly-test hidden symbol (OD524, LF9). libc may have a reference counted shared pointer (OD525) and may
+abort during startup (OD526). No question is open.
 
 **When.** Cut `epic/libc-falloc` when `dynamic` is in `main`: everything that edits `libc/src` waits for it (the items are blocked
 by DL8). The epic that closes DL8 has to drop DL8 from their `blocked_by`.
@@ -29,20 +30,21 @@ by DL8). The epic that closes DL8 has to drop DL8 from their `blocked_by`.
 
 | Ticket | Slice | What | Blocked by |
 |---|---|---|---|
-| LF1 | A | The checks: sweep, heap hook, enforcement root, not-yet list | DL8, Q-LF2 |
-| LF2 | B | The shared pointer and the `Arc` swap | LF1, DL8, Q-LF1 |
+| LF1 | A | The checks: test build, heap hook, sweep, enforcement root, not-yet list | DL8 |
+| LF2 | B | The shared pointer and the `Arc` swap | LF1, DL8 |
 | LF3 | C | `cfmt` without a heap | LF1, DL8 |
 | LF4 | D | The other nine crates | LF1, DL8 |
 | LF5 | E | Descriptors and files | LF2, LF4, DL8 |
 | LF6 | F | Processes (Fable review, own PR) | LF2, LF4, DL8 |
 | LF7 | G | poll, sockets, AF_UNIX | LF2, LF4, DL8 |
-| LF8 | H | Closing | LF1-LF7, DL8, Q-LF3 |
+| LF8 | H | Closing | LF1-LF7, LF9, DL8 |
+| LF9 | - | Strictly-test hidden symbols out of the release `libos.so`, into the test build | LF1, LF5, LF6, LF7, DL8 |
 
-**Order.** LF1; then LF2, LF3 and LF4 together; then LF5, LF6 and LF7; then LF8. At most three engineers; about six PRs (LF1; LF2;
-LF3 with LF4 if they finish together; LF5 with LF7; LF6; LF8).
+**Order.** LF1; then LF2, LF3 and LF4 together; then LF5, LF6 and LF7; then LF9; then LF8. At most three engineers; about seven PRs (LF1; LF2;
+LF3 with LF4 if they finish together; LF5 with LF7; LF6; LF9; LF8).
 
-**The `os` crate.** Nothing is required. One recommended change (see Q-LF4): `Dir::next_entry` returns `Result<Option<DirEntry>>`
-before `LIBOS_1` is released.
+**The `os` crate.** Nothing is required. One recommended change, in LF5: `Dir::next_entry` returns
+`Result<Option<DirEntry>>` before `LIBOS_1` is released.
 
-**Done when** both not-yet lists are empty and removed, the dependency check passes strictly with `oslibc` as a root, `ctest oom`
+**Done when** both not-yet lists are empty and removed, the dependency check passes strictly with `oslibc` as a root, `oomsweep`
 passes with an empty list, and the port oracles of LF8 match the host.

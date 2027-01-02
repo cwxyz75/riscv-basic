@@ -74118,6 +74118,10 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
 /// paid by it, is 38.
 const OWNER_NOISE_PAGES: u64 = 8;
 
+/// The file server is a program with a heap of its own, which grows by a chunk (`heapcore::CHUNK_PAGES`) where its records of a second instance no longer
+/// fit what it has: allowed once, between the first start and the second, and never again (a copy paid a start would show from the second on).
+const SERVER_HEAP_CHUNK_PAGES: u64 = 64;
+
 /// The instances of each program that [`n_instances_share_their_images`] has alive at once.
 const SHARERS: usize = 20;
 
@@ -74358,7 +74362,8 @@ fn n_instances_share_their_images() -> Outcome {
             "a start takes of the machine what its job is charged: {beside:?} beside it"
         );
         ensure!(
-            seen.owner[SHARERS - 1] <= seen.owner[0] + OWNER_NOISE_PAGES,
+            seen.owner[1] <= seen.owner[0] + SERVER_HEAP_CHUNK_PAGES + OWNER_NOISE_PAGES
+                && seen.owner[SHARERS - 1] <= seen.owner[1] + OWNER_NOISE_PAGES,
             "the owner of the program's file is charged no more after the first: {:?}",
             seen.owner
         );

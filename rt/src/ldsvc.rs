@@ -59,7 +59,7 @@ fn close_all(handles: &[u64]) {
 }
 
 /// A new channel of the service on `ch`, for a program this process starts: made by the asker, charged to `job` (the program's; 0: this process's), so that
-/// the service's table has nothing to give away (OD523).
+/// the service's table has nothing to give away (OD528).
 pub fn clone_of(ch: u64, job: u64) -> Result<u64, i32> {
     let c = sys::channel_create_in(job);
     if c.status != 0 {
