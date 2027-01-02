@@ -679,7 +679,9 @@ fn main() {
             println!("cargo:rustc-cfg=have_sqlite");
         }
     } else {
-        println!("cargo:warning=no RISC-V C compiler found (set CC_RISCV): there are no C programs");
+        println!(
+            "cargo:warning=no RISC-V C compiler found (set CC_RISCV): there are no C programs"
+        );
     }
     let cports = profile_dir().join("cports");
     std::fs::create_dir_all(&cports).expect("make cports/");

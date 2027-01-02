@@ -61,3 +61,7 @@ DL0 still needs both: the `dynlink` umbrella closes only with DL8 and DL9.
 **2027-01-02, 8C built (OD527).** `clockd` is dynamic under `LIBOS_SYSTEM` (six names, `rtcore`); the contract is LIBOS-ABI "The system set". Left for
 8E: the other daemons, `sh`, `ping`, `netinfo` (`check_pie.SYSTEM_PROGRAMS` and each one's `required-features = ["system"]`), netd's heap fault hook
 (`rt::heap::fault_refuse`, a `LIBOS_PRIVATE` name), and `sh`'s C start beside its `rt` clients.
+
+**2027-01-02, 8D built (OD528).** Every program is dynamic but the ones `scripts/static_programs.txt` lists; `bin/lua-dyn`, `bin/sqlite3-dyn` and
+`bin/oshello-dyn` are `bin/lua`, `bin/sqlite3` and `bin/oshello`. Figures are in 8D's pull request: RAM after boot and the image fell; the spawn time,
+what a live child costs and the boot image family's lock waits rose.
