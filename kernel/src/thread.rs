@@ -3000,6 +3000,17 @@ pub fn timer_call_done() {
     irq::off(note_resched);
 }
 
+/// The timers of `hart` were re-keyed by another call (`clock_set`, CLK1): it must arm its hardware timer again.
+pub fn timers_changed_on(hart_ix: usize) {
+    irq::off(|| {
+        if hart_ix == hart() {
+            note_resched();
+        } else if crate::smp::is_online(hart_ix) {
+            crate::smp::send_ipi(hart_ix, crate::percpu::IPI_RESCHED);
+        }
+    });
+}
+
 /// What the timer calls need to know about their caller (OF1): the clock, the hart the timer will be homed on and the calling thread's timer slack. Only
 /// `timer_create`, `timer_set` and `timer_take` look at it, so every other call gets the empty environment and pays nothing (no clock read, no record lookup).
 pub fn timer_env(call: usize) -> kcore::timer::Env {

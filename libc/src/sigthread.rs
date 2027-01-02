@@ -10,7 +10,7 @@
 //! **A delivery needs no kernel memory** (WN8): the save area, the handle and the binding that reports the thread's stop are made with the thread
 //! (or when this thread starts), and what the watchdog and a handler's return ask of it is said with a word in the area and `object_signal`.
 //!
-//! Its timers' and the wall clock's work is `ptimer`'s and `sig::stepped`; a `SIGEV_THREAD` expiry only wakes the notifier, a thread of the
+//! Its timers' work is `ptimer`'s and the wall clock's `sig::stepped`; a `SIGEV_THREAD` expiry only wakes the notifier, a thread of the
 //! library's that makes the program's thread.
 //!
 //! It takes no lock but the action table's and uses no heap. It blocks every signal. A thread is stopped only at its return to user code
@@ -55,7 +55,7 @@ const OP_REFUSE: u64 = 5;
 static REFUSING: AtomicU32 = AtomicU32::new(0);
 /// The clock page's generation when the signal thread started, or at the last step it acted on.
 static STEPPED: AtomicU64 = AtomicU64::new(0);
-/// The key of the wall clock's step event (an area's address has bit 62 clear, and a timer's key has bit 63).
+/// The key of the clock object (its `STEPPED` signal) (an area's address has bit 62 clear, and a timer's key has bit 63).
 const KEY_STEP: u64 = 1 << 62;
 /// On the watchdog's port: the signal thread stopped.
 const KEY_CRASH: u64 = 1;
@@ -297,14 +297,14 @@ fn start() -> Result<(), c_int> {
     {
         return failed(mem);
     }
-    // (the wall clock's steps: what is armed or asleep for a wall-clock time is turned again)
-    let step = crate::wallclock::step_event();
+    // (the wall clock's steps: what is asleep until a wall-clock time is turned again. What is armed on the clock object, the kernel turns)
+    let step = crate::wallclock::clock();
     STEPPED.store(crate::wallclock::params().generation, Ordering::Relaxed);
     if step != 0
         && sys::port_bind_flags(
             port,
             step,
-            proto::clock::STEP_SIGNAL,
+            rt::abi::signals::STEPPED,
             KEY_STEP,
             rt::abi::port_flags::EDGE,
         )
@@ -823,7 +823,7 @@ extern "C" fn main(_arg: usize, _tid: usize) -> ! {
             } else if p.key & crate::ptimer::KEY_TIMER != 0 {
                 crate::ptimer::reported(p.key);
             } else if p.key == KEY_STEP {
-                // (the event stays signalled from the last step, so binding it says one that may be long past: only a new generation of
+                // (the clock stays signalled from the last step, so binding it says one that may be long past: only a new generation of
                 // the clock page is a step, or the start of this thread would end a wait that nothing should)
                 let now = crate::wallclock::params().generation;
                 if STEPPED.swap(now, Ordering::Relaxed) != now {

@@ -22,6 +22,13 @@
 //! timer that exists ([`Queues::reserve_one`], the one call that can say NO_MEMORY, made when the timer is made), so set, cancel, take, expiry, a move
 //! and destroy allocate nothing, and no stale entry is ever left behind: destroy takes the entry out.
 //!
+//! **Wall-clock timers (D41, CLK1).** A timer armed on a clock object (`CLOCK_WALL`) keeps the **wall** deadline and period and the clock's name
+//! ([`ClockRef`]: no reference to the object), and its entry's key is the monotonic time the clock's setting gives for that deadline. The setting is read
+//! from the clock's cell (`kcore::wallclock`, no lock) **inside the `TIMERQ` hold** that writes the key, and kept beside the deadline: when the clock
+//! object ends the timer goes on by the last one it read. `clock_set` publishes the new setting and then turns every timer on the clock, a slice of one
+//! hart's entries at a time ([`Queues::wall_slice`], [`Timer::turn`]): an entry queued after that hart's slice was queued with the new setting, and one
+//! queued before it is found by the slice. Whether the time has come is decided again under the timer's `OBJ`, from the cell ([`Timer::raise`]).
+//!
 //! **CPU-clock timers (OF2)** have no wall-clock key (their entry's key is [`NEVER`]): the scheduler's alarm finds them through the CPU list
 //! ([`CpuTimers`]), records that mirror each one's subject, deadline and generation, in [`CPU_BUCKETS`] buckets by subject, each under its own `CPUTIMERS`. **There is
 //! no count of them** (KLIM2, OD407): each timer pays for its three places in its bucket as kernel bytes of its job from its creation ([`record_bytes`]), and a
@@ -37,6 +44,7 @@ pub use crate::cpuclock::{ClockTag, CpuSource, Subject};
 use crate::fmap::{self, FMap, NoMem};
 use crate::object::ObjId;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering};
+use crate::wallclock::{ClockChunk, ClockRef, Setting};
 use abi::status::Status;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -51,6 +59,8 @@ pub const NEVER: u64 = u64::MAX;
 pub const BATCH: usize = 16;
 /// The entry of "no entry".
 const NO_ENT: u32 = u32::MAX;
+/// The most entries one [`Queues::wall_slice`] looks at in one `TIMERQ` hold (KW1); it also stops when its batch is full.
+pub const WALL_SCAN: u32 = 64;
 
 /// What the other harts and the tick may read about a hart's timers **without a lock**: the soft expiry of the first timer in its heap (the tick asks "is
 /// anything due?" with one load) and its hard expiry (what `program_timer` arms the hardware for). Both are [`NEVER`] when nothing waits. Written under
@@ -121,6 +131,32 @@ pub struct Timer {
     /// The arming's generation: bumped by every change to the arming (set, cancel, take), and written into the entry, so a pop of an older arming
     /// raises nothing.
     gen: u64,
+    /// What a timer armed on a clock object keeps beside its wall deadline (`clock` is `CLOCK_WALL`).
+    wall: Option<Wall>,
+}
+
+/// A timer's arming on a clock object (CLK1).
+#[derive(Clone, Copy, Debug)]
+struct Wall {
+    clock: ClockRef,
+    /// The clock's setting as this timer last read it: what its key was worked out from.
+    setting: Setting,
+    /// `CANCEL_ON_SET`: a step is told to the next taker.
+    cancel_on_set: bool,
+    /// The clock's count of steps this timer has answered for.
+    seen: u64,
+    /// A step waits to be taken: the signal is up for it.
+    cancel_due: bool,
+}
+
+/// What an entry of a hart's queue says of its timer, worked out inside the `TIMERQ` hold that writes it.
+#[derive(Clone, Copy)]
+struct Keys {
+    gen: u64,
+    soft: u64,
+    hard: u64,
+    /// The clock the timer is armed on ([`ClockRef::word`]; 0: none).
+    wall: u64,
 }
 
 impl Timer {
@@ -137,15 +173,29 @@ impl Timer {
             hart: u32::try_from(hart).unwrap_or(0),
             ent: NO_ENT,
             gen: 0,
+            wall: None,
+        }
+    }
+
+    /// The monotonic time at which the deadline passes, by the setting this timer last read (a wall deadline stays the deadline; only this is converted,
+    /// always from it, so nothing is converted twice).
+    fn due_mono(&self) -> u64 {
+        match self.wall {
+            Some(w) => w
+                .setting
+                .params
+                .mono_of(self.deadline)
+                .min(NEVER.saturating_sub(1)),
+            None => self.deadline,
         }
     }
 
     /// The hard expiry that orders the heap: [`NEVER`] for a timer that is not waiting for its deadline (a timer on a CPU clock has no wall-clock expiry:
     /// the scheduler's alarm finds it, `TimerSet::expire_cpu`).
     fn key(&self) -> u64 {
-        if self.armed && !self.pending && self.clock == abi::timer::CLOCK_MONOTONIC {
+        if self.armed && !self.pending && !self.on_cpu_clock() {
             // (no maximum on a slack, T363: the sum saturates, and stays below `NEVER`, which means "not waiting": a deadline is below it, since `NEVER` disarms)
-            self.deadline
+            self.due_mono()
                 .saturating_add(self.slack)
                 .min(NEVER.saturating_sub(1))
         } else {
@@ -158,7 +208,28 @@ impl Timer {
         if self.key() == NEVER {
             NEVER
         } else {
-            self.deadline
+            self.due_mono()
+        }
+    }
+
+    /// The entry's words, reading the clock's setting first. Called **inside the `TIMERQ` hold** that writes them. A step the timer has not answered,
+    /// on a timer set with `CANCEL_ON_SET`, raises its signal here.
+    fn keys(&mut self, qs: &Queues) -> Keys {
+        if let Some(w) = self.wall.as_mut() {
+            if let Some(now) = qs.clock_read(w.clock) {
+                if now.version >= w.setting.version {
+                    w.setting = now;
+                }
+            }
+            if w.cancel_on_set && w.setting.params.generation != w.seen {
+                w.cancel_due = true;
+            }
+        }
+        Keys {
+            gen: self.gen,
+            soft: self.soft(),
+            hard: self.key(),
+            wall: self.wall.map_or(0, |w| w.clock.word()),
         }
     }
 
@@ -182,9 +253,24 @@ impl Timer {
         }
     }
 
-    /// Is the signal up (an expiry seen and not taken)? What the object's signal word shows.
+    /// Is the signal up (an expiry seen and not taken, or a step not taken)? What the object's signal word shows.
     pub fn signaled(&self) -> bool {
-        self.pending
+        self.pending || self.cancel_due()
+    }
+
+    /// A step waits for the next taker (`CANCEL_ON_SET`). A change that raises it asserts the signal, up or not.
+    pub fn cancel_due(&self) -> bool {
+        self.wall.is_some_and(|w| w.cancel_due)
+    }
+
+    /// The timer's own time at monotonic time `mono`, if it is armed on a clock object.
+    pub fn wall_time(&self, mono: u64) -> Option<u64> {
+        self.wall.map(|w| w.setting.params.wall(mono))
+    }
+
+    /// The clock the timer is armed on.
+    pub fn clock_ref(&self) -> Option<ClockRef> {
+        self.wall.map(|w| w.clock)
     }
 
     /// The hart whose queue holds the timer.
@@ -211,7 +297,12 @@ impl Timer {
 
     /// The timer's entry, made when its object is (under its `OBJ`, then its home hart's `TIMERQ`): room was reserved by [`Queues::reserve_one`].
     pub fn enter(&mut self, qs: &Queues, obj: ObjId) {
-        let (h, e) = qs.enter(self.hart(), obj, self.gen, NEVER, NEVER);
+        let (h, e) = qs.enter(self.hart(), obj, || Keys {
+            gen: self.gen,
+            soft: NEVER,
+            hard: NEVER,
+            wall: 0,
+        });
         self.hart = h as u32;
         self.ent = e;
     }
@@ -223,18 +314,12 @@ impl Timer {
         let to = hart.map_or(self.hart(), |h| qs.ix(h));
         if to != self.hart() {
             qs.leave(self.hart(), self.ent, obj);
-            let (h, e) = qs.enter(to, obj, self.gen, self.soft(), self.key());
+            let (h, e) = qs.enter(to, obj, || self.keys(qs));
             self.hart = h as u32;
             self.ent = e;
         } else {
-            qs.rekey(
-                self.hart(),
-                self.ent,
-                obj,
-                self.gen,
-                self.soft(),
-                self.key(),
-            );
+            let (hart, ent) = (self.hart(), self.ent);
+            qs.rekey(hart, ent, obj, || self.keys(qs));
         }
     }
 
@@ -242,7 +327,8 @@ impl Timer {
     /// are armed on `hart` (a deadline at or before `now` fires at once). Returns whether the signal changed (it was up and is down, or it is up now). The
     /// caller takes the timer out of the CPU list (`TimerSet::cpu_sync`).
     pub fn set(&mut self, qs: &Queues, obj: ObjId, hart: usize, now: u64, spec: Spec) -> bool {
-        let before = self.pending;
+        let before = self.signaled();
+        self.wall = None;
         self.clock = spec.clock;
         self.subject = Subject::None;
         self.deadline = spec.deadline;
@@ -260,9 +346,109 @@ impl Timer {
         before || due
     }
 
+    /// `timer_set` on a clock object (CLK1), at monotonic time `mono`: as [`Timer::set`], with `deadline` and `period` wall times on `clock`. Returns
+    /// whether the signal changed, and **the cancelled answer**: the timer was set with `CANCEL_ON_SET`, its clock has stepped, nobody has taken that,
+    /// and this set has the flag too.
+    #[allow(clippy::too_many_arguments)] // INVARIANT: one call's arguments
+    pub fn set_wall(
+        &mut self,
+        qs: &Queues,
+        obj: ObjId,
+        hart: usize,
+        mono: u64,
+        spec: Spec,
+        clock: ClockRef,
+        last: Setting,
+        cancel_on_set: bool,
+    ) -> (bool, bool) {
+        let before = self.signaled();
+        let cancelled = cancel_on_set && self.step_unanswered(qs);
+        // (the clock object may end under the call, retiring its cell: then it says what it last said when the caller looked, `last`)
+        let setting = qs.clock_read(clock).unwrap_or(last);
+        self.clock = abi::timer::CLOCK_WALL;
+        self.subject = Subject::None;
+        self.deadline = spec.deadline;
+        self.period = spec.period;
+        if let Some(sl) = spec.slack {
+            self.slack = sl;
+        }
+        self.armed = spec.deadline != NEVER;
+        self.pending = false;
+        self.wall = Some(Wall {
+            clock,
+            setting,
+            cancel_on_set,
+            seen: setting.params.generation,
+            cancel_due: false,
+        });
+        if self.armed && self.deadline <= setting.params.wall(mono) {
+            self.fire();
+        }
+        let fired = self.pending;
+        self.place(qs, obj, Some(hart));
+        (before || fired || self.cancel_due(), cancelled)
+    }
+
+    /// Has the clock stepped since this `CANCEL_ON_SET` timer last answered for it?
+    fn step_unanswered(&self, qs: &Queues) -> bool {
+        self.wall.is_some_and(|w| {
+            let now = qs.clock_read(w.clock).unwrap_or(w.setting);
+            w.cancel_on_set && now.params.generation != w.seen
+        })
+    }
+
+    /// `timer_take`'s cancelled answer: if the clock of a `CANCEL_ON_SET` timer has stepped since it last answered, it answers now (once, for every step
+    /// so far), the timer stays set and an untaken expiry stays. Whether it did.
+    pub fn take_cancelled(&mut self, qs: &Queues, obj: ObjId) -> bool {
+        if !self.step_unanswered(qs) {
+            return false;
+        }
+        if let Some(w) = self.wall.as_mut() {
+            w.seen = qs
+                .clock_read(w.clock)
+                .unwrap_or(w.setting)
+                .params
+                .generation;
+            w.cancel_due = false;
+        }
+        self.place(qs, obj, None);
+        true
+    }
+
+    /// `clock_set`'s change of one timer of clock `at`, at monotonic time `mono`, under its `OBJ`: keyed by the new setting, fired at once if its wall
+    /// time has passed, its signal raised for a step it is to be told of. Returns whether its signal was asserted. A timer no longer on the clock is left.
+    pub fn turn(
+        &mut self,
+        qs: &Queues,
+        obj: ObjId,
+        at: ClockRef,
+        published: Setting,
+        mono: u64,
+    ) -> bool {
+        if self.clock_ref() != Some(at) {
+            return false;
+        }
+        let told = self.cancel_due();
+        // (what this `clock_set` published: kept if the clock object has ended and its cell reads nothing; a later publish is newer and stays)
+        if let Some(w) = self.wall.as_mut() {
+            if published.version >= w.setting.version {
+                w.setting = published;
+            }
+        }
+        self.place(qs, obj, None);
+        let mut up = !told && self.cancel_due();
+        if self.armed && !self.pending && self.due_mono() <= mono {
+            self.fire();
+            self.place(qs, obj, None);
+            up = true;
+        }
+        up
+    }
+
     /// `timer_cancel`: disarm, clear the signal and the count. Returns whether the signal changed.
     pub fn cancel(&mut self, qs: &Queues, obj: ObjId) -> bool {
-        let was = self.pending;
+        let was = self.signaled();
+        self.wall = None;
         self.armed = false;
         self.pending = false;
         self.place(qs, obj, None);
@@ -300,10 +486,19 @@ impl Timer {
         if gen != self.gen || self.key() == NEVER {
             return false;
         }
-        if self.deadline > now {
-            // (not possible for an entry popped at `now` with this generation; should it be, the entry is put back, keyed as the timer is)
+        // (a wall timer: asked of the clock as it is now, which a `clock_set` that has not reached this timer yet may have changed)
+        let early = match self.wall {
+            Some(w) => {
+                let set = qs.clock_read(w.clock).unwrap_or(w.setting);
+                set.params.wall(now) < self.deadline
+            }
+            None => self.deadline > now,
+        };
+        if early {
+            // (a monotonic timer: not possible for an entry popped at `now` with this generation; should it be, the entry is put back, keyed as the timer is)
+            let told = self.cancel_due();
             self.place(qs, obj, None);
-            return false;
+            return !told && self.cancel_due();
         }
         self.fire();
         // (the pop keyed the entry NEVER, which is what the timer's key is now: nothing to re-key)
@@ -323,7 +518,8 @@ impl Timer {
     /// `timer_set` on a CPU clock with the plan `TimerSet::cpu_plan` made: replace whatever the timer was doing, in one step; a deadline reached (or a subject
     /// gone) fires in the call. Returns whether the signal changed. The caller puts the timer in the CPU list after it (`TimerSet::cpu_sync`).
     pub fn set_cpu(&mut self, qs: &Queues, obj: ObjId, spec: Spec, plan: CpuPlan) -> bool {
-        let before = self.pending;
+        let before = self.signaled();
+        self.wall = None;
         self.clock = spec.clock;
         self.subject = plan.sub;
         self.deadline = spec.deadline;
@@ -374,12 +570,15 @@ impl Timer {
 
     /// Is the timer set on a CPU clock (OF2: armed or not; its going is then the registry's, which keeps the CPU list, OSP5)?
     pub fn on_cpu_clock(&self) -> bool {
-        self.clock != abi::timer::CLOCK_MONOTONIC
+        matches!(
+            self.clock,
+            abi::timer::CLOCK_THREAD_CPU | abi::timer::CLOCK_PROCESS_CPU
+        )
     }
 
     /// What the CPU list keeps of the timer: `Some` while it is armed on a CPU clock.
     pub fn cpu_wait(&self) -> Option<CpuWait> {
-        (self.clock != abi::timer::CLOCK_MONOTONIC && self.armed).then_some(CpuWait {
+        (self.on_cpu_clock() && self.armed).then_some(CpuWait {
             subject: self.subject,
             gen: self.gen,
             wait: if self.pending { NEVER } else { self.deadline },
@@ -458,6 +657,8 @@ struct Ent {
     hard: u64,
     pos: u32,
     next_free: u32,
+    /// The clock of a wall timer ([`ClockRef::word`]; 0: none): what `clock_set` looks for.
+    wall: u64,
 }
 
 impl Ent {
@@ -469,6 +670,7 @@ impl Ent {
         hard: NEVER,
         pos: 0,
         next_free: NO_ENT,
+        wall: 0,
     };
 }
 
@@ -583,7 +785,7 @@ impl HartQueue {
     }
 
     /// A new entry, in the heap (room was reserved). Its index.
-    fn enter(&mut self, obj: ObjId, gen: u64, soft: u64, hard: u64) -> u32 {
+    fn enter(&mut self, obj: ObjId, k: Keys) -> u32 {
         let i = if self.free_head != NO_ENT {
             let i = self.free_head;
             self.free_head = self.ents.get(i as usize).map_or(NO_ENT, |e| e.next_free);
@@ -603,11 +805,12 @@ impl HartQueue {
             *e = Ent {
                 live: true,
                 obj: Some(obj),
-                gen,
-                soft,
-                hard,
+                gen: k.gen,
+                soft: k.soft,
+                hard: k.hard,
                 pos: u32::try_from(pos).unwrap_or(u32::MAX),
                 next_free: NO_ENT,
+                wall: k.wall,
             };
         }
         self.heap.try_push(i).reserved();
@@ -646,14 +849,15 @@ impl HartQueue {
         Some(e)
     }
 
-    fn rekey(&mut self, i: u32, obj: ObjId, gen: u64, soft: u64, hard: u64) {
+    fn rekey(&mut self, i: u32, obj: ObjId, k: Keys) {
         if self.own(i, obj).is_none() {
             return;
         }
         if let Some(e) = self.ents.get_mut(i as usize) {
-            e.gen = gen;
-            e.soft = soft;
-            e.hard = hard;
+            e.gen = k.gen;
+            e.soft = k.soft;
+            e.hard = k.hard;
+            e.wall = k.wall;
         }
         self.resift(i);
     }
@@ -767,6 +971,12 @@ pub trait QueueLocks: Send + Sync {
     fn harts(&self) -> usize;
     /// Run `f` with hart `hart`'s queue locked.
     fn with(&self, hart: usize, f: &mut dyn FnMut(&mut HartQueue));
+    /// The length of the directory of the clocks' chunks (`wallclock::chunks_for` the live-objects backstop).
+    fn clock_chunks(&self) -> usize;
+    /// Chunk `i` of the clocks' cells (`i < clock_chunks()`), if it has been made. Read with no lock.
+    fn clock_chunk(&self, i: usize) -> Option<&ClockChunk>;
+    /// Chunk `i`, made now if it was not (`None`: no memory). Once made it stays where it is for as long as the queues live.
+    fn clock_chunk_or_make(&self, i: usize) -> Option<&ClockChunk>;
 }
 
 /// The timers' queues, one per hart, each under its own `TIMERQ`, and the hints the tick reads without a lock. Shared (an `Arc`): the registry holds one
@@ -776,6 +986,9 @@ pub struct Queues {
     hints: Hints,
     /// Timers that exist or are being made: every hart keeps room for an entry of each (`reserve_one`, `uncount`).
     counted: AtomicUsize,
+    /// Where `clock_new` starts looking: no chunk below it has a free cell. The chunk in the low half; the high half counts the cells retired, so a
+    /// search that raced one does not move the mark past it.
+    clock_low: AtomicU64,
 }
 
 impl Queues {
@@ -786,6 +999,7 @@ impl Queues {
             locks,
             hints: Hints::new(harts),
             counted: AtomicUsize::new(0),
+            clock_low: AtomicU64::new(0),
         }
     }
 
@@ -859,24 +1073,130 @@ impl Queues {
         debug_assert!(was > 0, "a timer uncounted that was not counted");
     }
 
-    /// A new entry of `obj` on `hart`: the hart it went to and its index.
-    fn enter(&self, hart: usize, obj: ObjId, gen: u64, soft: u64, hard: u64) -> (usize, u32) {
+    /// A new entry of `obj` on `hart`, its words worked out under that hart's `TIMERQ`: the hart it went to and its index.
+    fn enter(&self, hart: usize, obj: ObjId, keys: impl FnOnce() -> Keys) -> (usize, u32) {
         let h = self.ix(hart);
-        let e = self
-            .on(h, |q| q.enter(obj, gen, soft, hard))
-            .unwrap_or(NO_ENT);
+        let e = self.on(h, |q| q.enter(obj, keys())).unwrap_or(NO_ENT);
         (h, e)
     }
 
     /// `obj`'s entry `ent` on `hart` leaves its queue; what it held.
-    fn leave(&self, hart: usize, ent: u32, obj: ObjId) -> Option<(u64, u64, u64)> {
+    fn leave(&self, hart: usize, ent: u32, obj: ObjId) -> Option<Keys> {
         self.on(hart, |q| q.leave(ent, obj))
             .flatten()
-            .map(|e| (e.gen, e.soft, e.hard))
+            .map(|e| Keys {
+                gen: e.gen,
+                soft: e.soft,
+                hard: e.hard,
+                wall: e.wall,
+            })
     }
 
-    fn rekey(&self, hart: usize, ent: u32, obj: ObjId, gen: u64, soft: u64, hard: u64) {
-        self.on(hart, |q| q.rekey(ent, obj, gen, soft, hard));
+    fn rekey(&self, hart: usize, ent: u32, obj: ObjId, keys: impl FnOnce() -> Keys) {
+        self.on(hart, |q| q.rekey(ent, obj, keys()));
+    }
+
+    /// A new clock's cell, its setting 0 (no lock; NO_MEMORY when a chunk cannot be made, or every cell of every chunk has an owner).
+    pub fn clock_new(&self) -> Result<ClockRef, Status> {
+        // (each turn returns, moves the mark up, or saw another move it. A retire brings the mark down to its chunk, so a search can walk the full chunks
+        // above that one again: a load or two for each 64 live clocks, at most)
+        loop {
+            let low = self.clock_low.load(Ordering::Acquire);
+            let c = low as u32 as usize;
+            if c >= self.locks.clock_chunks() {
+                return Err(Status::NoMemory);
+            }
+            let chunk = self.locks.clock_chunk_or_make(c).ok_or(Status::NoMemory)?;
+            if let Some(at) = chunk.take(c) {
+                return Ok(at);
+            }
+            // (refused if a cell was retired or another searcher moved the mark since it was read: look again)
+            let _ = self.clock_low.compare_exchange(
+                low,
+                low.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// The chunks of clocks' cells made so far (the tests' look).
+    #[doc(hidden)]
+    pub fn clock_chunks_made(&self) -> usize {
+        (0..self.locks.clock_chunks())
+            .filter(|&c| self.locks.clock_chunk(c).is_some())
+            .count()
+    }
+
+    /// The clock object of `at` has ended.
+    pub fn clock_retire(&self, at: ClockRef) {
+        if let Some(chunk) = self.locks.clock_chunk(ClockChunk::index_of(at)) {
+            chunk.retire(at);
+            let c = ClockChunk::index_of(at) as u64;
+            let mut low = self.clock_low.load(Ordering::Acquire);
+            loop {
+                let count = (low >> 32).wrapping_add(1);
+                let new = (count << 32) | c.min(low & u64::from(u32::MAX));
+                match self
+                    .clock_low
+                    .compare_exchange(low, new, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    Err(now) => low = now,
+                }
+            }
+        }
+    }
+
+    /// The setting of clock `at`, with no lock (`None`: its object has ended).
+    pub fn clock_read(&self, at: ClockRef) -> Option<Setting> {
+        self.locks.clock_chunk(ClockChunk::index_of(at))?.read(at)
+    }
+
+    /// Publish a new setting of clock `at`; the caller holds the clock object's `OBJ` (the one writer).
+    pub fn clock_publish(
+        &self,
+        at: ClockRef,
+        offset: i64,
+        ppb: i64,
+        step: bool,
+    ) -> Option<Setting> {
+        self.locks
+            .clock_chunk(ClockChunk::index_of(at))?
+            .publish(at, offset, ppb, step)
+    }
+
+    /// One slice of `clock_set`'s walk of hart `hart`'s entries, in one hold of its `TIMERQ`: from `cursor`, up to [`WALL_SCAN`] entries, the timers
+    /// armed on clock `at` named in `out` (a full `out` ends the slice early). The walk of a hart ends at `end`, the entries there were at its first
+    /// slice (`None` before it): one made after that was keyed with the new setting. How many were named, and whether the hart is done.
+    pub fn wall_slice(
+        &self,
+        hart: usize,
+        at: ClockRef,
+        cursor: &mut u32,
+        end: &mut Option<u32>,
+        out: &mut [Option<ObjId>],
+    ) -> (usize, bool) {
+        let mut n = 0usize;
+        let done = self.on(hart, |q| {
+            let len = u32::try_from(q.ents.len()).unwrap_or(NO_ENT);
+            let stop = *end.get_or_insert(len);
+            let mut looked = 0;
+            while *cursor < stop && looked < WALL_SCAN && n < out.len() {
+                if let Some(e) = q.ents.get(*cursor as usize) {
+                    if e.live && e.wall == at.word() {
+                        if let (Some(o), Some(slot)) = (e.obj, out.get_mut(n)) {
+                            *slot = Some(o);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                }
+                *cursor = cursor.saturating_add(1);
+                looked = looked.saturating_add(1);
+            }
+            *cursor >= stop
+        });
+        (n, done.unwrap_or(true))
     }
 
     /// An expiry's first step on hart `hart` at `now`, under its `TIMERQ` alone: the timers at the top of its heap whose deadline has passed (the soft expiry;
@@ -937,13 +1257,6 @@ impl Queues {
         .flatten()
     }
 
-    /// `obj`'s entry `ent` on `from` moves to `to`, keys and generation as they are (a pop that came first stays good: its raise finds the same
-    /// generation), one `TIMERQ` at a time; under the timer's `OBJ`. The entry's new index.
-    fn carry(&self, from: usize, ent: u32, obj: ObjId, to: usize) -> Option<u32> {
-        let (gen, soft, hard) = self.leave(from, ent, obj)?;
-        Some(self.enter(to, obj, gen, soft, hard).1)
-    }
-
     /// What entry `ent` on `hart` holds: its object, generation, soft and hard expiry (the audit).
     pub fn entry(&self, hart: usize, ent: u32) -> Option<(ObjId, u64, u64, u64)> {
         self.on(hart, |q| {
@@ -992,14 +1305,22 @@ impl Timer {
         if self.hart() != from || to == from {
             return false;
         }
-        match qs.carry(from, self.ent, obj, to) {
-            Some(e) => {
-                self.hart = to as u32;
-                self.ent = e;
-                true
-            }
-            None => false,
+        // (a monotonic timer's words as they are, so a pop that came first stays good: its raise finds the same generation. A wall timer's are worked out
+        // again under the new hart's `TIMERQ` (a `clock_set` may have looked at that queue before the entry arrived and at the old one after it left), so
+        // they are a new arming's, with a new generation: a pop that came first raises nothing, and the new entry, due, is popped again where it is)
+        let Some(old) = qs.leave(from, self.ent, obj) else {
+            return false;
+        };
+        if self.wall.is_some() {
+            self.gen = self.gen.wrapping_add(1);
         }
+        let (h, e) = qs.enter(to, obj, || match self.wall {
+            Some(_) => self.keys(qs),
+            None => old,
+        });
+        self.hart = h as u32;
+        self.ent = e;
+        true
     }
 }
 
@@ -2095,10 +2416,10 @@ impl TimerSet {
             .map_or(0, |c| c.gone(self.src, subject, out))
     }
 
-    /// The time timer `t`'s own clock shows now: `mono` for the monotonic clock, the subject's CPU time for a CPU clock (with the accounts brought up to date).
+    /// The time timer `t`'s own clock shows now: `mono` for the monotonic clock, the wall time for a clock object, the subject's CPU time for a CPU clock (with the accounts brought up to date).
     pub fn clock_time(&self, t: &Timer, mono: u64) -> u64 {
-        if t.clock == abi::timer::CLOCK_MONOTONIC {
-            return mono;
+        if !t.on_cpu_clock() {
+            return t.wall_time(mono).unwrap_or(mono);
         }
         if let Some(src) = self.src {
             src.sync();

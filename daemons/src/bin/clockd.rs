@@ -3,11 +3,11 @@
 //! with the monotonic clock, re-reads it every minute, and serves `/svc/clock` (`proto::clock`): `Now`, and `Set` for a connection opened with
 //! WRITE (SGN5). With no RTC the quality is `Unset` and the wall time is the monotonic time.
 //!
-//! It writes the **clock page** every program reads (`clockmodel::page`) and signals the **step event** each time the clock jumps (there is no
+//! It writes the **clock page** every program reads (`clockmodel::page`) and sets the **clock object** each time the clock jumps (`clock_set`; there is no
 //! slewing): a correction of the device's of `clockmodel::STEP_MIN` or more, and every `Set`.
 //!
 //! Handles: `ServiceDevmgr` (to claim the device), `ServiceRegistry` (a connection with PUBLISH, to publish `clock`), and, from whoever starts
-//! the programs that read them, `Clock` (the page's VMO, writable), `ClockStep` (the event, SIGNAL) and `Ready` (a channel:
+//! the programs that read them, `Clock` (the page's VMO, writable), `ClockStep` (the clock object, SET) and `Ready` (a channel:
 //! the call on it is answered after the first reading of the device).
 #![no_std]
 #![no_main]
@@ -68,8 +68,8 @@ struct Clockd {
     next_sync: u64,
     /// The clock page, mapped writable, if this clockd was given one.
     page: Option<&'static Page>,
-    /// The step event (0: none).
-    step: u64,
+    /// The clock object, with SET (0: none).
+    clock: u64,
 }
 
 impl Clockd {
@@ -84,13 +84,15 @@ impl Clockd {
         self.next_sync = sys::clock_get() + RESYNC;
     }
 
-    /// The clock has jumped: the page first, then the event, so that whoever is told reads the new one.
+    /// The clock has jumped: the page first, then the kernel's clock object (`clock_set` with STEP), which turns the timers armed on it and raises
+    /// `STEPPED`, so that whoever is told, or woken, reads the new page.
     fn stepped(&mut self) {
-        if let Some(p) = self.page {
-            p.write(self.model.params());
+        let p = self.model.params();
+        if let Some(page) = self.page {
+            page.write(p);
         }
-        if self.step != 0 {
-            sys::object_signal(self.step, 0, pc::STEP_SIGNAL);
+        if self.clock != 0 {
+            sys::clock_set(self.clock, p.offset, p.ppb, true);
         }
     }
 }
@@ -237,14 +239,14 @@ pub fn app_main() -> i32 {
             }
         }
     }
-    // the page and the step event, from whoever gives the programs their views of them (absent: `Now` and `Set` alone)
+    // the page and the clock object, from whoever gives the programs their views of them (absent: `Now` and `Set` alone)
     let page = env.handle(Role::Clock).and_then(|vmo| {
         let me = sys::process_self().a1 as u64;
         let mapped = sys::process_map(me, vmo, PAGE_VA, 0, 4096, 3).status == 0;
         // SAFETY: the page just mapped, readable and writable for the life of the process; `Page` is seven atomic words at its start.
         mapped.then(|| unsafe { &*(PAGE_VA as usize as *const Page) })
     });
-    let step = env.handle(Role::ClockStep).unwrap_or(0);
+    let clock = env.handle(Role::ClockStep).unwrap_or(0);
     let p = sys::port_create();
     if p.status != 0 {
         return 5;
@@ -263,7 +265,7 @@ pub fn app_main() -> i32 {
         rtc,
         next_sync: 0,
         page,
-        step,
+        clock,
     };
     d.resync();
     // the page holds the time (or there is no device to have it from). With no page to say it in (refused for room), the call ends unanswered

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The feature gate's compile of the loom and shuttle model tests (`make compile-models`, OD518): `cargo check`, warnings as errors, no test run.
+"""The feature gate's compile of the loom and shuttle model tests (`make compile-models`, OD519): `cargo check`, warnings as errors, no test run.
 
 A model file is `#![cfg(any(loom, shuttle))]` (or part of one is), so `compile-tests` compiles it to nothing. What is checked here is derived, not listed:
 
@@ -8,11 +8,11 @@ A model file is `#![cfg(any(loom, shuttle))]` (or part of one is), so `compile-t
   * the Makefile's model targets are read for what else they build: a test they run under a cfg is checked under it, and extra rustflags of theirs
     (`--cfg shuttle -C debug-assertions=on`) make a variant of their own.
 
-The `fault-*` features of the negative controls are not checked (OD518 has the figures), nor is Miri.
+The `fault-*` features of the negative controls are not checked (OD519 has the figures), nor is Miri.
 
 Compiled is not run, so `unrun_problems` (here, `--runs`, and `scripts/check_job_coverage.py`, which the commit hook and CI's `docs` job run) fails
 unless every file is also **run** under each cfg it names by a CI job of `ci.yml`: a `cargo test` line of a target the job makes (or of the job's
-own), with no `fault-*` feature (a negative control must fail, so it is no passing run) and no choice of test functions (OD519).
+own), with no `fault-*` feature (a negative control must fail, so it is no passing run) and no choice of test functions (OD520).
 
 `--list` prints what would be checked; `--runs` the run check alone; `--self-test` checks the readers against planted text.
 """

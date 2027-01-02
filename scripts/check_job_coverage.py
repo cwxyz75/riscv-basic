@@ -116,7 +116,7 @@ def compile_test_parts(makefile):
         if not re.search(rf"^{half}:\n\tcargo test --no-run \$\({var}\)$", makefile, re.M):
             bad.append(f"Makefile: `{half}` must be `cargo test --no-run $({var})`")
     if not re.search(r"^compile-models:\n\tpython3 scripts/check_models\.py$", makefile, re.M):
-        bad.append("Makefile: `compile-models` must be `python3 scripts/check_models.py` (OD518)")
+        bad.append("Makefile: `compile-models` must be `python3 scripts/check_models.py` (OD519)")
     return bad + compile_test_steps(open(os.path.join(ROOT, ".github/workflows/ci.yml")).read())
 
 
@@ -139,14 +139,14 @@ def compile_test_steps(ci):
             models = [i for i, s in enumerate(steps) if len(s) == 5 and s[0].startswith("name: ") and s[1:] ==
                       ["if: ${{ needs.changes.outputs.smoke != 'true' }}", "env:", "CARGO_PROFILE_DEV_DEBUG: '0'", "run: make compile-models"]]
             if len(models) != 1 or not deny or deny[0] > models[0]:
-                bad.append("ci.yml: job host must run `make compile-models` in one feature-gate step, after ci_deny_warnings.sh (OD518)")
+                bad.append("ci.yml: job host must run `make compile-models` in one feature-gate step, after ci_deny_warnings.sh (OD519)")
     # ... and at the epic gate, where `host` skips it: an unconditional step of a job of the models
     m = re.search(r"^  models-futex-requeue:\n((?:(?:    .*|  #.*)?\n)+)", ci, re.M)
     body = "\n".join(l for l in (m.group(1) if m else "").split("\n") if not l.lstrip().startswith("#"))
     if not re.search(r"^      - name: .*\n        run: make compile-models$", body, re.M) or "continue-on-error" in body:
-        bad.append("ci.yml: job models-futex-requeue must run `make compile-models` with no `if:` (the epic gate, OD518)")
+        bad.append("ci.yml: job models-futex-requeue must run `make compile-models` with no `if:` (the epic gate, OD519)")
     if not re.search(r"^      - run: python3 -I scripts/check_models\.py --self-test$", ci, re.M):
-        bad.append("ci.yml: `check_models.py --self-test` must run in the docs job (OD518)")
+        bad.append("ci.yml: `check_models.py --self-test` must run in the docs job (OD519)")
     return bad
 
 

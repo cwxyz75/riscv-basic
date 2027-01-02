@@ -600,11 +600,12 @@ pub fn start_stack(
     b.close(apps);
     let apps_for_launcher = b.hold(made(apps_for_launcher, 39)?);
     let binder = b.hold(rt::pid::binder(powers.pidd).map_err(pid_refused)?);
-    // the clock page and its step event (SGN5): made here, since the launcher starts before `clockd`. `clockd` is given them to write and signal,
-    // the launcher a read-only view and the event's WAIT, which it passes on to every program. A program's event also has TRANSFER (its starter's
-    // message could not carry it without) and DUPLICATE (`process_clone_handles` gives a `fork` child only the handles that have it); neither raises it.
+    // the clock page and the clock object (SGN5, CLK1): made here, since the launcher starts before `clockd`. `clockd` is given them to write and
+    // set, the launcher a read-only view of the page and the clock object without SET: WAIT (its step) and INSPECT (arming a timer on it), which it
+    // passes on to every program. A program's handle also has TRANSFER (its starter's message could not carry it without) and DUPLICATE
+    // (`process_clone_handles` gives a `fork` child only the handles that have it); none sets the clock.
     let clock_page = b.hold(made(sys::vmo_create(1), 39)?);
-    let clock_step = b.hold(made(sys::event_create(), 39)?);
+    let clock_object = b.hold(made(sys::clock_create(), 39)?);
     let page_view = dup(
         b,
         clock_page,
@@ -615,11 +616,10 @@ pub fn start_stack(
             | Rights::INSPECT.0,
         39,
     )?;
-    let step_view = dup(
+    let object_view = dup(
         b,
-        clock_step,
-        // (an event has no INSPECT: asking for it is ACCESS_DENIED)
-        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+        clock_object,
+        Rights::WAIT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
         39,
     )?;
     let launcher = services.start(
@@ -637,7 +637,7 @@ pub fn start_stack(
             apps_for_launcher,
             binder,
             page_view,
-            step_view,
+            object_view,
         ],
         &[],
     )?;
@@ -926,7 +926,13 @@ pub fn start_stack(
                 (Role::ClockStep, 3),
                 (Role::Ready, 4),
             ],
-            &[cd_mine, clock_pub.ch, clock_page, clock_step, ready_theirs],
+            &[
+                cd_mine,
+                clock_pub.ch,
+                clock_page,
+                clock_object,
+                ready_theirs,
+            ],
             &[],
         )?);
         // no program of the session is to run before the clock is set (the shell is started below): a call that `clockd` answers once the page

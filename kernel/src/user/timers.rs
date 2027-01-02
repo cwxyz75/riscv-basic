@@ -4,6 +4,7 @@
 //! or to pop: its hart's `TIMERQ` alone, let go before any timer's `OBJ` is taken to raise its signal.
 
 use super::*;
+use kcore::wallclock::ClockChunk;
 
 /// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::lockcheck::Machine`): after a timer's `OBJ`,
 /// before the ledger's gate (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
@@ -25,8 +26,20 @@ impl kcore::timer::CpuLocks for KCpuLocks {
     }
 }
 
-/// The machine's timer queues, one per started hart.
-struct KQueues(alloc::boxed::Box<[KQueue]>);
+/// The entries of one block of the clocks' chunk directory: 32 KiB, a run no larger than the stated order, whatever the backstop (OD227 point 7).
+const DIR_BLOCK: usize = 4096;
+
+/// A block of the directory.
+type DirBlock = alloc::boxed::Box<[core::sync::atomic::AtomicPtr<ClockChunk>]>;
+
+/// The machine's timer queues, one per started hart, and the chunks of the clocks' cells (CLK1, `kcore::wallclock`).
+struct KQueues(alloc::boxed::Box<[KQueue]>, alloc::boxed::Box<[DirBlock]>);
+
+impl KQueues {
+    fn dir(&self, i: usize) -> Option<&core::sync::atomic::AtomicPtr<ClockChunk>> {
+        self.1.get(i / DIR_BLOCK)?.get(i % DIR_BLOCK)
+    }
+}
 
 impl kcore::timer::QueueLocks for KQueues {
     fn harts(&self) -> usize {
@@ -38,6 +51,43 @@ impl kcore::timer::QueueLocks for KQueues {
             let mut g = q.lock();
             f(&mut g);
         }
+    }
+
+    fn clock_chunks(&self) -> usize {
+        // (every block is full but the last)
+        self.1.last().map_or(0, |last| {
+            (self.1.len().saturating_sub(1))
+                .saturating_mul(DIR_BLOCK)
+                .saturating_add(last.len())
+        })
+    }
+
+    fn clock_chunk(&self, i: usize) -> Option<&ClockChunk> {
+        let p = self.dir(i)?.load(Ordering::Acquire);
+        // SAFETY: null, or a chunk `clock_chunk_or_make` leaked into this slot, which is never changed or freed after it (the queues live for good).
+        unsafe { p.as_ref() }
+    }
+
+    fn clock_chunk_or_make(&self, i: usize) -> Option<&ClockChunk> {
+        if let Some(c) = self.clock_chunk(i) {
+            return Some(c);
+        }
+        let slot = self.dir(i)?;
+        let made = falloc::FBox::try_new(ClockChunk::try_new().ok()?).ok()?;
+        let made = alloc::boxed::Box::into_raw(made.into_box());
+        if slot
+            .compare_exchange(
+                core::ptr::null_mut(),
+                made.cast::<ClockChunk>(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: `made` came from `Box::into_raw` above and was not published (another made the chunk first), so it is still this caller's alone.
+            drop(unsafe { alloc::boxed::Box::from_raw(made) });
+        }
+        self.clock_chunk(i)
     }
 }
 
@@ -53,7 +103,7 @@ fn queues() -> Option<&'static kcore::timer::Queues> {
 
 /// Give the registry the queues of every hart that was started, and the CPU clocks (boot, with the user state, after the secondaries are up).
 #[allow(clippy::expect_used)] // INVARIANT: boot only, before any timer is made
-pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
+pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>, objects: usize) {
     let harts = crate::smp::started().max(1);
     let locks: alloc::boxed::Box<[KQueue]> = (0..harts)
         .map(|h| {
@@ -64,8 +114,17 @@ pub(super) fn init(reg: &mut kcore::object::Registry<ipc::KObj>) {
             )
         })
         .collect();
+    let len = kcore::wallclock::chunks_for(objects);
+    let chunks = (0..len)
+        .step_by(DIR_BLOCK)
+        .map(|at| {
+            (at..len.min(at.saturating_add(DIR_BLOCK)))
+                .map(|_| core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
+                .collect()
+        })
+        .collect();
     let qs = alloc::sync::Arc::new(kcore::timer::Queues::new(alloc::boxed::Box::new(KQueues(
-        locks,
+        locks, chunks,
     ))));
     let buckets: alloc::boxed::Box<[KCpuBucket]> = (0..kcore::timer::CPU_BUCKETS)
         .map(|b| {

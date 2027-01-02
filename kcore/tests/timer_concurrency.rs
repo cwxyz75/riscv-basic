@@ -21,8 +21,10 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, KObj, Quota};
 use kcore::object::ObjId;
+use kcore::observe::{Answer, View};
 use kcore::sync::{AtomicBool, AtomicU64, Ordering};
 use kcore::timer::{Env, Queues, Spec, BATCH};
+use kcore::wallclock::{ClockRef, Setting, CHUNK};
 
 use shuttle::{
     sync::{Arc, RwLock},
@@ -452,4 +454,325 @@ fn a_set_races_the_charge_of_the_thread() {
 #[test]
 fn shuttle_a_set_races_the_charge_of_the_thread() {
     shuttle::check_random(a_set_races_the_charge_of_the_thread, 5000);
+}
+
+// ---- clock_set (D41, CLK1): the writer's publish under the clock's `OBJ`, then the walk the kernel runs, step by step (a hart's `TIMERQ` to name the timers,
+// let go; each timer's `OBJ` to turn it), against the calls on a timer armed on the clock, its close, the expiry and a hart's queue moved to another ----
+
+const WALL: u64 = 1_000;
+
+struct Clocked {
+    s: Setup,
+    clock: ObjId,
+    at: ClockRef,
+    clock_handle: Handle,
+}
+
+/// A timer armed on `hart` for wall time [`WALL`] on a clock at offset 0, at monotonic time 0.
+fn armed_on_a_clock(hart: usize, cancel_on_set: bool) -> Clocked {
+    let s = setup();
+    let (clock, at, clock_handle) = {
+        let mut g = s.w.write().unwrap();
+        let World { reg, table, .. } = &mut *g;
+        let mut jobs = kcore::job::Jobs::new();
+        let h =
+            ipc::clock_create_in(&mut reg.cx(), table, &mut Quota::uncharged(&mut jobs)).unwrap();
+        let clock = table.get(h).unwrap().obj;
+        let at = reg
+            .reg
+            .with_obj(clock, |o| match o {
+                KObj::Clock(c) => Some(c.cell),
+                _ => None,
+            })
+            .flatten()
+            .unwrap();
+        (clock, at, h)
+    };
+    let c = Clocked {
+        s,
+        clock,
+        at,
+        clock_handle,
+    };
+    set_wall(&c, hart, 0, cancel_on_set);
+    c
+}
+
+fn clocked(c: &Clocked) -> Clocked {
+    Clocked {
+        s: clone(&c.s),
+        clock: c.clock,
+        at: c.at,
+        clock_handle: c.clock_handle,
+    }
+}
+
+fn set_wall(c: &Clocked, hart: usize, now: u64, cancel_on_set: bool) -> bool {
+    let g = c.s.w.read().unwrap();
+    let spec = Spec {
+        clock: abi::timer::CLOCK_WALL,
+        deadline: WALL,
+        period: 0,
+        slack: Some(0),
+    };
+    on_timer(&g.reg, c.s.obj, |t, qs| {
+        t.set_wall(
+            qs,
+            c.s.obj,
+            hart,
+            now,
+            spec,
+            c.at,
+            Default::default(),
+            cancel_on_set,
+        )
+        .1
+    })
+    .unwrap_or(false)
+}
+
+/// The publish of a `clock_set` with a step (`None`: the clock has ended).
+fn publish(c: &Clocked, offset: i64) -> Option<Setting> {
+    let g = c.s.w.read().unwrap();
+    let qs = g.reg.timers.queues()?;
+    g.reg
+        .with_obj(c.clock, |_| qs.clock_publish(c.at, offset, 0, true))
+        .flatten()
+}
+
+/// `clock_set` with its walk's two lock holds apart, the world let go between: a close (which takes the world exclusive) can fall between a timer's naming and
+/// its turning, which [`clock_set`] holds the world across.
+fn clock_set_apart(c: &Clocked, offset: i64, now: u64) {
+    let Some(published) = publish(c, offset) else {
+        return;
+    };
+    for hart in 0..2 {
+        let (mut cursor, mut end) = (0, None);
+        loop {
+            let mut named = [None; BATCH];
+            let (n, done) =
+                c.s.qs
+                    .wall_slice(hart, c.at, &mut cursor, &mut end, &mut named);
+            for &id in named.iter().take(n).flatten() {
+                let g = c.s.w.read().unwrap();
+                on_timer(&g.reg, id, |t, qs| t.turn(qs, id, c.at, published, now));
+            }
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+/// `clock_set` with a step, at monotonic time `now`: its publish, then the walk the kernel runs, step by step (`ipc::clock_walk_step`).
+fn clock_set(c: &Clocked, offset: i64, now: u64) {
+    let Some(published) = publish(c, offset) else {
+        return;
+    };
+    let mut walk = ipc::ClockWalk::new(c.at, published);
+    let mut ans = Answer::new();
+    ans.fit().unwrap();
+    loop {
+        let g = c.s.w.read().unwrap();
+        let mut v = View::new(g.reg.reg.shared(), &g.reg.reg.timers, &mut ans);
+        let step = ipc::clock_walk_step(&mut v, &mut walk, now);
+        // (no waiter here: what a step wakes is taken from the answer and dropped)
+        ans.drain_wakes(g.reg.reg.shared().recs(), &mut |_| {});
+        if step.done {
+            break;
+        }
+    }
+}
+
+/// `timer_take`'s cancelled answer.
+fn take(c: &Clocked) -> bool {
+    let g = c.s.w.read().unwrap();
+    on_timer(&g.reg, c.s.obj, |t, qs| t.take_cancelled(qs, c.s.obj)).unwrap_or(false)
+}
+
+/// Forwards past the deadline against a set of the same deadline: fired by the set, by the walk or by the next tick of its hart, never left waiting for the
+/// old time.
+fn clock_set_races_timer_set() {
+    let c = armed_on_a_clock(1, false);
+    let setter = {
+        let c = clocked(&c);
+        thread::spawn(move || set_wall(&c, 0, 0, false))
+    };
+    clock_set(&c, 2_000, 0);
+    setter.join().unwrap();
+    tick(&c.s, 0, 1);
+    tick(&c.s, 1, 1);
+    assert!(
+        signaled(&c.s.w, c.s.obj),
+        "a timer waits for the time the old setting gave"
+    );
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_races_timer_set() {
+    shuttle::check_random(clock_set_races_timer_set, 5000);
+}
+
+/// A step is told to one taker, once, whether the take falls before the walk reached the timer or after.
+fn clock_set_races_take() {
+    let c = armed_on_a_clock(0, true);
+    let told = Arc::new(AtomicU64::new(0));
+    let taker = {
+        let (c, told) = (clocked(&c), told.clone());
+        thread::spawn(move || {
+            told.fetch_add(u64::from(take(&c)), Ordering::SeqCst);
+        })
+    };
+    clock_set(&c, 10, 0);
+    taker.join().unwrap();
+    let up = signaled(&c.s.w, c.s.obj);
+    let first = told.load(Ordering::SeqCst);
+    assert_eq!(
+        u64::from(up),
+        1 - first,
+        "the signal and the answer still owed disagree"
+    );
+    assert_eq!(first + u64::from(take(&c)), 1, "a step is told once");
+    assert!(!take(&c) && !signaled(&c.s.w, c.s.obj));
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_races_take() {
+    shuttle::check_random(clock_set_races_take, 5000);
+}
+
+/// A cancel against a step past the deadline: cancelled last or first, the timer is quiet.
+fn clock_set_races_cancel() {
+    let c = armed_on_a_clock(0, true);
+    let canceller = {
+        let c = clocked(&c);
+        thread::spawn(move || cancel(&c.s.w, c.s.obj))
+    };
+    clock_set(&c, 2_000, 0);
+    canceller.join().unwrap();
+    tick(&c.s, 0, 5_000);
+    assert!(!signaled(&c.s.w, c.s.obj), "a cancelled timer was heard");
+    assert_eq!(c.s.qs.homed(0), 1);
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_races_cancel() {
+    shuttle::check_random(clock_set_races_cancel, 5000);
+}
+
+/// A close of the timer, and of the clock's last handle, against the walk: nothing is turned after it, and no entry or hint is left.
+fn clock_set_races_close() {
+    let c = armed_on_a_clock(0, false);
+    let closer = {
+        let c = clocked(&c);
+        thread::spawn(move || {
+            close(&c.s.w, c.s.h);
+            let mut g = c.s.w.write().unwrap();
+            let World { reg, table, .. } = &mut *g;
+            table.close(&mut reg.cx(), c.clock_handle).unwrap();
+        })
+    };
+    clock_set(&c, 2_000, 0);
+    closer.join().unwrap();
+    assert_eq!(c.s.qs.homed(0), 0, "a closed timer is in a queue");
+    assert!(!c.s.qs.hints().due(0, u64::MAX / 2));
+    assert!(c.s.qs.clock_read(c.at).is_none(), "a closed clock is read");
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_races_close() {
+    shuttle::check_random(clock_set_races_close, 5000);
+}
+
+/// The same close between a slice's naming of the timer and its turn.
+fn clock_set_apart_races_close() {
+    let c = armed_on_a_clock(0, false);
+    let closer = {
+        let c = clocked(&c);
+        thread::spawn(move || close(&c.s.w, c.s.h))
+    };
+    clock_set_apart(&c, 2_000, 0);
+    closer.join().unwrap();
+    assert_eq!(c.s.qs.homed(0), 0, "a closed timer is in a queue");
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_apart_races_close() {
+    shuttle::check_random(clock_set_apart_races_close, 5000);
+}
+
+/// A step backwards against the tick that finds the deadline passed by the old setting: fired by that tick, or keyed for the new time and fired then.
+fn clock_set_backwards_races_expiry() {
+    let c = armed_on_a_clock(0, false);
+    let ticker = {
+        let c = clocked(&c);
+        thread::spawn(move || tick(&c.s, 0, WALL))
+    };
+    clock_set(&c, -500, WALL);
+    ticker.join().unwrap();
+    if !signaled(&c.s.w, c.s.obj) {
+        tick(&c.s, 0, WALL + 499);
+        assert!(!signaled(&c.s.w, c.s.obj), "fired before the wall deadline");
+        tick(&c.s, 0, WALL + 500);
+    }
+    assert!(signaled(&c.s.w, c.s.obj));
+    assert_eq!(c.s.fired.load(Ordering::SeqCst), 1);
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_backwards_races_expiry() {
+    shuttle::check_random(clock_set_backwards_races_expiry, 5000);
+}
+
+/// A hart goes offline under the walk, its timer moved to one the walk may have passed: keyed by the new setting by the move, fired by the next tick there.
+fn clock_set_races_a_hart_going_offline() {
+    let c = armed_on_a_clock(1, false);
+    let mover = {
+        let c = clocked(&c);
+        thread::spawn(move || {
+            let g = c.s.w.read().unwrap();
+            on_timer(&g.reg, c.s.obj, |t, qs| t.carry(qs, c.s.obj, 1, 0));
+        })
+    };
+    clock_set(&c, 2_000, 0);
+    mover.join().unwrap();
+    tick(&c.s, 0, 1);
+    assert!(signaled(&c.s.w, c.s.obj), "the moved timer was missed");
+    assert_eq!(c.s.qs.homed(1), 0);
+    audit(&c.s.w);
+}
+
+#[test]
+fn shuttle_clock_set_races_a_hart_going_offline() {
+    shuttle::check_random(clock_set_races_a_hart_going_offline, 5000);
+}
+
+/// A `clock_new` that found a chunk full against a `clock_retire` of one of its cells: the search's mark does not pass the freed cell, so no chunk is made
+/// while one has room.
+fn clock_new_races_clock_retire() {
+    let s = setup();
+    let cells: std::vec::Vec<ClockRef> = (0..CHUNK).map(|_| s.qs.clock_new().unwrap()).collect();
+    let retirer = {
+        let (qs, cell) = (s.qs.clone(), cells[0]);
+        thread::spawn(move || qs.clock_retire(cell))
+    };
+    s.qs.clock_new().unwrap();
+    retirer.join().unwrap();
+    // (the chunk's cells but one, and the searcher's)
+    let made = s.qs.clock_chunks_made();
+    for _ in 0..made * CHUNK - CHUNK {
+        s.qs.clock_new().unwrap();
+    }
+    assert_eq!(s.qs.clock_chunks_made(), made, "a freed cell was passed");
+}
+
+#[test]
+fn shuttle_clock_new_races_clock_retire() {
+    shuttle::check_random(clock_new_races_clock_retire, 5000);
 }

@@ -456,6 +456,10 @@ pub trait Object: Send + 'static {
     fn timer(&self) -> Option<&crate::timer::Timer> {
         None
     }
+    /// The clock's cell this object owns, if it is a clock (CLK1): retired with the object (a kind that answers is not `hot_destroyable`).
+    fn clock_cell(&self) -> Option<crate::wallclock::ClockRef> {
+        None
+    }
     /// May the object's destruction run with no `&mut Registry` (OSP5, [`release_hot`]): its kind has nothing for the full path to do when it goes (no
     /// teardown of the owner's, no CPU-clock list, no tracking). The default is no. Whether it holds references (queued handles) or is watched
     /// (KSC4) is asked apart, on every kind.
