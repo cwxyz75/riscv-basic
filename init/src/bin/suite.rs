@@ -48724,6 +48724,43 @@ fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
 /// What `oshello` prints, linked either way.
 const OSHELLO_WANT: &str = "args: one two\nkept in a file\na file\nremoved: errno 2\nthrough a socket pair\nchild: GREETING=hello\nchild: 3 is not open: errno 9\nchild exited 7\nfrom the child\nthe first file\nthe second file\n";
 
+/// famlock F3: the loader in `libos.so` reads an image that is a VMO with `vmo_read`, straight into the mapped piece: a dynamic program's start makes no
+/// read request (`vmo_read_async`, kept for a File, which has no `vmo_read`). By the census's entries of the two calls across a run of `dyntest` (the
+/// program, `libos.so` and a library of the loader service), after a first run. Skipped, with a line, on a kernel whose census is off.
+fn a_dynamic_start_from_a_vmo_makes_no_read_request() -> Outcome {
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::VMO_READ_ASYNC, 0) == u64::MAX {
+        println!("a_dynamic_start_from_a_vmo_makes_no_read_request: skipped, the census is off");
+        return Ok(());
+    }
+    let run = || {
+        dynamic_case(
+            b"bin/dyntest",
+            &[b"/bin/dyntest", b"hello"],
+            0,
+            "liba init\nhello from a dynamic C program, data 7\nprogram fini\nliba fini\n",
+        )
+    };
+    run()?;
+    let calls = [
+        nr::VMO_READ_ASYNC,
+        nr::VMO_READ_RESULT,
+        nr::VMO_READ,
+        nr::VMO_WRITE,
+    ];
+    let before = calls.map(|c| census_cell(353, c, 0));
+    run()?;
+    let after = calls.map(|c| census_cell(353, c, 0));
+    let d: [u64; 4] = core::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+    println!(
+        "famlock: a dynamic start: vmo_read_async {}, vmo_read_result {}, vmo_read {}, vmo_write {}",
+        d[0], d[1], d[2], d[3]
+    );
+    ensure_eq!(d[0], 0, "read requests of a start from VMOs");
+    ensure!(d[2] > 0, "the census counted no vmo_read");
+    Ok(())
+}
+
 /// DL6: `oshello` (`apps/`) depends on the `os` crate alone: its entry, arguments and environment, a file written and read back in the working directory, a
 /// socket pair, and a child it starts with `posix_spawn` and waits for, all through the C ABI of the library.
 fn a_program_built_on_os_alone_runs() -> Outcome {
@@ -87554,6 +87591,10 @@ pub fn app_main() -> i32 {
         (
             "two_instances_of_a_program_share_their_text",
             two_instances_of_a_program_share_their_text,
+        ),
+        (
+            "a_dynamic_start_from_a_vmo_makes_no_read_request",
+            a_dynamic_start_from_a_vmo_makes_no_read_request,
         ),
         (
             "a_fork_bomb_stops_at_the_allowance",
