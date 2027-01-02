@@ -1,12 +1,18 @@
 //! Reading the startup message (S4-SPEC section 5) from the bootstrap channel.
 
-use crate::{sys, BOOTSTRAP};
+use crate::sys;
+#[cfg(not(feature = "system"))]
+use crate::BOOTSTRAP;
+#[cfg(not(feature = "system"))]
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
+#[cfg(not(feature = "system"))]
 use abi::signals;
 use abi::status::Status;
 use falloc::FVec;
-use proto::startup::{Encoded, Head, Role, Startup, StartupError};
+#[cfg(not(feature = "system"))]
+use proto::startup::Head;
+use proto::startup::{Encoded, Role, Startup, StartupError};
 
 /// What a program was started with.
 #[derive(Debug)]
@@ -56,6 +62,7 @@ impl Env {
 
 /// Read the strings of a split startup message from the VMO at handle `at` (LLIM3): check it is a VMO, copy exactly `len` bytes (one copy: a sender that
 /// keeps a writable handle can change only what its own child reads, and the child validates its copy), close the handle and put 0 in its slot.
+#[cfg(not(feature = "system"))]
 fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<FVec<u8>, StartupError> {
     let h = handles[at];
     // (T377: a VMO is legal tender, whatever backs it: a page that was swapped out comes back, a pager's page is waited for. The wait is this program's alone:
@@ -75,6 +82,7 @@ fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<FVec<u8>, St
 
 /// The first act of a program an `exec` started (SGN9): `HELLO`, held by `pidd` until the exec is committed. One whose caller ends
 /// or gives the exec up before that ends here, having done nothing.
+#[cfg(not(feature = "system"))]
 fn greet_exec(startup: &mut Startup, handles: &[u64]) {
     for r in startup.roles.iter_mut() {
         if r.0 == Role::ProcessExec {
@@ -91,19 +99,39 @@ fn greet_exec(startup: &mut Startup, handles: &[u64]) {
 
 /// The message, read already and left for the program's start ([`hold`]). Taken at a program's start alone (by `hold` and by `read`), never across the wait
 /// for the message; only the heap's lock is taken under it (a replaced message is freed).
+#[cfg(not(feature = "system"))]
 static HELD: crate::sync::Mutex<Option<Env>> = crate::sync::Mutex::new(None);
 
 /// Leave `env` for the next [`read`]: the message arrives once, and what runs before a program's start and has to read it (DL1: the loader, in a dynamic
 /// program) gives it back.
+#[cfg(not(feature = "system"))]
 pub fn hold(env: Env) {
     *HELD.lock() = Some(env);
+}
+
+/// The message [`hold`] left, if one is there: what `libos.so` hands a dynamic program of the system set (`rtcore`).
+#[cfg(not(feature = "system"))]
+pub fn take_held() -> Option<Env> {
+    HELD.lock().take()
+}
+
+/// The startup message of a dynamic program of the system set, which the library's loader read: it is there once.
+#[cfg(feature = "system")]
+pub fn read() -> Result<Env, EnvError> {
+    let env = crate::system::startup()?;
+    // (HD4: a program started with a debug resource prints with it)
+    if let Some(h) = env.handle(Role::Debug) {
+        crate::debug::set(h);
+    }
+    Ok(env)
 }
 
 /// Block until the startup message arrives, read it, and validate it. Closes every handle
 /// that came with a message it refuses, so a bad parent cannot leak handles into us. A message whose strings are in a VMO is read in full and its handle
 /// closed (its slot in [`Env::handles`] is 0: the indices stay stable).
+#[cfg(not(feature = "system"))]
 pub fn read() -> Result<Env, EnvError> {
-    if let Some(env) = HELD.lock().take() {
+    if let Some(env) = take_held() {
         return Ok(env);
     }
     // (one buffer for the wait loop: a program that cannot have it never got its startup message, and says so)

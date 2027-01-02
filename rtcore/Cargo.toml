@@ -1,0 +1,9 @@
+[package]
+name = "rtcore"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (DL8): the system surface of libos.so (LIBOS_SYSTEM): what the system set's dynamic programs take from it, over rt's per-process singletons; user target only"
+
+# (not `oslibc`: nothing of the surface reaches the C library, `scripts/alloc_check.py`)
+[dependencies]
+rt = { path = "../rt", features = ["heap"] }

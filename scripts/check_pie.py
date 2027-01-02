@@ -180,7 +180,7 @@ def dynamic_problems(data, phs, tags, needed):
 
 
 # the programs that test the library, which alone may bind its test hooks (`LIBOS_PRIVATE` is no interface: docs/reference/LIBOS-ABI.md)
-TEST_PROGRAMS = ("ctest", "suite")
+TEST_PROGRAMS = ("ctest", "suite", "dyntest", "dltest")
 
 
 def private_problems(name, data):
@@ -206,6 +206,67 @@ def dynamic_tags(data, phs):
     return tags, needed
 
 
+# DL8: the programs of the system set that are dynamic. Each uses `libos.so` as its system surface alone (`LIBOS_SYSTEM`, version-locked to the boot image,
+# no interface): it never enters the C library, which holds no state for it. 8E adds the other daemons.
+SYSTEM_PROGRAMS = ("clockd",)
+# what the compiler itself emits calls of, which `libos.so` exports at `LIBOS_1` as every C library does
+MEM_NAMES = (b"memcpy", b"memmove", b"memset", b"memcmp", b"bcmp")
+SHT_DYNSYM, SHT_VERNEED, SHT_VERSYM = 11, 0x6FFFFFFE, 0x6FFFFFFF
+
+
+def undefined_symbols(data):
+    """(name, version node or b"") of every undefined symbol of `.dynsym`, by the section headers, or None where there is no `.dynsym`."""
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    shentsize, shnum = struct.unpack_from("<HH", data, 58)
+    secs = [struct.unpack_from("<IIQQQQI", data, shoff + i * shentsize)[1:] for i in range(shnum)]
+    of = {t: (off, size, link) for t, _flags, _addr, off, size, link in secs}
+    if SHT_DYNSYM not in of:
+        return None
+    off, size, link = of[SHT_DYNSYM]
+    strings = secs[link][3]
+    string = lambda at: data[strings + at : data.index(0, strings + at)]
+    names = {}
+    if SHT_VERNEED in of:
+        at, _size, _link = of[SHT_VERNEED]
+        while True:
+            _ver, count, _file, aux, nxt = struct.unpack_from("<HHIII", data, at)
+            vat = at + aux
+            for _ in range(count):
+                _hash, _flags, ndx, name, vnext = struct.unpack_from("<IHHII", data, vat)
+                names[ndx & 0x7FFF] = string(name)
+                vat += vnext
+            if not nxt:
+                break
+            at += nxt
+    versym = of.get(SHT_VERSYM)
+    out = []
+    for i in range(1, size // 24):
+        name, _info, _other, shndx = struct.unpack_from("<IBBH", data, off + i * 24)
+        if shndx == 0:
+            version = struct.unpack_from("<H", data, versym[0] + i * 2)[0] & 0x7FFF if versym else 0
+            out.append((string(name), names.get(version, b"")))
+    return out
+
+
+def system_problems(name, data):
+    """A program of the system set (`SYSTEM_PROGRAMS`) that is not a dynamic program needing `libos.so` alone and binding `LIBOS_SYSTEM` alone (`mem*` apart)."""
+    if name not in SYSTEM_PROGRAMS:
+        return []
+    parsed = parse(data)
+    if not any(p[0] == PT_INTERP for p in parsed[1]):
+        return ["a program of the system set that is not dynamic (no PT_INTERP)"]
+    tags, needed = dynamic_tags(data, parsed[1])
+    needed = [string_at(data, parsed[1], tags, n) for n in needed]
+    bad = [] if needed == [b"libos.so"] else [f"a program of the system set needs {needed}, not libos.so alone"]
+    symbols = undefined_symbols(data)
+    if symbols is None:
+        return bad + ["no .dynsym to read its imports from"]
+    for symbol, node in symbols:
+        if node != b"LIBOS_SYSTEM" and not (symbol in MEM_NAMES and node == b"LIBOS_1"):
+            bad.append(f"it binds {symbol.decode()}@{node.decode() or '(no version)'}: a program of the system set binds LIBOS_SYSTEM (and mem*) alone")
+    return bad
+
+
 def problems(d, stats=False):
     bad, n = [], 0
     for name in sorted(os.listdir(d)):
@@ -217,7 +278,7 @@ def problems(d, stats=False):
             continue
         n += 1
         b, (relr, rela, count) = problems_of(data)
-        bad += [f"{name}: {m}" for m in b + private_problems(name, data)]
+        bad += [f"{name}: {m}" for m in b + private_problems(name, data) + system_problems(name, data)]
         if stats:
             print(f"{name}: {count} relocations, packed table {relr} bytes, RELA table {rela} bytes (as RELA they would take {24 * count})")
     return n, bad
@@ -355,10 +416,11 @@ def self_test():
             struct.pack_into("<QQ", data, 0x2000 + i * 16, t, v)
         return bytes(data)
 
-    def dynamic(interp=b"libos.so\0", needed=(b"libos.so",), version=b"LIBOS_1", version_of=b"libos.so", copy=False, plt_text=False):
+    def dynamic(interp=b"libos.so\0", needed=(b"libos.so",), version=b"LIBOS_1", version_of=b"libos.so", copy=False, plt_text=False, imports=()):
         # one RW segment holding everything: strings, the dynamic section, the version needs and a relocation table
         strings, at = bytearray(b"\0"), {}
-        for s in (*needed, version, version_of):
+        nodes = [version] + sorted({n for _, n in imports} - {version})
+        for s in (*needed, version_of, *nodes, *[name for name, _ in imports]):
             if s not in at:
                 at[s] = len(strings)
                 strings += s + b"\0"
@@ -370,7 +432,7 @@ def self_test():
             phdr(PT_DYNAMIC, 6, 0x2000, 0x2000, 0x100, 0x100),
             phdr(PT_GNU_RELRO, 4, 0x2000, 0x2000, 0x800, 0x1000),
         ]
-        data = bytearray(0x2800)
+        data = bytearray(0x3000)
         data[:4] = b"\x7fELF"
         struct.pack_into("<H", data, 16, 3)
         struct.pack_into("<Q", data, 32, 64)
@@ -379,8 +441,19 @@ def self_test():
             data[64 + i * 56 : 64 + (i + 1) * 56] = ph
         data[0x2700 : 0x2700 + len(interp)] = interp
         data[0x2200 : 0x2200 + len(strings)] = strings
-        struct.pack_into("<HHIII", data, 0x2400, 1, 1, at[version_of], 16, 0)
-        struct.pack_into("<IHHII", data, 0x2410, 0, 0, 2, at[version], 0)
+        struct.pack_into("<HHIII", data, 0x2400, 1, len(nodes), at[version_of], 16, 0)
+        for i, node in enumerate(nodes):
+            struct.pack_into("<IHHII", data, 0x2410 + i * 16, 0, 0, 2 + i, at[node], 16 if i + 1 < len(nodes) else 0)
+        # (`.dynsym`, `.gnu.version` and the section headers that find them: what `system_problems` reads)
+        for i, (name, node) in enumerate(imports, 1):
+            struct.pack_into("<IBBHQQ", data, 0x2800 + i * 24, at[name], 0x10, 0, 0, 0, 0)
+            struct.pack_into("<H", data, 0x2900 + i * 2, 2 + nodes.index(node))
+        secs = [(0, 0, 0, 0), (3, 0x2200, len(strings), 0), (SHT_DYNSYM, 0x2800, 24 * (len(imports) + 1), 1), (SHT_VERSYM, 0x2900, 2 * (len(imports) + 1), 2),
+                (SHT_VERNEED, 0x2400, 16 + 16 * len(nodes), 1)]
+        struct.pack_into("<Q", data, 40, 0x2A00)
+        struct.pack_into("<HH", data, 58, 64, len(secs))
+        for i, (t, off, size, link) in enumerate(secs):
+            struct.pack_into("<IIQQQQI", data, 0x2A00 + i * 64, 0, t, 0, 0, off, size, link)
         # a symbolic relocation (R_RISCV_64) and a PLT one (R_RISCV_JUMP_SLOT), or a copy
         struct.pack_into("<QQQ", data, 0x2500, 0x2600, 1 << 32 | (R_RISCV_COPY if copy else 2), 0)
         struct.pack_into("<QQQ", data, 0x2520, 0x100 if plt_text else 0x2608, 1 << 32 | 5, 0)
@@ -403,6 +476,17 @@ def self_test():
     assert any("version" in m for m in dyn(version_of=b"liba.so", needed=(b"liba.so", b"libos.so")))
     assert any("copy relocation" in m for m in dyn(copy=True))
     assert any("-z text" in m for m in dyn(plt_text=True)), dyn(plt_text=True)
+
+    # DL8: a program of the system set binds `LIBOS_SYSTEM` and `mem*`, and nothing else of the library
+    of_system = lambda *imports, **kw: system_problems("clockd", dynamic(version=b"LIBOS_SYSTEM", imports=imports, **kw))
+    ok_imports = ((b"__libos_sys_alloc", b"LIBOS_SYSTEM"), (b"memcpy", b"LIBOS_1"))
+    assert of_system(*ok_imports) == [], of_system(*ok_imports)
+    assert any("binds malloc@LIBOS_1" in m for m in of_system(*ok_imports, (b"malloc", b"LIBOS_1")))
+    assert any("binds memchr" in m for m in of_system((b"memchr", b"LIBOS_1")))
+    assert any("binds open@" in m for m in of_system((b"open", b"LIBOS_PRIVATE")))
+    assert any("not libos.so alone" in m for m in of_system(needed=(b"liba.so", b"libos.so")))
+    assert any("not dynamic" in m for m in system_problems("clockd", image()))
+    assert system_problems("sh", dynamic(imports=((b"malloc", b"LIBOS_1"),))) == []
 
     # a fixture is held to what it is: the synthetic program has none of the loader's tables, and none is there in an empty directory
     want = Fixture([b"liba.so", b"libos.so"], program=True, tls=True, relocs=(R_RISCV_TLS_TPREL64,))

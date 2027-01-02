@@ -171,6 +171,8 @@ fn main() {
                         | "dltest"
                         | "lua-dyn"
                         | "sqlite3-dyn"
+                        // (DL8: the daemons that are dynamic, `scripts/build_dynamic.py`)
+                        | "clockd"
                 )
         {
             panic!(
