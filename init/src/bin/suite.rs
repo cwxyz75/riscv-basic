@@ -47449,6 +47449,43 @@ fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
     Ok(())
 }
 
+/// `ctest deadend <mode>` (`libc/tests/c/deadend.c`): the exit status says what was not a dead end (`10 * (descriptor + 1) + check`) or the step that failed (100 and up).
+fn dead_end_case(mode: &str, spawns: bool, bundle: Option<u64>) -> Outcome {
+    let args: [&[u8]; 3] = [b"ctest", b"deadend", mode.as_bytes()];
+    let (code, _) = ctest_case_bundle(&args, u64::MAX, None, spawns, false, bundle)?;
+    ensure_eq!(code, 0, "ctest deadend {mode} exits 0 (see deadend.c)");
+    Ok(())
+}
+
+/// OT1: a program given descriptor 1 alone starts with dead ends at 0 and 2: open, reads the end, takes writes, a character device, no terminal, ready, and its first `open` is 3.
+fn a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2() -> Outcome {
+    let (out_mine, out_theirs) = socket()?;
+    let mut w = fdbundle::Writer::new();
+    w.description(
+        0,
+        &[1],
+        &fdbundle::Body::Pipe {
+            way: fdbundle::Way::Duplex,
+        },
+        &[out_theirs],
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let r = dead_end_case("given", false, Some(bundle_channel(w)?));
+    sys::handle_close(out_mine);
+    r
+}
+
+/// OT1: and one started with no bundle (and no stream in its startup message) has them at 0, 1 and 2.
+fn a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2() -> Outcome {
+    dead_end_case("none", false, None)
+}
+
+/// OT1: the fill happens once, at start: a running program that closes 0 or 1 gets that number from its next `open` or `dup`; what it starts (`posix_spawn`, with descriptors
+/// closed by a file action or with a dead end `dup`ed to 5, and `exec` with 1 closed) has dead ends of its own at 0 to 2 and nothing else.
+fn a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on() -> Outcome {
+    dead_end_case("run", true, None)
+}
+
 /// A bundle of descriptors (DSC2) for a program a test starts itself: the records `w` holds written into a channel with room for them, whose other end is
 /// the result (the writer's end is closed: the bundle is whole, as a C starter leaves it). The handles `w` names are the bundle's now.
 fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
@@ -47457,26 +47494,7 @@ fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
 
 /// [`bundle_channel`] for messages already written (a test that damages them first).
 fn bundle_of(msgs: Vec<fdbundle::Message>) -> Result<u64, Detail> {
-    let c = sys::channel_create();
-    ensure_eq!(c.status, 0, "the bundle's channel");
-    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
-    ensure_eq!(
-        sys::channel_set_capacity(theirs, 1 << 20).status,
-        0,
-        "room for the bundle"
-    );
-    for m in &msgs {
-        let r = sys::channel_write(
-            ours,
-            m.bytes.as_ptr(),
-            m.bytes.len(),
-            m.handles.as_ptr(),
-            m.handles.len(),
-        );
-        ensure_eq!(r.status, 0, "a message of the bundle");
-    }
-    sys::handle_close(ours);
-    Ok(theirs)
+    rt::bundle::seal(&msgs).map_err(|_| msg_at(line!()))
 }
 
 /// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets its streams as records of the descriptor bundle: it
@@ -76722,7 +76740,7 @@ fn a_hostile_bundle_costs_the_program_only_the_records_it_refuses() -> Outcome {
     ensure_eq!(r.status, 0, "read what it printed");
     ensure_eq!(
         core::str::from_utf8(&buf[..r.a1]).unwrap_or("?"),
-        "open: 1 41 60\n",
+        "open: 0 1 2 41 60\n",
         "the descriptors that came"
     );
     for (peer, what) in [
@@ -87072,6 +87090,18 @@ pub fn app_main() -> i32 {
             a_memfd_mapped_by_another_job_is_not_shrunk,
         ),
         (
+            "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2",
+            a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2,
+        ),
+        (
+            "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2",
+            a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2,
+        ),
+        (
+            "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
+            a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on,
+        ),
+        (
             "a_launcher_never_reads_a_bundle",
             a_launcher_never_reads_a_bundle,
         ),
@@ -89574,7 +89604,7 @@ pub fn app_main() -> i32 {
     // boot of `a` (58 of its 125 s on a developer's machine). None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts, the I/O faults,
     // the volume manager, the file server, the clock service, the PCI tests), one that makes the IOMMU fault on purpose, one that needs a fresh machine or takes it down, a user of the hello,
     // conformance and fuzzer images, or one about what the whole run left behind. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_J: [&str; 367] = [
+    const SHARD_J: [&str; 370] = [
         // (from shard m: smoke m took 512 s without its Open POSIX cases, run 52770927033; this test 69 s of it)
         "fsd_out_of_memory_refuses_and_lives",
         // (SGN's signal and exec tests, moved from shard a on 2026-12-30: run 52770927033)
@@ -89787,6 +89817,9 @@ pub fn app_main() -> i32 {
         "a_nonblocking_pipe_write_is_all_or_eagain",
         "unixd_commits_whole_and_a_killed_holder_leaves_a_consistent_record",
         "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
+        "a_c_program_given_only_descriptor_1_has_dead_ends_at_0_and_2",
+        "a_c_program_given_no_bundle_has_dead_ends_at_0_1_and_2",
+        "a_c_programs_closed_numbers_are_free_and_its_dead_ends_are_not_handed_on",
         "a_launcher_never_reads_a_bundle",
         "a_program_that_dies_before_reading_its_bundle_leaks_nothing",
         "a_spawned_childs_output_continues_the_parents_offset",

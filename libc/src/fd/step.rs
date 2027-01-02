@@ -302,6 +302,8 @@ unsafe fn transfer_once(
             }
             Step::Would(Wait::Room)
         }
+        // (reads the end, takes what it is given: nothing waits)
+        Entry::Dead(_) => Step::Moved(if write { len } else { 0 }),
         // (an epoll descriptor is neither read nor written)
         Entry::Epoll(_) => Step::Fail(EINVAL),
     }

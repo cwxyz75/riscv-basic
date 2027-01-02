@@ -472,6 +472,30 @@ pub(crate) enum Entry {
     Epoll(Arc<crate::poll::Set>),
     /// An eventfd, a timerfd or a signalfd (EPL2).
     Special(Arc<crate::fdkinds::Special>),
+    /// A dead end (OT1): [`DeadEnd`].
+    Dead(Arc<DeadEnd>),
+}
+
+/// What a program starts with at descriptor 0, 1 or 2 when its starter gave it nothing there (S4-SPEC, the amendment of 2026-12-30 (eighth)): a number taken, which behaves as
+/// `/dev/null`. It holds no handle, no kernel object and no connection, and reaches no server. It is never written into a bundle.
+pub(crate) struct DeadEnd {
+    /// `F_SETFL`'s `O_APPEND` and `O_NONBLOCK`, which `F_GETFL` answers and nothing else looks at.
+    flags: AtomicU32,
+}
+
+/// Put a dead end at each of 0, 1 and 2 that is empty: the library's start, after the bundle has been read and before `main`. The one place that does (no starter does); only
+/// at start, so a running program that closes one has the number free.
+pub(crate) fn fill_dead_ends() {
+    for fd in 0..3 {
+        if FDS.lock().get(fd).is_none() {
+            install_at(
+                fd,
+                Entry::Dead(Arc::new(DeadEnd {
+                    flags: AtomicU32::new(0),
+                })),
+            );
+        }
+    }
 }
 
 impl Entry {
@@ -482,7 +506,7 @@ impl Entry {
             Entry::Socket(s) => s.uid(),
             Entry::Unix(s) => s.uid(),
             Entry::Special(s) => s.uid(),
-            Entry::File(_) | Entry::Epoll(_) => 0,
+            Entry::File(_) | Entry::Epoll(_) | Entry::Dead(_) => 0,
         }
     }
 }
@@ -1438,6 +1462,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         Entry::Stream(s) => s.kind != Kind::PipeWrite,
         Entry::Socket(_) | Entry::Unix(_) => true,
         Entry::File(f) => f.readable,
+        Entry::Dead(_) => true,
         Entry::Epoll(_) | Entry::Special(_) => false,
     };
     if n == 0 && readable {
@@ -1466,6 +1491,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
         }
         Entry::Unix(u) => crate::unix::read(&u, buf, n),
         Entry::Special(s) => s.read(buf as *mut u8, n),
+        // (the end of the file)
+        Entry::Dead(_) => 0,
         Entry::File(f) => {
             if !f.readable {
                 errno::set(9);
@@ -1551,6 +1578,8 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
         Entry::Unix(u) => crate::unix::write(&u, buf, n),
         Entry::Special(s) => s.write(data),
+        // (taken and dropped)
+        Entry::Dead(_) => n as isize,
         Entry::File(f) => {
             if !f.writable {
                 errno::set(9);
@@ -1907,6 +1936,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
                 Err(e) => fail(e) as isize,
             }
         }
+        Some(Entry::Dead(_)) => 0,
         Some(_) => {
             errno::set(29); // ESPIPE
             -1
@@ -1943,6 +1973,7 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_
                 Err(e) => fail(e) as isize,
             }
         }
+        Some(Entry::Dead(_)) => n as isize,
         Some(_) => {
             errno::set(29); // ESPIPE
             -1
@@ -1961,9 +1992,14 @@ pub const SEEK_END: c_int = 2;
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
     let _entry = crate::sig::enter();
-    let Some(f) = file(fd) else {
-        errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
-        return -1;
+    let f = match lookup(fd) {
+        Some(Entry::File(f)) => f,
+        // (a dead end is at 0, whatever is asked, as `/dev/null`)
+        Some(Entry::Dead(_)) => return 0,
+        _ => {
+            errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
+            return -1;
+        }
     };
     if f.stream != 0 {
         if !(SEEK_SET..=SEEK_END).contains(&whence) {
@@ -2445,6 +2481,16 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
         Some(Entry::Unix(u)) => crate::unix::fcntl(&u, cmd, arg as c_int),
         Some(Entry::Stream(s)) => stream_fcntl(&s, cmd, arg as c_int),
         Some(Entry::Special(s)) => s.fcntl(cmd, arg as c_int),
+        Some(Entry::Dead(d)) => match cmd {
+            // F_GETFL, F_SETFL: open for reading and writing, and the two flags as set
+            3 => O_RDWR | d.flags.load(Ordering::Relaxed) as c_int,
+            4 => {
+                d.flags
+                    .store(arg as u32 & (O_APPEND | 0o4000) as u32, Ordering::Relaxed);
+                0
+            }
+            _ => fail(-4),
+        },
         Some(Entry::File(f)) => match cmd {
             // F_GETFL: the access mode the file was opened with, and `O_APPEND` while it appends (the stream's flag, or the description's)
             3 => {
@@ -3085,6 +3131,21 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
             (*out).st_mode = 0o600;
             0
         }
+        Some(Entry::Dead(_)) => {
+            let info = proto::file::StatInfo {
+                kind: 1,
+                size: 0,
+                mtime: 0,
+                mode: 0o666,
+                uid: proto::file::ABSENT,
+                gid: proto::file::ABSENT,
+                ino: 0,
+                dev: 0,
+            };
+            fill_stat(out, &info, 0, &[]);
+            (*out).st_mode = S_IFCHR | 0o666;
+            0
+        }
         Some(Entry::Socket(_) | Entry::Unix(_)) => {
             let info = proto::file::StatInfo {
                 kind: 1,
@@ -3170,6 +3231,7 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd keeps no mode of its own)
         Some(Entry::Socket(_) | Entry::Unix(_)) => 0, // (nor does a socket's descriptor, as on Linux)
+        Some(Entry::Dead(_)) => 0,                    // (nor a dead end: there is no node)
         Some(Entry::File(f)) => match conn(f.ch).attr_set(
             2,
             proto::file::ATTR_POSIX_MODE,
@@ -3190,7 +3252,7 @@ pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
     let _entry = crate::sig::enter();
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0,
-        Some(Entry::Socket(_) | Entry::Unix(_)) => 0,
+        Some(Entry::Socket(_) | Entry::Unix(_) | Entry::Dead(_)) => 0,
         Some(Entry::File(f)) => {
             let mut c = conn(f.ch);
             for (v, name) in [

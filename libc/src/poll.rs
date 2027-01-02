@@ -1237,8 +1237,8 @@ fn sort_out(list: &mut [PollFd]) -> Result<Sorted, c_int> {
         if p.fd >= 0 {
             match crate::fd::lookup(p.fd) {
                 None => p.revents = POLLNVAL,
-                // (a regular file is always ready, as on Linux)
-                Some(Entry::File(_)) => {
+                // (a regular file is always ready, as on Linux; a dead end is, as `/dev/null`)
+                Some(Entry::File(_) | Entry::Dead(_)) => {
                     p.revents = sockshim::reported(POLLIN | POLLOUT, p.events);
                 }
                 // (a port cannot bind a port, OD277)
@@ -1681,7 +1681,7 @@ pub(crate) fn restore(
     data: u64,
 ) -> Result<(), c_int> {
     let held = match target {
-        Entry::File(_) => return Err(EPERM),
+        Entry::File(_) | Entry::Dead(_) => return Err(EPERM),
         Entry::Epoll(_) => return Err(EINVAL),
         Entry::Stream(s) => Held::Stream(s),
         Entry::Socket(s) => Held::Socket(s),
@@ -1710,7 +1710,7 @@ pub unsafe extern "C" fn epoll_ctl(
         return fail(EBADF);
     };
     let held = match target {
-        Entry::File(_) => return fail(EPERM),
+        Entry::File(_) | Entry::Dead(_) => return fail(EPERM),
         // (a port cannot bind a port, OD277)
         Entry::Epoll(_) => return fail(EINVAL),
         Entry::Stream(s) => Held::Stream(s),

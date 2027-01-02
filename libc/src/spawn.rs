@@ -1726,7 +1726,7 @@ unsafe fn exec_start(
         None => current_env(),
     };
     // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
-    // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
+    // standard stream marked close-on-exec is not passed: the program has a dead end there), and so does the working directory.
     let mut passing = Spawned::of_table()?.passing()?;
     // (`alarm` runs on in the program; a `vfork` child has none of its own)
     let alarm = if in_vfork_child() {

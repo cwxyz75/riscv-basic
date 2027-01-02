@@ -9,6 +9,7 @@ abi = { path = "../abi" }
 libsys = { path = "../libsys", default-features = false }
 proto = { path = "../proto", optional = true }
 svc = { path = "../svc", optional = true }
+fdbundle = { path = "../fdbundle", optional = true }
 falloc = { path = "../falloc" }
 fsfmt = { path = "../fsfmt", optional = true }
 # (T287: `sync::Semaphore` is `kshared::usync`, the protocol the host model checks, so every program has it)
@@ -21,6 +22,9 @@ heapcore = { path = "../heapcore", optional = true }
 # A global allocator that grows by mapping VMOs into a reserved virtual range, the
 # startup-message reader and blocking socket helpers. Programs that use it get `alloc`.
 heap = ["dep:fsfmt", "dep:proto", "dep:heapcore", "dep:svc"]
+# OT1: the writer of a descriptor bundle (`rt::bundle`), for a program that starts others with descriptors. Its own feature: `fdbundle` links `alloc`, which no daemon may (OD422),
+# and no daemon starts a program with descriptors of its own.
+bundle = ["heap", "dep:fdbundle"]
 # FA13 (D20), a negative control only: `rt::heap::fault_refuse(true)` makes the heap refuse every allocation until it is turned off. The daemon that is
 # built with it calls it (netd, on a datagram of its test); nothing else is changed.
 fault-alloc-refuse-every = ["heap"]
