@@ -30,6 +30,7 @@ use abi::status::Status;
 use falloc::{FMap, FVec, NoMemory, Reserved};
 use filelock::{Kind as LockKind, Locks, Range, Refused, Reply as LockReply, Sink};
 use proto::file::{self, flags, lock, op, rights as pr, status, StatInfo};
+use proto::ldsvc;
 use svc::{AccountId, Limits, Refuse};
 
 pub mod memd;
@@ -79,6 +80,8 @@ pub enum Role {
     LockOwner,
     /// A connection to a socket node (`OPEN_NODE`, SKT6): it answers `FSTAT`, the attribute operations and `SYNC`, and nothing else.
     NodeOnly,
+    /// A connection of the loader service over a directory (`Server::add_loader`, DL1): it speaks `proto::ldsvc` and nothing of the file protocol.
+    Loader,
 }
 
 /// What each File the exec form of `GETVMO` makes is charged to the asking account's `held_bytes` (as `procd` charges a rendering's): the kernel counts objects, and
@@ -651,6 +654,76 @@ pub fn components(path: &[u8]) -> Result<FVec<&[u8]>, i32> {
     Ok(list)
 }
 
+/// The libraries a loader connection serves: the entries of its directory (`Server::add_loader`).
+struct Directory<'a, B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
+    server: &'a mut Server<B, T>,
+    account: Option<AccountId>,
+    dir: B::Node,
+    ext: B::Ext,
+}
+
+impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> ldsvc::Libraries for Directory<'_, B, T> {
+    fn load(&mut self, name: &[u8]) -> Result<ldsvc::Image, i32> {
+        let lost = |st: i32| {
+            if st == no_memory() {
+                ldsvc::status::NO_MEMORY
+            } else {
+                ldsvc::status::NOT_FOUND
+            }
+        };
+        let b = &mut self.server.backend;
+        let node = b.lookup(self.dir, name).map_err(lost)?;
+        // (a File the backend keeps, and only that: nothing is made for a request of a loader connection, so nothing is charged)
+        if b.kind(node).map_err(lost)? != Kind::File || b.exec_makes_file(node) {
+            return Err(ldsvc::status::NOT_FOUND);
+        }
+        let (handle, len) = b
+            .get_vmo(node, pr::READ | pr::EXECUTE, Lent::None, true)
+            .map_err(lost)?;
+        if len == 0 {
+            self.server.link.close_handle(handle);
+            return Err(ldsvc::status::NOT_FOUND);
+        }
+        Ok(ldsvc::Image {
+            handle,
+            offset: 0,
+            len,
+        })
+    }
+
+    fn connect(&mut self, end: u64) -> Result<(), i32> {
+        let refused = |server: &mut Server<B, T>, st: i32| {
+            server.link.close_handle(end);
+            Err(st)
+        };
+        let Some(account) = self.account else {
+            return refused(self.server, ldsvc::status::BAD_REQUEST);
+        };
+        // (the connection limit and the heap first, as for an open: a refused connection has made nothing)
+        if self.server.link.admit(account).is_err() {
+            return refused(self.server, ldsvc::status::NO_MEMORY);
+        }
+        let Ok(ext) = self.server.backend.child_ext(&self.ext, None) else {
+            return refused(self.server, ldsvc::status::NO_MEMORY);
+        };
+        match self.server.add_loader(account, end, self.dir, ext) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.server.backend.drop_ext(ext);
+                let st = match e {
+                    Refuse::Invalid => ldsvc::status::BAD_REQUEST,
+                    _ => ldsvc::status::NO_MEMORY,
+                };
+                refused(self.server, st)
+            }
+        }
+    }
+
+    fn close(&mut self, handle: u64) {
+        self.server.link.close_handle(handle);
+    }
+}
+
 /// A split path is never empty; a path that is would be the caller's bad request.
 fn split_last<'a, 'p>(comps: &'a [&'p [u8]]) -> Result<(&'a &'p [u8], &'a [&'p [u8]]), i32> {
     comps.split_last().ok_or(status::BAD_REQUEST)
@@ -707,6 +780,53 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 status::QUOTA => Refuse::Quota,
                 _ => Refuse::Invalid,
             })
+    }
+
+    /// Serve `ch` as a connection of the loader service ([`proto::ldsvc`], DL1) over the directory `dir`: `Load` answers the exec form of a file that is
+    /// an entry of `dir` and whose File the backend keeps (one for which nothing is made), and `Clone` serves one more such connection, in the same account.
+    pub fn add_loader(
+        &mut self,
+        account: AccountId,
+        ch: u64,
+        dir: B::Node,
+        ext: B::Ext,
+    ) -> Result<u64, Refuse> {
+        let key = self.add_conn(account, ch, dir, 0, true, ext)?;
+        if let Some(c) = self.link.conn_mut(key) {
+            c.role = Role::Loader;
+        }
+        Ok(key)
+    }
+
+    /// One request of a loader connection on `dir`.
+    fn loader_request(
+        &mut self,
+        rq: Req,
+        msg: &[u8],
+        handle: Option<u64>,
+        dir: B::Node,
+        ext: B::Ext,
+    ) {
+        let account = self.link.account_of(rq.key);
+        let mut libs = Directory {
+            server: self,
+            account,
+            dir,
+            ext,
+        };
+        match ldsvc::answer(&mut libs, msg, handle) {
+            Some(a) => {
+                // (a miss says nothing and closes what the reply would have carried: the request is run again)
+                if self.backend.before_reply() == Outcome::Suspend {
+                    if let Some(h) = a.handle {
+                        self.link.close_handle(h);
+                    }
+                } else {
+                    let _ = self.link.reply_copy(rq, &a.bytes, a.handle);
+                }
+            }
+            None => self.close_conn(rq.key),
+        }
     }
 
     /// [`Server::add_conn`], refused with the status a reply would carry.
@@ -793,7 +913,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 self.owner_keys.remove(&c.koid);
                 self.plocks.drop_owner(c.lid, &mut sink)
             }
-            Role::Node | Role::NodeOnly => self.flocks.drop_owner(c.lid, &mut sink),
+            Role::Node | Role::NodeOnly | Role::Loader => self.flocks.drop_owner(c.lid, &mut sink),
         }
     }
 
@@ -1122,6 +1242,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         };
         // (file times are the time of the change, not of the last open; what this request creates belongs to the connection's owner)
         self.backend.start_request(&c.ext);
+        if c.role == Role::Loader {
+            let (dir, ext) = (c.node, c.ext);
+            return self.loader_request(rq, msg, endpoint, dir, ext);
+        }
         let (is_dir, conn_rights, node, role, lid, lent) =
             (c.is_dir, c.rights, c.node, c.role, c.lid, c.lent);
         let Ok(req) = file::decode_request(msg) else {

@@ -4,6 +4,9 @@
 //! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`); the boot image's files are children of the image's VMO (`image_lender`). What a client gets of a file, on
 //! `Open`, `Clone` and `GetVmo`, is a duplicate of a **lender**, a File of the file's VMO that the server keeps for as long as a connection needs it (STR17): the client makes its own
 //! stream from it, in its own job. Single-threaded: one port, every connection bound.
+//!
+//! **The loader service** (DL1, role `LoaderService`): a second service channel on which `/lib`'s files are served to dynamic programs by name
+//! (`proto::ldsvc`, `fileserver::Server::add_loader`).
 #![no_std]
 #![no_main]
 
@@ -1447,6 +1450,20 @@ pub fn app_main() -> i32 {
         .is_err()
     {
         return 9;
+    }
+    // DL1: the loader service over `/lib`, for the launcher (and, through its `Clone`s, for each dynamic program): the exec form of the libraries, and nothing
+    // else of the tree
+    if let Some(loader) = env.handle(Role::LoaderService) {
+        let Ok(lib) = server.srv.backend.fs.lookup(ROOT, b"lib") else {
+            return 6;
+        };
+        server.srv.backend.fs.owner_hold(memfs::ROOT_OWNER);
+        let ext = Ext {
+            owner: memfs::ROOT_OWNER,
+        };
+        if server.srv.add_loader(svc::ROOT, loader, lib, ext).is_err() {
+            return 9;
+        }
     }
     if sys::port_bind(
         p.a1 as u64,

@@ -624,6 +624,8 @@ pub fn start_stack(
     )?;
     // (DL1: the boot image, narrowed, for `lib/libos.so`: what the launcher starts a dynamic program as)
     let interpreter = b.hold(rt::spawn::interpreter_image(image_vmo).map_err(|s| refused(s, 34))?);
+    // (DL1: the session's loader service is `memfsd`'s, over `/lib`: the launcher holds one end of it and clones it for each dynamic program)
+    let (ld_launcher, ld_memfsd) = chan(b)?;
     let launcher = services.start(
         b,
         b"launcher",
@@ -634,6 +636,7 @@ pub fn start_stack(
             (Role::Clock, 3),
             (Role::ClockStep, 4),
             (Role::BootImage, 5),
+            (Role::LoaderService, 6),
         ],
         &[
             launch_theirs,
@@ -642,6 +645,7 @@ pub fn start_stack(
             page_view,
             object_view,
             interpreter,
+            ld_launcher,
         ],
         &[],
     )?;
@@ -652,8 +656,12 @@ pub fn start_stack(
     let memfsd = services.start(
         b,
         b"memfsd",
-        &[(Role::ServiceFs, 0), (Role::BootImage, 1)],
-        &[fs_theirs, image_dup],
+        &[
+            (Role::ServiceFs, 0),
+            (Role::BootImage, 1),
+            (Role::LoaderService, 2),
+        ],
+        &[fs_theirs, image_dup, ld_memfsd],
         &[(b"HOME_SRC", who.profile.home.as_bytes())],
     );
     // (the process holds its job now; ours is not needed)

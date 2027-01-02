@@ -266,6 +266,8 @@ pub struct MemBackend {
     /// The duplicates `connsock` made (`DUP_BASE` and up), each with the node's handle it is a duplicate of.
     pub dups: u64,
     pub dup_of: BTreeMap<u64, u64>,
+    /// The files are kept Files, as `memfsd`'s boot-image files are: the exec form makes nothing.
+    pub kept_files: bool,
     /// The exec Files the kernel would say are held (each exec `get_vmo` adds one; a test takes them away).
     pub exec_live: u32,
     /// The holders that can write, beyond the connections counted at a write lender (a stream or a mapping that outlived its connection).
@@ -305,6 +307,7 @@ impl MemBackend {
             no_sockets: false,
             dups: 0,
             dup_of: BTreeMap::new(),
+            kept_files: false,
             exec_live: 0,
             write_live: 0,
             let_go: Vec::new(),
@@ -638,7 +641,7 @@ impl Backend for MemBackend {
     }
 
     fn exec_makes_file(&mut self, _node: u32) -> bool {
-        true
+        !self.kept_files
     }
 
     fn exec_files(&mut self, _node: u32) -> u32 {
